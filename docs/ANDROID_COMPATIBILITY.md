@@ -73,7 +73,8 @@ launch retains the complete verified set consisting of:
 
 - `resources.arsc`;
 - compiled `res/*.xml` layout buffers;
-- style/theme bags parsed from the resource table.
+- style/theme bags parsed from the resource table;
+- classpath `*.properties` entries backing `ResourceBundle`.
 
 The retained-set limits are:
 
@@ -81,6 +82,7 @@ The retained-set limits are:
 | :--- | ---: |
 | Compiled XML members | 4,096 |
 | One compiled XML member | 4 MiB |
+| `.properties` classpath members | 4,096 |
 | `resources.arsc` | 16 MiB |
 | Aggregate table + XML | 32 MiB |
 | Process-derived aggregate budget | `min(32 MiB, memory_quota / 4)` |
@@ -120,11 +122,80 @@ Framework methods that are not implemented return an explicit unsupported
 result. Missing behavior is never replaced with a successful no-op merely to
 keep a lifecycle looking healthy.
 
+The ACR has no RTC source, so its clock is synthetic. `System.currentTimeMillis`,
+`new Date()`, and `Calendar.getInstance` all read one documented anchor
+constant (`VM_CLOCK_BASE_MILLIS`) advanced by executed instructions, rather
+than a hardware reading. Timestamps are therefore monotonic and deterministic,
+but they are not wall-clock accurate. The VM likewise has no zone database:
+`TimeZone` models UTC and a caller-supplied raw offset only, and
+`java.util.Locale.getDefault()` reports a fixed `en_US`.
+
+### 4.1 Implemented `java.util` date, calendar and time-zone surface
+
+`Calendar`/`GregorianCalendar` is modelled as one absolute instant plus a zone
+offset, so every field is derived from that instant instead of being cached
+per field. Implemented and host-tested behavior:
+
+- constructors selected by declared prototype: `()`, `(TimeZone)`, `(Locale)`,
+  `(TimeZone, Locale)`, `(int,int,int)`, and the 5/6-argument forms;
+- `get` for the modelled fields (era, year, month, day-of-month, day-of-year,
+  day-of-week, am/pm, hour, hour-of-day, minute, second, millisecond,
+  zone offset, DST offset);
+- `set(int,int)` and `set(int...)` for 3, 4, 5 and 6 leading arguments;
+- `getTimeInMillis`, `setTimeInMillis`, `getTime`, `setTime`;
+- `add` and `roll`, with real carry/clamp — 2023-02-29 plus one year becomes
+  2023-02-28, and `add(MONTH, 1)` from January 31 lands on February 28;
+- `getMaximum`/`getMinimum`/`getLeastMaximum`, and `getActualMaximum`/
+  `getActualMinimum` computed from the calendar's own month and year;
+- `clear()` and `clear(int)`;
+- `before`/`after` (accepting a `Calendar` or a `Date`), `equals`, `compareTo`,
+  `hashCode`, `isLenient`/`setLenient`, `getFirstDayOfWeek`, `getTimeZone`/
+  `setTimeZone`, `getGregorianChange`;
+- the static `getInstance()` factory with `(Locale)`, `(TimeZone)` and
+  `(TimeZone, Locale)` overloads.
+
+`java.util.Date` covers `<init>()`, `<init>(long)`, `getTime`, `setTime`,
+`before`/`after`/`equals`, `compareTo`, `hashCode`, `toString`, `getDate`,
+`getDay`, `getHours`, `getMinutes`, `getMonth`, `getSeconds`, `getYear` and
+`getTimezoneOffset`.
+
+`java.util.TimeZone` covers `getDefault()`, `getTimeZone(id)`,
+`getAvailableIDs()`, `getRawOffset`, `getOffset(long)`, `getID`,
+`getDisplayName()`, `setID` and `setRawOffset`. `java.nio.charset.Charset`
+covers `forName`, `defaultCharset`, `isSupported`, `name`, `equals`,
+`hashCode` and `toString`, with canonical name lookup over the UTF-8,
+US-ASCII, ISO-8859-1 and UTF-16 alias sets.
+
+Two rules govern all of the above. First, a live object that is not the type
+the method requires is refused with `InvalidBytecode` rather than answered
+from an unrelated payload or a fallback clock. Second, a declared prototype
+the VM does not model is refused, so an unsupported overload cannot be
+silently served by a neighbouring one.
+
+### 4.2 Resource bundles from the verified classpath
+
+`ResourceBundle.getBundle(baseName)` and `getBundle(baseName, locale)` read
+only from the `.properties` entries the manager extracted from the signed APK
+and attached with `set_classpath_properties`. There is no other public mutator
+for that map, so application bytecode cannot widen it or invent a bundle. A
+`.properties` body is parsed per `java.util.Properties` logical-line,
+separator and escape rules, including line continuations, `key = value`
+handling and `\uXXXX` escapes; a malformed `\uXXXX` escape is an
+`IllegalArgumentException` rather than a dropped line. Bundles are cached by
+(base name, language, country, variant), `keySet`/`getKeys` enumerate them,
+and a missing key raises `MissingResourceException`.
+
 ## 5. Current Fossify File Manager evidence
 
-The repository contains the signed
-`emulator/data/apps/fossify_file_manager.apk` fixture. A compatibility audit
-run on 2026-12-13 reported:
+The measurements below come from the signed
+`emulator/data/apps/fossify_file_manager.apk` fixture. That path is
+git-ignored, so the APK is NOT part of this repository: a checkout has the
+directory but not the file. The Rust integration tests in
+`crates/interos-acr/tests/real_apk_integration.rs` print a skip notice and
+return when the fixture is absent, so on a checkout without it their `ok`
+line means the case did not run -- read those counts as "ran on a host that
+holds the fixture", not as a property of a clean checkout. The audit run on
+2026-12-18 reported:
 
 | Measure | Observed result |
 | :--- | ---: |
@@ -135,15 +206,34 @@ run on 2026-12-13 reported:
 | Method IDs | 44,279 |
 | Unique DEX opcodes used | 207 |
 | Runtime opcode coverage | 218 source-scanned opcodes; none of the 207 used by this APK was absent |
-| AOSP/open referenced classes represented | 300 / 985 |
-| Invoked signatures whose class and method name are represented | 1,782 / 5,190 |
-| Invoked signatures missing or unverified by that coarse scan | 3,408 |
+| Classes referenced by this APK that ACR dispatches | 264 / 985 |
+| Classes that ACR only names without any handler | 60 (reported separately, not counted above) |
+| Invoked signatures whose class and method name are represented | 1,899 / 5,190 |
+| Invoked signatures missing or unverified by that coarse scan | 3,291 |
 | Native libraries | 4 (`arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`) |
+
+The class figure deliberately counts only classes with at least one
+`match method_name` dispatch arm. A class that appears in the ACR source as a
+string literal — a default payload, a superclass-table row, a reserved field
+slot — has no such arm, so every method on it returns an unsupported result.
+Counting those would report API support that does not exist, so the audit
+reports them in a separate bucket instead.
 
 The method figures are deliberately labeled as a **name-coverage proxy**.
 Matching `Class.method` does not prove that the exact overload is implemented
 or that its Java behavior is correct. Exact overload behavior requires
 behavioral tests such as the numeric and layout-invocation suites.
+
+The new date and calendar APIs above are genuinely reachable from this APK:
+its DEX invokes `java.util.Calendar` 183 times across 22 signatures,
+`java.util.Date` 55 times across 11 signatures, `java.util.GregorianCalendar`
+7 times across 5 signatures, `java.util.TimeZone` 16 times,
+`java.nio.charset.Charset` 32 times, `java.util.ResourceBundle` 86 times and
+`java.util.Enumeration` twice. An integration test scans the real DEX's
+`method_ids` pool for those signatures and asserts the dispatch path answers
+them, so the coverage is anchored to the artifact rather than to a hand-typed
+subset. `android.view.MotionEvent` (570 call sites in this APK) has no
+dispatch arm and is reported as missing, not covered.
 
 Host tests also exercise the real signed APK through signature/audit refusal,
 manifest and DEX parsing, bounded resource attachment, an activity lifecycle,
@@ -156,7 +246,7 @@ usable, or that the APK is QEMU- or hardware-verified.
 | Evidence level | Current status |
 | :--- | :--- |
 | Source-only | APK/AXML/DEX/resource parsers, bounded inflater, VM, lifecycle manager, sandbox VFS, and framework subset are present in the paths listed above. |
-| Host-tested | On 2026-12-13, `cargo test -p interos-android-format` passed 73 tests. An ACR run at `1040ed56` passed 215 library tests and 10 real-APK integration tests, including compiled-layout inflation, exact numeric overloads, signed real-APK lifecycle/render behavior, tamper refusal, and sandbox isolation. `tests/test_acr_compat_audit.py` passed 9 tests. |
+| Host-tested | On 2026-12-18, `cargo test -p interos-acr` passed 256 library tests and 12 real-APK integration tests, including compiled-layout inflation, exact numeric overloads, signed real-APK lifecycle/render behavior, tamper refusal, sandbox isolation, and the real-DEX-driven Calendar/Date/Charset suite. `tests/test_acr_compat_audit.py` passed 13 tests and `tests/test_acr_per_apk_isolation.py` passed 7. |
 | QEMU-verified | `tests/qemu/test_fossify_guest_apk.py` is a live x86_64 QEMU acceptance test for staging, trust, launch, pixel presentation, and touch routing. The existence of this test is not a pass claim; this document does not claim a fresh QEMU pass unless the test output is reported with the change. |
 | Hardware-verified | No physical-device APK execution claim is made. No APK result in this document is hardware evidence. |
 
@@ -166,12 +256,37 @@ Test counts are a dated observation, not a permanent compatibility metric.
 
 - The runtime is not ART: it has no JIT, AOT compiler, runtime dex2oat, ART
   image format, or complete Dalvik/framework implementation.
+- The signed APK this document measures is not in the repository: the
+  `emulator/data/apps/` directory is git-ignored, so a clean checkout cannot
+  reproduce the audit numbers or the real-APK integration results without
+  supplying that fixture first. The cases print a skip notice and return when
+  it is absent, and their `ok` line on such a host means the case did not
+  run.
 - Native JNI libraries are parsed/mediated in bounded subsets, but native ARM
   or x86 machine code is not translated or executed by the ACR. An APK that
   depends on a native `.so` for required behavior is not fully compatible.
 - The framework API subset is intentionally incomplete. The audit's missing
   method list is a work queue, not a promise that every listed item is safe
   to stub.
+- Date and calendar APIs have no hardware clock and no zone database: the VM
+  clock is a synthetic anchor advanced by instruction count, and `TimeZone`
+  models only UTC plus a caller-supplied raw offset. `TimeZone.getTimeZone`
+  accepts only UTC-namespaced ids; any real IANA zone fails closed rather than
+  being resolved from an incomplete database.
+- Week-based calendar fields (`WEEK_OF_YEAR`, `WEEK_OF_MONTH`,
+  `DAY_OF_WEEK_IN_MONTH`) are not modelled, because they need locale week rules
+  the VM does not have. They return an unsupported result, not a guess.
+- `Calendar.getDisplayName` is not implemented. So are the deprecated
+  `Date(int,int,int)` and `Date(int,int,int,int,int)` constructors, which
+  cannot be expressed without the local timezone the VM does not model.
+- `ResourceBundle` only reads `.properties` entries retained from the APK.
+  `ListResourceBundle` and the class-based bundle forms are not loaded, and
+  there is no fallback to a system bundle.
+- `android.view.MotionEvent` has no dispatch arm in the VM. Host touch input
+  reaches the view hierarchy through the manager's `dispatch_touch` path, but
+  application bytecode that calls `MotionEvent.getX`/`getActionMasked`/
+  `getPointerId` receives an unsupported result. This APK touches those
+  signatures at 570 call sites.
 - `PreferenceManager.setDefaultValues` currently reports
   `UnsupportedFrameworkApi`; it does not claim to have applied defaults that
   were not applied.

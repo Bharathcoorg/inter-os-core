@@ -6,6 +6,7 @@ use interos_acr::manager::{
     extract_apk_runtime_resources_for_memory_quota, run_manifest_activity_lifecycle,
     AcrAppInstance, AcrError, AcrManager,
 };
+use interos_acr::runtime::DalvikVmError;
 use interos_acr::runtime::DalvikVmState;
 use interos_android_format::apk::ApkPackage;
 use interos_android_format::dex::DexPackage;
@@ -1734,4 +1735,233 @@ fn corpus_apks_host_probe() {
             app.vm.last_exception_trace()
         );
     }
+}
+
+/// Every `(class_descriptor, method_name, proto_descriptor)` the real APK's
+/// primary DEX declares for one framework class, so the test drives the exact
+/// signatures the shipped bytecode invokes rather than a retyped subset.
+fn dex_method_signatures(dex: &DexPackage, class_desc: &str) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let raw = &dex.raw;
+    let size = u32::from_le(dex.header.method_ids_size) as usize;
+    let off = u32::from_le(dex.header.method_ids_off) as usize;
+    for idx in 0..size {
+        let pos = match off.checked_add(idx.saturating_mul(8)) {
+            Some(p) if p + 8 <= raw.len() => p,
+            _ => continue,
+        };
+        let class_idx = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+        let name_idx =
+            u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]) as usize;
+        let Some(decl) = dex.types.get(class_idx) else {
+            continue;
+        };
+        if decl != class_desc {
+            continue;
+        }
+        let Some(name) = dex.strings.get(name_idx).cloned() else {
+            continue;
+        };
+        if name.starts_with('<') {
+            continue;
+        }
+        if let Some((ret, params)) = DalvikVmState::test_resolve_method_signature(dex, idx) {
+            let mut proto = String::from("(");
+            for p in params {
+                proto.push_str(&p);
+            }
+            proto.push(')');
+            proto.push_str(&ret);
+            if !out.contains(&(decl.clone(), name.clone(), proto.clone())) {
+                out.push((decl.clone(), name, proto));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn real_fossify_dex_drives_calendar_date_and_charset_dispatch() {
+    let apk_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("emulator")
+        .join("data")
+        .join("apps")
+        .join("fossify_file_manager.apk");
+    if !apk_path.exists() {
+        eprintln!("skipping real APK test: {:?} not present", apk_path);
+        return;
+    }
+
+    let bytes = std::fs::read(&apk_path).expect("read fossify_file_manager.apk");
+    let apk = ApkPackage::parse(&bytes).expect("parse fossify_file_manager.apk");
+    let dex = DexPackage::parse(&apk.classes_dex).expect("parse primary classes.dex");
+
+    let mut vm = DalvikVmState::new();
+    vm.set_resource_table(apk.resource_table.clone().expect("resources.arsc"));
+
+    // 1. The real APK really does invoke these signatures; if it stops doing
+    //    so, the test says so instead of covering code nothing reaches.
+    let calendar_sigs = dex_method_signatures(&dex, "Ljava/util/Calendar;");
+    for required in ["getTimeInMillis", "get", "set", "getInstance", "getMaximum"] {
+        assert!(
+            calendar_sigs.iter().any(|(_, n, _)| n == required),
+            "the real APK must invoke Calendar.{}",
+            required
+        );
+    }
+    let date_sigs = dex_method_signatures(&dex, "Ljava/util/Date;");
+    assert!(
+        date_sigs.iter().any(|(_, n, _)| n == "getTime"),
+        "the real APK must invoke Date.getTime"
+    );
+    let charset_sigs = dex_method_signatures(&dex, "Ljava/nio/charset/Charset;");
+    assert!(
+        charset_sigs.iter().any(|(_, n, _)| n == "forName"),
+        "the real APK must invoke Charset.forName"
+    );
+
+    // 2. Date: build one through the exact prototype the shipped DEX uses,
+    //    then read it back through the same dispatch entry point.
+    let date = vm.allocate_object("Ljava/util/Date;").unwrap();
+    vm.dispatch_framework_method_with_proto(
+        &dex,
+        "Ljava/util/Date;",
+        "<init>",
+        "(J)V",
+        &[0, 1, 2],
+        &[date, 0x4000_0000, 0x0000_0006],
+    )
+    .expect("new Date(long)");
+    let back = vm
+        .dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/Date;",
+            "getTime",
+            "()J",
+            &[0],
+            &[date],
+        )
+        .expect("Date.getTime");
+    assert_eq!(
+        ((vm.last_return_wide_hi as u64) << 32) | back as u64,
+        0x0000_0006_4000_0000u64,
+        "the instant must round-trip exactly through the real DEX entry point"
+    );
+
+    // 3. Calendar: a constructor from the shipped DEX's own prototypes, and a
+    //    field read that can only be right because it was computed.
+    let cal = vm.allocate_object("Ljava/util/GregorianCalendar;").unwrap();
+    vm.dispatch_framework_method_with_proto(
+        &dex,
+        "Ljava/util/GregorianCalendar;",
+        "<init>",
+        "(IIIIII)V",
+        &[0, 1, 2, 3, 4, 5, 6],
+        &[cal, 2024, 1, 29, 0, 0, 0],
+    )
+    .expect("GregorianCalendar II I V constructor");
+    assert_eq!(
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "get",
+            "(I)I",
+            &[0, 1],
+            &[cal, 5],
+        )
+        .expect("get(DAY_OF_MONTH)"),
+        29,
+        "the constructor's day must be readable back"
+    );
+    assert_eq!(
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "getActualMaximum",
+            "(I)I",
+            &[0, 1],
+            &[cal, 5],
+        )
+        .expect("getActualMaximum(DAY_OF_MONTH)"),
+        29,
+        "February 2024 has 29 days; the value must be derived from the year"
+    );
+    // The same field on a non-leap year must come back 28, which is what
+    // distinguishes a computed value from a constant table lookup.
+    vm.dispatch_framework_method_with_proto(
+        &dex,
+        "Ljava/util/GregorianCalendar;",
+        "set",
+        "(III)V",
+        &[0, 1, 2, 3],
+        &[cal, 2023, 1, 15],
+    )
+    .expect("set(year, month, dayOfMonth)");
+    assert_eq!(
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "getActualMaximum",
+            "(I)I",
+            &[0, 1],
+            &[cal, 5],
+        )
+        .expect("getActualMaximum(DAY_OF_MONTH) after set"),
+        28,
+        "February 2023 has 28 days"
+    );
+
+    // 4. Charset: forName then name, exactly as the shipped DEX calls them.
+    let utf8 = vm.allocate_string("UTF-8").unwrap();
+    let cs = vm
+        .dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/nio/charset/Charset;",
+            "forName",
+            "(Ljava/lang/String;)Ljava/nio/charset/Charset;",
+            &[0],
+            &[utf8],
+        )
+        .expect("Charset.forName(UTF-8)");
+    let sid = vm
+        .dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/nio/charset/Charset;",
+            "name",
+            "()Ljava/lang/String;",
+            &[0],
+            &[cs],
+        )
+        .expect("Charset.name");
+    assert_eq!(vm.get_string_payload(sid).as_deref(), Some("UTF-8"));
+
+    // 5. Negative: an unknown charset name and a truncated long frame must
+    //    both fail closed rather than return a plausible value.
+    let bogus = vm.allocate_string("no-such-charset-bogus-xyz").unwrap();
+    assert!(
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/nio/charset/Charset;",
+            "forName",
+            "(Ljava/lang/String;)Ljava/nio/charset/Charset;",
+            &[0],
+            &[bogus],
+        )
+        .is_err(),
+        "an unknown charset name must fail closed"
+    );
+    assert_eq!(
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "setTimeInMillis",
+            "(J)V",
+            &[0, 1],
+            &[cal],
+        ),
+        Err(DalvikVmError::InvalidBytecode),
+        "a truncated long argument frame must be rejected"
+    );
 }

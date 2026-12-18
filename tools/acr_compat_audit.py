@@ -544,6 +544,21 @@ def load_acr_baseline(repo_root: Optional[pathlib.Path] = None) -> Dict[str, Any
         implemented_methods = _scan_implemented_framework_methods(combined)
         implemented_classes.update(implemented_methods.keys())
 
+        # A class named as a string literal somewhere in the runtime (a
+        # `allocate_object("...")` default payload, a superclass-table row, a
+        # field slot comment) is *not* evidence of API support: the class may
+        # have no dispatch arm at all, so every method on it fails closed.
+        # Keep the two sets apart so the reported number is a lower bound and
+        # a class that only happens to be mentioned is never counted as
+        # covered.
+        implemented_classes_with_handlers = set(implemented_methods.keys())
+        classes_referenced_only = (
+            implemented_classes - implemented_classes_with_handlers
+        )
+    else:
+        implemented_classes_with_handlers = set()
+        classes_referenced_only = set()
+
     subsystems = {
         "dex_vm": {
             "status": "implemented_dex035",
@@ -613,6 +628,8 @@ def load_acr_baseline(repo_root: Optional[pathlib.Path] = None) -> Dict[str, Any
         "source_mode": source_mode,
         "implemented_opcodes": implemented_opcodes,
         "implemented_classes": implemented_classes,
+        "implemented_classes_with_handlers": implemented_classes_with_handlers,
+        "classes_referenced_only": classes_referenced_only,
         "implemented_methods": implemented_methods,
         "subsystems": subsystems,
     }
@@ -1408,7 +1425,15 @@ def audit_apk(
 
     # Opcode analysis vs ACR runtime baseline
     implemented_opcodes: Set[int] = baseline["implemented_opcodes"]
-    implemented_classes: Set[str] = baseline["implemented_classes"]
+    # Only classes with a real framework method handler count as covered.
+    # A class merely named as a string literal in the runtime is reported
+    # separately as "referenced only", because a `match method_name` arm
+    # there does not exist and every method on it fails closed.
+    implemented_classes: Set[str] = baseline.get(
+        "implemented_classes_with_handlers",
+        baseline["implemented_classes"],
+    )
+    classes_referenced_only: Set[str] = baseline.get("classes_referenced_only", set())
     implemented_methods: Dict[str, Set[str]] = baseline.get("implemented_methods", {})
 
     opcode_histogram: Dict[str, int] = {}
@@ -1485,6 +1510,15 @@ def audit_apk(
                 (cls, all_referenced_method_classes.get(cls, 0))
             )
     missing_open_classes.sort(key=lambda item: (-item[1], item[0]))
+
+    # Classes that are missing from ACR but that the runtime names only as
+    # a string literal: report them apart from the "missing" total so a
+    # reader can see which gap is a genuine absence and which is a class
+    # the source mentions without any dispatch arm.
+    literal_only: Dict[str, int] = {}
+    for cls, mrefs in missing_open_classes:
+        if cls in classes_referenced_only:
+            literal_only[cls] = mrefs
 
     # Package-level aggregation of missing open APIs (e.g., java.nio.channels, android.graphics)
     missing_by_package: Counter[str] = Counter()
@@ -1595,6 +1629,8 @@ def audit_apk(
             "total_open_external_classes": len(open_external_classes),
             "covered_by_acr_count": len(covered_open_classes),
             "missing_from_acr_count": len(missing_open_classes),
+            "referenced_only_without_handlers": len(literal_only),
+            "referenced_only_classes": sorted(literal_only.keys()),
             "implemented_framework_classes": sorted(covered_open_classes),
             "missing_framework_classes": [c for c, _ in missing_open_classes],
             "top_missing_classes": [
@@ -1730,6 +1766,15 @@ def audit_targets(
             "source_mode": baseline["source_mode"],
             "implemented_opcode_count": len(baseline["implemented_opcodes"]),
             "implemented_framework_class_count": len(baseline["implemented_classes"]),
+            "implemented_framework_class_count_with_method_handlers": len(
+                baseline.get("implemented_classes_with_handlers", set())
+            ),
+            "referenced_only_classes_without_method_handlers": sorted(
+                baseline.get("classes_referenced_only", set())
+            ),
+            "implemented_classes_with_handlers": sorted(
+                baseline.get("implemented_classes_with_handlers", set())
+            ),
             "implemented_framework_method_count": sum(
                 len(v) for v in baseline.get("implemented_methods", {}).values()
             ),
@@ -1878,9 +1923,18 @@ def format_human_report(result: Dict[str, Any]) -> str:
             lines.append("  Native .so: none (pure DEX)")
 
         lines.append(
-            f"  AOSP/Open APIs: {cov['covered_by_acr_count']}/{cov['total_open_external_classes']} "
-            f"referenced classes present in ACR ({cov['missing_from_acr_count']} missing)"
+            f"  AOSP/Open APIs (class-dispatch proxy): "
+            f"{cov['covered_by_acr_count']}/{cov['total_open_external_classes']} "
+            f"referenced classes have at least one framework method handler in ACR "
+            f"({cov['missing_from_acr_count']} missing)"
         )
+        ref_only = cov.get("referenced_only_without_handlers", 0)
+        if ref_only:
+            lines.append(
+                f"    of the remaining: {ref_only} app-referenced AOSP/open classes are only "
+                f"named as string literals in the ACR source and have NO method handler, so every "
+                f"method on them fails closed; they are not counted above."
+            )
         if inv:
             lines.append(
                 f"  Invoked AOSP/Open method-name coverage proxy: "

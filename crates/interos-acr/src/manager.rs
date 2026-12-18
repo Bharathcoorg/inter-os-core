@@ -1005,6 +1005,7 @@ impl AcrAppInstance {
             self.vm.set_resource_table(table);
         }
         self.vm.set_layout_xmls(resources.layout_xmls);
+        self.vm.set_classpath_properties(resources.classpath_properties);
         self.vm.set_style_bags(resources.style_bags);
         for (lib_name, bytes) in resources.native_libraries {
             self.vm.register_native_library(&lib_name, bytes);
@@ -1108,6 +1109,7 @@ pub struct AcrRuntimeResources {
     layout_xmls: BTreeMap<String, Vec<u8>>,
     style_bags: BTreeMap<u32, StyleBag>,
     native_libraries: BTreeMap<String, Vec<u8>>,
+    classpath_properties: BTreeMap<String, Vec<u8>>,
 }
 
 impl AcrRuntimeResources {
@@ -1129,6 +1131,11 @@ impl AcrRuntimeResources {
     /// Whether the verified APK carried a parseable resource table.
     pub fn has_resource_table(&self) -> bool {
         self.resource_table.is_some()
+    }
+
+    /// Number of verified `.properties` classpath entries in this set.
+    pub fn classpath_properties_count(&self) -> usize {
+        self.classpath_properties.len()
     }
 }
 
@@ -1187,6 +1194,7 @@ fn extract_apk_runtime_resources_with_limits(
     let zip = ZipArchive::parse(apk_bytes).map_err(|_| AcrError::ApkParseFailed)?;
     let mut layout_xmls = BTreeMap::new();
     let mut xml_entries = Vec::new();
+    let mut properties_entries = Vec::new();
     let mut resource_table_entry = None;
     let mut declared_total_bytes = 0usize;
 
@@ -1208,6 +1216,22 @@ fn extract_apk_runtime_resources_with_limits(
                 .checked_add(declared)
                 .ok_or(AcrError::ResourceBudgetExceeded)?;
             xml_entries.push(entry);
+        } else if entry.name.ends_with(".properties") {
+            // Classpath `.properties` entries are the verified packages own
+            // ResourceBundle texts. They share the same per-member and
+            // aggregate budgets as the other retained resources, and an
+            // over-budget set refuses the launch rather than truncating.
+            if properties_entries.len() >= max_files {
+                return Err(AcrError::ResourceBudgetExceeded);
+            }
+            let declared = entry.uncompressed_size as usize;
+            if declared > max_member_bytes {
+                return Err(AcrError::ResourceBudgetExceeded);
+            }
+            declared_total_bytes = declared_total_bytes
+                .checked_add(declared)
+                .ok_or(AcrError::ResourceBudgetExceeded)?;
+            properties_entries.push(entry);
         } else if entry.name == "resources.arsc" {
             let declared = entry.uncompressed_size as usize;
             if declared > MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES || declared > max_total_bytes {
@@ -1256,6 +1280,26 @@ fn extract_apk_runtime_resources_with_limits(
             return Err(AcrError::ResourceBudgetExceeded);
         }
         layout_xmls.insert(entry.name.clone(), bytes);
+    }
+
+    let mut classpath_properties = BTreeMap::new();
+    for entry in properties_entries {
+        let bytes = zip
+            .extract_file_with_limit(&entry.name, max_member_bytes)
+            .map_err(|error| match error {
+                ApkError::MemberTooLarge { .. } => AcrError::ResourceBudgetExceeded,
+                _ => AcrError::ApkParseFailed,
+            })?;
+        if bytes.len() > max_member_bytes {
+            return Err(AcrError::ResourceBudgetExceeded);
+        }
+        total_bytes = total_bytes
+            .checked_add(bytes.len())
+            .ok_or(AcrError::ResourceBudgetExceeded)?;
+        if total_bytes > max_total_bytes {
+            return Err(AcrError::ResourceBudgetExceeded);
+        }
+        classpath_properties.insert(entry.name.clone(), bytes);
     }
 
     let (resource_table, style_bags) = if let Some(entry) = resource_table_entry {
@@ -1317,6 +1361,7 @@ fn extract_apk_runtime_resources_with_limits(
         layout_xmls,
         style_bags,
         native_libraries,
+        classpath_properties,
     })
 }
 
@@ -6539,6 +6584,7 @@ mod tests {
             layout_xmls: layouts,
             style_bags: styles,
             native_libraries: BTreeMap::new(),
+            classpath_properties: BTreeMap::new(),
         });
         assert_eq!(instance.vm.layout_xml_count(), 1);
         assert_eq!(instance.vm.style_bag_count(), 1);

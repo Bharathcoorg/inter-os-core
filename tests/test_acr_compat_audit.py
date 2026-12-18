@@ -39,6 +39,24 @@ def _encode_uleb128(value: int) -> bytes:
     return bytes(out)
 
 
+def _intern_str(strings_set: List[str], s: str) -> int:
+    """The index of `s` in the pool, adding it if it is not there yet."""
+    if s not in strings_set:
+        strings_set.append(s)
+    return strings_set.index(s)
+
+
+def _alloc_data(data_off: int, data_buf: bytearray, raw: bytes, align: int = 1) -> int:
+    """Append `raw` to the data section at `data_off`, honouring `align`."""
+    if align > 1:
+        rem = (data_off + len(data_buf)) % align
+        if rem:
+            data_buf.extend(b"\x00" * (align - rem))
+    off = data_off + len(data_buf)
+    data_buf.extend(raw)
+    return off
+
+
 def build_minimal_dex(
     class_descriptors: Sequence[str],
     defined_class_indices: Sequence[int],
@@ -49,20 +67,15 @@ def build_minimal_dex(
     """Build a spec-valid minimal DEX 035 binary with given types, methods, and code."""
     strings_set: List[str] = []
 
-    def intern_str(s: str) -> int:
-        if s not in strings_set:
-            strings_set.append(s)
-        return strings_set.index(s)
-
     # Ensure deterministic string pool ordering
-    type_str_idxs = [intern_str(d) for d in class_descriptors]
-    void_desc_idx = intern_str("V")
-    shorty_v_idx = intern_str("V")
+    type_str_idxs = [_intern_str(strings_set, d) for d in class_descriptors]
+    void_desc_idx = _intern_str(strings_set, "V")
+    shorty_v_idx = _intern_str(strings_set, "V")
     method_entries: List[Tuple[int, int, int]] = []
     for cls_idx, mname in method_refs:
-        method_entries.append((cls_idx, 0, intern_str(mname)))
+        method_entries.append((cls_idx, 0, _intern_str(strings_set, mname)))
     for s in extra_strings:
-        intern_str(s)
+        _intern_str(strings_set, s)
 
     # Layout tables after 112-byte header
     header_size = 112
@@ -87,28 +100,19 @@ def build_minimal_dex(
     data_off = class_defs_off + class_defs_size * 32
     data_buf = bytearray()
 
-    def alloc_data(raw: bytes, align: int = 1) -> int:
-        if align > 1:
-            rem = (data_off + len(data_buf)) % align
-            if rem:
-                data_buf.extend(b"\x00" * (align - rem))
-        off = data_off + len(data_buf)
-        data_buf.extend(raw)
-        return off
-
     # Write string data items
     string_data_offs: List[int] = []
     for s in strings_set:
         utf8 = s.encode("utf-8")
         item = _encode_uleb128(len(s)) + utf8 + b"\x00"
-        string_data_offs.append(alloc_data(item))
+        string_data_offs.append(_alloc_data(data_off, data_buf, item))
 
     # Write code items (4-byte aligned)
     code_item_offs: List[int] = []
     for units in code_units_list:
         insns_bytes = struct.pack(f"<{len(units)}H", *units)
         code_hdr = struct.pack("<HHHHI", 4, 0, 0, 0, 0) + struct.pack("<I", len(units))
-        code_item_offs.append(alloc_data(code_hdr + insns_bytes, align=4))
+        code_item_offs.append(_alloc_data(data_off, data_buf, code_hdr + insns_bytes, align=4))
 
     # Write class_data_item for each defined class (attach all code_items to first class)
     class_data_offs: List[int] = []
@@ -123,7 +127,7 @@ def build_minimal_dex(
                 cd.extend(_encode_uleb128(1 if m_i > 0 else 0))  # method_idx_diff
                 cd.extend(_encode_uleb128(0x0001))  # ACC_PUBLIC
                 cd.extend(_encode_uleb128(c_off))
-            class_data_offs.append(alloc_data(bytes(cd)))
+            class_data_offs.append(_alloc_data(data_off, data_buf, bytes(cd)))
         else:
             class_data_offs.append(0)
 
@@ -576,15 +580,10 @@ def build_dex_with_protos(
     """Build a minimal DEX 035 binary with explicit `proto_ids` (ret_idx, param_idxs)."""
     strings_set: List[str] = []
 
-    def intern_str(s: str) -> int:
-        if s not in strings_set:
-            strings_set.append(s)
-        return strings_set.index(s)
-
-    type_str_idxs = [intern_str(d) for d in type_descriptors]
-    proto_shorty_idxs = [intern_str("V") for _ in protos]
+    type_str_idxs = [_intern_str(strings_set, d) for d in type_descriptors]
+    proto_shorty_idxs = [_intern_str(strings_set, "V") for _ in protos]
     method_entries = [
-        (cls_idx, proto_idx, intern_str(mname))
+        (cls_idx, proto_idx, _intern_str(strings_set, mname))
         for cls_idx, proto_idx, mname in method_refs
     ]
 
@@ -602,17 +601,8 @@ def build_dex_with_protos(
     data_off = class_defs_off + class_defs_size * 32
     data_buf = bytearray()
 
-    def alloc_data(raw: bytes, align: int = 1) -> int:
-        if align > 1:
-            rem = (data_off + len(data_buf)) % align
-            if rem:
-                data_buf.extend(b"\x00" * (align - rem))
-        off = data_off + len(data_buf)
-        data_buf.extend(raw)
-        return off
-
     string_data_offs = [
-        alloc_data(_encode_uleb128(len(s)) + s.encode("utf-8") + b"\x00")
+        _alloc_data(data_off, data_buf, _encode_uleb128(len(s)) + s.encode("utf-8") + b"\x00")
         for s in strings_set
     ]
 
@@ -622,13 +612,13 @@ def build_dex_with_protos(
             proto_param_offs.append(0)
         else:
             tl = struct.pack(f"<I{len(param_idxs)}H", len(param_idxs), *param_idxs)
-            proto_param_offs.append(alloc_data(tl, align=4))
+            proto_param_offs.append(_alloc_data(data_off, data_buf, tl, align=4))
 
     code_item_offs: List[int] = []
     for units in code_units_list:
         insns_bytes = struct.pack(f"<{len(units)}H", *units)
         code_hdr = struct.pack("<HHHHI", 4, 0, 0, 0, 0) + struct.pack("<I", len(units))
-        code_item_offs.append(alloc_data(code_hdr + insns_bytes, align=4))
+        code_item_offs.append(_alloc_data(data_off, data_buf, code_hdr + insns_bytes, align=4))
 
     class_data_offs: List[int] = []
     for idx_in_defs, _cls_idx in enumerate(defined_class_indices):
@@ -642,7 +632,7 @@ def build_dex_with_protos(
                 cd.extend(_encode_uleb128(1 if m_i > 0 else 0))
                 cd.extend(_encode_uleb128(0x0001))
                 cd.extend(_encode_uleb128(c_off))
-            class_data_offs.append(alloc_data(bytes(cd)))
+            class_data_offs.append(_alloc_data(data_off, data_buf, bytes(cd)))
         else:
             class_data_offs.append(0)
 
@@ -903,3 +893,113 @@ def test_cli_json_output_and_directory_scan(tmp_path: pathlib.Path):
     assert data["corpus_summary"]["apks_audited"] == 1
     assert data["corpus_summary"]["apks_failed"] == 0
     assert data["apks"][0]["apk_name"] == "sample.apk"
+
+
+def test_baseline_separates_handler_classes_from_literal_only_classes():
+    """WHY: A class that the runtime names only as a string literal -- an
+    `allocate_object("...")` default payload, a superclass-table row, a
+    reserved field slot -- has no `match method_name` arm, so calling any
+    method on it fails closed. Counting it as covered would report API
+    support that does not exist."""
+    baseline = audit.load_acr_baseline(repo_root=REPO_ROOT)
+
+    every_class = baseline["implemented_classes"]
+    handled = baseline["implemented_classes_with_handlers"]
+    literal_only = baseline["classes_referenced_only"]
+
+    # The two partitions must be disjoint and must add up exactly.
+    assert handled & literal_only == set(), "the two sets must be disjoint"
+    assert handled | literal_only == every_class, "the two sets must cover every class"
+    assert handled, "the runtime must dispatch some framework methods"
+    assert literal_only, (
+        "the runtime names classes it does not dispatch; that must be visible, "
+        "not silently folded into the covered total"
+    )
+    # "No class counted as covered may be a literal-only class" is exactly the
+    # disjointness assertion above, so it is not repeated here as a second
+    # loop: a second copy of the same check over an empty slice would look
+    # like more coverage and prove nothing.
+    assert every_class >= handled, "handled classes are a subset of all named classes"
+
+
+def test_audit_does_not_count_a_literal_only_class_as_covered(tmp_path: pathlib.Path):
+    """WHY: A positive assertion that the presence metric is a lower bound.
+    The synthetic APK references only classes, so any coverage reported for
+    them must come from a real method handler."""
+    baseline = audit.load_acr_baseline(repo_root=REPO_ROOT)
+    literal_only = baseline["classes_referenced_only"]
+    assert literal_only, "precondition: there are literal-only classes to test against"
+    probe = sorted(literal_only)[0]
+    dotted = probe.replace(".", "/")
+    assert dotted not in baseline["implemented_classes_with_handlers"]
+
+    dex = build_minimal_dex(
+        [f"L{dotted};", "Lcom/example/Probe;"],
+        [1],
+        [(0, "something"), (1, "go")],
+        [[0x000E]],
+    )
+    build_apk(tmp_path / "probe.apk", {"classes.dex": dex})
+    result = audit.audit_targets([tmp_path / "probe.apk"], repo_root=REPO_ROOT)
+    cov = result["apks"][0]["aosp_open_api_coverage"]
+    assert probe not in cov["implemented_framework_classes"], (
+        f"{probe} has no method handler and must not be reported as covered"
+    )
+    assert probe in cov["missing_framework_classes"], (
+        f"{probe} must be reported as missing, not absent from both lists"
+    )
+    # The referenced-only bucket is reported, not silently merged into missing.
+    assert cov["referenced_only_without_handlers"] == 1
+    assert cov["referenced_only_classes"] == [probe]
+
+
+def test_human_report_states_the_class_metric_is_a_proxy(tmp_path: pathlib.Path):
+    """WHY: A reader of the human report must not mistake a name-presence
+    scan for a compatibility claim."""
+    baseline = audit.load_acr_baseline(repo_root=REPO_ROOT)
+    literal_only = baseline["classes_referenced_only"]
+    assert literal_only, "precondition: literal-only classes exist"
+    probe = sorted(literal_only)[0].replace(".", "/")
+    dex = build_minimal_dex(
+        [f"L{probe};", "Lcom/example/Probe;"],
+        [1],
+        [(0, "something"), (1, "go")],
+        [[0x000E]],
+    )
+    build_apk(tmp_path / "probe.apk", {"classes.dex": dex})
+    result = audit.audit_targets([tmp_path / "probe.apk"], repo_root=REPO_ROOT)
+    text = audit.format_human_report(result)
+    assert "class-dispatch proxy" in text
+    assert "only named as string literals" in text
+    assert "NO method handler" in text
+    # The still-standing general warning must not have been weakened.
+    assert "does NOT imply API/runtime compatibility" in text
+    assert "class+method name" in text
+
+
+def test_referenced_only_classes_cannot_be_reported_as_covered_json(tmp_path: pathlib.Path):
+    """WHY: Machine consumers of `--json-out` get the same boundary the
+    human report states, so no downstream tool re-inflates the number."""
+    baseline = audit.load_acr_baseline(repo_root=REPO_ROOT)
+    literal_only = baseline["classes_referenced_only"]
+    assert literal_only
+    probe = sorted(literal_only)[0].replace(".", "/")
+    dex = build_minimal_dex(
+        [f"L{probe};", "Lcom/example/Probe;"],
+        [1],
+        [(0, "something"), (1, "go")],
+        [[0x000E]],
+    )
+    build_apk(tmp_path / "probe.apk", {"classes.dex": dex})
+    json_out = tmp_path / "report.json"
+    assert audit.main([str(tmp_path / "probe.apk"), "--json-out", str(json_out)]) == 0
+    data = json.loads(json_out.read_text(encoding="utf-8"))
+    base = data["acr_baseline"]
+    # The baseline itself exposes the partition, so a consumer can recompute.
+    assert base["implemented_framework_class_count_with_method_handlers"] >= 0
+    assert set(base["referenced_only_classes_without_method_handlers"]) & set(
+        base["implemented_classes_with_handlers"]
+    ) == set()
+    cov = data["apks"][0]["aosp_open_api_coverage"]
+    assert probe.replace(".", "/") not in cov["implemented_framework_classes"]
+    assert cov["referenced_only_without_handlers"] >= 1

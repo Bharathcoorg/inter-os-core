@@ -118,6 +118,42 @@ def test_the_app_runtime_runs_the_manifest_activity_across_every_dex_file():
     # its code runs, and the instance keeps it.
     assert "inst.resource_table = Some(table);" in service_lib
 
+    # WHY this must reach the VM from the verified artifact only: the classpath
+    # `.properties` entries that back `ResourceBundle.getBundle` are extracted
+    # from the signed APK by the ACR manager (which verified the signature) and
+    # handed to the VM by exactly one call. Application bytecode has no path to
+    # widen that map, so a bundle cannot be invented at runtime.
+    assert "extract_apk_runtime_resources_with_limits(" in manager
+    assert "set_classpath_properties(" in manager
+
+
+def test_classpath_properties_reach_the_vm_only_through_the_manager():
+    """WHY: `java.util.ResourceBundle.getBundle` must not be able to read
+    anything but the verified APK's own `.properties` entries. The setter is
+    called from exactly one place, the resource-attach path, and the VM has no
+    other public mutator for that map."""
+    manager = read_source("crates/interos-acr/src/manager.rs")
+    runtime = read_source("crates/interos-acr/src/runtime.rs")
+
+    # The manager attaches the set; nothing in the runtime mutates it.
+    assert "self.vm.set_classpath_properties(resources.classpath_properties);" in manager
+    attach_start = manager.find("pub fn attach_runtime_resources(")
+    assert attach_start != -1
+    attach_body = manager[attach_start:attach_start + 3000]
+    assert "set_classpath_properties(" in attach_body
+
+    # The VM only stores the map; the resource lookup reads from it.
+    assert "fn set_classpath_properties(" in runtime
+    assert "fn classpath_properties_count(" in runtime
+    assert "`ResourceBundle.getBundle` reads only" in runtime
+    assert "from this map, so an application can reach only its own package" in runtime
+
+    # No public widening path: the field is private and only the setter
+    # replaces the whole map, so bytecode cannot insert a bundle.
+    attach_idx = runtime.find("classpath_properties: Option<BTreeMap<String, Vec<u8>>>")
+    assert attach_idx != -1
+    assert runtime.count("classpath_properties") >= 3
+
 
 def test_acrd_is_coordinator_and_registers_package():
     service_lib = read_source("userspace/system-service/src/lib.rs")

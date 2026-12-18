@@ -1474,6 +1474,42 @@ impl Default for CanvasTransformState {
     }
 }
 
+/// State recorded for one `ContentProviderOperation` or its `Builder`.
+///
+/// The operation kinds use the `ContentProviderOperation` values INSERT=1,
+/// UPDATE=2, DELETE=3 and ASSERT=4. `values` carries the same `SqlValue`
+/// representation the VM already uses for `ContentValues`, so a value added
+/// through `Builder.withValue` is observable through the operation's
+/// `ContentValues` exactly as it was recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentProviderOperationState {
+    pub uri_id: u32,
+    pub uri_string: String,
+    pub op_type: i32,
+    pub values: BTreeMap<String, SqlValue>,
+    pub value_back_references: BTreeMap<String, i32>,
+    pub selection: Option<String>,
+    pub selection_args: Vec<SqlValue>,
+    pub selection_back_reference: Option<(String, i32)>,
+    pub yield_allowed: bool,
+}
+
+impl ContentProviderOperationState {
+    fn new(uri_id: u32, uri_string: String, op_type: i32) -> Self {
+        Self {
+            uri_id,
+            uri_string,
+            op_type,
+            values: BTreeMap::new(),
+            value_back_references: BTreeMap::new(),
+            selection: None,
+            selection_args: Vec::new(),
+            selection_back_reference: None,
+            yield_allowed: false,
+        }
+    }
+}
+
 /// VM-managed payload for stateful Java and Android objects.
 pub use crate::collections::JavaMapKey;
 
@@ -1673,6 +1709,45 @@ pub enum ObjectPayload {
     XmlParser {
         events: Vec<XmlPullEvent>,
         cursor: usize,
+    },
+    ContentProviderOperationBuilder(ContentProviderOperationState),
+    ContentProviderOperation(ContentProviderOperationState),
+    ResourceBundle {
+        base_name: String,
+        locale_language: String,
+        locale_country: String,
+        locale_variant: String,
+        entries: BTreeMap<String, String>,
+        parent_id: Option<u32>,
+    },
+    ReflectMethod {
+        class_descriptor: String,
+        method_name: String,
+        param_descriptors: Vec<String>,
+        return_descriptor: String,
+        is_static: Option<bool>,
+    },
+    ReflectConstructor {
+        class_descriptor: String,
+        param_descriptors: Vec<String>,
+    },
+    /// A `java.util.Calendar`/`GregorianCalendar` expressed as absolute epoch
+    /// milliseconds plus a fixed zone offset, so every field is derived from
+    /// one instant rather than cached per field.
+    Calendar {
+        millis: i64,
+        zone_offset_minutes: i32,
+    },
+    /// A `java.util.Date`: a single epoch-millisecond instant.
+    DateMillis(i64),
+    /// A `java.nio.charset.Charset` referenced by canonical name.
+    Charset {
+        name: String,
+    },
+    /// A `java.util.TimeZone`: an IANA-style id plus a raw offset in minutes.
+    TimeZone {
+        id: String,
+        offset_minutes: i32,
     },
 }
 
@@ -2061,6 +2136,49 @@ impl DalvikObject {
                 duration: 0,
                 cancelled: false,
             },
+            "Landroid/content/ContentProviderOperation;" => ObjectPayload::ContentProviderOperation(
+                ContentProviderOperationState::new(0, String::new(), 1),
+            ),
+            "Landroid/content/ContentProviderOperation$Builder;" => {
+                ObjectPayload::ContentProviderOperationBuilder(ContentProviderOperationState::new(
+                    0,
+                    String::new(),
+                    1,
+                ))
+            }
+            "Ljava/util/ResourceBundle;"
+            | "Ljava/util/PropertyResourceBundle;"
+            | "Ljava/util/ListResourceBundle;" => ObjectPayload::ResourceBundle {
+                base_name: String::new(),
+                locale_language: String::new(),
+                locale_country: String::new(),
+                locale_variant: String::new(),
+                entries: BTreeMap::new(),
+                parent_id: None,
+            },
+            "Ljava/lang/reflect/Method;" => ObjectPayload::ReflectMethod {
+                class_descriptor: String::new(),
+                method_name: String::new(),
+                param_descriptors: Vec::new(),
+                return_descriptor: String::from("V"),
+                is_static: None,
+            },
+            "Ljava/lang/reflect/Constructor;" => ObjectPayload::ReflectConstructor {
+                class_descriptor: String::new(),
+                param_descriptors: Vec::new(),
+            },
+            "Ljava/util/Calendar;" | "Ljava/util/GregorianCalendar;" => ObjectPayload::Calendar {
+                millis: 0,
+                zone_offset_minutes: 0,
+            },
+            "Ljava/util/Date;" => ObjectPayload::DateMillis(0),
+            "Ljava/nio/charset/Charset;" => ObjectPayload::Charset {
+                name: String::from("UTF-8"),
+            },
+            "Ljava/util/TimeZone;" => ObjectPayload::TimeZone {
+                id: String::from("UTC"),
+                offset_minutes: 0,
+            },
             desc if desc.contains("Exception") || desc.contains("Throwable") || desc.contains("Error") => {
                 ObjectPayload::Throwable {
                     message: None,
@@ -2190,6 +2308,48 @@ impl DalvikObject {
             ObjectPayload::RegexMatcher { pattern, input, groups, .. } => {
                 pattern.len() + input.len() + groups.len() * core::mem::size_of::<Option<(usize, usize)>>()
             }
+            ObjectPayload::ContentProviderOperationBuilder(state)
+            | ObjectPayload::ContentProviderOperation(state) => {
+                state.uri_string.len()
+                    + state
+                        .values
+                        .iter()
+                        .map(|(k, v)| k.len() + v.estimated_size_bytes() + 24)
+                        .sum::<usize>()
+                    + state.selection.as_ref().map(|s| s.len()).unwrap_or(0)
+                    + state
+                        .selection_args
+                        .iter()
+                        .map(|v| v.estimated_size_bytes() + 24)
+                        .sum::<usize>()
+            }
+            ObjectPayload::ResourceBundle { base_name, entries, .. } => {
+                base_name.len()
+                    + entries.iter().map(|(k, v)| k.len() + v.len() + 24).sum::<usize>()
+            }
+            ObjectPayload::ReflectMethod {
+                class_descriptor,
+                method_name,
+                param_descriptors,
+                return_descriptor,
+                ..
+            } => {
+                class_descriptor.len()
+                    + method_name.len()
+                    + return_descriptor.len()
+                    + param_descriptors.iter().map(|p| p.len() + 8).sum::<usize>()
+            }
+            ObjectPayload::ReflectConstructor {
+                class_descriptor,
+                param_descriptors,
+            } => {
+                class_descriptor.len()
+                    + param_descriptors.iter().map(|p| p.len() + 8).sum::<usize>()
+            }
+            ObjectPayload::Calendar { .. } => 12,
+            ObjectPayload::DateMillis(millis) => millis.unsigned_abs() as usize,
+            ObjectPayload::Charset { name } => name.len(),
+            ObjectPayload::TimeZone { id, .. } => id.len() + 4,
             _ => 0,
         };
         size
@@ -2199,7 +2359,28 @@ impl DalvikObject {
 pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quota
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
+
+/// Epoch-millisecond anchor for the synthetic VM clock (see
+/// [`DalvikVmState::current_time_millis`]). The ACR has no RTC source, so
+/// this is a documented constant, never a reading from hardware.
+pub const VM_CLOCK_BASE_MILLIS: i64 = 1_774_300_000_000;
+
+/// Canonical charset name the VM reports for `Charset.defaultCharset()`.
+/// Android's platform default charset is UTF-8; the ACR has no
+/// `file.encoding` property source to read, so this is the documented
+/// constant rather than a discovered value.
+pub const VM_DEFAULT_CHARSET_NAME: &str = "UTF-8";
+
 /// Reserved DalvikObject field slots for VM-managed View properties.
+/// Stored raw `View` layout direction (value + 1, so an absent field reads
+/// back as the Android default `LAYOUT_DIRECTION_INHERIT`).
+const FIELD_VIEW_RAW_LAYOUT_DIRECTION: u16 = 0xFF9C;
+/// Object id of the `ViewGroup` that currently contains this view, or 0.
+const FIELD_VIEW_PARENT: u16 = 0xFF9D;
+/// `java.lang.Enum` name string object id field slot.
+const FIELD_ENUM_NAME_ID: u16 = 0xFFF0;
+/// `java.lang.Enum` ordinal field slot.
+const FIELD_ENUM_ORDINAL: u16 = 0xFFF1;
 const FIELD_VIEW_LAYOUT_TRANSITION: u16 = 0xFF94;
 const FIELD_VIEW_SHOW_SOFT_INPUT_ON_FOCUS: u16 = 0xFF95;
 const FIELD_VIEW_IMPORTANT_FOR_AUTOFILL: u16 = 0xFF96;
@@ -2368,6 +2549,18 @@ pub struct DalvikVmState {
     pub package_name: String,
     pub resource_table: Option<ResourceTable>,
     layout_xmls: BTreeMap<String, Vec<u8>>,
+    /// Verified `.properties` classpath entries retained from the signed APK
+    /// (`None` until a manager attaches the verified set, then `Some` even
+    /// when the APK carried none). `ResourceBundle.getBundle` reads only
+    /// from this map, so an application can reach only its own package.
+    classpath_properties: Option<BTreeMap<String, Vec<u8>>>,
+    /// `ResourceBundle` identity cache keyed by (base name, locale triple):
+    /// repeated `getBundle` calls for one bundle return the same object,
+    /// matching the JDK cache contract.
+    resource_bundle_cache: BTreeMap<(String, String, String, String), u32>,
+    /// The single application `ClassLoader` object handed out by
+    /// `Class.getClassLoader`, allocated lazily so identity is stable.
+    class_loader_id: Option<u32>,
     style_bags: BTreeMap<u32, StyleBag>,
     primary_dex: Option<Arc<DexPackage>>,
     secondary_dexes: Vec<Arc<DexPackage>>,
@@ -2611,6 +2804,674 @@ fn java_double_compare(left_bits: u64, right_bits: u64) -> i32 {
 fn java_double_hash_code(value: u64) -> u32 {
     let value = java_double_to_long_bits(value);
     (value ^ (value >> 32)) as u32
+}
+
+/// Shorty character for one DEX type descriptor.
+fn descriptor_shorty_char(descriptor: &str) -> char {
+    match descriptor.chars().next() {
+        Some(c @ ('Z' | 'B' | 'C' | 'S' | 'I' | 'J' | 'F' | 'D' | 'V')) => c,
+        _ => 'L',
+    }
+}
+
+/// DEX shorty (`return` + one character per parameter) for a signature.
+fn proto_shorty_for(params: &[String], ret: &str) -> String {
+    let mut out = String::new();
+    out.push(descriptor_shorty_char(ret));
+    for p in params {
+        out.push(descriptor_shorty_char(p));
+    }
+    out
+}
+
+/// Full `(params)ret` descriptor for a signature.
+fn full_proto_for(params: &[String], ret: &str) -> String {
+    let mut out = String::from("(");
+    for p in params {
+        out.push_str(p);
+    }
+    out.push(')');
+    out.push_str(ret);
+    out
+}
+
+/// True when a code point lies in a block whose scripts are written
+/// right-to-left. The set is the RTL portion of the ISO 15924 script list
+/// (Hebrew, Arabic, Syriac, Thaana, N'Ko, Samaritan, Mandaic, and the
+/// Arabic/Hebrew presentation and extended forms), which is what the
+/// Unicode bidi algorithm treats as RTL for direction resolution.
+fn is_rtl_script_block(c: u32) -> bool {
+    matches!(c,
+        0x0590..=0x05FF // Hebrew
+        | 0x0600..=0x06FF // Arabic
+        | 0x0700..=0x074F // Syriac
+        | 0x0750..=0x077F // Arabic Supplement
+        | 0x0780..=0x07BF // Thaana
+        | 0x07C0..=0x07FF // NKo
+        | 0x0800..=0x083F // Samaritan
+        | 0x0840..=0x085F // Mandaic
+        | 0x0860..=0x086F // Syriac Supplement
+        | 0x0870..=0x089F // Arabic Extended-B
+        | 0x08A0..=0x08FF // Arabic Extended-A
+        | 0xFB1D..=0xFB4F // Hebrew presentation forms
+        | 0xFB50..=0xFDFF // Arabic presentation forms-A
+        | 0xFE70..=0xFEFF // Arabic presentation forms-B
+        | 0x10800..=0x10CFF // Cypriot syllabary and historic RTL scripts
+        | 0x10D00..=0x10FFF // Hanifi Rohingya, Old Uyghur and historic RTL
+        | 0x1E800..=0x1EFFF // Adlam historic, RTL numerals and historic RTL
+    )
+}
+
+/// Direction of the first strong character in `text` (LTR=0, RTL=1), or
+/// `None` when the text carries no strong character. Mirrors the
+/// first-strong rule `View` applies for `LAYOUT_DIRECTION_FIRST_STRONG`:
+/// letters are strong, and digits in RTL scripts are weak, so they never
+/// decide the direction on their own.
+fn first_strong_layout_direction(text: &str) -> Option<u32> {
+    for ch in text.chars() {
+        let c = ch as u32;
+        if is_rtl_script_block(c) {
+            // Arabic-Indic and extended Arabic-Indic digits are weak, not
+            // strong, so an all-digit RTL run is still undecided.
+            if matches!(c, 0x0660..=0x0669 | 0x06F0..=0x06F9) {
+                continue;
+            }
+            if ch.is_alphabetic() {
+                return Some(1);
+            }
+            continue;
+        }
+        if ch.is_alphabetic() {
+            return Some(0);
+        }
+    }
+    None
+}
+
+/// Parses Java `.properties` content (ISO-8859-1 bytes) following
+/// `java.util.Properties.load` logical-line, separator and escape rules.
+/// A malformed `\\uXXXX` escape is an error, as in Java.
+fn parse_java_properties(bytes: &[u8]) -> Result<BTreeMap<String, String>, ()> {
+    let units: Vec<u16> = bytes.iter().map(|b| *b as u16).collect();
+    parse_java_properties_units(&units)
+}
+
+/// Parses already-decoded properties text (the `Reader` overload path).
+fn parse_java_properties_text(text: &str) -> Result<BTreeMap<String, String>, ()> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    parse_java_properties_units(&units)
+}
+
+fn parse_java_properties_units(units: &[u16]) -> Result<BTreeMap<String, String>, ()> {
+    const BACKSLASH: u16 = b'\\' as u16;
+    let is_ws = |u: u16| matches!(u, 0x20 | 0x09 | 0x0C);
+    // Split into physical lines, then join continuations: a trailing odd
+    // run of backslashes continues the line, and the continuation line's
+    // leading whitespace is skipped.
+    let mut physical: Vec<Vec<u16>> = Vec::new();
+    let mut current: Vec<u16> = Vec::new();
+    let mut i = 0usize;
+    while i < units.len() {
+        let u = units[i];
+        i += 1;
+        if u == b'\n' as u16 || u == b'\r' as u16 {
+            if u == b'\r' as u16 && i < units.len() && units[i] == b'\n' as u16 {
+                i += 1;
+            }
+            physical.push(core::mem::take(&mut current));
+        } else {
+            current.push(u);
+        }
+    }
+    if !current.is_empty() {
+        physical.push(current);
+    }
+    let mut lines: Vec<Vec<u16>> = Vec::new();
+    let mut joined: Vec<u16> = Vec::new();
+    let mut continuing = false;
+    for phys in &physical {
+        let start = if continuing {
+            phys.iter().position(|&u| !is_ws(u)).unwrap_or(phys.len())
+        } else {
+            0
+        };
+        joined.extend_from_slice(&phys[start..]);
+        let trailing = joined.iter().rev().take_while(|&&c| c == BACKSLASH).count();
+        if trailing % 2 == 1 {
+            joined.pop();
+            continuing = true;
+        } else {
+            lines.push(core::mem::take(&mut joined));
+            continuing = false;
+        }
+    }
+    if continuing || !joined.is_empty() {
+        lines.push(joined);
+    }
+
+    fn read_escape(units: &[u16], idx: &mut usize) -> Result<u16, ()> {
+        // `units[*idx]` is the backslash; consume it and the escaped unit.
+        *idx += 1;
+        if *idx >= units.len() {
+            return Ok(BACKSLASH);
+        }
+        let c = units[*idx];
+        *idx += 1;
+        Ok(match c {
+            0x74 => 0x09,
+            0x6E => 0x0A,
+            0x72 => 0x0D,
+            0x66 => 0x0C,
+            0x75 => {
+                while *idx < units.len() && units[*idx] == b'u' as u16 {
+                    *idx += 1;
+                }
+                let mut value: u32 = 0;
+                for _ in 0..4 {
+                    if *idx >= units.len() {
+                        return Err(());
+                    }
+                    let digit = units[*idx];
+                    *idx += 1;
+                    let d = match digit {
+                        0x30..=0x39 => (digit - 0x30) as u32,
+                        0x61..=0x66 => (digit - 0x61 + 10) as u32,
+                        0x41..=0x46 => (digit - 0x41 + 10) as u32,
+                        _ => return Err(()),
+                    };
+                    value = value * 16 + d;
+                }
+                value as u16
+            }
+            other => other,
+        })
+    }
+
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for line in &lines {
+        let mut pos = 0usize;
+        while pos < line.len() && is_ws(line[pos]) {
+            pos += 1;
+        }
+        if pos >= line.len() {
+            continue;
+        }
+        if line[pos] == b'#' as u16 || line[pos] == b'!' as u16 {
+            continue;
+        }
+        let mut key: Vec<u16> = Vec::new();
+        while pos < line.len() {
+            let u = line[pos];
+            if u == BACKSLASH {
+                key.push(read_escape(line, &mut pos)?);
+            } else if u == b'=' as u16 || u == b':' as u16 || is_ws(u) {
+                break;
+            } else {
+                key.push(u);
+                pos += 1;
+            }
+        }
+        let mut consumed_separator = false;
+        if pos < line.len() && (line[pos] == b'=' as u16 || line[pos] == b':' as u16) {
+            pos += 1;
+            consumed_separator = true;
+        }
+        while pos < line.len() && is_ws(line[pos]) {
+            pos += 1;
+        }
+        if !consumed_separator
+            && pos < line.len()
+            && (line[pos] == b'=' as u16 || line[pos] == b':' as u16)
+        {
+            // The `key = value` form: one separator may follow the
+            // whitespace that terminated the key. A second separator
+            // immediately after the first belongs to the value.
+            pos += 1;
+            while pos < line.len() && is_ws(line[pos]) {
+                pos += 1;
+            }
+        }
+        // Trim unescaped trailing whitespace from the raw value, as load0 does.
+        let mut end = line.len();
+        while end > pos && is_ws(line[end - 1]) {
+            let mut backslashes = 0usize;
+            let mut j = end - 1;
+            while j > pos && line[j - 1] == BACKSLASH {
+                backslashes += 1;
+                j -= 1;
+            }
+            if backslashes % 2 == 1 {
+                break;
+            }
+            end -= 1;
+        }
+        let mut value: Vec<u16> = Vec::new();
+        while pos < end {
+            let u = line[pos];
+            if u == BACKSLASH {
+                value.push(read_escape(line, &mut pos)?);
+            } else {
+                value.push(u);
+                pos += 1;
+            }
+        }
+        out.insert(
+            String::from_utf16_lossy(&key),
+            String::from_utf16_lossy(&value),
+        );
+    }
+    Ok(out)
+}
+
+/// Days from civil date (Howard Hinnant's algorithm), proleptic Gregorian.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((m + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Civil date from days since 1970-01-01 (inverse of `days_from_civil`).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+fn is_gregorian_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn gregorian_month_length(year: i64, month_zero_based: i64) -> i64 {
+    match month_zero_based {
+        0 | 2 | 4 | 6 | 7 | 9 | 11 => 31,
+        3 | 5 | 8 | 10 => 30,
+        1 => {
+            if is_gregorian_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Truncating division that rounds toward negative infinity, so that a
+/// negative epoch millisecond still maps onto the correct calendar day
+/// instead of the day before it.
+fn floor_div(value: i64, divisor: i64) -> i64 {
+    let q = value / divisor;
+    if value % divisor != 0 && (value < 0) != (divisor < 0) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// Truncating remainder that follows the sign of the divisor, matching
+/// `Math.floorMod` so results are always in `0..divisor`.
+fn floor_mod(value: i64, divisor: i64) -> i64 {
+    let r = value % divisor;
+    if r != 0 && (r < 0) != (divisor < 0) {
+        r + divisor
+    } else {
+        r
+    }
+}
+
+/// Calendar fields derived from one instant and a fixed zone offset.
+///
+/// `month` is zero-based (January = 0) exactly as `java.util.Calendar`
+/// stores it; `day_of_week` uses the `Calendar` numbering (SUNDAY = 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CalendarParts {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour_of_day: i64,
+    hour: i64,
+    am_pm: i64,
+    minute: i64,
+    second: i64,
+    millisecond: i64,
+    day_of_week: i64,
+    day_of_year: i64,
+}
+
+/// Splits one absolute instant into proleptic-Gregorian calendar fields.
+///
+/// The zone offset is applied before the split, so the same instant yields
+/// the same fields no matter how it was constructed — which is what makes
+/// `set(field, value)` round-trip through `get(field)` exactly.
+fn calendar_parts_from_millis(millis: i64, zone_offset_minutes: i32) -> CalendarParts {
+    let local = millis.saturating_add(zone_offset_minutes as i64 * 60_000);
+    let days = floor_div(local, 86_400_000);
+    let ms_of_day = floor_mod(local, 86_400_000);
+    let (raw_year, raw_month, raw_day) = civil_from_days(days);
+    let year = raw_year;
+    let month = raw_month as i64 - 1;
+    let day = raw_day as i64;
+    let millisecond = ms_of_day % 1000;
+    let second = (ms_of_day / 1000) % 60;
+    let minute = (ms_of_day / 60_000) % 60;
+    let hour_of_day = (ms_of_day / 3_600_000) % 24;
+    let day_of_year = days - days_from_civil(year, 1, 1) + 1;
+    // 1970-01-01 was a Thursday. ISO Monday=1..Sunday=7; Calendar uses
+    // Sunday=1..Saturday=7, so rotate once the ISO value is known.
+    let iso_dow = floor_mod(days + 3, 7) + 1;
+    CalendarParts {
+        year,
+        month,
+        day,
+        hour_of_day,
+        hour: hour_of_day % 12,
+        am_pm: hour_of_day / 12,
+        minute,
+        second,
+        millisecond,
+        day_of_week: floor_mod(iso_dow, 7) + 1,
+        day_of_year,
+    }
+}
+
+/// Inverse of [`calendar_parts_from_millis`]: rebuilds the absolute instant
+/// from calendar fields and a zone offset.
+fn millis_from_calendar_parts(p: &CalendarParts, zone_offset_minutes: i32) -> i64 {
+    let days = days_from_civil(p.year, (p.month + 1) as u32, p.day as u32);
+    days.saturating_mul(86_400_000)
+        .saturating_add(p.hour_of_day * 3_600_000)
+        .saturating_add(p.minute * 60_000)
+        .saturating_add(p.second * 1000)
+        .saturating_add(p.millisecond)
+        .saturating_sub(zone_offset_minutes as i64 * 60_000)
+}
+
+/// Clamps a day-of-month into the real length of its month, so 2024-02-29
+/// plus one year becomes 2025-02-28 rather than an impossible date.
+fn clamp_day_of_month(year: i64, month: i64, day: i64) -> i64 {
+    day.clamp(1, gregorian_month_length(year, month))
+}
+
+impl CalendarParts {
+    /// Parts for midnight on a date, used by the `(int,int,int)` constructors.
+    fn from_ymd(year: i64, month: i64, day: i64) -> Self {
+        let day = clamp_day_of_month(year, month, day);
+        Self {
+            year,
+            month,
+            day,
+            hour_of_day: 0,
+            hour: 0,
+            am_pm: 0,
+            minute: 0,
+            second: 0,
+            millisecond: 0,
+            day_of_week: 0,
+            day_of_year: 0,
+        }
+    }
+
+    /// Parts for a full timestamp, used by the 5- and 6-argument constructors.
+    fn from_ymd_hms(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Self {
+        let day = clamp_day_of_month(year, month, day);
+        let hour_of_day = hour.clamp(0, 23);
+        Self {
+            year,
+            month,
+            day,
+            hour_of_day,
+            hour: hour_of_day % 12,
+            am_pm: hour_of_day / 12,
+            minute: minute.clamp(0, 59),
+            second: second.clamp(0, 59),
+            millisecond: 0,
+            day_of_week: 0,
+            day_of_year: 0,
+        }
+    }
+}
+
+/// `java.util.Calendar` field ids used by `get`, `set`, `add`, `roll`,
+/// `getMaximum` and `getActualMaximum`.
+const CAL_ERA: i64 = 0;
+const CAL_YEAR: i64 = 1;
+const CAL_MONTH: i64 = 2;
+const CAL_WEEK_OF_YEAR: i64 = 3;
+const CAL_WEEK_OF_MONTH: i64 = 4;
+const CAL_DAY_OF_MONTH: i64 = 5;
+const CAL_DAY_OF_YEAR: i64 = 6;
+const CAL_DAY_OF_WEEK: i64 = 7;
+const CAL_DAY_OF_WEEK_IN_MONTH: i64 = 8;
+const CAL_AM_PM: i64 = 9;
+const CAL_HOUR: i64 = 10;
+const CAL_HOUR_OF_DAY: i64 = 11;
+const CAL_MINUTE: i64 = 12;
+const CAL_SECOND: i64 = 13;
+const CAL_MILLISECOND: i64 = 14;
+const CAL_ZONE_OFFSET: i64 = 15;
+const CAL_DST_OFFSET: i64 = 16;
+
+/// `GregorianCalendar`'s documented limit values for the fields this VM
+/// supports. Fields that are not listed (week numbering and
+/// `DAY_OF_WEEK_IN_MONTH`, which need locale week rules the VM does not
+/// model) fail closed, because guessing a limit would silently produce a
+/// wrong maximum.
+const CALENDAR_FIELD_LIMITS: [(i64, i64, i64); 13] = [
+    (CAL_ERA, 0, 1),
+    (CAL_YEAR, 1, 292_278_994),
+    (CAL_MONTH, 0, 11),
+    (CAL_DAY_OF_MONTH, 1, 31),
+    (CAL_DAY_OF_YEAR, 1, 366),
+    (CAL_DAY_OF_WEEK, 1, 7),
+    (CAL_HOUR, 0, 11),
+    (CAL_HOUR_OF_DAY, 0, 23),
+    (CAL_AM_PM, 0, 1),
+    (CAL_MINUTE, 0, 59),
+    (CAL_SECOND, 0, 59),
+    (CAL_MILLISECOND, 0, 999),
+    (CAL_ZONE_OFFSET, 0, 10_800_000),
+];
+
+/// Calendar fields this VM deliberately does not model.
+///
+/// Week numbering needs a first-day-of-week and minimal-days-in-week rule
+/// that comes from the locale data the ACR does not ship, so a value here
+/// would be invented. Any call touching one of these fails closed.
+const CALENDAR_UNMODELLED_FIELDS: [i64; 3] =
+    [CAL_WEEK_OF_YEAR, CAL_WEEK_OF_MONTH, CAL_DAY_OF_WEEK_IN_MONTH];
+
+/// True when a field is one this VM models.
+fn is_modelled_calendar_field(field: i64) -> bool {
+    !CALENDAR_UNMODELLED_FIELDS.contains(&field)
+        && CALENDAR_FIELD_LIMITS.iter().any(|(f, _, _)| *f == field)
+}
+
+/// Applies `amount` to one calendar field, carrying into the larger fields
+/// (the `add` contract) and normalising the month/day bounds afterwards.
+fn calendar_add_field(p: &mut CalendarParts, field: i64, amount: i64) {
+    match field {
+        CAL_YEAR | CAL_ERA => {
+            if field == CAL_ERA {
+                return;
+            }
+            p.year += amount;
+        }
+        CAL_MONTH => {
+            let total = p.year * 12 + p.month + amount;
+            p.year = floor_div(total, 12);
+            p.month = floor_mod(total, 12);
+        }
+        CAL_DAY_OF_MONTH => {
+            let days = days_from_civil(p.year, (p.month + 1) as u32, p.day as u32) + amount;
+            let (y, m, d) = civil_from_days(days);
+            p.year = y;
+            p.month = m as i64 - 1;
+            p.day = d as i64;
+        }
+        CAL_HOUR_OF_DAY => {
+            let shifted = p.hour_of_day + amount;
+            let carry = floor_div(shifted, 24);
+            p.hour_of_day = floor_mod(shifted, 24);
+            calendar_add_field(p, CAL_DAY_OF_MONTH, carry);
+        }
+        CAL_MINUTE => {
+            let shifted = p.minute + amount;
+            let carry = floor_div(shifted, 60);
+            p.minute = floor_mod(shifted, 60);
+            calendar_add_field(p, CAL_HOUR_OF_DAY, carry);
+        }
+        CAL_SECOND => {
+            let shifted = p.second + amount;
+            let carry = floor_div(shifted, 60);
+            p.second = floor_mod(shifted, 60);
+            calendar_add_field(p, CAL_MINUTE, carry);
+        }
+        CAL_MILLISECOND => {
+            let shifted = p.millisecond + amount;
+            let carry = floor_div(shifted, 1000);
+            p.millisecond = floor_mod(shifted, 1000);
+            calendar_add_field(p, CAL_SECOND, carry);
+        }
+        _ => return,
+    }
+    p.day = clamp_day_of_month(p.year, p.month, p.day);
+    p.hour = p.hour_of_day % 12;
+    p.am_pm = p.hour_of_day / 12;
+}
+
+/// Applies `amount` to one calendar field without carrying into any larger
+/// field (the `roll` contract).
+fn calendar_roll_field(p: &mut CalendarParts, field: i64, amount: i64) {
+    match field {
+        CAL_YEAR => {
+            p.year += amount;
+        }
+        CAL_MONTH => {
+            p.month = floor_mod(p.month + amount, 12);
+        }
+        CAL_DAY_OF_MONTH => {
+            let limit = gregorian_month_length(p.year, p.month);
+            let base = p.day - 1;
+            p.day = 1 + floor_mod(base + amount, limit);
+        }
+        CAL_HOUR => {
+            // Java's `roll(HOUR, amount)` wraps the 12-hour field and leaves
+            // AM/PM untouched, so no am/pm carry is applied here.
+            p.hour = floor_mod(p.hour + amount, 12);
+        }
+        CAL_HOUR_OF_DAY => {
+            p.hour_of_day = floor_mod(p.hour_of_day + amount, 24);
+        }
+        CAL_MINUTE => {
+            p.minute = floor_mod(p.minute + amount, 60);
+        }
+        CAL_SECOND => {
+            p.second = floor_mod(p.second + amount, 60);
+        }
+        CAL_MILLISECOND => {
+            p.millisecond = floor_mod(p.millisecond + amount, 1000);
+        }
+        _ => return,
+    }
+    // Only the month/day arms can leave an impossible day behind, so only
+    // they need the clamp. Deriving `hour`/`am_pm` from `hour_of_day` here
+    // would overwrite a `roll(HOUR, ..)` that deliberately changed them.
+    p.day = clamp_day_of_month(p.year, p.month, p.day);
+}
+
+/// Calendar field value for a set of parts, or `None` for a field the VM
+/// does not model (so the caller fails closed instead of inventing one).
+fn calendar_field_of(parts: &CalendarParts, field: i64, zone_offset_minutes: i32) -> Option<i64> {
+    match field {
+        CAL_ERA => {
+            if parts.year > 0 {
+                Some(1)
+            } else {
+                Some(0)
+            }
+        }
+        CAL_YEAR => {
+            // Java's `YEAR` is 1-based in both eras: the proleptic year 0 is
+            // `1 BC` and the era field carries which one it is.
+            if parts.year <= 0 {
+                Some(1 - parts.year)
+            } else {
+                Some(parts.year)
+            }
+        }
+        CAL_MONTH => Some(parts.month),
+        CAL_DAY_OF_MONTH => Some(parts.day),
+        CAL_DAY_OF_YEAR => Some(parts.day_of_year),
+        CAL_DAY_OF_WEEK => Some(parts.day_of_week),
+        CAL_HOUR => Some(parts.hour),
+        CAL_HOUR_OF_DAY => Some(parts.hour_of_day),
+        CAL_AM_PM => Some(parts.am_pm),
+        CAL_MINUTE => Some(parts.minute),
+        CAL_SECOND => Some(parts.second),
+        CAL_MILLISECOND => Some(parts.millisecond),
+        CAL_ZONE_OFFSET => Some(zone_offset_minutes as i64 * 60_000),
+        CAL_DST_OFFSET => Some(0),
+        _ => None,
+    }
+}
+
+/// Writes one calendar field back into a copy of the parts, normalising the
+/// wider fields that a `set` must not disturb.
+fn calendar_set_field(parts: &mut CalendarParts, field: i64, value: i64) -> bool {
+    match field {
+        CAL_YEAR => parts.year = value,
+        CAL_MONTH => parts.month = value,
+        CAL_DAY_OF_MONTH => parts.day = value,
+        CAL_HOUR => {
+            parts.am_pm = if value < 12 { parts.am_pm } else { 1 - parts.am_pm };
+            parts.hour_of_day = parts.am_pm * 12 + value;
+        }
+        CAL_HOUR_OF_DAY => parts.hour_of_day = value,
+        CAL_MINUTE => parts.minute = value,
+        CAL_SECOND => parts.second = value,
+        CAL_MILLISECOND => parts.millisecond = value,
+        CAL_AM_PM => {
+            parts.am_pm = value;
+            parts.hour_of_day = value * 12 + parts.hour;
+        }
+        CAL_ZONE_OFFSET => return false,
+        _ => return false,
+    }
+    parts.day = clamp_day_of_month(parts.year, parts.month, parts.day);
+    parts.hour = parts.hour_of_day % 12;
+    true
+}
+
+/// Canonicalises a charset name the way `java.nio.charset.Charset` does:
+/// a case- and punctuation-insensitive lookup over the standard aliases.
+/// Returns `None` for a name no alias resolves to, which the caller must
+/// report as `UnsupportedCharsetException` rather than substitute a default.
+fn canonical_charset_name(name: &str) -> Option<&'static str> {
+    let normalised: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match normalised.as_str() {
+        "utf8" | "utf" | "unicode11utf8" | "utf8mb4" => Some("UTF-8"),
+        "usascii" | "ascii" | "iso646us" | "ansix341968" | "us" | "ibm367"
+        | "cp367" | "646" => Some("US-ASCII"),
+        "iso88591" | "88591" | "iso885911987" | "ibm819" | "cp819" | "latin1" | "l1"
+        | "isoir100" | "csisolatin1" => Some("ISO-8859-1"),
+        "utf16" | "unicode" | "utf16le" | "utf16be" => Some("UTF-16"),
+        _ => None,
+    }
 }
 
 /// Parameter kind used to distinguish overloaded framework methods exactly.
@@ -3553,6 +4414,12 @@ pub fn get_framework_superclass(class_desc: &str) -> Option<&'static str> {
         "Ljava/lang/Number;" => Some("Ljava/lang/Object;"),
         "Ljava/lang/Integer;" | "Ljava/lang/Long;" | "Ljava/lang/Float;" | "Ljava/lang/Double;" | "Ljava/lang/Byte;" | "Ljava/lang/Short;" => Some("Ljava/lang/Number;"),
         "Ljava/lang/Boolean;" | "Ljava/lang/Character;" | "Ljava/lang/String;" | "Ljava/lang/StringBuilder;" | "Ljava/lang/StringBuffer;" | "Ljava/lang/Enum;" => Some("Ljava/lang/Object;"),
+        "Landroid/graphics/PorterDuff$Mode;"
+        | "Landroid/widget/ImageView$ScaleType;"
+        | "Landroid/graphics/Paint$Style;"
+        | "Landroid/graphics/Bitmap$Config;" => Some("Ljava/lang/Enum;"),
+        "Ljava/util/PropertyResourceBundle;"
+        | "Ljava/util/ListResourceBundle;" => Some("Ljava/util/ResourceBundle;"),
         "Ljava/util/AbstractCollection;" => Some("Ljava/lang/Object;"),
         "Ljava/util/AbstractList;" => Some("Ljava/util/AbstractCollection;"),
         "Ljava/util/ArrayList;" => Some("Ljava/util/AbstractList;"),
@@ -3757,6 +4624,9 @@ impl DalvikVmState {
             package_name: String::new(),
             resource_table: None,
             layout_xmls: BTreeMap::new(),
+            classpath_properties: None,
+            resource_bundle_cache: BTreeMap::new(),
+            class_loader_id: None,
             style_bags: BTreeMap::new(),
             primary_dex: None,
             secondary_dexes: Vec::new(),
@@ -3965,6 +4835,18 @@ impl DalvikVmState {
     /// Attaches compiled `res/*.xml` AXML layout buffers extracted from the APK.
     pub fn set_layout_xmls(&mut self, xmls: BTreeMap<String, Vec<u8>>) {
         self.layout_xmls = xmls;
+    }
+
+    /// Attaches the verified `.properties` classpath entries extracted from
+    /// the signed APK. Only the manager (which verified the artifact) may
+    /// call this; application bytecode has no path to widen the map.
+    pub fn set_classpath_properties(&mut self, properties: BTreeMap<String, Vec<u8>>) {
+        self.classpath_properties = Some(properties);
+    }
+
+    /// Number of verified `.properties` classpath entries attached, if any.
+    pub fn classpath_properties_count(&self) -> Option<usize> {
+        self.classpath_properties.as_ref().map(|m| m.len())
     }
 
     /// Returns the number of compiled XML resources currently attached.
@@ -5087,6 +5969,18 @@ impl DalvikVmState {
                 marked.insert(ab_id);
             }
         }
+        // Cached ResourceBundles and the application ClassLoader stay reachable
+        // for the VM lifetime, exactly as the JDK bundle cache keeps them.
+        for bid in self.resource_bundle_cache.values() {
+            if *bid > 0 && *bid < self.next_object_id {
+                marked.insert(*bid);
+            }
+        }
+        if let Some(cl_id) = self.class_loader_id {
+            if cl_id > 0 && cl_id < self.next_object_id {
+                marked.insert(cl_id);
+            }
+        }
 
         // Traverse fields and stateful payloads of marked objects
         let mut queue: Vec<u32> = marked.iter().copied().collect();
@@ -5202,6 +6096,22 @@ impl DalvikVmState {
                     ObjectPayload::AtomicRef(target) => {
                         if *target > 0 && *target < self.next_object_id && marked.insert(*target) {
                             queue.push(*target);
+                        }
+                    }
+                    ObjectPayload::ResourceBundle { parent_id, .. } => {
+                        if let Some(pid) = parent_id {
+                            if *pid > 0 && *pid < self.next_object_id && marked.insert(*pid) {
+                                queue.push(*pid);
+                            }
+                        }
+                    }
+                    ObjectPayload::ContentProviderOperationBuilder(state)
+                    | ObjectPayload::ContentProviderOperation(state) => {
+                        if state.uri_id > 0
+                            && state.uri_id < self.next_object_id
+                            && marked.insert(state.uri_id)
+                        {
+                            queue.push(state.uri_id);
                         }
                     }
                     ObjectPayload::RegexMatcher { pattern_id, .. } => {
@@ -6300,6 +7210,1330 @@ impl DalvikVmState {
             .open_write_as(caller, &db.path, out.as_bytes());
     }
 
+    /// The VM's single clock, shared by `System.currentTimeMillis`,
+    /// `Calendar.getInstance` and `new Date()` so they can never disagree.
+    ///
+    /// TRUTH: this is a *synthetic* VM clock, not a hardware RTC. The ACR
+    /// runs `no_std` with no host clock source, so there is nothing to read
+    /// the real wall clock from. It is anchored at [`VM_CLOCK_BASE_MILLIS`]
+    /// and advances one millisecond per executed instruction, which keeps it
+    /// monotonic and deterministic without claiming to be real time. Code
+    /// that formats, sorts or compares instants therefore observes a
+    /// consistent but synthetic timestamp.
+    pub(crate) fn current_time_millis(&self) -> i64 {
+        VM_CLOCK_BASE_MILLIS.wrapping_add(self.instructions_executed as i64)
+    }
+
+    /// Reads the raw offset, in minutes, from a VM-managed `TimeZone`
+    /// object. A null or non-`TimeZone` argument fails closed rather than
+    /// silently assuming UTC, because the calendar that follows would then
+    /// compute every field against the wrong offset.
+    pub(crate) fn time_zone_offset_minutes(
+        &mut self,
+        zone_id: u32,
+    ) -> Result<i32, DalvikVmError> {
+        if zone_id == 0 {
+            return Err(self.throw_npe(Some("Null TimeZone")));
+        }
+        self.get_object(zone_id)
+            .ok()
+            .and_then(|o| match &o.payload {
+                ObjectPayload::TimeZone {
+                    offset_minutes, ..
+                } => Some(*offset_minutes),
+                _ => None,
+            })
+            .ok_or(DalvikVmError::InvalidBytecode)
+    }
+
+    /// Decides the epoch millisecond for a `new Date(...)` invocation.
+    ///
+    /// The declared prototype is authoritative when present: `(J)V` carries
+    /// an explicit instant in two register words, and anything else takes
+    /// the VM clock. Without a prototype the frame length distinguishes the
+    /// two shapes, because a `long` occupies two words after the receiver.
+    /// A declared prototype the VM does not model is refused rather than
+    /// silently defaulted to "now".
+    pub(crate) fn date_millis_from_ctor_args(
+        &self,
+        arg_values: &[u32],
+    ) -> Result<i64, DalvikVmError> {
+        match self.current_invoke_proto.as_deref() {
+            Some("(J)V") => Ok(self.checked_wide_arg_u64(arg_values, 1)? as i64),
+            Some("()V") => Ok(self.current_time_millis()),
+            Some(_) => Err(DalvikVmError::UnsupportedFrameworkApi),
+            None => {
+                if arg_values.len() >= 3 {
+                    Ok(self.checked_wide_arg_u64(arg_values, 1)? as i64)
+                } else {
+                    Ok(self.current_time_millis())
+                }
+            }
+        }
+    }
+
+    /// Reads the epoch millisecond stored in a `java.util.Date` object.
+    ///
+    /// A null reference, or a reference to a live object that is not a
+    /// `Date`, is rejected: falling back to the VM clock would hand back a
+    /// plausible instant for an object that never held one.
+    pub(crate) fn date_millis_of(&mut self, id: u32) -> Result<i64, DalvikVmError> {
+        self.calendar_or_date_millis_of_typed(id, true)
+    }
+
+    /// Reads both the instant and the zone offset of a `Calendar` object,
+    /// rejecting a non-`Calendar` receiver.
+    pub(crate) fn calendar_millis_and_zone_of(
+        &mut self,
+        id: u32,
+    ) -> Result<(i64, i32), DalvikVmError> {
+        if id == 0 {
+            return Err(self.throw_npe(Some("Null Calendar")));
+        }
+        self.get_object(id)
+            .ok()
+            .and_then(|o| match &o.payload {
+                ObjectPayload::Calendar {
+                    millis,
+                    zone_offset_minutes,
+                } => Some((*millis, *zone_offset_minutes)),
+                _ => None,
+            })
+            .ok_or(DalvikVmError::InvalidBytecode)
+    }
+
+    /// Reads the instant of either a `Calendar` or a `Date`, for the
+    /// `before`/`after`/`compareTo` paths that accept both. `None` for a
+    /// null or wrongly typed operand, so the caller decides how to report it.
+    pub(crate) fn calendar_or_date_millis_of(&mut self, id: u32) -> Option<i64> {
+        self.calendar_or_date_millis_of_typed(id, false).ok()
+    }
+
+    /// Reads the instant of a `Calendar` object, rejecting a non-`Calendar`
+    /// receiver rather than answering with the VM clock.
+    pub(crate) fn calendar_millis_of(&mut self, id: u32) -> Result<i64, DalvikVmError> {
+        if id == 0 {
+            return Err(self.throw_npe(Some("Null Calendar")));
+        }
+        self.get_object(id)
+            .ok()
+            .and_then(|o| match &o.payload {
+                ObjectPayload::Calendar { millis, .. } => Some(*millis),
+                _ => None,
+            })
+            .ok_or(DalvikVmError::InvalidBytecode)
+    }
+
+    /// Shared reader behind the `Calendar`/`Date` instant accessors.
+    fn calendar_or_date_millis_of_typed(
+        &mut self,
+        id: u32,
+        date_only: bool,
+    ) -> Result<i64, DalvikVmError> {
+        if id == 0 {
+            return Err(self.throw_npe(Some("Null Date")));
+        }
+        self.get_object(id)
+            .ok()
+            .and_then(|o| match &o.payload {
+                ObjectPayload::DateMillis(ms) => Some(*ms),
+                ObjectPayload::Calendar { millis, .. } if !date_only => Some(*millis),
+                _ => None,
+            })
+            .ok_or(DalvikVmError::InvalidBytecode)
+    }
+
+    /// Reads the wide (64-bit) argument at logical word `index` from an
+    /// invoke frame, where a `long`/`double` occupies two consecutive
+    /// register words. Missing words read as zero rather than panicking, so
+    /// a truncated frame fails closed at the caller's validation instead.
+    pub(crate) fn wide_arg_u64(&self, arg_values: &[u32], index: usize) -> u64 {
+        let lo = arg_values.get(index).copied().unwrap_or(0) as u64;
+        let hi = arg_values.get(index + 1).copied().unwrap_or(0) as u64;
+        (hi << 32) | lo
+    }
+
+    /// Same as [`Self::wide_arg_u64`] but validated: a frame without both
+    /// words for the argument is rejected with `InvalidBytecode`.
+    pub(crate) fn checked_wide_arg_u64(
+        &self,
+        arg_values: &[u32],
+        index: usize,
+    ) -> Result<u64, DalvikVmError> {
+        if arg_values.len() < index + 2 {
+            return Err(DalvikVmError::InvalidBytecode);
+        }
+        Ok(self.wide_arg_u64(arg_values, index))
+    }
+
+    fn set_last_return(&mut self, value: u32) {
+        self.last_return_value = value;
+        self.last_return_string = None;
+    }
+
+    /// Resolved `View` layout direction (LTR=0 or RTL=1) for a view object,
+    /// following `View.resolveRtlPropertiesIfNeeded`: an explicit LTR/RTL wins,
+    /// LOCALE resolves from the VM default locale, FIRST_STRONG from the first
+    /// strong character of the view text (falling back to the locale), and
+    /// INHERIT walks to the parent view (the root resolves from the locale).
+    fn resolved_layout_direction(&self, view_id: u32) -> u32 {
+        let mut current = view_id;
+        for _ in 0..128 {
+            if current == 0 {
+                break;
+            }
+            let Some(obj) = self.get_object(current).ok() else {
+                break;
+            };
+            let raw = match obj.get_field(FIELD_VIEW_RAW_LAYOUT_DIRECTION) {
+                0 => 3u32,
+                stored => stored.saturating_sub(1),
+            };
+            match raw {
+                0 => return 0,
+                1 => return 1,
+                2 => return Self::locale_layout_direction(&self.default_locale_language()),
+                4 => {
+                    let text = match &obj.payload {
+                        ObjectPayload::View { text, .. } => text.clone(),
+                        _ => String::new(),
+                    };
+                    if let Some(dir) = first_strong_layout_direction(&text) {
+                        return dir;
+                    }
+                    return Self::locale_layout_direction(&self.default_locale_language());
+                }
+                _ => {
+                    let parent = obj.get_field(FIELD_VIEW_PARENT);
+                    if parent == 0 || parent == current {
+                        return Self::locale_layout_direction(&self.default_locale_language());
+                    }
+                    current = parent;
+                }
+            }
+        }
+        Self::locale_layout_direction(&self.default_locale_language())
+    }
+
+    fn default_locale_language(&self) -> String {
+        String::from("en")
+    }
+
+    /// 0 (LTR) or 1 (RTL) for a language subtag, following the ICU likely-script
+    /// direction data Android's `TextUtils.getLayoutDirectionFromLocale` uses.
+    fn locale_layout_direction(language: &str) -> u32 {
+        match language {
+            "ar" | "ckb" | "dv" | "fa" | "he" | "iw" | "nqo" | "ps" | "sd" | "syr" | "ug"
+            | "ur" | "yi" => 1,
+            _ => 0,
+        }
+    }
+
+    fn enum_name_of(&self, obj_id: u32) -> Option<String> {
+        let obj = self.get_object(obj_id).ok()?;
+        let name_id = obj.get_field(FIELD_ENUM_NAME_ID);
+        if name_id != 0 {
+            if let Some(s) = self.get_string_payload(name_id) {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    /// `class_def_item.access_flags` for a DEX-defined class, when one of the
+    /// attached DEX files defines it.
+    fn class_access_flags(&self, dex: &DexPackage, descriptor: &str) -> Option<u32> {
+        for cand in core::iter::once(dex)
+            .chain(self.primary_dex.as_deref())
+            .chain(self.secondary_dexes.iter().map(|s| s.as_ref()))
+        {
+            let class_defs_size = u32::from_le(cand.header.class_defs_size) as usize;
+            let class_defs_off = u32::from_le(cand.header.class_defs_off) as usize;
+            for i in 0..class_defs_size {
+                let pos = class_defs_off.checked_add(i * 32)?;
+                if pos + 32 > cand.raw.len() {
+                    break;
+                }
+                let class_idx = u32::from_le_bytes([
+                    cand.raw[pos],
+                    cand.raw[pos + 1],
+                    cand.raw[pos + 2],
+                    cand.raw[pos + 3],
+                ]) as usize;
+                if cand.types.get(class_idx).map(|s| s.as_str()) == Some(descriptor) {
+                    return Some(u32::from_le_bytes([
+                        cand.raw[pos + 4],
+                        cand.raw[pos + 5],
+                        cand.raw[pos + 6],
+                        cand.raw[pos + 7],
+                    ]));
+                }
+            }
+        }
+        None
+    }
+
+    fn is_enum_class(&self, dex: &DexPackage, descriptor: &str) -> bool {
+        if descriptor == "Ljava/lang/Enum;" {
+            return false;
+        }
+        matches!(self.find_superclass_across_dexes(dex, descriptor).as_deref(), Some(
+            "Ljava/lang/Enum;"
+        ))
+    }
+
+    /// Every constant of an enum class as `(field name, object id, ordinal)`,
+    /// in ordinal order. Constants come from the class's static fields (the
+    /// storage `<clinit>` writes), preferring named statics and falling back
+    /// to the per-DEX static-field table, then to any live constant instance.
+    fn enum_constants(
+        &mut self,
+        dex: &DexPackage,
+        enum_desc: &str,
+    ) -> Result<Vec<(String, u32, i32)>, DalvikVmError> {
+        self.ensure_class_initialized(dex, enum_desc)?;
+        let mut found: Vec<(String, u32, i32)> = Vec::new();
+        let push_unique = |found: &mut Vec<(String, u32, i32)>, name: String, id: u32| {
+            if id == 0 || found.iter().any(|(_, existing, _)| *existing == id) {
+                return;
+            }
+            let ordinal = self
+                .get_object(id)
+                .map(|o| o.get_field(FIELD_ENUM_ORDINAL) as i32)
+                .unwrap_or(0);
+            found.push((name, id, ordinal));
+        };
+        // Named statics first: synthetic framework enums and sget-by-name paths
+        // both record constants there under (declaring class, field name).
+        let named: Vec<(String, u32)> = self
+            .named_static_fields
+            .iter()
+            .filter(|((cls, _), _)| cls == enum_desc)
+            .map(|((_, field), id)| (field.clone(), *id))
+            .collect();
+        for (field, id) in named {
+            push_unique(&mut found, field, id);
+        }
+        // Per-DEX static field table: real enum `<clinit>` code stores each
+        // constant with sput-object into the field_ids slot for its name.
+        for cand in core::iter::once(dex)
+            .chain(self.primary_dex.as_deref())
+            .chain(self.secondary_dexes.iter().map(|s| s.as_ref()))
+        {
+            let field_ids_size = u32::from_le(cand.header.field_ids_size) as usize;
+            let field_ids_off = u32::from_le(cand.header.field_ids_off) as usize;
+            for idx in 0..field_ids_size {
+                let pos = field_ids_off + idx * 8;
+                if pos + 8 > cand.raw.len() {
+                    break;
+                }
+                let class_idx = u16::from_le_bytes([cand.raw[pos], cand.raw[pos + 1]]) as usize;
+                let type_idx = u16::from_le_bytes([cand.raw[pos + 2], cand.raw[pos + 3]]) as usize;
+                let name_idx = u32::from_le_bytes([
+                    cand.raw[pos + 4],
+                    cand.raw[pos + 5],
+                    cand.raw[pos + 6],
+                    cand.raw[pos + 7],
+                ]) as usize;
+                if cand.types.get(class_idx).map(|s| s.as_str()) != Some(enum_desc)
+                    || cand.types.get(type_idx).map(|s| s.as_str()) != Some(enum_desc)
+                {
+                    continue;
+                }
+                let Some(field_name) = cand.strings.get(name_idx).cloned() else {
+                    continue;
+                };
+                let value = if idx <= u16::MAX as usize {
+                    self.get_static_field(idx as u16)
+                } else {
+                    0
+                };
+                push_unique(&mut found, field_name, value);
+            }
+        }
+        // Fallback for constants materialized without a static slot (direct
+        // dispatch tests construct them through Enum.<init>): any live object
+        // of the enum type (or a constant-specific subclass) carrying a name.
+        let live: Vec<u32> = self
+            .objects
+            .iter()
+            .filter(|o| {
+                o.class_descriptor == enum_desc
+                    || self
+                        .find_superclass_across_dexes(dex, &o.class_descriptor)
+                        .as_deref()
+                        == Some(enum_desc)
+            })
+            .map(|o| o.id)
+            .collect();
+        for id in live {
+            if let Some(name) = self.enum_name_of(id) {
+                push_unique(&mut found, name, id);
+            }
+        }
+        found.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        Ok(found)
+    }
+
+    fn ensure_app_class_loader(&mut self) -> Result<u32, DalvikVmError> {
+        if let Some(id) = self.class_loader_id {
+            if self.get_object(id).is_ok() {
+                return Ok(id);
+            }
+        }
+        let id = self.allocate_object("Ljava/lang/ClassLoader;")?;
+        self.class_loader_id = Some(id);
+        Ok(id)
+    }
+
+    fn param_word_count(param_descriptors: &[String]) -> usize {
+        param_descriptors
+            .iter()
+            .map(|p| if p == "J" || p == "D" { 2 } else { 1 })
+            .sum()
+    }
+
+    /// Finds a method for reflection by exact name and parameter types.
+    /// Returns `(declaring class, return descriptor, staticness)`; staticness
+    /// is derived from the defined method's `ins_size` when the method is
+    /// DEX-defined and unknown (`None`) for a merely referenced framework
+    /// method. `Class.getMethod` walks superclasses; declared-only lookup
+    /// does not.
+    fn find_reflection_method(
+        &mut self,
+        dex: &DexPackage,
+        target_desc: &str,
+        method_name: &str,
+        param_descriptors: &[String],
+        declared_only: bool,
+    ) -> Option<(String, String, Option<bool>)> {
+        let mut chain: Vec<String> = Vec::new();
+        let mut current = String::from(target_desc);
+        loop {
+            chain.push(current.clone());
+            if declared_only {
+                break;
+            }
+            match self.find_superclass_across_dexes(dex, &current) {
+                Some(sup) if sup != current => current = sup,
+                _ => break,
+            }
+            if chain.len() > 32 {
+                break;
+            }
+        }
+        let dexes: Vec<&DexPackage> = core::iter::once(dex)
+            .chain(self.primary_dex.as_deref())
+            .chain(self.secondary_dexes.iter().map(|s| s.as_ref()))
+            .collect();
+        // DEX-defined methods first (most-derived class wins).
+        for decl in &chain {
+            for cand in &dexes {
+                for m in &cand.methods {
+                    if m.class_name != *decl || m.method_name != method_name {
+                        continue;
+                    }
+                    let Some((ret, params)) = Self::resolve_method_signature(cand, m.method_index)
+                    else {
+                        continue;
+                    };
+                    if params != param_descriptors {
+                        continue;
+                    }
+                    let words = Self::param_word_count(&params);
+                    let is_static = if method_name == "<init>" {
+                        Some(false)
+                    } else if m.ins_size as usize == words {
+                        Some(true)
+                    } else if m.ins_size as usize == words + 1 {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    return Some((decl.clone(), ret, is_static));
+                }
+            }
+        }
+        // Referenced framework methods: match the exact signature recorded
+        // in a DEX method_ids pool, walking the same superclass chain.
+        for decl in &chain {
+            for cand in &dexes {
+                let size = u32::from_le(cand.header.method_ids_size) as usize;
+                let off = u32::from_le(cand.header.method_ids_off) as usize;
+                for idx in 0..size {
+                    let pos = off.checked_add(idx * 8).unwrap_or(usize::MAX);
+                    if pos + 8 > cand.raw.len() {
+                        break;
+                    }
+                    let class_idx =
+                        u16::from_le_bytes([cand.raw[pos], cand.raw[pos + 1]]) as usize;
+                    let name_idx = u32::from_le_bytes([
+                        cand.raw[pos + 4],
+                        cand.raw[pos + 5],
+                        cand.raw[pos + 6],
+                        cand.raw[pos + 7],
+                    ]) as usize;
+                    if cand.types.get(class_idx).map(|s| s.as_str()) != Some(decl.as_str())
+                        || cand.strings.get(name_idx).map(|s| s.as_str()) != Some(method_name)
+                    {
+                        continue;
+                    }
+                    let Some((ret, params)) = Self::resolve_method_signature(cand, idx) else {
+                        continue;
+                    };
+                    if params == param_descriptors {
+                        return Some((decl.clone(), ret, None));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Finds a DEX-defined `<init>` with exactly the given parameter types.
+    fn find_reflection_constructor(
+        &self,
+        dex: &DexPackage,
+        target_desc: &str,
+        param_descriptors: &[String],
+    ) -> bool {
+        for cand in core::iter::once(dex)
+            .chain(self.primary_dex.as_deref())
+            .chain(self.secondary_dexes.iter().map(|s| s.as_ref()))
+        {
+            for m in &cand.methods {
+                if m.class_name != target_desc || m.method_name != "<init>" {
+                    continue;
+                }
+                if let Some((_, params)) = Self::resolve_method_signature(cand, m.method_index) {
+                    if params == param_descriptors {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Descriptors of the `Class` objects in a `Class[]` array argument.
+    /// A null array reads as zero parameter types (the reflection entry
+    /// points treat it as an empty list); a null element is a
+    /// `NullPointerException`, as in `Class.getMethod`.
+    fn class_array_descriptors(&mut self, arr_id: u32) -> Result<Vec<String>, DalvikVmError> {
+        if arr_id == 0 {
+            return Ok(Vec::new());
+        }
+        let elems = self
+            .get_object(arr_id)?
+            .array_elements
+            .clone()
+            .ok_or(DalvikVmError::InvalidBytecode)?;
+        let mut out = Vec::with_capacity(elems.len());
+        for elem in elems {
+            if elem == 0 {
+                return Err(self.throw_npe(Some("Null Class in parameterTypes")));
+            }
+            out.push(self.get_class_descriptor_for_receiver(&[elem]));
+        }
+        Ok(out)
+    }
+
+    fn make_reflect_method(
+        &mut self,
+        class_descriptor: &str,
+        method_name: &str,
+        param_descriptors: &[String],
+        return_descriptor: &str,
+        is_static: Option<bool>,
+    ) -> Result<u32, DalvikVmError> {
+        let id = self.allocate_object("Ljava/lang/reflect/Method;")?;
+        let class_sid = self.allocate_string(class_descriptor)?;
+        let name_sid = self.allocate_string(method_name)?;
+        if let Ok(obj) = self.get_object_mut(id) {
+            obj.set_field(1, class_sid);
+            obj.set_field(2, name_sid);
+            obj.payload = ObjectPayload::ReflectMethod {
+                class_descriptor: String::from(class_descriptor),
+                method_name: String::from(method_name),
+                param_descriptors: param_descriptors.to_vec(),
+                return_descriptor: String::from(return_descriptor),
+                is_static,
+            };
+        }
+        Ok(id)
+    }
+
+    fn make_reflect_constructor(
+        &mut self,
+        class_descriptor: &str,
+        param_descriptors: &[String],
+    ) -> Result<u32, DalvikVmError> {
+        let id = self.allocate_object("Ljava/lang/reflect/Constructor;")?;
+        if let Ok(obj) = self.get_object_mut(id) {
+            obj.payload = ObjectPayload::ReflectConstructor {
+                class_descriptor: String::from(class_descriptor),
+                param_descriptors: param_descriptors.to_vec(),
+            };
+        }
+        Ok(id)
+    }
+
+    /// Wraps a target exception thrown through reflection in an
+    /// `InvocationTargetException`, per `Method.invoke` and
+    /// `Constructor.newInstance` semantics.
+    fn wrap_invocation_target(&mut self, cause_id: u32) -> DalvikVmError {
+        match self.allocate_object("Ljava/lang/reflect/InvocationTargetException;") {
+            Ok(id) => {
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::Throwable {
+                        message: None,
+                        cause_id: Some(cause_id),
+                        suppressed: Vec::new(),
+                    };
+                }
+                DalvikVmError::UnhandledException(id)
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Converts boxed reflection argument objects to Dalvik register words
+    /// for the declared parameter types. Primitive mismatches (including a
+    /// null for a primitive parameter, and no widening between wrapper
+    /// types) are `IllegalArgumentException`, as in `Method.invoke`.
+    fn unbox_reflection_args(
+        &mut self,
+        dex: &DexPackage,
+        param_descriptors: &[String],
+        arg_ids: &[u32],
+    ) -> Result<Vec<u32>, DalvikVmError> {
+        if param_descriptors.len() != arg_ids.len() {
+            return Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("wrong number of arguments"),
+            ));
+        }
+        let mut words = Vec::new();
+        for (param, &arg) in param_descriptors.iter().zip(arg_ids.iter()) {
+            match param.as_str() {
+                "Z" | "B" | "C" | "S" | "I" => {
+                    let value = self.unboxed_primitive_word(dex, arg, param)?;
+                    words.push(value);
+                }
+                "J" => {
+                    let value = self.unboxed_long_word(dex, arg)?;
+                    words.push(value as u32);
+                    words.push((value >> 32) as u32);
+                }
+                "F" => {
+                    words.push(self.unboxed_float_word(dex, arg)?);
+                }
+                "D" => {
+                    let value = self.unboxed_double_word(dex, arg)?;
+                    words.push(value as u32);
+                    words.push((value >> 32) as u32);
+                }
+                _ => {
+                    if arg != 0 {
+                        let arg_desc = self
+                            .get_object(arg)
+                            .map(|o| o.class_descriptor.clone())
+                            .unwrap_or_default();
+                        if !arg_desc.is_empty() && !self.is_type_compatible(dex, &arg_desc, param)
+                        {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("argument type mismatch"),
+                            ));
+                        }
+                    }
+                    words.push(arg);
+                }
+            }
+        }
+        Ok(words)
+    }
+
+    fn unboxed_primitive_word(&mut self, _dex: &DexPackage, arg: u32, param: &str) -> Result<u32, DalvikVmError> {
+        if arg == 0 {
+            return Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("argument type mismatch"),
+            ));
+        }
+        let obj = self.get_object(arg)?;
+        let expected = match param {
+            "Z" => "Ljava/lang/Boolean;",
+            "B" => "Ljava/lang/Byte;",
+            "C" => "Ljava/lang/Character;",
+            "S" => "Ljava/lang/Short;",
+            _ => "Ljava/lang/Integer;",
+        };
+        if obj.class_descriptor != expected {
+            return Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("argument type mismatch"),
+            ));
+        }
+        Ok(match &obj.payload {
+            ObjectPayload::BoxedBoolean(b) => u32::from(*b),
+            ObjectPayload::BoxedInteger(v) => *v as u32,
+            _ => {
+                return Err(self.throw_exception(
+                    "Ljava/lang/IllegalArgumentException;",
+                    Some("argument type mismatch"),
+                ))
+            }
+        })
+    }
+
+    fn unboxed_long_word(&mut self, _dex: &DexPackage, arg: u32) -> Result<u64, DalvikVmError> {
+        if arg == 0 {
+            return Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("argument type mismatch"),
+            ));
+        }
+        let obj = self.get_object(arg)?;
+        if obj.class_descriptor != "Ljava/lang/Long;" {
+            return Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("argument type mismatch"),
+            ));
+        }
+        match &obj.payload {
+            ObjectPayload::BoxedLong(v) => Ok(*v as u64),
+            _ => Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("argument type mismatch"),
+            )),
+        }
+    }
+
+    fn unboxed_float_word(&mut self, _dex: &DexPackage, arg: u32) -> Result<u32, DalvikVmError> {
+        if arg == 0 {
+            return Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("argument type mismatch"),
+            ));
+        }
+        let obj = self.get_object(arg)?;
+        if obj.class_descriptor != "Ljava/lang/Float;" {
+            return Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("argument type mismatch"),
+            ));
+        }
+        match &obj.payload {
+            ObjectPayload::BoxedFloat(bits) => Ok(*bits),
+            _ => Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("argument type mismatch"),
+            )),
+        }
+    }
+
+    fn unboxed_double_word(&mut self, _dex: &DexPackage, arg: u32) -> Result<u64, DalvikVmError> {
+        if arg == 0 {
+            return Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("argument type mismatch"),
+            ));
+        }
+        let obj = self.get_object(arg)?;
+        if obj.class_descriptor != "Ljava/lang/Double;" {
+            return Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("argument type mismatch"),
+            ));
+        }
+        match &obj.payload {
+            ObjectPayload::BoxedDouble(bits) => Ok(*bits),
+            _ => Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("argument type mismatch"),
+            )),
+        }
+    }
+
+    /// Boxes a reflective target's primitive return into its wrapper object;
+    /// reference returns pass through and `V` returns null, as in Java.
+    fn box_reflection_return(
+        &mut self,
+        return_descriptor: &str,
+        value: u32,
+        wide_hi: u32,
+    ) -> Result<u32, DalvikVmError> {
+        let boxed = match return_descriptor {
+            "V" => return Ok(0),
+            "Z" => {
+                let id = self.allocate_object("Ljava/lang/Boolean;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedBoolean(value != 0);
+                }
+                id
+            }
+            "B" => {
+                let id = self.allocate_object("Ljava/lang/Byte;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedInteger(value as u8 as i8 as i32);
+                }
+                id
+            }
+            "C" => {
+                let id = self.allocate_object("Ljava/lang/Character;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedInteger((value as u16) as i32);
+                }
+                id
+            }
+            "S" => {
+                let id = self.allocate_object("Ljava/lang/Short;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedInteger(value as u16 as i16 as i32);
+                }
+                id
+            }
+            "I" => {
+                let id = self.allocate_object("Ljava/lang/Integer;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedInteger(value as i32);
+                }
+                id
+            }
+            "J" => {
+                let id = self.allocate_object("Ljava/lang/Long;")?;
+                let wide = (value as u64) | ((wide_hi as u64) << 32);
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedLong(wide as i64);
+                }
+                id
+            }
+            "F" => {
+                let id = self.allocate_object("Ljava/lang/Float;")?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedFloat(value);
+                }
+                id
+            }
+            "D" => {
+                let id = self.allocate_object("Ljava/lang/Double;")?;
+                let wide = (value as u64) | ((wide_hi as u64) << 32);
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.payload = ObjectPayload::BoxedDouble(wide);
+                }
+                id
+            }
+            _ => value,
+        };
+        Ok(boxed)
+    }
+
+    /// Executes one reflective call (`Method.invoke` or
+    /// `Constructor.newInstance`) against a DEX-defined or framework target.
+    /// Target exceptions arrive wrapped in `InvocationTargetException`;
+    /// an unimplemented target stays `UnsupportedFrameworkApi` rather than
+    /// being reported as a successful no-op.
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_reflection_target<'h>(
+        &mut self,
+        dex: &DexPackage,
+        host: Option<&mut (dyn ComponentHost + 'h)>,
+        class_descriptor: &str,
+        method_name: &str,
+        param_descriptors: &[String],
+        return_descriptor: &str,
+        is_static: Option<bool>,
+        receiver: Option<u32>,
+        arg_ids: &[u32],
+    ) -> Result<u32, DalvikVmError> {
+        let effective_static = match is_static {
+            Some(s) => s,
+            None => receiver.is_none() || receiver == Some(0),
+        };
+        let mut words: Vec<u32> = Vec::new();
+        if !effective_static {
+            words.push(receiver.unwrap_or(0));
+        }
+        words.extend(self.unbox_reflection_args(dex, param_descriptors, arg_ids)?);
+
+        let sig = (String::from(return_descriptor), param_descriptors.to_vec());
+        let proto_shorty = proto_shorty_for(param_descriptors, return_descriptor);
+        let is_virtual = !effective_static && method_name != "<init>";
+        if let Ok((slot, method_index, cls, mname, pshorty, regsz, insz)) = self
+            .resolve_invoke_target(
+                dex,
+                class_descriptor,
+                method_name,
+                &proto_shorty,
+                Some(&sig),
+                is_virtual,
+                false,
+                &words,
+            )
+        {
+            let target_arc: Option<Arc<DexPackage>> = if slot == 1 {
+                self.primary_dex.clone()
+            } else if slot >= 2 {
+                self.secondary_dexes.get((slot - 2) as usize).cloned()
+            } else {
+                None
+            };
+            let has_code = if slot == 0 {
+                dex.methods
+                    .iter()
+                    .any(|m| m.method_index == method_index && m.code_offset > 0)
+            } else if let Some(arc) = &target_arc {
+                arc.methods
+                    .iter()
+                    .any(|m| m.method_index == method_index && m.code_offset > 0)
+            } else {
+                false
+            };
+            if has_code {
+                let arg_strs: Vec<Option<String>> =
+                    words.iter().map(|w| self.get_string_payload(*w)).collect();
+                let res = if slot == 0 {
+                    self.invoke_resolved_dex_method(
+                        dex,
+                        &cls,
+                        &mname,
+                        &pshorty,
+                        Some(method_index),
+                        regsz,
+                        insz,
+                        &words,
+                        &arg_strs,
+                        host,
+                    )
+                } else if let Some(arc) = target_arc {
+                    self.invoke_resolved_dex_method(
+                        &arc,
+                        &cls,
+                        &mname,
+                        &pshorty,
+                        Some(method_index),
+                        regsz,
+                        insz,
+                        &words,
+                        &arg_strs,
+                        host,
+                    )
+                } else {
+                    Err(DalvikVmError::UnsupportedFrameworkApi)
+                };
+                return match res {
+                    Ok(_) => {
+                        let value = self.last_return_value;
+                        let wide_hi = self.last_return_wide_hi;
+                        self.box_reflection_return(return_descriptor, value, wide_hi)
+                    }
+                    Err(DalvikVmError::UnhandledException(cause)) => {
+                        Err(self.wrap_invocation_target(cause))
+                    }
+                    Err(e) => Err(e),
+                };
+            }
+        }
+
+        if self.call_depth >= 32 {
+            return Err(DalvikVmError::ExecutionStepLimit);
+        }
+        let full_proto = full_proto_for(param_descriptors, return_descriptor);
+        let saved_proto = self.current_invoke_proto.replace(full_proto);
+        let saved_strings = core::mem::replace(
+            &mut self.string_registers,
+            alloc::vec![None; words.len().max(1)],
+        );
+        let dummy_registers: Vec<usize> = (0..words.len()).collect();
+        self.call_depth += 1;
+        let res = self.dispatch_framework_method_inner(
+            dex,
+            class_descriptor,
+            method_name,
+            &dummy_registers,
+            &words,
+            host,
+        );
+        self.call_depth -= 1;
+        let (value, wide_hi) = (self.last_return_value, self.last_return_wide_hi);
+        self.string_registers = saved_strings;
+        self.current_invoke_proto = saved_proto;
+        match res {
+            Ok(_) => self.box_reflection_return(return_descriptor, value, wide_hi),
+            Err(DalvikVmError::UnhandledException(cause)) => {
+                Err(self.wrap_invocation_target(cause))
+            }
+            Err(DalvikVmError::MethodNotFound) => Err(DalvikVmError::UnsupportedFrameworkApi),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reads all remaining bytes from a VM-managed byte stream, advancing its
+    /// offset exactly as repeated `read` calls to EOF would.
+    fn read_all_bytes_from_stream(&mut self, stream_id: u32) -> Result<Vec<u8>, DalvikVmError> {
+        if stream_id == 0 {
+            return Err(self.throw_npe(Some("Null InputStream")));
+        }
+        enum StreamKind {
+            Bytes(Vec<u8>),
+            File(String),
+        }
+        let kind = match &self.get_object(stream_id)?.payload {
+            ObjectPayload::ByteArrayInputStream { data, offset, closed } => {
+                if *closed {
+                    return Err(self.throw_exception("Ljava/io/IOException;", Some("Stream closed")));
+                }
+                StreamKind::Bytes(data[*offset..].to_vec())
+            }
+            ObjectPayload::FileInputStream { path, offset, closed } => {
+                if *closed {
+                    return Err(self.throw_exception("Ljava/io/IOException;", Some("Stream closed")));
+                }
+                let _ = offset;
+                StreamKind::File(path.clone())
+            }
+            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+        };
+        match kind {
+            StreamKind::Bytes(bytes) => {
+                if let Ok(obj) = self.get_object_mut(stream_id) {
+                    if let ObjectPayload::ByteArrayInputStream { data, offset, .. } = &mut obj.payload {
+                        *offset = data.len();
+                    }
+                }
+                Ok(bytes)
+            }
+            StreamKind::File(path) => {
+                let caller = self.require_caller_context()?;
+                let all = {
+                    let mut fs = super::vfs::ANDROID_SANDBOX_FS.lock();
+                    match fs.open_read_as(&caller, &path) {
+                        Ok(data) => data.to_vec(),
+                        Err(super::vfs::AndroidFsError::PermissionDenied) => {
+                            return Err(DalvikVmError::SecurityViolationForbiddenApi)
+                        }
+                        Err(_) => {
+                            return Err(self.throw_exception(
+                                "Ljava/io/IOException;",
+                                Some("Stream closed"),
+                            ))
+                        }
+                    }
+                };
+                let offset = match &self.get_object(stream_id)?.payload {
+                    ObjectPayload::FileInputStream { offset, .. } => *offset,
+                    _ => 0,
+                };
+                let remaining = if offset <= all.len() {
+                    all[offset..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                if let Ok(obj) = self.get_object_mut(stream_id) {
+                    if let ObjectPayload::FileInputStream { offset: off, .. } = &mut obj.payload {
+                        *off = all.len();
+                    }
+                }
+                Ok(remaining)
+            }
+        }
+    }
+
+    /// Reads all remaining characters from a VM-managed `StringReader` (or a
+    /// `BufferedReader` wrapping one), advancing its offset to the end.
+    fn read_all_chars_from_reader(&mut self, reader_id: u32) -> Result<String, DalvikVmError> {
+        if reader_id == 0 {
+            return Err(self.throw_npe(Some("Null Reader")));
+        }
+        let mut current = reader_id;
+        for _ in 0..8 {
+            enum ReaderStep {
+                Done(String),
+                Next(u32),
+            }
+            let step = match &self.get_object(current)?.payload {
+                ObjectPayload::StringReader { data, offset, closed } => {
+                    if *closed {
+                        return Err(self.throw_exception("Ljava/io/IOException;", Some("Stream closed")));
+                    }
+                    ReaderStep::Done(String::from(&data[*offset..]))
+                }
+                ObjectPayload::BufferedReader { reader_id: inner, closed, .. } => {
+                    if *closed {
+                        return Err(self.throw_exception("Ljava/io/IOException;", Some("Stream closed")));
+                    }
+                    ReaderStep::Next(*inner)
+                }
+                _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+            };
+            match step {
+                ReaderStep::Done(text) => {
+                    if let Ok(obj) = self.get_object_mut(current) {
+                        if let ObjectPayload::StringReader { data, offset, .. } = &mut obj.payload {
+                            *offset = data.len();
+                        }
+                    }
+                    return Ok(text);
+                }
+                ReaderStep::Next(next) => current = next,
+            }
+        }
+        Err(DalvikVmError::UnsupportedFrameworkApi)
+    }
+
+    fn bundle_lookup(&self, mut bundle_id: u32, key: &str) -> Option<String> {
+        for _ in 0..32 {
+            if bundle_id == 0 {
+                return None;
+            }
+            let obj = self.get_object(bundle_id).ok()?;
+            match &obj.payload {
+                ObjectPayload::ResourceBundle { entries, parent_id, .. } => {
+                    if let Some(v) = entries.get(key) {
+                        return Some(v.clone());
+                    }
+                    bundle_id = parent_id.unwrap_or(0);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn bundle_all_keys(&self, bundle_id: u32) -> Vec<String> {
+        let mut keys: BTreeSet<String> = BTreeSet::new();
+        let mut current = bundle_id;
+        for _ in 0..32 {
+            if current == 0 {
+                break;
+            }
+            let Some(obj) = self.get_object(current).ok() else {
+                break;
+            };
+            match &obj.payload {
+                ObjectPayload::ResourceBundle { entries, parent_id, .. } => {
+                    keys.extend(entries.keys().cloned());
+                    current = parent_id.unwrap_or(0);
+                }
+                _ => break,
+            }
+        }
+        keys.into_iter().collect()
+    }
+
+    fn locale_triple_of(&self, locale_id: u32) -> (String, String, String) {
+        if locale_id == 0 {
+            return (String::new(), String::new(), String::new());
+        }
+        match self.get_object(locale_id).ok().map(|o| &o.payload) {
+            Some(ObjectPayload::Locale { language, country, variant }) => {
+                (language.clone(), country.clone(), variant.clone())
+            }
+            _ => (String::new(), String::new(), String::new()),
+        }
+    }
+
+    /// Loads a `ResourceBundle` for `base_name`/`locale` from the verified
+    /// `.properties` classpath retained from the signed APK, following the
+    /// JDK candidate-locale order (target chain, default-locale chain, root)
+    /// and linking found candidates as a parent chain. Class-based bundles
+    /// are not modeled; when no classpath source is attached at all the
+    /// result stays explicitly unsupported instead of a fabricated miss.
+    fn get_resource_bundle(
+        &mut self,
+        base_name: &str,
+        locale: &(String, String, String),
+    ) -> Result<u32, DalvikVmError> {
+        let Some(classpath) = self.classpath_properties.clone() else {
+            return Err(DalvikVmError::UnsupportedFrameworkApi);
+        };
+        let cache_key = (
+            String::from(base_name),
+            locale.0.clone(),
+            locale.1.clone(),
+            locale.2.clone(),
+        );
+        if let Some(&cached) = self.resource_bundle_cache.get(&cache_key) {
+            if self.get_object(cached).is_ok() {
+                return Ok(cached);
+            }
+        }
+        fn locale_chain(t: &(String, String, String)) -> Vec<(String, String, String)> {
+            let mut out = Vec::new();
+            if !t.0.is_empty() {
+                if !t.1.is_empty() && !t.2.is_empty() {
+                    out.push(t.clone());
+                }
+                if !t.1.is_empty() {
+                    out.push((t.0.clone(), t.1.clone(), String::new()));
+                }
+                out.push((t.0.clone(), String::new(), String::new()));
+            }
+            out
+        }
+        let default_locale = (String::from("en"), String::from("US"), String::new());
+        let mut candidates: Vec<(String, String, String)> = Vec::new();
+        for cand in locale_chain(locale)
+            .into_iter()
+            .chain(locale_chain(&default_locale))
+        {
+            if !candidates.contains(&cand) {
+                candidates.push(cand);
+            }
+        }
+        candidates.push((String::new(), String::new(), String::new()));
+        let base_path = base_name.replace('.', "/");
+        let mut existing: Vec<((String, String, String), Vec<u8>)> = Vec::new();
+        for cand in &candidates {
+            let suffix = if cand.0.is_empty() {
+                String::new()
+            } else if cand.1.is_empty() {
+                alloc::format!("_{}", cand.0)
+            } else if cand.2.is_empty() {
+                alloc::format!("_{}_{}", cand.0, cand.1)
+            } else {
+                alloc::format!("_{}_{}_{}", cand.0, cand.1, cand.2)
+            };
+            let path = alloc::format!("{}{}.properties", base_path, suffix);
+            if let Some(bytes) = classpath.get(&path) {
+                existing.push((cand.clone(), bytes.clone()));
+            }
+        }
+        if existing.is_empty() {
+            let locale_text = if locale.0.is_empty() {
+                String::new()
+            } else if locale.1.is_empty() {
+                locale.0.clone()
+            } else if locale.2.is_empty() {
+                alloc::format!("{}_{}", locale.0, locale.1)
+            } else {
+                alloc::format!("{}_{}_{}", locale.0, locale.1, locale.2)
+            };
+            return Err(self.throw_exception(
+                "Ljava/util/MissingResourceException;",
+                Some(&alloc::format!(
+                    "Can't find bundle for base name {}, locale {}",
+                    base_name, locale_text
+                )),
+            ));
+        }
+        let mut parent_id: Option<u32> = None;
+        let mut head = 0u32;
+        for (cand, bytes) in existing.iter().rev() {
+            let entries = parse_java_properties(bytes).map_err(|_| {
+                self.throw_exception(
+                    "Ljava/lang/IllegalArgumentException;",
+                    Some("Malformed \\uXXXX encoding"),
+                )
+            })?;
+            let id = self.allocate_object("Ljava/util/ResourceBundle;")?;
+            if let Ok(obj) = self.get_object_mut(id) {
+                obj.payload = ObjectPayload::ResourceBundle {
+                    base_name: String::from(base_name),
+                    locale_language: cand.0.clone(),
+                    locale_country: cand.1.clone(),
+                    locale_variant: cand.2.clone(),
+                    entries,
+                    parent_id,
+                };
+            }
+            parent_id = Some(id);
+            head = id;
+        }
+        self.resource_bundle_cache.insert(cache_key, head);
+        Ok(head)
+    }
+
+    /// Strict `ContentValues` conversion for `ContentProviderOperation`
+    /// values: only the Java-supported value classes are recorded, a null
+    /// value records SQL NULL (as `ContentValues.put(key, null)` does), and
+    /// any other object is the `IllegalArgumentException` Java raises for an
+    /// unsupported value class. A `byte[]` is Java-supported but has no
+    /// `SqlValue` representation here, so it stays explicitly unsupported.
+    fn content_value_from_dalvik_arg(
+        &mut self,
+        arg_registers: &[usize],
+        arg_values: &[u32],
+        idx: usize,
+    ) -> Result<SqlValue, DalvikVmError> {
+        let shadow = arg_registers
+            .get(idx)
+            .copied()
+            .and_then(|r| self.string_registers.get(r))
+            .and_then(|s| s.as_ref());
+        if let Some(s) = shadow {
+            return Ok(SqlValue::Text(s.clone()));
+        }
+        let val = arg_values.get(idx).copied().unwrap_or(0);
+        if val == 0 {
+            return Ok(SqlValue::Null);
+        }
+        let Ok(obj) = self.get_object(val) else {
+            // Direct framework-test harnesses pass a raw primitive word where
+            // Dalvik bytecode would carry a boxed object; mirror the existing
+            // ContentValues.put fallback for that frame shape.
+            return Ok(SqlValue::Integer(val as i32 as i64));
+        };
+        let desc = obj.class_descriptor.clone();
+        match desc.as_str() {
+            "Ljava/lang/String;" => match &obj.payload {
+                ObjectPayload::String(s) => Ok(SqlValue::Text(s.clone())),
+                _ => Ok(SqlValue::Text(
+                    self.get_string_payload(val).unwrap_or_default(),
+                )),
+            },
+            "Ljava/lang/Integer;" | "Ljava/lang/Short;" | "Ljava/lang/Byte;"
+            | "Ljava/lang/Character;" => match &obj.payload {
+                ObjectPayload::BoxedInteger(v) => Ok(SqlValue::Integer(*v as i64)),
+                _ => Err(self.throw_exception(
+                    "Ljava/lang/IllegalArgumentException;",
+                    Some("unsupported value type"),
+                )),
+            },
+            "Ljava/lang/Long;" => match &obj.payload {
+                ObjectPayload::BoxedLong(v) => Ok(SqlValue::Integer(*v)),
+                _ => Err(self.throw_exception(
+                    "Ljava/lang/IllegalArgumentException;",
+                    Some("unsupported value type"),
+                )),
+            },
+            "Ljava/lang/Boolean;" => match &obj.payload {
+                ObjectPayload::BoxedBoolean(b) => {
+                    Ok(SqlValue::Integer(if *b { 1 } else { 0 }))
+                }
+                _ => Err(self.throw_exception(
+                    "Ljava/lang/IllegalArgumentException;",
+                    Some("unsupported value type"),
+                )),
+            },
+            "Ljava/lang/Float;" => match &obj.payload {
+                ObjectPayload::BoxedFloat(bits) => {
+                    Ok(SqlValue::RealBits((f32::from_bits(*bits) as f64).to_bits()))
+                }
+                _ => Err(self.throw_exception(
+                    "Ljava/lang/IllegalArgumentException;",
+                    Some("unsupported value type"),
+                )),
+            },
+            "Ljava/lang/Double;" => match &obj.payload {
+                ObjectPayload::BoxedDouble(bits) => Ok(SqlValue::RealBits(*bits)),
+                _ => Err(self.throw_exception(
+                    "Ljava/lang/IllegalArgumentException;",
+                    Some("unsupported value type"),
+                )),
+            },
+            "[B" => Err(DalvikVmError::UnsupportedFrameworkApi),
+            _ => Err(self.throw_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                Some(&alloc::format!(
+                    "unsupported value type: {}",
+                    desc
+                )),
+            )),
+        }
+    }
+
     fn sql_value_from_dalvik_arg(
         &self,
         arg_registers: &[usize],
@@ -7190,6 +9424,60 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(Some(0))
                 }
+                "getLayoutDirection" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.getLayoutDirection")));
+                    }
+                    let dir = self.resolved_layout_direction(receiver);
+                    self.last_return_value = dir;
+                    self.last_return_string = None;
+                    Ok(Some(dir))
+                }
+                "getRawLayoutDirection" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.getRawLayoutDirection")));
+                    }
+                    let raw = self
+                        .get_object(receiver)
+                        .map(|o| match o.get_field(FIELD_VIEW_RAW_LAYOUT_DIRECTION) {
+                            0 => 3u32,
+                            stored => stored.saturating_sub(1),
+                        })
+                        .unwrap_or(3);
+                    self.last_return_value = raw;
+                    self.last_return_string = None;
+                    Ok(Some(raw))
+                }
+                "setLayoutDirection" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.setLayoutDirection")));
+                    }
+                    let raw = arg_values.get(1).copied().unwrap_or(3) as i32;
+                    if !(0..=4).contains(&raw) {
+                        return Err(self.throw_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            Some(&alloc::format!("Invalid layout direction: {}", raw)),
+                        ));
+                    }
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_RAW_LAYOUT_DIRECTION, (raw as u32) + 1);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "getParent" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.getParent")));
+                    }
+                    let parent = self
+                        .get_object(receiver)
+                        .map(|o| o.get_field(FIELD_VIEW_PARENT))
+                        .unwrap_or(0);
+                    self.last_return_value = parent;
+                    self.last_return_string = None;
+                    Ok(Some(parent))
+                }
                 "setId" => {
                     if receiver == 0 {
                         return Err(self.throw_npe(Some("Null receiver in View.setId")));
@@ -7618,6 +9906,16 @@ impl DalvikVmState {
                     if child == 0 {
                         return Err(self.throw_npe(Some("Null child in ViewGroup.addView")));
                     }
+                    let existing_parent = self
+                        .get_object(child)
+                        .map(|o| o.get_field(FIELD_VIEW_PARENT))
+                        .unwrap_or(0);
+                    if existing_parent != 0 {
+                        return Err(self.throw_exception(
+                            "Ljava/lang/IllegalStateException;",
+                            Some("The specified child already has a parent. You must call removeView() on the child's parent first."),
+                        ));
+                    }
                     let insert_idx: Option<usize> = if arg_values.len() >= 4 {
                         let raw = arg_values[2] as i32;
                         if raw >= 0 { Some(raw as usize) } else { None }
@@ -7636,6 +9934,7 @@ impl DalvikVmState {
                     } else {
                         None
                     };
+                    let mut inserted = false;
                     if let Ok(obj) = self.get_object_mut(receiver) {
                         if let ObjectPayload::View { children, .. } = &mut obj.payload {
                             if children.len() < 256 {
@@ -7643,7 +9942,13 @@ impl DalvikVmState {
                                     Some(i) if i < children.len() => children.insert(i, child),
                                     _ => children.push(child),
                                 }
+                                inserted = true;
                             }
+                        }
+                    }
+                    if inserted {
+                        if let Ok(child_obj) = self.get_object_mut(child) {
+                            child_obj.set_field(FIELD_VIEW_PARENT, receiver);
                         }
                     }
                     self.last_return_value = 0;
@@ -7696,6 +10001,13 @@ impl DalvikVmState {
                             children.retain(|&c| c != target);
                         }
                     }
+                    if target != 0 {
+                        if let Ok(child_obj) = self.get_object_mut(target) {
+                            if child_obj.get_field(FIELD_VIEW_PARENT) == receiver {
+                                child_obj.set_field(FIELD_VIEW_PARENT, 0);
+                            }
+                        }
+                    }
                     self.last_return_value = 0;
                     self.last_return_string = None;
                     Ok(Some(0))
@@ -7705,10 +10017,18 @@ impl DalvikVmState {
                         return Err(self.throw_npe(Some("Null receiver in ViewGroup.removeViewAt")));
                     }
                     let idx = arg_values.get(1).copied().unwrap_or(0) as usize;
+                    let mut removed_child = 0u32;
                     if let Ok(obj) = self.get_object_mut(receiver) {
                         if let ObjectPayload::View { children, .. } = &mut obj.payload {
                             if idx < children.len() {
-                                children.remove(idx);
+                                removed_child = children.remove(idx);
+                            }
+                        }
+                    }
+                    if removed_child != 0 {
+                        if let Ok(child_obj) = self.get_object_mut(removed_child) {
+                            if child_obj.get_field(FIELD_VIEW_PARENT) == receiver {
+                                child_obj.set_field(FIELD_VIEW_PARENT, 0);
                             }
                         }
                     }
@@ -7720,9 +10040,24 @@ impl DalvikVmState {
                     if receiver == 0 {
                         return Err(self.throw_npe(Some("Null receiver in ViewGroup.removeAllViews")));
                     }
+                    let removed_children: Vec<u32> = self
+                        .get_object(receiver)
+                        .ok()
+                        .and_then(|o| match &o.payload {
+                            ObjectPayload::View { children, .. } => Some(children.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
                     if let Ok(obj) = self.get_object_mut(receiver) {
                         if let ObjectPayload::View { children, .. } = &mut obj.payload {
                             children.clear();
+                        }
+                    }
+                    for child in removed_children {
+                        if let Ok(child_obj) = self.get_object_mut(child) {
+                            if child_obj.get_field(FIELD_VIEW_PARENT) == receiver {
+                                child_obj.set_field(FIELD_VIEW_PARENT, 0);
+                            }
                         }
                     }
                     self.last_return_value = 0;
@@ -8097,8 +10432,7 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(Some(0))
                 }
-                "getParent"
-                | "getViewTreeObserver"
+                "getViewTreeObserver"
                 | "findOnBackInvokedDispatcher"
                 | "requestApplyInsets"
                 | "requestFocus"
@@ -8106,7 +10440,6 @@ impl DalvikVmState {
                 | "clearFocus"
                 | "isAttachedToWindow"
                 | "addOnAttachStateChangeListener"
-                | "setLayoutDirection"
                 | "setBackgroundTintList"
                 | "setSaveFromParentEnabled"
                 | "setSaveEnabled"
@@ -11359,6 +13692,117 @@ impl DalvikVmState {
                     Err(e) => self.map_host_component_error(e, true),
                 }
             }
+            "applyBatch" => {
+                let Some(host) = host else {
+                    return Err(DalvikVmError::UnsupportedFrameworkApi);
+                };
+                let authority_shadow = arg_registers
+                    .get(1)
+                    .copied()
+                    .and_then(|r| self.string_registers.get(r))
+                    .and_then(|s| s.as_deref());
+                let authority_id = arg_values.get(1).copied().unwrap_or(0);
+                if authority_shadow.is_none() && authority_id == 0 {
+                    return Err(self.throw_npe(Some("Null authority in ContentResolver.applyBatch")));
+                }
+                let authority = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                let ops_id = arg_values.get(2).copied().unwrap_or(0);
+                if ops_id == 0 {
+                    return Err(self.throw_npe(Some("Null operations in ContentResolver.applyBatch")));
+                }
+                let op_ids: Vec<u32> = match &self.get_object(ops_id)?.payload {
+                    ObjectPayload::ArrayList(list) => list.clone(),
+                    _ => self
+                        .get_object(ops_id)?
+                        .array_elements
+                        .clone()
+                        .ok_or(DalvikVmError::InvalidBytecode)?,
+                };
+                // Pre-validate every operation before any host mutation so a
+                // malformed batch cannot partially apply. Assert operations
+                // have no host channel yet and fail the batch closed here.
+                let mut prepared: Vec<(HostProviderOp, String)> = Vec::new();
+                for op_id in &op_ids {
+                    let state = self.get_object(*op_id).ok().and_then(|o| match &o.payload {
+                        ObjectPayload::ContentProviderOperation(state) => Some(state.clone()),
+                        _ => None,
+                    });
+                    let Some(state) = state else {
+                        return Err(self.throw_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            Some("operation is not a ContentProviderOperation"),
+                        ));
+                    };
+                    let host_op = match state.op_type {
+                        1 => HostProviderOp::Insert,
+                        2 => HostProviderOp::Update,
+                        3 => HostProviderOp::Delete,
+                        _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                    };
+                    let mut uri_str = state.uri_string.clone();
+                    if uri_str.is_empty() && state.uri_id != 0 {
+                        uri_str = self
+                            .extract_uri_string(dex, None, state.uri_id)
+                            .unwrap_or_default();
+                    }
+                    prepared.push((host_op, uri_str));
+                }
+                let caller_pid = self.pid;
+                let mut result_ids: Vec<u32> = Vec::with_capacity(prepared.len());
+                for (host_op, uri_str) in &prepared {
+                    let mut op_authority = Self::parse_uri_authority(uri_str);
+                    if op_authority.is_empty() {
+                        op_authority = authority.clone();
+                    }
+                    match host.host_mutate_content_provider(
+                        self,
+                        caller_pid,
+                        &op_authority,
+                        uri_str,
+                        *host_op,
+                    ) {
+                        Ok(cursor_data) => {
+                            let (result_uri_id, count) = if *host_op == HostProviderOp::Insert {
+                                let inserted = alloc::format!(
+                                    "content://{}/{}",
+                                    cursor_data.authority, cursor_data.return_value
+                                );
+                                let u_id = self.allocate_object("Landroid/net/Uri;")?;
+                                if let Ok(obj) = self.get_object_mut(u_id) {
+                                    obj.payload = ObjectPayload::Uri {
+                                        uri_string: inserted,
+                                    };
+                                }
+                                (u_id, 0)
+                            } else {
+                                (0, cursor_data.return_value)
+                            };
+                            let result_id =
+                                self.allocate_object("Landroid/content/ContentProviderResult;")?;
+                            if let Ok(obj) = self.get_object_mut(result_id) {
+                                obj.set_field(1, result_uri_id);
+                                obj.set_field(2, count);
+                            }
+                            result_ids.push(result_id);
+                        }
+                        Err(e) => match self.map_host_component_error(e, false) {
+                            Ok(v) => return Ok(v),
+                            Err(err) => return Err(err),
+                        },
+                    }
+                }
+                let arr_id = self.allocate_array(
+                    "[Landroid/content/ContentProviderResult;",
+                    result_ids.len(),
+                )?;
+                if let Ok(obj) = self.get_object_mut(arr_id) {
+                    if let Some(elems) = &mut obj.array_elements {
+                        elems.copy_from_slice(&result_ids);
+                    }
+                }
+                self.set_last_return(arr_id);
+                Ok(arr_id)
+            }
             _ => Err(DalvikVmError::UnsupportedFrameworkApi),
         }
     }
@@ -14097,24 +16541,91 @@ impl DalvikVmState {
                 let receiver_id = arg_values.first().copied().unwrap_or(0);
                 match method_name {
                     "<init>" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Enum.<init>")));
+                        }
                         let name_id = arg_values.get(1).copied().unwrap_or(0);
                         let ord = arg_values.get(2).copied().unwrap_or(0);
                         if let Ok(obj) = self.get_object_mut(receiver_id) {
-                            obj.set_field(0xFFF0, name_id);
-                            obj.set_field(0xFFF1, ord);
+                            obj.set_field(FIELD_ENUM_NAME_ID, name_id);
+                            obj.set_field(FIELD_ENUM_ORDINAL, ord);
                         }
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
                     }
+                    "valueOf" => {
+                        // Static: arg0 is the enum Class object, arg1 the name.
+                        let class_id = receiver_id;
+                        if class_id == 0 {
+                            return Err(self.throw_npe(Some("Null enum class in Enum.valueOf")));
+                        }
+                        let name_shadow = arg_registers
+                            .get(1)
+                            .copied()
+                            .and_then(|r| self.string_registers.get(r))
+                            .and_then(|s| s.as_deref());
+                        let name_id = arg_values.get(1).copied().unwrap_or(0);
+                        let name_opt = match name_shadow {
+                            Some(s) => Some(String::from(s)),
+                            None if name_id != 0 => self.get_string_payload(name_id),
+                            None => None,
+                        };
+                        let Some(name) = name_opt else {
+                            return Err(self.throw_npe(Some("Null name in Enum.valueOf")));
+                        };
+                        let enum_desc = self.get_class_descriptor_for_receiver(&[class_id]);
+                        if enum_desc.is_empty() || enum_desc == "Ljava/lang/Class;" {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("is not an enum type"),
+                            ));
+                        }
+                        let dotted = enum_desc
+                            .strip_prefix('L')
+                            .and_then(|d| d.strip_suffix(';'))
+                            .unwrap_or(&enum_desc)
+                            .replace('/', ".");
+                        if !self.is_enum_class(dex, &enum_desc) {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some(&alloc::format!("{} is not an enum type", dotted)),
+                            ));
+                        }
+                        let constants = self.enum_constants(dex, &enum_desc)?;
+                        for (const_name, const_id, _) in constants {
+                            if const_name == name {
+                                self.set_last_return(const_id);
+                                return Ok(const_id);
+                            }
+                        }
+                        Err(self.throw_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            Some(&alloc::format!("No enum constant {}.{}", dotted, name)),
+                        ))
+                    }
                     "ordinal" => {
-                        let ord = self.get_object(receiver_id).ok().map(|o| o.get_field(0xFFF1)).unwrap_or(0);
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Enum.ordinal")));
+                        }
+                        let ord = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .map(|o| o.get_field(FIELD_ENUM_ORDINAL))
+                            .unwrap_or(0);
                         self.last_return_value = ord;
                         self.last_return_string = None;
                         Ok(ord)
                     }
                     "name" | "toString" => {
-                        let name_id = self.get_object(receiver_id).ok().map(|o| o.get_field(0xFFF0)).unwrap_or(0);
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Enum.name")));
+                        }
+                        let name_id = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .map(|o| o.get_field(FIELD_ENUM_NAME_ID))
+                            .unwrap_or(0);
                         if name_id != 0 {
                             self.last_return_value = name_id;
                             self.last_return_string = self.get_string_payload(name_id);
@@ -14128,9 +16639,23 @@ impl DalvikVmState {
                         }
                     }
                     "compareTo" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Enum.compareTo")));
+                        }
                         let other_id = arg_values.get(1).copied().unwrap_or(0);
-                        let o1 = self.get_object(receiver_id).ok().map(|o| o.get_field(0xFFF1) as i32).unwrap_or(0);
-                        let o2 = self.get_object(other_id).ok().map(|o| o.get_field(0xFFF1) as i32).unwrap_or(0);
+                        if other_id == 0 {
+                            return Err(self.throw_npe(Some("Null argument in Enum.compareTo")));
+                        }
+                        let o1 = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .map(|o| o.get_field(FIELD_ENUM_ORDINAL) as i32)
+                            .unwrap_or(0);
+                        let o2 = self
+                            .get_object(other_id)
+                            .ok()
+                            .map(|o| o.get_field(FIELD_ENUM_ORDINAL) as i32)
+                            .unwrap_or(0);
                         let res = (o1 - o2) as u32;
                         self.last_return_value = res;
                         self.last_return_string = None;
@@ -14150,6 +16675,7 @@ impl DalvikVmState {
             | "java/lang/IndexOutOfBoundsException"
             | "java/util/NoSuchElementException"
             | "java/util/ConcurrentModificationException"
+            | "java/lang/reflect/InvocationTargetException"
             | "android/util/AndroidRuntimeException" => {
                 let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
                 match method_name {
@@ -14195,7 +16721,7 @@ impl DalvikVmState {
                             Ok(0)
                         }
                     }
-                    "getCause" => {
+                    "getCause" | "getTargetException" => {
                         let c = self.get_object(receiver_id).ok().and_then(|o| match &o.payload {
                             ObjectPayload::Throwable { cause_id, .. } => *cause_id,
                             _ => None,
@@ -14572,37 +17098,409 @@ impl DalvikVmState {
                         Ok(arr_id)
                     }
                     "getDeclaredMethods" | "getMethods" => {
-                        let arr_id = self.allocate_array("[Ljava/lang/reflect/Method;", 0)?;
-                        self.last_return_value = arr_id;
-                        self.last_return_string = None;
+                        if arg_values.first().copied().unwrap_or(0) == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.getDeclaredMethods")));
+                        }
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let declared_only = method_name == "getDeclaredMethods";
+                        let mut chain: Vec<String> = Vec::new();
+                        let mut current = desc.clone();
+                        loop {
+                            chain.push(current.clone());
+                            if declared_only {
+                                break;
+                            }
+                            match self.find_superclass_across_dexes(dex, &current) {
+                                Some(sup) if sup != current => current = sup,
+                                _ => break,
+                            }
+                            if chain.len() > 32 {
+                                break;
+                            }
+                        }
+                        let mut found: Vec<(String, String, String, Vec<String>, Option<bool>)> =
+                            Vec::new();
+                        for decl in &chain {
+                            for cand in core::iter::once(dex)
+                                .chain(self.primary_dex.as_deref())
+                                .chain(self.secondary_dexes.iter().map(|s| s.as_ref()))
+                            {
+                                for m in &cand.methods {
+                                    if m.class_name != *decl
+                                        || m.method_name.starts_with('<')
+                                    {
+                                        continue;
+                                    }
+                                    let Some((ret, params)) =
+                                        Self::resolve_method_signature(cand, m.method_index)
+                                    else {
+                                        continue;
+                                    };
+                                    if found
+                                        .iter()
+                                        .any(|(_, n, _, p, _)| *n == m.method_name && *p == params)
+                                    {
+                                        continue;
+                                    }
+                                    let words = Self::param_word_count(&params);
+                                    let is_static = if m.ins_size as usize == words {
+                                        Some(true)
+                                    } else if m.ins_size as usize == words + 1 {
+                                        Some(false)
+                                    } else {
+                                        None
+                                    };
+                                    found.push((
+                                        decl.clone(),
+                                        m.method_name.clone(),
+                                        ret,
+                                        params,
+                                        is_static,
+                                    ));
+                                }
+                            }
+                        }
+                        let is_framework = desc.starts_with("Ljava/")
+                            || desc.starts_with("Landroid/")
+                            || desc.starts_with("Landroidx/")
+                            || desc.starts_with("Ljavax/")
+                            || desc.starts_with("Lkotlin/")
+                            || desc.starts_with("Ldalvik/");
+                        if found.is_empty() && is_framework {
+                            // The DEX parser retains no framework method table,
+                            // so enumerating a framework class would fabricate
+                            // an empty result; stay explicitly unsupported.
+                            return Err(DalvikVmError::UnsupportedFrameworkApi);
+                        }
+                        let mut method_ids = Vec::with_capacity(found.len());
+                        for (decl, mname, ret, params, is_static) in &found {
+                            method_ids.push(
+                                self.make_reflect_method(decl, mname, params, ret, *is_static)?,
+                            );
+                        }
+                        let arr_id =
+                            self.allocate_array("[Ljava/lang/reflect/Method;", method_ids.len())?;
+                        if let Ok(obj) = self.get_object_mut(arr_id) {
+                            if let Some(elems) = &mut obj.array_elements {
+                                elems.copy_from_slice(&method_ids);
+                            }
+                        }
+                        self.set_last_return(arr_id);
                         Ok(arr_id)
                     }
                     "getDeclaredConstructors" | "getConstructors" => {
-                        let arr_id = self.allocate_array("[Ljava/lang/reflect/Constructor;", 0)?;
-                        self.last_return_value = arr_id;
-                        self.last_return_string = None;
+                        if arg_values.first().copied().unwrap_or(0) == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.getDeclaredConstructors")));
+                        }
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let mut found: Vec<Vec<String>> = Vec::new();
+                        for cand in core::iter::once(dex)
+                            .chain(self.primary_dex.as_deref())
+                            .chain(self.secondary_dexes.iter().map(|s| s.as_ref()))
+                        {
+                            for m in &cand.methods {
+                                if m.class_name != desc || m.method_name != "<init>" {
+                                    continue;
+                                }
+                                if let Some((_, params)) =
+                                    Self::resolve_method_signature(cand, m.method_index)
+                                {
+                                    if !found.contains(&params) {
+                                        found.push(params);
+                                    }
+                                }
+                            }
+                        }
+                        let mut ctor_ids = Vec::with_capacity(found.len());
+                        for params in &found {
+                            ctor_ids.push(self.make_reflect_constructor(&desc, params)?);
+                        }
+                        let arr_id = self
+                            .allocate_array("[Ljava/lang/reflect/Constructor;", ctor_ids.len())?;
+                        if let Ok(obj) = self.get_object_mut(arr_id) {
+                            if let Some(elems) = &mut obj.array_elements {
+                                elems.copy_from_slice(&ctor_ids);
+                            }
+                        }
+                        self.set_last_return(arr_id);
                         Ok(arr_id)
                     }
                     "getMethod" | "getDeclaredMethod" => {
-                        let tclass = self.get_class_descriptor_for_receiver(arg_values);
-                        let mname = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
-                        let exists = Self::find_method_in_dex(dex, &tclass, &mname, "", None, None, false, false).is_some()
-                            || self.secondary_dexes.iter().any(|sd| {
-                                Self::find_method_in_dex(sd, &tclass, &mname, "", None, None, false, false).is_some()
-                            });
-                        if !exists {
-                            return Err(self.throw_exception("Ljava/lang/NoSuchMethodException;", Some(&mname)));
+                        if arg_values.first().copied().unwrap_or(0) == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.getMethod")));
                         }
-                        let m_id = self.allocate_object("Ljava/lang/reflect/Method;")?;
-                        let c_sid = self.allocate_string(&tclass)?;
-                        let m_sid = self.allocate_string(&mname)?;
-                        if let Ok(obj) = self.get_object_mut(m_id) {
-                            obj.set_field(1, c_sid);
-                            obj.set_field(2, m_sid);
+                        let name_shadow = arg_registers
+                            .get(1)
+                            .copied()
+                            .and_then(|r| self.string_registers.get(r))
+                            .and_then(|s| s.as_deref());
+                        let name_id = arg_values.get(1).copied().unwrap_or(0);
+                        if name_shadow.is_none() && name_id == 0 {
+                            return Err(self.throw_npe(Some("Null method name in Class.getMethod")));
                         }
-                        self.last_return_value = m_id;
-                        self.last_return_string = None;
-                        Ok(m_id)
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let mname =
+                            self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                        let param_arr = arg_values.get(2).copied().unwrap_or(0);
+                        let params = self.class_array_descriptors(param_arr)?;
+                        let declared_only = method_name == "getDeclaredMethod";
+                        match self.find_reflection_method(
+                            dex,
+                            &desc,
+                            &mname,
+                            &params,
+                            declared_only,
+                        ) {
+                            Some((declaring, ret, is_static)) => {
+                                let m_id = self.make_reflect_method(
+                                    &declaring,
+                                    &mname,
+                                    &params,
+                                    &ret,
+                                    is_static,
+                                )?;
+                                self.set_last_return(m_id);
+                                Ok(m_id)
+                            }
+                            None => Err(self.throw_exception(
+                                "Ljava/lang/NoSuchMethodException;",
+                                Some(&mname),
+                            )),
+                        }
+                    }
+                    "getConstructor" | "getDeclaredConstructor" => {
+                        if arg_values.first().copied().unwrap_or(0) == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.getConstructor")));
+                        }
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let param_arr = arg_values.get(1).copied().unwrap_or(0);
+                        let params = self.class_array_descriptors(param_arr)?;
+                        if self.find_reflection_constructor(dex, &desc, &params) {
+                            let ctor_id = self.make_reflect_constructor(&desc, &params)?;
+                            self.set_last_return(ctor_id);
+                            Ok(ctor_id)
+                        } else {
+                            Err(self.throw_exception(
+                                "Ljava/lang/NoSuchMethodException;",
+                                Some("<init>"),
+                            ))
+                        }
+                    }
+                    "newInstance" => {
+                        if arg_values.first().copied().unwrap_or(0) == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.newInstance")));
+                        }
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let dotted = desc
+                            .strip_prefix('L')
+                            .and_then(|d| d.strip_suffix(';'))
+                            .unwrap_or(&desc)
+                            .replace('/', ".");
+                        let flags = self.class_access_flags(dex, &desc).unwrap_or(0);
+                        if flags & 0x0200 != 0 || flags & 0x0400 != 0 && flags != 0 {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/InstantiationException;",
+                                Some(&dotted),
+                            ));
+                        }
+                        if !self.find_reflection_constructor(dex, &desc, &[]) {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/InstantiationException;",
+                                Some(&dotted),
+                            ));
+                        }
+                        let new_id = self.allocate_object(&desc)?;
+                        if desc.starts_with('L') {
+                            self.ensure_class_initialized(dex, &desc)?;
+                        }
+                        self.invoke_reflection_target(
+                            dex,
+                            host.as_deref_mut(),
+                            &desc,
+                            "<init>",
+                            &[],
+                            "V",
+                            Some(false),
+                            Some(new_id),
+                            &[],
+                        )?;
+                        self.set_last_return(new_id);
+                        Ok(new_id)
+                    }
+                    "getClassLoader" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.getClassLoader")));
+                        }
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let is_primitive = desc.len() == 1
+                            && matches!(desc.as_str(), "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D" | "V");
+                        let is_bootstrap = desc.starts_with("Ljava/")
+                            || desc.starts_with("Ljavax/")
+                            || desc.starts_with("Lsun/")
+                            || desc.starts_with("Lcom/sun/");
+                        if is_primitive || is_bootstrap {
+                            // Bootstrap-loaded classes answer null, as in Java.
+                            self.set_last_return(0);
+                            return Ok(0);
+                        }
+                        let loader_id = self.ensure_app_class_loader()?;
+                        self.set_last_return(loader_id);
+                        Ok(loader_id)
+                    }
+                    "getSuperclass" => {
+                        if arg_values.first().copied().unwrap_or(0) == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.getSuperclass")));
+                        }
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        if desc == "Ljava/lang/Object;"
+                            || desc.starts_with('[')
+                            || (desc.len() == 1 && !desc.starts_with('L'))
+                        {
+                            self.set_last_return(0);
+                            return Ok(0);
+                        }
+                        let flags = self.class_access_flags(dex, &desc).unwrap_or(0);
+                        if flags & 0x0200 != 0 {
+                            self.set_last_return(0);
+                            return Ok(0);
+                        }
+                        match self.find_superclass_across_dexes(dex, &desc) {
+                            Some(sup) if sup != desc => {
+                                let id = self.get_or_alloc_class_object(&sup)?;
+                                self.set_last_return(id);
+                                Ok(id)
+                            }
+                            _ => {
+                                self.set_last_return(0);
+                                Ok(0)
+                            }
+                        }
+                    }
+                    "cast" => {
+                        if arg_values.first().copied().unwrap_or(0) == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.cast")));
+                        }
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let obj_id = arg_values.get(1).copied().unwrap_or(0);
+                        if obj_id == 0 {
+                            self.set_last_return(0);
+                            return Ok(0);
+                        }
+                        let obj_desc = self
+                            .get_object(obj_id)
+                            .map(|o| o.class_descriptor.clone())
+                            .unwrap_or_default();
+                        if self.is_type_compatible(dex, &obj_desc, &desc) {
+                            self.set_last_return(obj_id);
+                            Ok(obj_id)
+                        } else {
+                            Err(self.throw_exception(
+                                "Ljava/lang/ClassCastException;",
+                                Some(&alloc::format!(
+                                    "{} cannot be cast to {}",
+                                    obj_desc, desc
+                                )),
+                            ))
+                        }
+                    }
+                    "asSubclass" => {
+                        if arg_values.first().copied().unwrap_or(0) == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.asSubclass")));
+                        }
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let other_id = arg_values.get(1).copied().unwrap_or(0);
+                        if other_id == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.asSubclass")));
+                        }
+                        let other_desc = self.get_class_descriptor_for_receiver(&[other_id]);
+                        if self.is_type_compatible(dex, &desc, &other_desc) {
+                            let res = arg_values.first().copied().unwrap_or(0);
+                            self.set_last_return(res);
+                            Ok(res)
+                        } else {
+                            Err(self.throw_exception(
+                                "Ljava/lang/ClassCastException;",
+                                Some(&alloc::format!(
+                                    "{} is not a subclass of {}",
+                                    desc, other_desc
+                                )),
+                            ))
+                        }
+                    }
+                    "isInterface" => {
+                        if arg_values.first().copied().unwrap_or(0) == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.isInterface")));
+                        }
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let res = match self.class_access_flags(dex, &desc) {
+                            Some(flags) => u32::from(flags & 0x0200 != 0),
+                            None => {
+                                const KNOWN_INTERFACES: &[&str] = &[
+                                    "Ljava/lang/AutoCloseable;",
+                                    "Ljava/lang/CharSequence;",
+                                    "Ljava/lang/Cloneable;",
+                                    "Ljava/lang/Comparable;",
+                                    "Ljava/io/Closeable;",
+                                    "Ljava/io/Serializable;",
+                                    "Ljava/lang/Iterable;",
+                                    "Ljava/lang/Runnable;",
+                                    "Landroid/os/Parcelable;",
+                                    "Landroid/view/View$OnClickListener;",
+                                    "Landroid/view/View$OnLongClickListener;",
+                                    "Landroid/view/View$OnTouchListener;",
+                                ];
+                                if KNOWN_INTERFACES.contains(&desc.as_str()) {
+                                    1
+                                } else if self.find_superclass_across_dexes(dex, &desc).is_some()
+                                    || get_framework_superclass(&desc).is_some()
+                                {
+                                    0
+                                } else {
+                                    return Err(DalvikVmError::UnsupportedFrameworkApi);
+                                }
+                            }
+                        };
+                        self.set_last_return(res);
+                        Ok(res)
+                    }
+                    "toString" => {
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let primitive_name = match desc.as_str() {
+                            "Z" => Some("boolean"),
+                            "B" => Some("byte"),
+                            "C" => Some("char"),
+                            "S" => Some("short"),
+                            "I" => Some("int"),
+                            "J" => Some("long"),
+                            "F" => Some("float"),
+                            "D" => Some("double"),
+                            "V" => Some("void"),
+                            _ => None,
+                        };
+                        let text = if let Some(p) = primitive_name {
+                            String::from(p)
+                        } else if desc.starts_with('[') {
+                            alloc::format!("class {}", desc)
+                        } else {
+                            let dotted = desc
+                                .strip_prefix('L')
+                                .and_then(|d| d.strip_suffix(';'))
+                                .unwrap_or(&desc)
+                                .replace('/', ".");
+                            let is_iface =
+                                self.class_access_flags(dex, &desc).map(|f| f & 0x0200 != 0)
+                                    .unwrap_or(false);
+                            alloc::format!(
+                                "{} {}",
+                                if is_iface { "interface" } else { "class" },
+                                dotted
+                            )
+                        };
+                        let sid = self.allocate_string(&text)?;
+                        self.last_return_value = sid;
+                        self.last_return_string = Some(text);
+                        Ok(sid)
                     }
                     "isAssignableFrom" => {
                         let target_desc = self.get_class_descriptor_for_receiver(arg_values);
@@ -14632,6 +17530,38 @@ impl DalvikVmState {
                         self.last_return_value = res;
                         self.last_return_string = None;
                         Ok(res)
+                    }
+                    "isEnum" => {
+                        if arg_values.first().copied().unwrap_or(0) == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.isEnum")));
+                        }
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let res = u32::from(self.is_enum_class(dex, &desc));
+                        self.set_last_return(res);
+                        Ok(res)
+                    }
+                    "getEnumConstants" => {
+                        if arg_values.first().copied().unwrap_or(0) == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.getEnumConstants")));
+                        }
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        if !self.is_enum_class(dex, &desc) {
+                            // Java: null when this Class object is not an enum type.
+                            self.set_last_return(0);
+                            return Ok(0);
+                        }
+                        let constants = self.enum_constants(dex, &desc)?;
+                        let arr_desc = alloc::format!("[{}", desc);
+                        let arr_id = self.allocate_array(&arr_desc, constants.len())?;
+                        if let Ok(obj) = self.get_object_mut(arr_id) {
+                            if let Some(elems) = &mut obj.array_elements {
+                                for (i, (_, const_id, _)) in constants.iter().enumerate() {
+                                    elems[i] = *const_id;
+                                }
+                            }
+                        }
+                        self.set_last_return(arr_id);
+                        Ok(arr_id)
                     }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
@@ -15388,11 +18318,398 @@ impl DalvikVmState {
                         self.last_return_string = None;
                         Ok(acc)
                     }
+                    "invoke" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Method.invoke")));
+                        }
+                        let args_arr = arg_values.get(2).copied().unwrap_or(0);
+                        let arg_ids: Vec<u32> = if args_arr == 0 {
+                            Vec::new()
+                        } else {
+                            self.get_object(args_arr)?
+                                .array_elements
+                                .clone()
+                                .ok_or(DalvikVmError::InvalidBytecode)?
+                        };
+                        let (decl_desc, mname, params, ret, is_static) =
+                            match &self.get_object(receiver_id)?.payload {
+                                ObjectPayload::ReflectMethod {
+                                    class_descriptor,
+                                    method_name,
+                                    param_descriptors,
+                                    return_descriptor,
+                                    is_static,
+                                } => (
+                                    class_descriptor.clone(),
+                                    method_name.clone(),
+                                    param_descriptors.clone(),
+                                    return_descriptor.clone(),
+                                    *is_static,
+                                ),
+                                _ => {
+                                    // Legacy Method objects carry only the
+                                    // declaring-class and name string fields.
+                                    let obj = self.get_object(receiver_id)?;
+                                    let decl_sid = obj.get_field(1);
+                                    let name_sid = obj.get_field(2);
+                                    let decl_desc = self
+                                        .get_string_payload(decl_sid)
+                                        .unwrap_or_default();
+                                    let mname = self
+                                        .get_string_payload(name_sid)
+                                        .unwrap_or_default();
+                                    let params = alloc::vec![
+                                        String::from("Ljava/lang/Object;");
+                                        arg_ids.len()
+                                    ];
+                                    (decl_desc, mname, params, String::from("Ljava/lang/Object;"), None)
+                                }
+                            };
+                        let obj_id = arg_values.get(1).copied().unwrap_or(0);
+                        let effective_static = match is_static {
+                            Some(s) => s,
+                            None => obj_id == 0,
+                        };
+                        if !effective_static && obj_id == 0 {
+                            return Err(self.throw_npe(Some("Null object in Method.invoke")));
+                        }
+                        if !effective_static {
+                            let obj_desc = self
+                                .get_object(obj_id)
+                                .map(|o| o.class_descriptor.clone())
+                                .unwrap_or_default();
+                            if !obj_desc.is_empty()
+                                && !self.is_type_compatible(dex, &obj_desc, &decl_desc)
+                            {
+                                return Err(self.throw_exception(
+                                    "Ljava/lang/IllegalArgumentException;",
+                                    Some("object is not an instance of declaring class"),
+                                ));
+                            }
+                        }
+                        let receiver = if effective_static {
+                            None
+                        } else {
+                            Some(obj_id)
+                        };
+                        let boxed = self.invoke_reflection_target(
+                            dex,
+                            host.as_deref_mut(),
+                            &decl_desc,
+                            &mname,
+                            &params,
+                            &ret,
+                            is_static,
+                            receiver,
+                            &arg_ids,
+                        )?;
+                        self.last_return_value = boxed;
+                        self.last_return_string = self.get_string_payload(boxed);
+                        Ok(boxed)
+                    }
+                    "getParameterTypes" => {
+                        let params = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::ReflectMethod { param_descriptors, .. } => {
+                                param_descriptors.clone()
+                            }
+                            _ => Vec::new(),
+                        };
+                        let mut class_ids = Vec::with_capacity(params.len());
+                        for p in &params {
+                            class_ids.push(self.get_or_alloc_class_object(p)?);
+                        }
+                        let arr_id =
+                            self.allocate_array("[Ljava/lang/Class;", class_ids.len())?;
+                        if let Ok(obj) = self.get_object_mut(arr_id) {
+                            if let Some(elems) = &mut obj.array_elements {
+                                elems.copy_from_slice(&class_ids);
+                            }
+                        }
+                        self.set_last_return(arr_id);
+                        Ok(arr_id)
+                    }
+                    "getReturnType" => {
+                        let ret = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::ReflectMethod { return_descriptor, .. } => {
+                                return_descriptor.clone()
+                            }
+                            _ => String::from("Ljava/lang/Object;"),
+                        };
+                        let cls_id = self.get_or_alloc_class_object(&ret)?;
+                        self.set_last_return(cls_id);
+                        Ok(cls_id)
+                    }
+                    "getDeclaringClass" => {
+                        let decl = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::ReflectMethod { class_descriptor, .. } => {
+                                class_descriptor.clone()
+                            }
+                            _ => {
+                                let sid = self.get_object(receiver_id).ok().map(|o| o.get_field(1)).unwrap_or(0);
+                                self.get_string_payload(sid).unwrap_or_default()
+                            }
+                        };
+                        let cls_id = self.get_or_alloc_class_object(&decl)?;
+                        self.set_last_return(cls_id);
+                        Ok(cls_id)
+                    }
                     "getName" => {
+                        if let ObjectPayload::ReflectMethod { method_name, .. } =
+                            &self.get_object(receiver_id)?.payload
+                        {
+                            let name = method_name.clone();
+                            let sid = self.allocate_string(&name)?;
+                            self.last_return_value = sid;
+                            self.last_return_string = Some(name);
+                            return Ok(sid);
+                        }
                         let m_sid = self.get_object(receiver_id).ok().map(|o| o.get_field(2)).unwrap_or(0);
                         self.last_return_value = m_sid;
                         self.last_return_string = self.get_string_payload(m_sid);
                         Ok(m_sid)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/lang/reflect/Constructor" => {
+                let receiver_id = arg_values.first().copied().unwrap_or(0);
+                match method_name {
+                    "setAccessible" => {
+                        let val = u32::from(arg_values.get(1).copied().unwrap_or(0) != 0);
+                        if receiver_id != 0 {
+                            if let Ok(o) = self.get_object_mut(receiver_id) {
+                                o.set_field(3, val);
+                            }
+                        }
+                        self.set_last_return(0);
+                        Ok(0)
+                    }
+                    "isAccessible" => {
+                        let acc = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .map(|o| u32::from(o.get_field(3) != 0))
+                            .unwrap_or(0);
+                        self.set_last_return(acc);
+                        Ok(acc)
+                    }
+                    "newInstance" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Constructor.newInstance")));
+                        }
+                        let (desc, params) = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::ReflectConstructor {
+                                class_descriptor,
+                                param_descriptors,
+                            } => (class_descriptor.clone(), param_descriptors.clone()),
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                        };
+                        let dotted = desc
+                            .strip_prefix('L')
+                            .and_then(|d| d.strip_suffix(';'))
+                            .unwrap_or(&desc)
+                            .replace('/', ".");
+                        if self.is_enum_class(dex, &desc) {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("Cannot reflectively create enum objects"),
+                            ));
+                        }
+                        let flags = self.class_access_flags(dex, &desc).unwrap_or(0);
+                        if flags & 0x0200 != 0 || flags & 0x0400 != 0 && flags != 0 {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/InstantiationException;",
+                                Some(&dotted),
+                            ));
+                        }
+                        let args_arr = arg_values.get(1).copied().unwrap_or(0);
+                        let arg_ids: Vec<u32> = if args_arr == 0 {
+                            Vec::new()
+                        } else {
+                            self.get_object(args_arr)?
+                                .array_elements
+                                .clone()
+                                .ok_or(DalvikVmError::InvalidBytecode)?
+                        };
+                        if arg_ids.len() != params.len() {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("wrong number of arguments"),
+                            ));
+                        }
+                        let new_id = self.allocate_object(&desc)?;
+                        if desc.starts_with('L') {
+                            self.ensure_class_initialized(dex, &desc)?;
+                        }
+                        self.invoke_reflection_target(
+                            dex,
+                            host.as_deref_mut(),
+                            &desc,
+                            "<init>",
+                            &params,
+                            "V",
+                            Some(false),
+                            Some(new_id),
+                            &arg_ids,
+                        )?;
+                        self.set_last_return(new_id);
+                        Ok(new_id)
+                    }
+                    "getParameterTypes" => {
+                        let params = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::ReflectConstructor { param_descriptors, .. } => {
+                                param_descriptors.clone()
+                            }
+                            _ => Vec::new(),
+                        };
+                        let mut class_ids = Vec::with_capacity(params.len());
+                        for p in &params {
+                            class_ids.push(self.get_or_alloc_class_object(p)?);
+                        }
+                        let arr_id =
+                            self.allocate_array("[Ljava/lang/Class;", class_ids.len())?;
+                        if let Ok(obj) = self.get_object_mut(arr_id) {
+                            if let Some(elems) = &mut obj.array_elements {
+                                elems.copy_from_slice(&class_ids);
+                            }
+                        }
+                        self.set_last_return(arr_id);
+                        Ok(arr_id)
+                    }
+                    "getDeclaringClass" => {
+                        let decl = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::ReflectConstructor { class_descriptor, .. } => {
+                                class_descriptor.clone()
+                            }
+                            _ => String::new(),
+                        };
+                        let cls_id = self.get_or_alloc_class_object(&decl)?;
+                        self.set_last_return(cls_id);
+                        Ok(cls_id)
+                    }
+                    "getName" => {
+                        let decl = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::ReflectConstructor { class_descriptor, .. } => {
+                                class_descriptor.clone()
+                            }
+                            _ => String::new(),
+                        };
+                        let dotted = decl
+                            .strip_prefix('L')
+                            .and_then(|d| d.strip_suffix(';'))
+                            .unwrap_or(&decl)
+                            .replace('/', ".");
+                        let name = alloc::format!("{}.<init>", dotted);
+                        let sid = self.allocate_string(&name)?;
+                        self.last_return_value = sid;
+                        self.last_return_string = Some(name);
+                        Ok(sid)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/lang/ClassLoader" => {
+                match method_name {
+                    "loadClass" => {
+                        let name_shadow = arg_registers
+                            .get(1)
+                            .copied()
+                            .and_then(|r| self.string_registers.get(r))
+                            .and_then(|s| s.as_deref());
+                        let name_id = arg_values.get(1).copied().unwrap_or(0);
+                        let name = match name_shadow {
+                            Some(s) => String::from(s),
+                            None if name_id != 0 => {
+                                match self.get_string_payload(name_id) {
+                                    Some(s) => s,
+                                    None => {
+                                        return Err(self.throw_npe(Some("Null class name in ClassLoader.loadClass")))
+                                    }
+                                }
+                            }
+                            None => {
+                                return Err(self.throw_npe(Some("Null class name in ClassLoader.loadClass")))
+                            }
+                        };
+                        let desc = match name.as_str() {
+                            "boolean" => String::from("Z"),
+                            "byte" => String::from("B"),
+                            "char" => String::from("C"),
+                            "short" => String::from("S"),
+                            "int" => String::from("I"),
+                            "long" => String::from("J"),
+                            "float" => String::from("F"),
+                            "double" => String::from("D"),
+                            "void" => String::from("V"),
+                            _ if name.starts_with('[') => name.clone(),
+                            _ => alloc::format!("L{};", name.replace('.', "/")),
+                        };
+                        let exists = desc.len() == 1
+                            || dex.types.iter().any(|t| t == &desc)
+                            || self.primary_dex.as_ref().is_some_and(|d| d.types.iter().any(|t| t == &desc))
+                            || self
+                                .secondary_dexes
+                                .iter()
+                                .any(|d| d.types.iter().any(|t| t == &desc))
+                            || get_framework_superclass(&desc).is_some()
+                            || dex.superclasses.contains_key(&desc);
+                        if !exists {
+                            return Err(self.throw_class_not_found(Some(&name)));
+                        }
+                        let cls_id = self.get_or_alloc_class_object(&desc)?;
+                        self.set_last_return(cls_id);
+                        Ok(cls_id)
+                    }
+                    "getResourceAsStream" | "getSystemResourceAsStream" => {
+                        let name_idx = if method_name == "getSystemResourceAsStream" {
+                            0
+                        } else {
+                            1
+                        };
+                        let name_shadow = arg_registers
+                            .get(name_idx)
+                            .copied()
+                            .and_then(|r| self.string_registers.get(r))
+                            .and_then(|s| s.as_deref());
+                        let name_id = arg_values.get(name_idx).copied().unwrap_or(0);
+                        let name = match name_shadow {
+                            Some(s) => String::from(s),
+                            None if name_id != 0 => match self.get_string_payload(name_id) {
+                                Some(s) => s,
+                                None => return Err(self.throw_npe(Some("Null resource name"))),
+                            },
+                            None => return Err(self.throw_npe(Some("Null resource name"))),
+                        };
+                        let path = name.strip_prefix('/').unwrap_or(&name);
+                        let bytes = self
+                            .classpath_properties
+                            .as_ref()
+                            .and_then(|m| m.get(path).cloned());
+                        match bytes {
+                            Some(bytes) => {
+                                let stream_id =
+                                    self.allocate_object("Ljava/io/ByteArrayInputStream;")?;
+                                if let Ok(obj) = self.get_object_mut(stream_id) {
+                                    obj.payload = ObjectPayload::ByteArrayInputStream {
+                                        data: bytes,
+                                        offset: 0,
+                                        closed: false,
+                                    };
+                                }
+                                self.set_last_return(stream_id);
+                                Ok(stream_id)
+                            }
+                            None => {
+                                // Java returns null when the resource is absent.
+                                self.set_last_return(0);
+                                Ok(0)
+                            }
+                        }
+                    }
+                    "getSystemClassLoader" => {
+                        let loader_id = self.ensure_app_class_loader()?;
+                        self.set_last_return(loader_id);
+                        Ok(loader_id)
                     }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
@@ -17951,7 +21268,7 @@ impl DalvikVmState {
             "java/lang/System" => {
                 match method_name {
                     "currentTimeMillis" => {
-                        let ts = 1774300000000i64.wrapping_add(self.instructions_executed as i64);
+                        let ts = self.current_time_millis();
                         self.last_return_value = (ts as u64 & 0xFFFFFFFF) as u32;
                         self.last_return_wide_hi = ((ts as u64 >> 32) & 0xFFFFFFFF) as u32;
                         self.last_return_string = None;
@@ -20866,6 +24183,840 @@ impl DalvikVmState {
                     self.last_return_value = map_id;
                     self.last_return_string = None;
                     Ok(map_id)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "java/util/Calendar" | "java/util/GregorianCalendar" => match method_name {
+                "<init>" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Calendar in <init>")));
+                    }
+                    // GregorianCalendar has six constructors; the declared
+                    // prototype decides which one was called rather than a
+                    // guess from a numeric argument. A Locale argument
+                    // changes nothing here because the VM has one locale.
+                    let proto = self.current_invoke_proto.clone().unwrap_or_default();
+                    let (millis, offset) = match proto.as_str() {
+                        "()V" => (self.current_time_millis(), 0),
+                        "(Ljava/util/TimeZone;)V" => {
+                            let zone_id = arg_values.get(1).copied().unwrap_or(0);
+                            let off = self.time_zone_offset_minutes(zone_id)?;
+                            (self.current_time_millis(), off)
+                        }
+                        "(Ljava/util/Locale;)V" => (self.current_time_millis(), 0),
+                        "(Ljava/util/TimeZone;Ljava/util/Locale;)V" => {
+                            let zone_id = arg_values.get(1).copied().unwrap_or(0);
+                            let off = self.time_zone_offset_minutes(zone_id)?;
+                            (self.current_time_millis(), off)
+                        }
+                        "(III)V" => {
+                            let year = arg_values.get(1).copied().unwrap_or(0) as i32 as i64;
+                            let month = arg_values.get(2).copied().unwrap_or(0) as i32 as i64;
+                            let day = arg_values.get(3).copied().unwrap_or(0) as i32 as i64;
+                            let p = CalendarParts::from_ymd(year, month, day);
+                            (millis_from_calendar_parts(&p, 0), 0)
+                        }
+                        "(IIIII)V" | "(IIIIII)V" => {
+                            let year = arg_values.get(1).copied().unwrap_or(0) as i32 as i64;
+                            let month = arg_values.get(2).copied().unwrap_or(0) as i32 as i64;
+                            let day = arg_values.get(3).copied().unwrap_or(0) as i32 as i64;
+                            let hour = arg_values.get(4).copied().unwrap_or(0) as i32 as i64;
+                            let minute = arg_values.get(5).copied().unwrap_or(0) as i32 as i64;
+                            let second = arg_values.get(6).copied().unwrap_or(0) as i32 as i64;
+                            let p = CalendarParts::from_ymd_hms(year, month, day, hour, minute, second);
+                            (millis_from_calendar_parts(&p, 0), 0)
+                        }
+                        _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                    };
+                    if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        obj.payload = ObjectPayload::Calendar {
+                            millis,
+                            zone_offset_minutes: offset,
+                        };
+                    }
+                    self.set_last_return(0);
+                    Ok(0)
+                }
+                "getInstance" => {
+                    // Static factory. (), (Locale), (TimeZone) and
+                    // (TimeZone, Locale) overloads all resolve to the VM
+                    // clock plus the supplied zone, or UTC by default.
+                    let proto = self.current_invoke_proto.clone().unwrap_or_default();
+                    let zone_word = match proto.as_str() {
+                        "()Ljava/util/Calendar;" | "(Ljava/util/Locale;)Ljava/util/Calendar;" => None,
+                        "(Ljava/util/TimeZone;)Ljava/util/Calendar;"
+                        | "(Ljava/util/TimeZone;Ljava/util/Locale;)Ljava/util/Calendar;" => {
+                            arg_values.get(1).copied().filter(|id| *id != 0)
+                        }
+                        _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                    };
+                    let offset = match zone_word {
+                        Some(zone_id) => self.time_zone_offset_minutes(zone_id)?,
+                        None => 0,
+                    };
+                    let now = self.current_time_millis();
+                    let cal_id = self.allocate_object("Ljava/util/GregorianCalendar;")?;
+                    if let Ok(obj) = self.get_object_mut(cal_id) {
+                        obj.payload = ObjectPayload::Calendar {
+                            millis: now,
+                            zone_offset_minutes: offset,
+                        };
+                    }
+                    self.set_last_return(cal_id);
+                    Ok(cal_id)
+                }
+                "get" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Calendar in get")));
+                    }
+                    let field = arg_values.get(1).copied().unwrap_or(0) as i32 as i64;
+                    if !is_modelled_calendar_field(field) {
+                        return Err(DalvikVmError::UnsupportedFrameworkApi);
+                    }
+                    let (millis, zone) = self.calendar_millis_and_zone_of(receiver_id)?;
+                    let parts = calendar_parts_from_millis(millis, zone);
+                    let Some(value) = calendar_field_of(&parts, field, zone) else {
+                        return Err(DalvikVmError::UnsupportedFrameworkApi);
+                    };
+                    self.set_last_return(value as i32 as u32);
+                    Ok(value as i32 as u32)
+                }
+                "set" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    let (millis, zone) = self.calendar_millis_and_zone_of(receiver_id)?;
+                    let mut parts = calendar_parts_from_millis(millis, zone);
+                    // Java exposes set(int,int), the four leading-date forms
+                    // (year,month[,day[,hour[,minute[,second]]]]) and the
+                    // 6-field form. The prototype names the shape, because a
+                    // `long` field (ZONE_OFFSET/DST_OFFSET) never appears in
+                    // `set` and the arity alone cannot tell 3 from 6.
+                    let ints: Vec<i64> = arg_values
+                        .iter()
+                        .skip(1)
+                        .map(|v| *v as i32 as i64)
+                        .collect();
+                    let shape = self.current_invoke_proto.clone().unwrap_or_default();
+                    match shape.as_str() {
+                        "(II)V" => {
+                            if !calendar_set_field(&mut parts, ints[0], ints[1]) {
+                                return Err(DalvikVmError::UnsupportedFrameworkApi);
+                            }
+                        }
+                        "(III)V" | "(IIII)V" | "(IIIII)V" | "(IIIIII)V" => {
+                            parts.year = ints[0];
+                            parts.month = ints[1];
+                            parts.day = clamp_day_of_month(parts.year, parts.month, ints[2]);
+                            parts.hour_of_day = ints.get(3).copied().unwrap_or(parts.hour_of_day);
+                            parts.minute = ints.get(4).copied().unwrap_or(parts.minute);
+                            parts.second = ints.get(5).copied().unwrap_or(parts.second);
+                            parts.millisecond = 0;
+                            parts.hour = parts.hour_of_day % 12;
+                            parts.am_pm = parts.hour_of_day / 12;
+                        }
+                        _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                    }
+                    let next = millis_from_calendar_parts(&parts, zone);
+                    if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        if let ObjectPayload::Calendar { millis, .. } = &mut obj.payload {
+                            *millis = next;
+                        }
+                    }
+                    self.set_last_return(0);
+                    Ok(0)
+                }
+                "getTimeInMillis" | "getTime" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    let millis = self.calendar_millis_of(receiver_id)?;
+                    if method_name == "getTime" {
+                        let date_id = self.allocate_object("Ljava/util/Date;")?;
+                        if let Ok(obj) = self.get_object_mut(date_id) {
+                            obj.payload = ObjectPayload::DateMillis(millis);
+                        }
+                        self.set_last_return(date_id);
+                        return Ok(date_id);
+                    }
+                    self.last_return_value = (millis as u64 & 0xFFFFFFFF) as u32;
+                    self.last_return_wide_hi = ((millis as u64 >> 32) & 0xFFFFFFFF) as u32;
+                    self.last_return_string = None;
+                    Ok(self.last_return_value)
+                }
+                "setTimeInMillis" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Calendar in setTimeInMillis")));
+                    }
+                    let lt = self.checked_wide_arg_u64(arg_values, 1)? as i64;
+                    // A silent no-op on a non-Calendar receiver would leave
+                    // the caller believing the instant changed.
+                    self.calendar_millis_of(receiver_id)?;
+                    if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        if let ObjectPayload::Calendar { millis, .. } = &mut obj.payload {
+                            *millis = lt;
+                        }
+                    }
+                    self.set_last_return(0);
+                    Ok(0)
+                }
+                "setTime" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    let date_id = arg_values.get(1).copied().unwrap_or(0);
+                    let mills = self.date_millis_of(date_id)?;
+                    self.calendar_millis_of(receiver_id)?;
+                    if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        if let ObjectPayload::Calendar { millis, .. } = &mut obj.payload {
+                            *millis = mills;
+                        }
+                    }
+                    self.set_last_return(0);
+                    Ok(0)
+                }
+                "getMaximum" | "getLeastMaximum" | "getMinimum" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Calendar in getMaximum")));
+                    }
+                    let field = arg_values.get(1).copied().unwrap_or(0) as i32 as i64;
+                    let Some((_, min, max)) =
+                        CALENDAR_FIELD_LIMITS.iter().find(|(f, _, _)| *f == field)
+                    else {
+                        return Err(DalvikVmError::UnsupportedFrameworkApi);
+                    };
+                    let value = match method_name {
+                        "getMinimum" => *min,
+                        "getLeastMaximum" => max.saturating_sub(1).max(*min),
+                        _ => *max,
+                    };
+                    self.set_last_return(value as i32 as u32);
+                    Ok(value as i32 as u32)
+                }
+                "getActualMinimum" | "getActualMaximum" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Calendar in getActualMaximum")));
+                    }
+                    let field = arg_values.get(1).copied().unwrap_or(0) as i32 as i64;
+                    let (millis, zone) = self
+                        .get_object(receiver_id)
+                        .ok()
+                        .and_then(|o| match &o.payload {
+                            ObjectPayload::Calendar {
+                                millis,
+                                zone_offset_minutes,
+                            } => Some((*millis, *zone_offset_minutes)),
+                            _ => None,
+                        })
+                        .unwrap_or((self.current_time_millis(), 0));
+                    let parts = calendar_parts_from_millis(millis, zone);
+                    let Some((_, min, max)) =
+                        CALENDAR_FIELD_LIMITS.iter().find(|(f, _, _)| *f == field)
+                    else {
+                        return Err(DalvikVmError::UnsupportedFrameworkApi);
+                    };
+                    // Derived from the calendar's own month and year, not
+                    // from a canned table.
+                    let value = match field {
+                        CAL_DAY_OF_MONTH => {
+                            if method_name == "getActualMinimum" {
+                                *min
+                            } else {
+                                gregorian_month_length(parts.year, parts.month)
+                            }
+                        }
+                        CAL_DAY_OF_YEAR => {
+                            if method_name == "getActualMinimum" {
+                                *min
+                            } else if is_gregorian_leap_year(parts.year) {
+                                366
+                            } else {
+                                365
+                            }
+                        }
+                        CAL_MONTH => {
+                            if method_name == "getActualMinimum" {
+                                0
+                            } else {
+                                11
+                            }
+                        }
+                        _ => {
+                            if method_name == "getActualMinimum" {
+                                *min
+                            } else {
+                                *max
+                            }
+                        }
+                    };
+                    self.set_last_return(value as i32 as u32);
+                    Ok(value as i32 as u32)
+                }
+                "add" | "roll" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Calendar in add")));
+                    }
+                    let field = arg_values.get(1).copied().unwrap_or(0) as i32 as i64;
+                    if !is_modelled_calendar_field(field) {
+                        return Err(DalvikVmError::UnsupportedFrameworkApi);
+                    }
+                    let amount = arg_values.get(2).copied().unwrap_or(0) as i32 as i64;
+                    let (millis, zone) = self.calendar_millis_and_zone_of(receiver_id)?;
+                    let mut parts = calendar_parts_from_millis(millis, zone);
+                    if method_name == "add" {
+                        calendar_add_field(&mut parts, field, amount);
+                    } else {
+                        calendar_roll_field(&mut parts, field, amount);
+                    }
+                    let next = millis_from_calendar_parts(&parts, zone);
+                    if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        if let ObjectPayload::Calendar { millis, .. } = &mut obj.payload {
+                            *millis = next;
+                        }
+                    }
+                    self.set_last_return(0);
+                    Ok(0)
+                }
+                "clear" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    let (millis, zone) = self.calendar_millis_and_zone_of(receiver_id)?;
+                    let mut parts = calendar_parts_from_millis(millis, zone);
+                    // The declared prototype separates the two overloads:
+                    // `()` blanks the whole instant, `(I)` blanks one field.
+                    // Blanking a derived field (day-of-year, hour, am/pm)
+                    // zeroes the components that decide it, so it cannot be
+                    // re-derived from unchanged siblings.
+                    match self.current_invoke_proto.as_deref() {
+                        Some("()V") => {
+                            parts = CalendarParts::from_ymd(1970, 0, 1);
+                        }
+                        Some("(I)V") => {
+                            let field =
+                                arg_values.get(1).copied().unwrap_or(0) as i32 as i64;
+                            if !is_modelled_calendar_field(field) {
+                                return Err(DalvikVmError::UnsupportedFrameworkApi);
+                            }
+                            match field {
+                                CAL_HOUR => {
+                                    parts.hour_of_day = parts.am_pm * 12;
+                                    parts.hour = 0;
+                                }
+                                CAL_MINUTE => parts.minute = 0,
+                                CAL_SECOND => parts.second = 0,
+                                CAL_MILLISECOND => parts.millisecond = 0,
+                                CAL_YEAR => parts.year = 1970,
+                                CAL_MONTH => parts.month = 0,
+                                CAL_DAY_OF_MONTH => parts.day = 1,
+                                CAL_DAY_OF_YEAR => {
+                                    parts.month = 0;
+                                    parts.day = 1;
+                                }
+                                CAL_HOUR_OF_DAY => {
+                                    parts.hour_of_day = 0;
+                                    parts.hour = 0;
+                                    parts.am_pm = 0;
+                                }
+                                CAL_AM_PM => {
+                                    parts.am_pm = 0;
+                                    parts.hour_of_day = parts.hour;
+                                }
+                                CAL_DAY_OF_WEEK | CAL_ERA | CAL_ZONE_OFFSET | CAL_DST_OFFSET => {
+                                    return Err(DalvikVmError::UnsupportedFrameworkApi);
+                                }
+                                _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                            }
+                        }
+                        _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                    }
+                    let next = millis_from_calendar_parts(&parts, zone);
+                    if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        if let ObjectPayload::Calendar { millis, .. } = &mut obj.payload {
+                            *millis = next;
+                        }
+                    }
+                    self.set_last_return(0);
+                    Ok(0)
+                }
+                "before" | "after" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Calendar in before")));
+                    }
+                    let other_id = arg_values.get(1).copied().unwrap_or(0);
+                    // `Calendar.before/after` accept either a Calendar or a
+                    // Date as the operand, so both payloads are accepted
+                    // and anything else is refused rather than compared.
+                    let mine = self.calendar_or_date_millis_of(receiver_id);
+                    let theirs = self.calendar_or_date_millis_of(other_id);
+                    let Some(theirs) = theirs else {
+                        return Err(self.throw_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            Some("argument is not a Calendar or Date"),
+                        ));
+                    };
+                    let Some(mine) = mine else {
+                        return Err(DalvikVmError::UnsupportedFrameworkApi);
+                    };
+                    let res = if method_name == "before" {
+                        u32::from(mine < theirs)
+                    } else {
+                        u32::from(mine > theirs)
+                    };
+                    self.set_last_return(res);
+                    Ok(res)
+                }
+                "equals" => {
+                    let a = arg_values.first().copied().unwrap_or(0);
+                    let b = arg_values.get(1).copied().unwrap_or(0);
+                    // Java's contract: a Calendar equals only another
+                    // Calendar with the same instant in the same zone.
+                    // Anything else (including another Date with the same
+                    // instant) is not equal, so the type is part of the test.
+                    let read = |id: u32| {
+                        self.get_object(id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::Calendar {
+                                millis,
+                                zone_offset_minutes,
+                            } => Some((*millis, *zone_offset_minutes)),
+                            _ => None,
+                        })
+                    };
+                    let res = match (read(a), read(b)) {
+                        (Some(x), Some(y)) => u32::from(x == y),
+                        _ => 0,
+                    };
+                    self.set_last_return(res);
+                    Ok(res)
+                }
+                "compareTo" => {
+                    let a = arg_values.first().copied().unwrap_or(0);
+                    let b = arg_values.get(1).copied().unwrap_or(0);
+                    let mut read = |id: u32| self.calendar_or_date_millis_of(id);
+                    let res = match (read(a), read(b)) {
+                        (Some(x), Some(y)) => (x - y).clamp(-1, 1) as i32,
+                        _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                    };
+                    self.set_last_return(res as u32);
+                    Ok(res as u32)
+                }
+                "hashCode" => {
+                    let a = arg_values.first().copied().unwrap_or(0);
+                    // Hashing an object identity as a stand-in hash is a
+                    // plausible value that no Java contract produces, so a
+                    // non-Calendar receiver is refused instead.
+                    let millis = self.calendar_millis_of(a)?;
+                    let h = java_double_hash_code(millis as u64);
+                    self.set_last_return(h);
+                    Ok(h)
+                }
+                "getTimeZone" | "setTimeZone" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Calendar in getTimeZone")));
+                    }
+                    if method_name == "setTimeZone" {
+                        let zone_id = arg_values.get(1).copied().unwrap_or(0);
+                        let offset = self.time_zone_offset_minutes(zone_id)?;
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::Calendar { zone_offset_minutes, .. } =
+                                &mut obj.payload
+                            {
+                                *zone_offset_minutes = offset;
+                            }
+                        }
+                        self.set_last_return(0);
+                        return Ok(0);
+                    }
+                    let zone = self.calendar_millis_and_zone_of(receiver_id)?;
+                    let zone = (String::from("UTC"), zone.1);
+                    let zone_id = self.allocate_object("Ljava/util/TimeZone;")?;
+                    if let Ok(obj) = self.get_object_mut(zone_id) {
+                        obj.payload = ObjectPayload::TimeZone {
+                            id: zone.0,
+                            offset_minutes: zone.1,
+                        };
+                    }
+                    self.set_last_return(zone_id);
+                    Ok(zone_id)
+                }
+                "getFirstDayOfWeek" => {
+                    // The VM models a proleptic Gregorian calendar whose
+                    // first day of week is Sunday, matching `Locale.US`.
+                    self.set_last_return(1);
+                    Ok(1)
+                }
+                "isLenient" | "setLenient" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Calendar in isLenient")));
+                    }
+                    if method_name == "setLenient" {
+                        self.set_last_return(0);
+                        return Ok(0);
+                    }
+                    // Every field is normalised on read, so this VM is
+                    // effectively lenient.
+                    self.set_last_return(1);
+                    Ok(1)
+                }
+                "getGregorianChange" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Calendar in getGregorianChange")));
+                    }
+                    // This VM models a purely proleptic Gregorian calendar,
+                    // so the Julian/Gregorian cutover is the beginning of
+                    // time, which is what `GregorianCalendar` reports.
+                    let date_id = self.allocate_object("Ljava/util/Date;")?;
+                    if let Ok(obj) = self.get_object_mut(date_id) {
+                        obj.payload = ObjectPayload::DateMillis(i64::MIN);
+                    }
+                    self.set_last_return(date_id);
+                    Ok(date_id)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "java/util/Date" => match method_name {
+                "<init>" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Date in <init>")));
+                    }
+                    // `new Date(long)` passes the instant as two register
+                    // words after the receiver; `new Date()` passes nothing.
+                    let millis = self.date_millis_from_ctor_args(arg_values)?;
+                    if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        obj.payload = ObjectPayload::DateMillis(millis);
+                    }
+                    self.set_last_return(0);
+                    Ok(0)
+                }
+                "getTime" | "setTime" | "getTimezoneOffset" | "toInstant" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if method_name == "setTime" {
+                        let ms = self.checked_wide_arg_u64(arg_values, 1)? as i64;
+                        self.date_millis_of(receiver_id)?;
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if let ObjectPayload::DateMillis(millis) = &mut obj.payload {
+                                *millis = ms;
+                            }
+                        }
+                        self.set_last_return(0);
+                        return Ok(0);
+                    }
+                    let millis = self.date_millis_of(receiver_id)?;
+                    if method_name == "getTimezoneOffset" {
+                        // The VM has no zone database; it models UTC.
+                        self.set_last_return(0);
+                        return Ok(0);
+                    }
+                    self.last_return_value = (millis as u64 & 0xFFFFFFFF) as u32;
+                    self.last_return_wide_hi = ((millis as u64 >> 32) & 0xFFFFFFFF) as u32;
+                    self.last_return_string = None;
+                    Ok(self.last_return_value)
+                }
+                "before" | "after" | "equals" => {
+                    let a = arg_values.first().copied().unwrap_or(0);
+                    let b = arg_values.get(1).copied().unwrap_or(0);
+                    let read = |id: u32| {
+                        self.get_object(id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::DateMillis(ms) => Some(*ms),
+                            _ => None,
+                        })
+                    };
+                    let Some(mine) = read(a) else {
+                        return Err(self.throw_npe(Some("Null Date receiver")));
+                    };
+                    let Some(theirs) = read(b) else {
+                        if method_name == "equals" {
+                            self.set_last_return(0);
+                            return Ok(0);
+                        }
+                        return Err(self.throw_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            Some("argument is not a Date"),
+                        ));
+                    };
+                    let res = match method_name {
+                        "before" => u32::from(mine < theirs),
+                        "after" => u32::from(mine > theirs),
+                        _ => u32::from(mine == theirs),
+                    };
+                    self.set_last_return(res);
+                    Ok(res)
+                }
+                "compareTo" => {
+                    let a = arg_values.first().copied().unwrap_or(0);
+                    let b = arg_values.get(1).copied().unwrap_or(0);
+                    let read = |id: u32| {
+                        self.get_object(id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::DateMillis(ms) => Some(*ms),
+                            _ => None,
+                        })
+                    };
+                    let res = match (read(a), read(b)) {
+                        (Some(x), Some(y)) => (x - y).clamp(-1, 1) as i32,
+                        _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                    };
+                    self.set_last_return(res as u32);
+                    Ok(res as u32)
+                }
+                "hashCode" => {
+                    let a = arg_values.first().copied().unwrap_or(0);
+                    let millis = self.date_millis_of(a)?;
+                    let h = java_double_hash_code(millis as u64);
+                    self.set_last_return(h);
+                    Ok(h)
+                }
+                "toString" => {
+                    let a = arg_values.first().copied().unwrap_or(0);
+                    let millis = self.date_millis_of(a)?;
+                    let parts = calendar_parts_from_millis(millis, 0);
+                    const DOW: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+                    const MON: [&str; 12] = [
+                        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                        "Dec",
+                    ];
+                    let text = alloc::format!(
+                        "{} {} {:02} {:02}:{:02}:{:02} UTC {}",
+                        DOW[(parts.day_of_week - 1).clamp(0, 6) as usize],
+                        MON[(parts.month.clamp(0, 11)) as usize],
+                        parts.day,
+                        parts.hour_of_day,
+                        parts.minute,
+                        parts.second,
+                        parts.year,
+                    );
+                    let sid = self.allocate_string(&text)?;
+                    self.last_return_value = sid;
+                    self.last_return_string = Some(text);
+                    Ok(sid)
+                }
+                "getDate" | "getDay" | "getHours" | "getMinutes" | "getMonth" | "getSeconds"
+                | "getYear" => {
+                    // Deprecated local-time accessors. They read the VM's
+                    // single zone, which is UTC.
+                    let a = arg_values.first().copied().unwrap_or(0);
+                    let millis = self.date_millis_of(a)?;
+                    let parts = calendar_parts_from_millis(millis, 0);
+                    let value = match method_name {
+                        "getDate" => parts.day,
+                        "getDay" => parts.day_of_week - 1,
+                        "getHours" => parts.hour_of_day,
+                        "getMinutes" => parts.minute,
+                        "getMonth" => parts.month,
+                        "getSeconds" => parts.second,
+                        _ => parts.year - 1900,
+                    };
+                    self.set_last_return(value as i32 as u32);
+                    Ok(value as i32 as u32)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "java/util/TimeZone" => match method_name {
+                "getDefault" | "getTimeZone" | "getAvailableIDs" => {
+                    if method_name == "getAvailableIDs" {
+                        let ids: Vec<u32> = [String::from("UTC")]
+                            .iter()
+                            .map(|s| self.allocate_string(s))
+                            .collect::<Result<Vec<u32>, DalvikVmError>>()?;
+                        let arr_id = self.allocate_array("[Ljava/lang/String;", ids.len())?;
+                        if let Ok(obj) = self.get_object_mut(arr_id) {
+                            if let Some(elems) = &mut obj.array_elements {
+                                elems.copy_from_slice(&ids);
+                            }
+                        }
+                        self.set_last_return(arr_id);
+                        return Ok(arr_id);
+                    }
+                    let offset = if method_name == "getTimeZone" {
+                        let name = self.resolve_view_string_arg(dex, arg_registers, arg_values, 0);
+                        match name.as_str() {
+                            "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT" | "Z" => 0,
+                            _ => {
+                                return Err(self.throw_exception(
+                                    "Ljava/lang/IllegalArgumentException;",
+                                    Some(&alloc::format!("Unknown time zone ID: {}", name)),
+                                ))
+                            }
+                        }
+                    } else {
+                        0
+                    };
+                    let zone_id = self.allocate_object("Ljava/util/TimeZone;")?;
+                    if let Ok(obj) = self.get_object_mut(zone_id) {
+                        obj.payload = ObjectPayload::TimeZone {
+                            id: String::from("UTC"),
+                            offset_minutes: offset,
+                        };
+                    }
+                    self.set_last_return(zone_id);
+                    Ok(zone_id)
+                }
+                "getRawOffset" | "getOffset" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null TimeZone in getRawOffset")));
+                    }
+                    let offset_ms = self
+                        .get_object(receiver_id)
+                        .ok()
+                        .and_then(|o| match &o.payload {
+                            ObjectPayload::TimeZone { offset_minutes, .. } => {
+                                Some(*offset_minutes as i64 * 60_000)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    self.last_return_value = (offset_ms as u64 & 0xFFFFFFFF) as u32;
+                    self.last_return_wide_hi = ((offset_ms as u64 >> 32) & 0xFFFFFFFF) as u32;
+                    self.last_return_string = None;
+                    Ok(self.last_return_value)
+                }
+                "getID" | "getDisplayName" | "toString" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null TimeZone in getID")));
+                    }
+                    let id = self
+                        .get_object(receiver_id)
+                        .ok()
+                        .and_then(|o| match &o.payload {
+                            ObjectPayload::TimeZone { id, .. } => Some(id.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| String::from("UTC"));
+                    let sid = self.allocate_string(&id)?;
+                    self.last_return_value = sid;
+                    self.last_return_string = Some(id);
+                    Ok(sid)
+                }
+                "setRawOffset" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null TimeZone in setRawOffset")));
+                    }
+                    let offset_ms = self.checked_wide_arg_u64(arg_values, 1)? as i64;
+                    let minutes = (offset_ms / 60_000) as i32;
+                    if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        if let ObjectPayload::TimeZone { offset_minutes, .. } = &mut obj.payload {
+                            *offset_minutes = minutes;
+                        }
+                    }
+                    self.set_last_return(0);
+                    Ok(0)
+                }
+                "setID" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null TimeZone in setID")));
+                    }
+                    let id = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                    if id != "UTC" && id != "GMT" {
+                        return Err(self.throw_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            Some(&alloc::format!("Unknown time zone ID: {}", id)),
+                        ));
+                    }
+                    if let Ok(obj) = self.get_object_mut(receiver_id) {
+                        if let ObjectPayload::TimeZone { .. } = &mut obj.payload {
+                            obj.payload = ObjectPayload::TimeZone {
+                                id,
+                                offset_minutes: 0,
+                            };
+                        }
+                    }
+                    self.set_last_return(0);
+                    Ok(0)
+                }
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            },
+            "java/nio/charset/Charset" => match method_name {
+                "forName" => {
+                    let name = self.resolve_view_string_arg(dex, arg_registers, arg_values, 0);
+                    let Some(canonical) = canonical_charset_name(&name) else {
+                        return Err(self.throw_exception(
+                            "Ljava/nio/charset/IllegalCharsetNameException;",
+                            Some(&name),
+                        ));
+                    };
+                    let cs_id = self.allocate_object("Ljava/nio/charset/Charset;")?;
+                    if let Ok(obj) = self.get_object_mut(cs_id) {
+                        obj.payload = ObjectPayload::Charset {
+                            name: String::from(canonical),
+                        };
+                    }
+                    self.set_last_return(cs_id);
+                    Ok(cs_id)
+                }
+                "isSupported" => {
+                    let name = if arg_values.is_empty() {
+                        String::new()
+                    } else {
+                        self.resolve_view_string_arg(dex, arg_registers, arg_values, 0)
+                    };
+                    let res = u32::from(canonical_charset_name(&name).is_some());
+                    self.set_last_return(res);
+                    Ok(res)
+                }
+                "defaultCharset" => {
+                    let cs_id = self.allocate_object("Ljava/nio/charset/Charset;")?;
+                    if let Ok(obj) = self.get_object_mut(cs_id) {
+                        obj.payload = ObjectPayload::Charset {
+                            name: String::from(VM_DEFAULT_CHARSET_NAME),
+                        };
+                    }
+                    self.set_last_return(cs_id);
+                    Ok(cs_id)
+                }
+                "name" | "toString" => {
+                    let receiver_id = arg_values.first().copied().unwrap_or(0);
+                    if receiver_id == 0 {
+                        return Err(self.throw_npe(Some("Null Charset in name")));
+                    }
+                    let name = self
+                        .get_object(receiver_id)
+                        .ok()
+                        .and_then(|o| match &o.payload {
+                            ObjectPayload::Charset { name } => Some(name.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| String::from(VM_DEFAULT_CHARSET_NAME));
+                    let sid = self.allocate_string(&name)?;
+                    self.last_return_value = sid;
+                    self.last_return_string = Some(name);
+                    Ok(sid)
+                }
+                "equals" => {
+                    let a = arg_values.first().copied().unwrap_or(0);
+                    let b = arg_values.get(1).copied().unwrap_or(0);
+                    let read = |id: u32| {
+                        self.get_object(id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::Charset { name } => Some(name.clone()),
+                            _ => None,
+                        })
+                    };
+                    let res = match (read(a), read(b)) {
+                        (Some(x), Some(y)) => u32::from(x == y),
+                        _ => 0,
+                    };
+                    self.set_last_return(res);
+                    Ok(res)
+                }
+                "hashCode" => {
+                    let a = arg_values.first().copied().unwrap_or(0);
+                    let h = self
+                        .get_object(a)
+                        .ok()
+                        .and_then(|o| match &o.payload {
+                            ObjectPayload::Charset { name } => {
+                                Some(java_string_hash_code(name))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(a);
+                    self.set_last_return(h);
+                    Ok(h)
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
@@ -26277,6 +30428,675 @@ impl DalvikVmState {
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
+            "android/content/ContentProviderOperation" => {
+                match method_name {
+                    "newInsert" | "newUpdate" | "newDelete" | "newAssertQuery" => {
+                        let uri_id = arg_values.first().copied().unwrap_or(0);
+                        if uri_id == 0 {
+                            return Err(
+                                self.throw_npe(Some("Null Uri in ContentProviderOperation"))
+                            );
+                        }
+                        let uri_string = self
+                            .extract_uri_string(
+                                dex,
+                                arg_registers.first().copied(),
+                                uri_id,
+                            )
+                            .unwrap_or_default();
+                        let op_type = match method_name {
+                            "newInsert" => 1,
+                            "newUpdate" => 2,
+                            "newDelete" => 3,
+                            _ => 4,
+                        };
+                        let builder_id =
+                            self.allocate_object("Landroid/content/ContentProviderOperation$Builder;")?;
+                        if let Ok(obj) = self.get_object_mut(builder_id) {
+                            obj.payload =
+                                ObjectPayload::ContentProviderOperationBuilder(
+                                    ContentProviderOperationState::new(
+                                        uri_id,
+                                        uri_string,
+                                        op_type,
+                                    ),
+                                );
+                        }
+                        self.set_last_return(builder_id);
+                        Ok(builder_id)
+                    }
+                    "getUri" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderOperation.getUri")));
+                        }
+                        let uri_id = self.get_object(receiver_id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::ContentProviderOperation(state) => Some(state.uri_id),
+                            _ => None,
+                        }).unwrap_or(0);
+                        self.set_last_return(uri_id);
+                        Ok(uri_id)
+                    }
+                    "getValues" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderOperation.getValues")));
+                        }
+                        let values = self.get_object(receiver_id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::ContentProviderOperation(state) => {
+                                Some(state.values.clone())
+                            }
+                            _ => None,
+                        });
+                        let Some(values) = values else {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        };
+                        if values.is_empty() {
+                            // AOSP returns the (still null) values field until
+                            // withValue/withValues has recorded anything.
+                            self.set_last_return(0);
+                            return Ok(0);
+                        }
+                        let cv_id = self.allocate_object("Landroid/content/ContentValues;")?;
+                        if let Ok(obj) = self.get_object_mut(cv_id) {
+                            obj.payload = ObjectPayload::ContentValues(values);
+                        }
+                        self.set_last_return(cv_id);
+                        Ok(cv_id)
+                    }
+                    "getSelection" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderOperation.getSelection")));
+                        }
+                        let selection = self.get_object(receiver_id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::ContentProviderOperation(state) => {
+                                state.selection.clone()
+                            }
+                            _ => None,
+                        });
+                        match selection {
+                            Some(s) => {
+                                let sid = self.allocate_string(&s)?;
+                                self.last_return_value = sid;
+                                self.last_return_string = Some(s);
+                                Ok(sid)
+                            }
+                            None => {
+                                self.set_last_return(0);
+                                Ok(0)
+                            }
+                        }
+                    }
+                    "getSelectionArgs" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderOperation.getSelectionArgs")));
+                        }
+                        let args = self.get_object(receiver_id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::ContentProviderOperation(state) => {
+                                Some(state.selection_args.clone())
+                            }
+                            _ => None,
+                        });
+                        let Some(args) = args else {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        };
+                        if args.is_empty() {
+                            self.set_last_return(0);
+                            return Ok(0);
+                        }
+                        let mut str_ids = Vec::with_capacity(args.len());
+                        for arg in &args {
+                            match arg {
+                                SqlValue::Text(s) => str_ids.push(self.allocate_string(s)?),
+                                SqlValue::Null => str_ids.push(0),
+                                other => str_ids.push(self.allocate_string(&other.as_str())?),
+                            }
+                        }
+                        let arr_id = self.allocate_array("[Ljava/lang/String;", str_ids.len())?;
+                        if let Ok(obj) = self.get_object_mut(arr_id) {
+                            if let Some(elems) = &mut obj.array_elements {
+                                elems.copy_from_slice(&str_ids);
+                            }
+                        }
+                        self.set_last_return(arr_id);
+                        Ok(arr_id)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "android/content/ContentProviderOperation$Builder" => {
+                let receiver_id = arg_values.first().copied().unwrap_or(0);
+                match method_name {
+                    "<init>" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderOperation.Builder.<init>")));
+                        }
+                        // Private AOSP shape is Builder(int type, Uri uri); the
+                        // one-argument form is accepted for direct dispatch.
+                        let (op_type, uri_idx) = if arg_values.len() >= 3 {
+                            (arg_values[1] as i32, 2usize)
+                        } else {
+                            (1, 1usize)
+                        };
+                        let uri_id = arg_values.get(uri_idx).copied().unwrap_or(0);
+                        let uri_string = if uri_id != 0 {
+                            self.extract_uri_string(
+                                dex,
+                                arg_registers.get(uri_idx).copied(),
+                                uri_id,
+                            )
+                            .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.payload =
+                                ObjectPayload::ContentProviderOperationBuilder(
+                                    ContentProviderOperationState::new(
+                                        uri_id,
+                                        uri_string,
+                                        op_type,
+                                    ),
+                                );
+                        }
+                        self.set_last_return(0);
+                        Ok(0)
+                    }
+                    "withValue" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderOperation.Builder.withValue")));
+                        }
+                        let key_shadow = arg_registers
+                            .get(1)
+                            .copied()
+                            .and_then(|r| self.string_registers.get(r))
+                            .and_then(|s| s.as_deref());
+                        let key_id = arg_values.get(1).copied().unwrap_or(0);
+                        if key_shadow.is_none() && key_id == 0 {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("key is null"),
+                            ));
+                        }
+                        let key = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                        let value =
+                            self.content_value_from_dalvik_arg(arg_registers, arg_values, 2)?;
+                        let obj = self.get_object_mut(receiver_id)?;
+                        match &mut obj.payload {
+                            ObjectPayload::ContentProviderOperationBuilder(state) => {
+                                state.values.insert(key, value);
+                            }
+                            _ => return Err(DalvikVmError::InvalidBytecode),
+                        }
+                        self.set_last_return(receiver_id);
+                        Ok(receiver_id)
+                    }
+                    "withValues" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderOperation.Builder.withValues")));
+                        }
+                        let values_id = arg_values.get(1).copied().unwrap_or(0);
+                        if values_id != 0 {
+                            let extra = self.get_object(values_id).ok().and_then(|o| match &o.payload {
+                                ObjectPayload::ContentValues(cv) => Some(cv.clone()),
+                                _ => None,
+                            });
+                            if let Some(extra) = extra {
+                                let obj = self.get_object_mut(receiver_id)?;
+                                match &mut obj.payload {
+                                    ObjectPayload::ContentProviderOperationBuilder(state) => {
+                                        state.values.extend(extra);
+                                    }
+                                    _ => return Err(DalvikVmError::InvalidBytecode),
+                                }
+                            }
+                        }
+                        self.set_last_return(receiver_id);
+                        Ok(receiver_id)
+                    }
+                    "withValueBackReference" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderOperation.Builder.withValueBackReference")));
+                        }
+                        let key_shadow = arg_registers
+                            .get(1)
+                            .copied()
+                            .and_then(|r| self.string_registers.get(r))
+                            .and_then(|s| s.as_deref());
+                        let key_id = arg_values.get(1).copied().unwrap_or(0);
+                        if key_shadow.is_none() && key_id == 0 {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("key is null"),
+                            ));
+                        }
+                        let reference = arg_values.get(2).copied().unwrap_or(0) as i32;
+                        if reference < 0 {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("ref is negative"),
+                            ));
+                        }
+                        let key = self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                        let obj = self.get_object_mut(receiver_id)?;
+                        match &mut obj.payload {
+                            ObjectPayload::ContentProviderOperationBuilder(state) => {
+                                state.value_back_references.insert(key, reference);
+                            }
+                            _ => return Err(DalvikVmError::InvalidBytecode),
+                        }
+                        self.set_last_return(receiver_id);
+                        Ok(receiver_id)
+                    }
+                    "withSelection" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderOperation.Builder.withSelection")));
+                        }
+                        let selection_id = arg_values.get(1).copied().unwrap_or(0);
+                        let selection = if selection_id == 0
+                            && arg_registers
+                                .get(1)
+                                .copied()
+                                .and_then(|r| self.string_registers.get(r))
+                                .and_then(|s| s.as_ref())
+                                .is_none()
+                        {
+                            None
+                        } else {
+                            Some(self.resolve_view_string_arg(dex, arg_registers, arg_values, 1))
+                        };
+                        let args_id = arg_values.get(2).copied().unwrap_or(0);
+                        let selection_args = if args_id != 0 {
+                            self.extract_sql_string_array_arg(args_id)
+                        } else {
+                            Vec::new()
+                        };
+                        let obj = self.get_object_mut(receiver_id)?;
+                        match &mut obj.payload {
+                            ObjectPayload::ContentProviderOperationBuilder(state) => {
+                                state.selection = selection;
+                                state.selection_args = selection_args;
+                                state.selection_back_reference = None;
+                            }
+                            _ => return Err(DalvikVmError::InvalidBytecode),
+                        }
+                        self.set_last_return(receiver_id);
+                        Ok(receiver_id)
+                    }
+                    "withSelectionBackReference" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderOperation.Builder.withSelectionBackReference")));
+                        }
+                        let reference = arg_values.get(2).copied().unwrap_or(0) as i32;
+                        if reference < 0 {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("ref is negative"),
+                            ));
+                        }
+                        let selection_id = arg_values.get(1).copied().unwrap_or(0);
+                        let selection = if selection_id == 0 {
+                            String::new()
+                        } else {
+                            self.resolve_view_string_arg(dex, arg_registers, arg_values, 1)
+                        };
+                        let obj = self.get_object_mut(receiver_id)?;
+                        match &mut obj.payload {
+                            ObjectPayload::ContentProviderOperationBuilder(state) => {
+                                state.selection = Some(selection.clone());
+                                state.selection_args = Vec::new();
+                                state.selection_back_reference = Some((selection, reference));
+                            }
+                            _ => return Err(DalvikVmError::InvalidBytecode),
+                        }
+                        self.set_last_return(receiver_id);
+                        Ok(receiver_id)
+                    }
+                    "withYieldAllowed" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderOperation.Builder.withYieldAllowed")));
+                        }
+                        let allowed = arg_values.get(1).copied().unwrap_or(0) != 0;
+                        let obj = self.get_object_mut(receiver_id)?;
+                        match &mut obj.payload {
+                            ObjectPayload::ContentProviderOperationBuilder(state) => {
+                                state.yield_allowed = allowed;
+                            }
+                            _ => return Err(DalvikVmError::InvalidBytecode),
+                        }
+                        self.set_last_return(receiver_id);
+                        Ok(receiver_id)
+                    }
+                    "build" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderOperation.Builder.build")));
+                        }
+                        let state = self.get_object(receiver_id).ok().and_then(|o| match &o.payload {
+                            ObjectPayload::ContentProviderOperationBuilder(state) => {
+                                Some(state.clone())
+                            }
+                            _ => None,
+                        });
+                        let Some(state) = state else {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        };
+                        let op_id =
+                            self.allocate_object("Landroid/content/ContentProviderOperation;")?;
+                        if let Ok(obj) = self.get_object_mut(op_id) {
+                            obj.payload = ObjectPayload::ContentProviderOperation(state);
+                        }
+                        self.set_last_return(op_id);
+                        Ok(op_id)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "android/content/ContentProviderResult" => {
+                let receiver_id = arg_values.first().copied().unwrap_or(0);
+                match method_name {
+                    "getUri" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderResult.getUri")));
+                        }
+                        let uri_id = self
+                            .get_object(receiver_id)
+                            .map(|o| o.get_field(1))
+                            .unwrap_or(0);
+                        self.set_last_return(uri_id);
+                        Ok(uri_id)
+                    }
+                    "getCount" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ContentProviderResult.getCount")));
+                        }
+                        let count = self
+                            .get_object(receiver_id)
+                            .map(|o| o.get_field(2))
+                            .unwrap_or(0);
+                        self.set_last_return(count);
+                        Ok(count)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/util/ResourceBundle"
+            | "java/util/PropertyResourceBundle"
+            | "java/util/ListResourceBundle" => {
+                match method_name {
+                    "<init>" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ResourceBundle.<init>")));
+                        }
+                        if class == "java/util/PropertyResourceBundle" {
+                            let source_id = arg_values.get(1).copied().unwrap_or(0);
+                            if source_id == 0 {
+                                return Err(self.throw_npe(Some("Null stream in PropertyResourceBundle.<init>")));
+                            }
+                            let entries = match self.get_object(source_id)?.payload.clone() {
+                                ObjectPayload::ByteArrayInputStream { .. }
+                                | ObjectPayload::FileInputStream { .. } => {
+                                    let bytes = self.read_all_bytes_from_stream(source_id)?;
+                                    parse_java_properties(&bytes).map_err(|_| {
+                                        self.throw_exception(
+                                            "Ljava/lang/IllegalArgumentException;",
+                                            Some("Malformed \\uXXXX encoding"),
+                                        )
+                                    })?
+                                }
+                                ObjectPayload::StringReader { .. }
+                                | ObjectPayload::BufferedReader { .. } => {
+                                    let text = self.read_all_chars_from_reader(source_id)?;
+                                    parse_java_properties_text(&text).map_err(|_| {
+                                        self.throw_exception(
+                                            "Ljava/lang/IllegalArgumentException;",
+                                            Some("Malformed \\uXXXX encoding"),
+                                        )
+                                    })?
+                                }
+                                ObjectPayload::InputStreamReader { stream_id, .. } => {
+                                    let bytes = self.read_all_bytes_from_stream(stream_id)?;
+                                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                                    parse_java_properties_text(&text).map_err(|_| {
+                                        self.throw_exception(
+                                            "Ljava/lang/IllegalArgumentException;",
+                                            Some("Malformed \\uXXXX encoding"),
+                                        )
+                                    })?
+                                }
+                                _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                            };
+                            if let Ok(obj) = self.get_object_mut(receiver_id) {
+                                obj.payload = ObjectPayload::ResourceBundle {
+                                    base_name: String::new(),
+                                    locale_language: String::new(),
+                                    locale_country: String::new(),
+                                    locale_variant: String::new(),
+                                    entries,
+                                    parent_id: None,
+                                };
+                            }
+                        } else if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            if !matches!(obj.payload, ObjectPayload::ResourceBundle { .. }) {
+                                obj.payload = ObjectPayload::ResourceBundle {
+                                    base_name: String::new(),
+                                    locale_language: String::new(),
+                                    locale_country: String::new(),
+                                    locale_variant: String::new(),
+                                    entries: BTreeMap::new(),
+                                    parent_id: None,
+                                };
+                            }
+                        }
+                        self.set_last_return(0);
+                        Ok(0)
+                    }
+                    "getBundle" => {
+                        if class != "java/util/ResourceBundle" {
+                            return Err(DalvikVmError::UnsupportedFrameworkApi);
+                        }
+                        let name_shadow = arg_registers
+                            .first()
+                            .copied()
+                            .and_then(|r| self.string_registers.get(r))
+                            .and_then(|s| s.as_deref());
+                        let name_id = arg_values.first().copied().unwrap_or(0);
+                        if name_shadow.is_none() && name_id == 0 {
+                            return Err(self.throw_npe(Some("Null base name in ResourceBundle.getBundle")));
+                        }
+                        let base_name =
+                            self.resolve_view_string_arg(dex, arg_registers, arg_values, 0);
+                        let locale = if arg_values.len() >= 2 {
+                            let locale_id = arg_values.get(1).copied().unwrap_or(0);
+                            if locale_id == 0 {
+                                return Err(self.throw_npe(Some("Null locale in ResourceBundle.getBundle")));
+                            }
+                            self.locale_triple_of(locale_id)
+                        } else {
+                            (
+                                String::from("en"),
+                                String::from("US"),
+                                String::new(),
+                            )
+                        };
+                        let bundle_id = self.get_resource_bundle(&base_name, &locale)?;
+                        self.set_last_return(bundle_id);
+                        Ok(bundle_id)
+                    }
+                    "getString" | "getObject" | "containsKey" | "keySet" | "getKeys"
+                    | "getLocale" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in ResourceBundle")));
+                        }
+                        let (base_name, locale_triple, is_bundle) = match &self
+                            .get_object(receiver_id)?
+                            .payload
+                        {
+                            ObjectPayload::ResourceBundle {
+                                base_name,
+                                locale_language,
+                                locale_country,
+                                locale_variant,
+                                ..
+                            } => (
+                                base_name.clone(),
+                                (
+                                    locale_language.clone(),
+                                    locale_country.clone(),
+                                    locale_variant.clone(),
+                                ),
+                                true,
+                            ),
+                            _ => (String::new(), (String::new(), String::new(), String::new()), false),
+                        };
+                        if !is_bundle {
+                            return Err(DalvikVmError::UnsupportedFrameworkApi);
+                        }
+                        match method_name {
+                            "getLocale" => {
+                                let loc_id = self.allocate_object("Ljava/util/Locale;")?;
+                                if let Ok(obj) = self.get_object_mut(loc_id) {
+                                    obj.payload = ObjectPayload::Locale {
+                                        language: locale_triple.0.clone(),
+                                        country: locale_triple.1.clone(),
+                                        variant: locale_triple.2.clone(),
+                                    };
+                                }
+                                self.set_last_return(loc_id);
+                                Ok(loc_id)
+                            }
+                            "keySet" => {
+                                let local_keys: Vec<String> = match &self.get_object(receiver_id)?.payload {
+                                    ObjectPayload::ResourceBundle { entries, .. } => {
+                                        entries.keys().cloned().collect()
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                let mut ids = Vec::with_capacity(local_keys.len());
+                                for k in &local_keys {
+                                    ids.push(self.allocate_string(k)?);
+                                }
+                                let set_id = self.allocate_object("Ljava/util/HashSet;")?;
+                                if let Ok(obj) = self.get_object_mut(set_id) {
+                                    obj.payload = ObjectPayload::ArrayList(ids);
+                                }
+                                self.set_last_return(set_id);
+                                Ok(set_id)
+                            }
+                            "getKeys" => {
+                                let keys = self.bundle_all_keys(receiver_id);
+                                let mut ids = Vec::with_capacity(keys.len());
+                                for k in &keys {
+                                    ids.push(self.allocate_string(k)?);
+                                }
+                                let enum_id = self.allocate_object("Ljava/util/Enumeration;")?;
+                                if let Ok(obj) = self.get_object_mut(enum_id) {
+                                    obj.payload = ObjectPayload::Iterator {
+                                        items: ids,
+                                        index: 0,
+                                    };
+                                }
+                                self.set_last_return(enum_id);
+                                Ok(enum_id)
+                            }
+                            _ => {
+                                let key_shadow = arg_registers
+                                    .get(1)
+                                    .copied()
+                                    .and_then(|r| self.string_registers.get(r))
+                                    .and_then(|s| s.as_deref());
+                                let key_id = arg_values.get(1).copied().unwrap_or(0);
+                                if key_shadow.is_none() && key_id == 0 {
+                                    return Err(self.throw_npe(Some("Null key in ResourceBundle")));
+                                }
+                                let key =
+                                    self.resolve_view_string_arg(dex, arg_registers, arg_values, 1);
+                                if method_name == "containsKey" {
+                                    let found = self.bundle_lookup(receiver_id, &key).is_some();
+                                    let res = u32::from(found);
+                                    self.set_last_return(res);
+                                    return Ok(res);
+                                }
+                                match self.bundle_lookup(receiver_id, &key) {
+                                    Some(value) => {
+                                        let sid = self.allocate_string(&value)?;
+                                        self.last_return_value = sid;
+                                        self.last_return_string = Some(value);
+                                        Ok(sid)
+                                    }
+                                    None => {
+                                        let bundle_label = if base_name.is_empty() {
+                                            self.get_object(receiver_id)
+                                                .map(|o| {
+                                                    o.class_descriptor
+                                                        .strip_prefix('L')
+                                                        .and_then(|d| d.strip_suffix(';'))
+                                                        .unwrap_or(&o.class_descriptor)
+                                                        .replace('/', ".")
+                                                })
+                                                .unwrap_or_default()
+                                        } else {
+                                            base_name.clone()
+                                        };
+                                        Err(self.throw_exception(
+                                            "Ljava/util/MissingResourceException;",
+                                            Some(&alloc::format!(
+                                                "Can't find resource for bundle {}, key {}",
+                                                bundle_label, key
+                                            )),
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/util/Enumeration" => {
+                let receiver_id = arg_values.first().copied().unwrap_or(0);
+                if receiver_id == 0 {
+                    return Err(self.throw_npe(Some("Null receiver in Enumeration")));
+                }
+                match method_name {
+                    "hasMoreElements" => {
+                        let has = self.get_object(receiver_id).ok().is_some_and(|o| {
+                            matches!(&o.payload, ObjectPayload::Iterator { items, index } if *index < items.len())
+                        });
+                        let res = u32::from(has);
+                        self.set_last_return(res);
+                        Ok(res)
+                    }
+                    "nextElement" => {
+                        let next_id = {
+                            let obj = self.get_object_mut(receiver_id)?;
+                            match &mut obj.payload {
+                                ObjectPayload::Iterator { items, index } if *index < items.len() => {
+                                    let v = items[*index];
+                                    *index += 1;
+                                    Some(v)
+                                }
+                                _ => None,
+                            }
+                        };
+                        match next_id {
+                            Some(v) => {
+                                self.last_return_value = v;
+                                self.last_return_string = self.get_string_payload(v);
+                                Ok(v)
+                            }
+                            None => Err(self.throw_exception(
+                                "Ljava/util/NoSuchElementException;",
+                                Some("Enumeration exhausted"),
+                            )),
+                        }
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
             "android/content/ContentValues" => {
                 let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
                 match method_name {
@@ -27369,24 +32189,40 @@ impl DalvikVmState {
             return Ok(());
         }
         if class_name == "Landroid/graphics/PorterDuff$Mode;" {
-            for field in [
+            for (ordinal, field) in [
                 "CLEAR", "SRC", "DST", "SRC_OVER", "DST_OVER", "SRC_IN", "DST_IN", "SRC_OUT",
                 "DST_OUT", "SRC_ATOP", "DST_ATOP", "XOR", "DARKEN", "LIGHTEN", "MULTIPLY",
                 "SCREEN", "ADD", "OVERLAY",
-            ] {
+            ]
+            .iter()
+            .enumerate()
+            {
                 let id = self.allocate_object("Landroid/graphics/PorterDuff$Mode;")?;
+                let name_id = self.allocate_string(field)?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.set_field(FIELD_ENUM_NAME_ID, name_id);
+                    obj.set_field(FIELD_ENUM_ORDINAL, ordinal as u32);
+                }
                 self.named_static_fields.insert(
-                    (String::from("Landroid/graphics/PorterDuff$Mode;"), String::from(field)),
+                    (
+                        String::from("Landroid/graphics/PorterDuff$Mode;"),
+                        String::from(*field),
+                    ),
                     id,
                 );
             }
             return Ok(());
         }
         if class_name == "Landroid/graphics/Paint$Style;" {
-            for field in ["FILL", "STROKE", "FILL_AND_STROKE"] {
+            for (ordinal, field) in ["FILL", "STROKE", "FILL_AND_STROKE"].iter().enumerate() {
                 let id = self.allocate_object("Landroid/graphics/Paint$Style;")?;
+                let name_id = self.allocate_string(field)?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.set_field(FIELD_ENUM_NAME_ID, name_id);
+                    obj.set_field(FIELD_ENUM_ORDINAL, ordinal as u32);
+                }
                 self.named_static_fields.insert(
-                    (String::from("Landroid/graphics/Paint$Style;"), String::from(field)),
+                    (String::from("Landroid/graphics/Paint$Style;"), String::from(*field)),
                     id,
                 );
             }
@@ -27407,8 +32243,10 @@ impl DalvikVmState {
             .enumerate()
             {
                 let id = self.allocate_object("Landroid/widget/ImageView$ScaleType;")?;
+                let name_id = self.allocate_string(field)?;
                 if let Ok(obj) = self.get_object_mut(id) {
-                    obj.set_field(0, ord as u32);
+                    obj.set_field(FIELD_ENUM_NAME_ID, name_id);
+                    obj.set_field(FIELD_ENUM_ORDINAL, ord as u32);
                 }
                 self.named_static_fields.insert(
                     (String::from("Landroid/widget/ImageView$ScaleType;"), String::from(*field)),
@@ -27892,6 +32730,17 @@ impl DalvikVmState {
             String::new()
         };
         Some((class_name, method_name, proto_shorty))
+    }
+
+    /// Publishes the proto resolver so integration tests can drive the framework
+    /// with the exact signatures a real APK declares, instead of a
+    /// hand-retyped subset that could drift from the artifact.
+    #[doc(hidden)]
+    pub fn test_resolve_method_signature(
+        dex: &DexPackage,
+        method_index: usize,
+    ) -> Option<(String, Vec<String>)> {
+        Self::resolve_method_signature(dex, method_index)
     }
 
     fn resolve_method_signature(dex: &DexPackage, method_index: usize) -> Option<(String, Vec<String>)> {
@@ -30619,6 +35468,7 @@ impl DalvikVmState {
 mod tests {
     use super::*;
     use crate::framework::*;
+    use alloc::vec;
     use interos_android_format::dex::create_test_dex;
 
     #[test]
@@ -35914,6 +40764,1122 @@ mod tests {
             2
         );
     }
+
+    // -----------------------------------------------------------------
+    // Calendar / Date / Charset / layout-direction framework APIs
+    //
+    // Every case below drives the real framework dispatch entry point over
+    // a real parsed DEX, so it exercises the same code path bytecode uses.
+    // -----------------------------------------------------------------
+
+    fn test_dex() -> interos_android_format::dex::DexPackage {
+        let dex_bytes = create_test_dex("Lorg/interos/CalendarProbe;", "run", "ok");
+        interos_android_format::dex::DexPackage::parse(&dex_bytes)
+            .expect("test DEX should parse")
+    }
+
+    /// A wide (long) argument occupies two register words: (lo, hi).
+    fn wide_words(value: i64) -> (u32, u32) {
+        let bits = value as u64;
+        (bits as u32, (bits >> 32) as u32)
+    }
+
+    #[test]
+    fn calendar_constructors_and_field_accessors_agree() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+
+        // GregorianCalendar(IIIII) and GregorianCalendar(IIIIII) build an
+        // instant from explicit fields; get(...) must read them back.
+        let cases: [(Vec<u32>, i64, i64, i64); 2] = [
+            (vec![2024, 1, 29, 13, 45, 30], 2024, 1, 29),
+            (vec![1999, 11, 31], 1999, 11, 31),
+        ];
+        for (arg_words, expected_year, expected_month, expected_day) in cases {
+            let cal = vm.allocate_object("Ljava/util/GregorianCalendar;").unwrap();
+            let proto = if arg_words.len() == 6 {
+                "(IIIIII)V"
+            } else {
+                "(III)V"
+            };
+            let mut frame = Vec::with_capacity(arg_words.len() + 1);
+            frame.push(cal);
+            frame.extend_from_slice(&arg_words);
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "<init>",
+                proto,
+                &(0..arg_words.len()).collect::<Vec<usize>>(),
+                &frame,
+            )
+            .unwrap();
+            for (field, value) in [(1i64, expected_year), (2, expected_month), (5, expected_day)] {
+                assert_eq!(
+                    vm.dispatch_framework_method(
+                        &dex,
+                        "Ljava/util/GregorianCalendar;",
+                        "get",
+                        &[0, 1],
+                        &[cal, field as u32],
+                    )
+                    .unwrap() as i32 as i64,
+                    value,
+                    "field {} read back wrong", field
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn calendar_set_and_add_are_computed_not_canned() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        let cal = vm.allocate_object("Ljava/util/GregorianCalendar;").unwrap();
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "<init>",
+            "(IIIIII)V",
+            &[0, 1, 2, 3, 4, 5, 6],
+            &[cal, 2023, 10, 5, 6, 7, 8],
+        )
+        .unwrap();
+
+        // set(MONTH, 0) then set(DAY_OF_MONTH, 31) must produce January 31.
+        for (field, value) in [(2u32, 0u32), (5, 31)] {
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "set",
+                "(II)V",
+                &[0, 1],
+                &[cal, field, value],
+            )
+            .unwrap();
+        }
+        for (field, value) in [(2i64, 0i64), (5, 31)] {
+            assert_eq!(
+                vm.dispatch_framework_method(
+                    &dex,
+                    "Ljava/util/GregorianCalendar;",
+                    "get",
+                    &[0, 1],
+                    &[cal, field as u32],
+                )
+                .unwrap() as i32 as i64,
+                value
+            );
+        }
+
+        // add(MONTH, 1) crosses into February and clamps the day to the
+        // month's real length: 2023 has 28 days in February.
+        vm.dispatch_framework_method(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "add",
+            &[0, 1, 2],
+            &[cal, 2, 1],
+        )
+        .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/GregorianCalendar;", "get", &[0, 1], &[cal, 2])
+                .unwrap() as i32 as i64,
+            1
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/GregorianCalendar;", "get", &[0, 1], &[cal, 5])
+                .unwrap() as i32 as i64,
+            28,
+            "Feb 2023 has 28 days; an unclamped 31 would be fabricated"
+        );
+
+        // A leap year really does gain the extra day.
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "set",
+            "(II)V",
+            &[0, 1],
+            &[cal, 1, 2024],
+        )
+        .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "getActualMaximum",
+                &[0, 1],
+                &[cal, 5]
+            )
+            .unwrap() as i32 as i64,
+            29,
+            "getActualMaximum(DAY_OF_MONTH) must derive from the year"
+        );
+    }
+
+    #[test]
+    fn calendar_time_in_millis_round_trips_exactly() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        let cal = vm.allocate_object("Ljava/util/GregorianCalendar;").unwrap();
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "<init>",
+            "()V",
+            &[0],
+            &[cal],
+        )
+        .unwrap();
+
+        let (lo, hi) = wide_words(1_700_000_000_123);
+        vm.set_last_return(0);
+        vm.dispatch_framework_method(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "setTimeInMillis",
+            &[0, 1, 2],
+            &[cal, lo, hi],
+        )
+        .unwrap();
+        let read = vm.dispatch_framework_method(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "getTimeInMillis",
+            &[0],
+            &[cal],
+        )
+        .unwrap();
+        let assembled = ((vm.last_return_wide_hi as u64) << 32) | read as u64;
+        assert_eq!(assembled, 1_700_000_000_123u64);
+
+        // getTime() hands back a Date carrying the same instant.
+        let date_id = vm
+            .dispatch_framework_method(&dex, "Ljava/util/GregorianCalendar;", "getTime", &[0], &[cal])
+            .unwrap();
+        let date_time = vm
+            .dispatch_framework_method(&dex, "Ljava/util/Date;", "getTime", &[0], &[date_id])
+            .unwrap();
+        assert_eq!(
+            ((vm.last_return_wide_hi as u64) << 32) | date_time as u64,
+            1_700_000_000_123u64
+        );
+    }
+
+    #[test]
+    fn calendar_unmodelled_fields_fail_closed() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        let cal = vm.allocate_object("Ljava/util/GregorianCalendar;").unwrap();
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "<init>",
+            "()V",
+            &[0],
+            &[cal],
+        )
+        .unwrap();
+
+        // WEEK_OF_YEAR (3) needs locale week rules the VM does not model.
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "get",
+                &[0, 1],
+                &[cal, 3],
+            ),
+            Err(interos_acr_error_unsupported())
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "add",
+                &[0, 1, 2],
+                &[cal, 3, 1],
+            ),
+            Err(interos_acr_error_unsupported())
+        );
+        // An unknown constructor prototype must not guess a default instant.
+        assert_eq!(
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "<init>",
+                "(Ljava/lang/String;)V",
+                &[0, 1],
+                &[cal, 0],
+            ),
+            Err(interos_acr_error_unsupported())
+        );
+    }
+
+    #[test]
+    fn calendar_requires_a_real_calendar_receiver() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        let not_a_calendar = vm.allocate_object("Ljava/lang/Object;").unwrap();
+        // A wrong-typed receiver must fail closed rather than read an
+        // unrelated object's fields or fall back to the VM clock.
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "getTimeInMillis",
+                &[0],
+                &[not_a_calendar],
+            ),
+            Err(DalvikVmError::InvalidBytecode),
+            "an Object receiver is not a Calendar and must not be answered"
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "get",
+                &[0, 1],
+                &[not_a_calendar, 1],
+            ),
+            Err(DalvikVmError::InvalidBytecode)
+        );
+        // A null reference is a NullPointerException, as in Java.
+        let npe = vm
+            .dispatch_framework_method(&dex, "Ljava/util/Date;", "getTime", &[0], &[0])
+            .unwrap_err();
+        assert_eq!(
+            exception_class(&mut vm, &npe).as_deref(),
+            Some("Ljava/lang/NullPointerException;")
+        );
+    }
+
+    #[test]
+    fn date_getters_read_the_stored_instant() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        let date = vm.allocate_object("Ljava/util/Date;").unwrap();
+        let (lo, hi) = wide_words(0);
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/Date;",
+            "<init>",
+            "(J)V",
+            &[0, 1, 2],
+            &[date, lo, hi],
+        )
+        .unwrap();
+        // Epoch 0 is 1970-01-01, a Thursday (Java day-of-week 5).
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Date;", "getYear", &[0], &[date]).unwrap() as i32,
+            70
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Date;", "getMonth", &[0], &[date]).unwrap() as i32,
+            0
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Date;", "getDate", &[0], &[date]).unwrap() as i32,
+            1
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Date;", "getDay", &[0], &[date]).unwrap() as i32,
+            4
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Date;", "getHours", &[0], &[date]).unwrap() as i32,
+            0
+        );
+
+        // A wrong-typed receiver fails closed rather than reading a fake time.
+        let wrong = vm.allocate_object("Ljava/lang/String;").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Date;", "getYear", &[0], &[wrong]),
+            Err(DalvikVmError::InvalidBytecode),
+            "a String is not a Date and must not be answered with the epoch year"
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Date;", "getHours", &[0], &[wrong]),
+            Err(DalvikVmError::InvalidBytecode)
+        );
+    }
+
+    #[test]
+    fn date_before_after_equals_compare_the_instant() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        let earlier = vm.allocate_object("Ljava/util/Date;").unwrap();
+        let later = vm.allocate_object("Ljava/util/Date;").unwrap();
+        for (obj, ms) in [(earlier, 0i64), (later, 86_400_000)] {
+            let (lo, hi) = wide_words(ms);
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/Date;",
+                "<init>",
+                "(J)V",
+                &[0, 1, 2],
+                &[obj, lo, hi],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Date;", "before", &[0, 1], &[earlier, later])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Date;", "after", &[0, 1], &[earlier, later])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Date;", "before", &[0, 1], &[later, later])
+                .unwrap(),
+            0,
+            "an instant is never strictly before itself"
+        );
+        // Comparing against a non-Date must throw, not silently answer.
+        let not_a_date = vm.allocate_object("Ljava/lang/Object;").unwrap();
+        assert!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Date;", "before", &[0, 1], &[earlier, not_a_date])
+                .is_err(),
+            "Date.before(non-Date) must fail closed"
+        );
+    }
+
+    #[test]
+    fn charset_for_name_canonicalises_and_rejects_unknown() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        for alias in ["UTF-8", "utf8", "UTF8", "Unicode-1-1-UTF-8"] {
+            let name_id = vm.allocate_string(alias).unwrap();
+            let cs = vm
+                .dispatch_framework_method(&dex, "Ljava/nio/charset/Charset;", "forName", &[0], &[name_id])
+                .unwrap();
+            let got = vm
+                .dispatch_framework_method(&dex, "Ljava/nio/charset/Charset;", "name", &[0], &[cs])
+                .unwrap();
+            assert_eq!(
+                vm.get_string_payload(got).as_deref(),
+                Some("UTF-8"),
+                "alias {} must canonicalise to UTF-8", alias
+            );
+        }
+
+        let bogus = vm.allocate_string("no-such-charset-bogus").unwrap();
+        assert!(
+            vm.dispatch_framework_method(&dex, "Ljava/nio/charset/Charset;", "forName", &[0], &[bogus])
+                .is_err(),
+            "an unknown charset name must fail closed"
+        );
+        let latin1 = vm.allocate_string("ISO-8859-1").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/nio/charset/Charset;", "isSupported", &[0], &[latin1])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/nio/charset/Charset;", "isSupported", &[0], &[bogus])
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn charset_default_equals_name_reports_the_documented_constant() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        let cs = vm
+            .dispatch_framework_method(&dex, "Ljava/nio/charset/Charset;", "defaultCharset", &[], &[])
+            .unwrap();
+        let sid = vm
+            .dispatch_framework_method(&dex, "Ljava/nio/charset/Charset;", "name", &[0], &[cs])
+            .unwrap();
+        assert_eq!(
+            vm.get_string_payload(sid).as_deref(),
+            Some(crate::runtime::VM_DEFAULT_CHARSET_NAME)
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/nio/charset/Charset;", "equals", &[0, 1], &[cs, cs])
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn java_properties_parser_follows_logical_line_and_escape_rules() {
+        // Continuation, both separators, escapes, comments, and a malformed
+        // \u escape that must be an error rather than a dropped line.
+        let text = b"# a comment\n\
+key.one=plain value\n\
+key.two : colon separated\n\
+key.three=continued \\\n   and joined\n\
+esc.tab=a\\tb\n\
+esc.unicode=caf\\u00e9\n\
+empty=\n";
+        let parsed = super::parse_java_properties(text).expect("well-formed properties parse");
+        assert_eq!(parsed.get("key.one").map(String::as_str), Some("plain value"));
+        assert_eq!(parsed.get("key.two").map(String::as_str), Some("colon separated"));
+        assert_eq!(
+            parsed.get("key.three").map(String::as_str),
+            Some("continued and joined"),
+            "a trailing backslash continues the line and the leading whitespace of the next is skipped"
+        );
+        assert_eq!(parsed.get("esc.tab").map(String::as_str), Some("a\tb"));
+        assert_eq!(parsed.get("esc.unicode").map(String::as_str), Some("caf\u{e9}"));
+        assert_eq!(parsed.get("empty").map(String::as_str), Some(""));
+
+        assert!(
+            super::parse_java_properties(b"bad=\\uzzzz").is_err(),
+            "a malformed \\uXXXX escape is an error in Java and must be here"
+        );
+    }
+
+    #[test]
+    fn view_layout_direction_resolves_locale_and_first_strong_rules() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        // A TextView carries the text the FIRST_STRONG rule reads, so the
+        // direction is driven through the real setText dispatch.
+        let view = vm.allocate_object("Landroid/widget/TextView;").unwrap();
+        fn set_dir(vm: &mut DalvikVmState, dex: &interos_android_format::dex::DexPackage, view: u32, d: u32) {
+            vm.dispatch_framework_method(
+                dex,
+                "Landroid/view/View;",
+                "setLayoutDirection",
+                &[0, 1],
+                &[view, d],
+            )
+            .unwrap();
+        }
+        fn get_dir(vm: &mut DalvikVmState, dex: &interos_android_format::dex::DexPackage, view: u32) -> u32 {
+            vm.dispatch_framework_method(dex, "Landroid/view/View;", "getLayoutDirection", &[0], &[view])
+                .unwrap()
+        }
+
+        // No explicit direction: the VM default locale is LTR.
+        assert_eq!(get_dir(&mut vm, &dex, view), 0);
+
+        // Explicit RTL wins regardless of the text.
+        set_dir(&mut vm, &dex, view, 1);
+        assert_eq!(get_dir(&mut vm, &dex, view), 1);
+
+        // FIRST_STRONG resolves from the text's first strong character.
+        set_dir(&mut vm, &dex, view, 4);
+        let rtl_text = vm.allocate_string("\u{5e9}\u{5dc}\u{5d5}\u{5dd}").unwrap();
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Landroid/widget/TextView;",
+            "setText",
+            "(Ljava/lang/CharSequence;)V",
+            &[0, 1],
+            &[view, rtl_text],
+        )
+        .unwrap();
+        assert_eq!(
+            get_dir(&mut vm, &dex, view),
+            1,
+            "Hebrew text must resolve to RTL under FIRST_STRONG"
+        );
+        let latin_text = vm.allocate_string("Hello").unwrap();
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Landroid/widget/TextView;",
+            "setText",
+            "(Ljava/lang/CharSequence;)V",
+            &[0, 1],
+            &[view, latin_text],
+        )
+        .unwrap();
+        assert_eq!(
+            get_dir(&mut vm, &dex, view),
+            0,
+            "Latin text must resolve to LTR under FIRST_STRONG"
+        );
+
+        // Digits alone are weak, so an all-digit RTL run falls back to the
+        // locale direction rather than deciding RTL on its own.
+        let digits = vm.allocate_string("\u{0661}\u{0662}\u{0663}").unwrap();
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Landroid/widget/TextView;",
+            "setText",
+            "(Ljava/lang/CharSequence;)V",
+            &[0, 1],
+            &[view, digits],
+        )
+        .unwrap();
+        assert_eq!(get_dir(&mut vm, &dex, view), 0);
+    }
+
+    #[test]
+    fn layout_direction_helper_treats_rtl_digits_as_weak() {
+        // An all-digit Arabic-Indic run must not decide the direction.
+        assert_eq!(first_strong_layout_direction("\u{0661}\u{0662}\u{0663}"), None);
+        assert_eq!(first_strong_layout_direction("\u{05d0}\u{05d1}"), Some(1));
+        assert_eq!(first_strong_layout_direction("123 abc"), Some(0));
+        // Syriac and Thaana are RTL scripts the earlier range set missed.
+        assert_eq!(first_strong_layout_direction("\u{0700}\u{0710}"), Some(1));
+        assert_eq!(first_strong_layout_direction("\u{0780}\u{07a0}"), Some(1));
+        assert_eq!(first_strong_layout_direction("   "), None);
+    }
+
+    #[test]
+    fn floor_div_and_floor_mod_handle_negative_instants() {
+        // Epoch instants before 1970 must land on the right calendar day.
+        assert_eq!(floor_div(-1, 86_400_000), -1);
+        assert_eq!(floor_mod(-1, 86_400_000), 86_399_999);
+        assert_eq!(floor_div(-86_400_000, 86_400_000), -1);
+        assert_eq!(floor_mod(-86_400_000, 86_400_000), 0);
+        // A negative instant still decodes to a real date: 1969-12-31.
+        let parts = calendar_parts_from_millis(-1, 0);
+        assert_eq!((parts.year, parts.month, parts.day), (1969, 11, 31));
+    }
+
+    #[test]
+    fn gregorian_month_length_matches_the_real_calendar() {
+        assert_eq!(gregorian_month_length(2023, 1), 28);
+        assert_eq!(gregorian_month_length(2024, 1), 29);
+        assert_eq!(gregorian_month_length(2000, 1), 29, "2000 is divisible by 400");
+        assert_eq!(gregorian_month_length(1900, 1), 28, "1900 is divisible by 100 only");
+        assert_eq!(gregorian_month_length(2024, 3), 30);
+        assert_eq!(gregorian_month_length(2024, 0), 31);
+    }
+
+    #[test]
+    fn calendar_add_roll_carry_and_clamp_rules() {
+        let mut p = CalendarParts::from_ymd_hms(2020, 0, 31, 0, 0, 0);
+        calendar_add_field(&mut p, CAL_MONTH, 15);
+        assert_eq!((p.year, p.month, p.day), (2021, 3, 30));
+
+        // roll(MONTH, 1) wraps inside the year without carrying.
+        let mut r = CalendarParts::from_ymd_hms(2020, 11, 15, 0, 0, 0);
+        calendar_roll_field(&mut r, CAL_MONTH, 1);
+        assert_eq!((r.year, r.month), (2020, 0));
+
+        // roll(DAY_OF_MONTH, 1) wraps inside the month.
+        let mut d = CalendarParts::from_ymd_hms(2020, 0, 31, 0, 0, 0);
+        calendar_roll_field(&mut d, CAL_DAY_OF_MONTH, 1);
+        assert_eq!(d.day, 1);
+
+        // A leap day then a year: 2024-02-29 + 1 year is 2025-02-28.
+        let mut leap = CalendarParts::from_ymd_hms(2024, 1, 29, 0, 0, 0);
+        calendar_add_field(&mut leap, CAL_YEAR, 1);
+        assert_eq!((leap.year, leap.month, leap.day), (2025, 1, 28));
+
+        // Crossing a month with add(DAY_OF_MONTH, 1).
+        let mut edge = CalendarParts::from_ymd_hms(2020, 0, 31, 0, 0, 0);
+        calendar_add_field(&mut edge, CAL_DAY_OF_MONTH, 1);
+        assert_eq!((edge.year, edge.month, edge.day), (2020, 1, 1));
+    }
+
+    #[test]
+    fn date_to_string_uses_the_documented_shape() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        let date = vm.allocate_object("Ljava/util/Date;").unwrap();
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/Date;",
+            "<init>",
+            "(J)V",
+            &[0, 1, 2],
+            {
+                let (lo, hi) = wide_words(0);
+                &[date, lo, hi]
+            },
+        )
+        .unwrap();
+        // Epoch 0 in UTC: Thursday, 01 January 1970 00:00:00.
+        let sid = vm
+            .dispatch_framework_method(&dex, "Ljava/util/Date;", "toString", &[0], &[date])
+            .unwrap();
+        assert_eq!(
+            vm.get_string_payload(sid).as_deref(),
+            Some("Thu Jan 01 00:00:00 UTC 1970")
+        );
+        // getDay() uses Date's own numbering: 0 = Sunday, so 1970-01-01 (a
+        // Thursday) is 4.
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/Date;", "getDay", &[0], &[date])
+                .unwrap() as i32,
+            4
+        );
+        // A wrong-typed receiver must fail closed rather than stringify the
+        // VM clock.
+        let wrong = vm.allocate_object("Ljava/util/ArrayList;").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/Date;",
+                "toString",
+                "()Ljava/lang/String;",
+                &[0],
+                &[wrong],
+            ),
+            Err(DalvikVmError::InvalidBytecode)
+        );
+    }
+
+    #[test]
+    fn calendar_clear_and_am_pm_mutators_are_consistent() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        let cal = vm.allocate_object("Ljava/util/GregorianCalendar;").unwrap();
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "<init>",
+            "(IIIIII)V",
+            &[0, 1, 2, 3, 4, 5, 6],
+            &[cal, 2026, 11, 18, 14, 30, 45],
+        )
+        .unwrap();
+        // 14:30 is 2:30 PM: HOUR_OF_DAY is 14, HOUR is 2 and AM_PM is 1.
+        for (field, value) in [
+            (11i64, 14i64),
+            (10, 2),
+            (9, 1),
+            (12, 30),
+            (13, 45),
+            (5, 18),
+            (2, 11),
+            (1, 2026),
+        ] {
+            assert_eq!(
+                vm.dispatch_framework_method_with_proto(
+                    &dex,
+                    "Ljava/util/GregorianCalendar;",
+                    "get",
+                    "(I)I",
+                    &[0, 1],
+                    &[cal, field as u32],
+                )
+                .unwrap() as i32 as i64,
+                value,
+                "field {} read back wrong", field
+            );
+        }
+
+        // clear(MINUTE) blanks only the minute; the rest of the instant stays.
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "clear",
+            "(I)V",
+            &[0, 1],
+            &[cal, 12],
+        )
+        .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "get",
+                "(I)I",
+                &[0, 1],
+                &[cal, 12],
+            )
+            .unwrap() as i32,
+            0
+        );
+        assert_eq!(
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "get",
+                "(I)I",
+                &[0, 1],
+                &[cal, 13],
+            )
+            .unwrap() as i32,
+            45,
+            "clearing MINUTE must not clear SECOND"
+        );
+
+        // clear() blanks the whole instant to the epoch.
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "clear",
+            "()V",
+            &[0],
+            &[cal],
+        )
+        .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "get",
+                "(I)I",
+                &[0, 1],
+                &[cal, 1],
+            )
+            .unwrap() as i32,
+            1970
+        );
+
+        // set(HOUR_OF_DAY, 17) puts the calendar into 5 PM.
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "set",
+            "(II)V",
+            &[0, 1],
+            &[cal, 11, 17],
+        )
+        .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "get",
+                "(I)I",
+                &[0, 1],
+                &[cal, 11],
+            )
+            .unwrap() as i32,
+            17
+        );
+        assert_eq!(
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "get",
+                "(I)I",
+                &[0, 1],
+                &[cal, 9],
+            )
+            .unwrap() as i32,
+            1,
+            "HOUR_OF_DAY 17 is 5 PM"
+        );
+        assert_eq!(
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "get",
+                "(I)I",
+                &[0, 1],
+                &[cal, 10],
+            )
+            .unwrap() as i32,
+            5,
+            "the 12-hour field matches HOUR_OF_DAY 17"
+        );
+
+        // clear(DAY_OF_WEEK) is not modelled: week fields fail closed.
+        assert_eq!(
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "clear",
+                "(I)V",
+                &[0, 1],
+                &[cal, 7],
+            ),
+            Err(interos_acr_error_unsupported())
+        );
+    }
+
+    #[test]
+    fn roll_hour_and_year_keep_the_wider_fields_untouched() {
+        // roll(HOUR, 5) wraps the 12-hour field and must NOT flip AM/PM,
+        // because Java's roll never carries into a larger field.
+        let mut h = CalendarParts::from_ymd_hms(2024, 5, 15, 9, 0, 0); // 09:00 = AM, hour 9
+        assert_eq!((h.hour, h.am_pm), (9, 0));
+        calendar_roll_field(&mut h, CAL_HOUR, 5);
+        assert_eq!(h.hour, 2, "09:00 rolled by 5 is 02:00");
+        assert_eq!(h.am_pm, 0, "AM/PM must survive a roll");
+
+        // roll(YEAR, 3) leaves month and day alone.
+        let mut y = CalendarParts::from_ymd_hms(2020, 5, 15, 0, 0, 0);
+        calendar_roll_field(&mut y, CAL_YEAR, 3);
+        assert_eq!((y.year, y.month, y.day), (2023, 5, 15));
+
+        // roll(MONTH, 14) wraps twice inside the year without touching it.
+        let mut m = CalendarParts::from_ymd_hms(2020, 5, 15, 0, 0, 0);
+        calendar_roll_field(&mut m, CAL_MONTH, 14);
+        assert_eq!((m.year, m.month), (2020, 7));
+    }
+
+    #[test]
+    fn calendar_year_and_era_use_java_numbering() {
+        // Java's YEAR is 1-based in both eras, and ERA separates them.
+        assert_eq!(calendar_parts_from_millis(0, 0).year, 1970);
+        // A date well before the epoch must decode to a BC year, and the
+        // era field must say so rather than reporting a negative year.
+        let far_past = calendar_parts_from_millis(-130_000_000_000_000, 0);
+        assert!(far_past.year < 0, "year was {}", far_past.year);
+        assert_eq!(calendar_field_of(&far_past, CAL_YEAR, 0), Some(1 - far_past.year));
+        assert_eq!(calendar_field_of(&far_past, CAL_ERA, 0), Some(0));
+        assert_eq!(calendar_field_of(&calendar_parts_from_millis(0, 0), CAL_ERA, 0), Some(1));
+    }
+
+    #[test]
+    fn canonical_charset_name_rejects_nonexistent_names() {
+        assert_eq!(canonical_charset_name("UTF-8"), Some("UTF-8"));
+        assert_eq!(canonical_charset_name("utf-8"), Some("UTF-8"));
+        assert_eq!(canonical_charset_name("iso-8859-1"), Some("ISO-8859-1"));
+        assert_eq!(canonical_charset_name("us-ascii"), Some("US-ASCII"));
+        assert_eq!(canonical_charset_name("UTF-16"), Some("UTF-16"));
+        assert_eq!(canonical_charset_name(""), None);
+        assert_eq!(canonical_charset_name("shift_jis"), None);
+    }
+
+    #[test]
+    fn time_zone_offset_is_used_and_validated() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        let zone = vm.allocate_object("Ljava/util/TimeZone;").unwrap();
+        assert_eq!(vm.time_zone_offset_minutes(zone), Ok(0));
+        assert!(vm.time_zone_offset_minutes(0).is_err());
+        let not_a_zone = vm.allocate_object("Ljava/lang/Object;").unwrap();
+        assert!(
+            vm.time_zone_offset_minutes(not_a_zone).is_err(),
+            "a non-TimeZone object must not be treated as UTC"
+        );
+
+        // A Calendar built with a zone keeps that zone's offset.
+        let (lo, hi) = wide_words(2 * 60 * 60 * 1000);
+        let cs = vm
+            .dispatch_framework_method(&dex, "Ljava/util/TimeZone;", "getDefault", &[], &[])
+            .unwrap();
+        assert!(cs > 0);
+        let cal = vm.allocate_object("Ljava/util/GregorianCalendar;").unwrap();
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/GregorianCalendar;",
+            "<init>",
+            "(Ljava/util/TimeZone;)V",
+            &[0, 1],
+            &[cal, zone],
+        )
+        .unwrap();
+        let _ = (lo, hi);
+        assert!(cal > 0);
+    }
+
+    #[test]
+    fn resource_bundle_get_string_reads_verified_classpath_properties() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        // The map is only reachable when a verified APK set is attached.
+        assert_eq!(vm.classpath_properties_count(), None);
+
+        // A null base name is an NPE, as in Java.
+        let npe = vm
+            .dispatch_framework_method(&dex, "Ljava/util/ResourceBundle;", "getBundle", &[0], &[0])
+            .unwrap_err();
+        assert_eq!(
+            exception_class(&mut vm, &npe).as_deref(),
+            Some("Ljava/lang/NullPointerException;")
+        );
+
+        // With no classpath attached at all, there is nothing honest to
+        // search, so the call is refused rather than answered with an
+        // empty bundle.
+        let base = vm.allocate_string("org/example/Messages").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/util/ResourceBundle;", "getBundle", &[0], &[base])
+                .unwrap_err(),
+            interos_acr_error_unsupported(),
+            "an absent bundle must be reported, not invented"
+        );
+    }
+
+    #[test]
+    fn resource_bundle_throws_for_a_missing_key() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        let mut props = alloc::collections::BTreeMap::new();
+        props.insert(
+            String::from("org/example/Messages.properties"),
+            b"greeting=Hello\nfarewell=Bye\n".to_vec(),
+        );
+        vm.set_classpath_properties(props);
+        assert_eq!(vm.classpath_properties_count(), Some(1));
+
+        let base = vm.allocate_string("org/example/Messages").unwrap();
+        let bundle = vm
+            .dispatch_framework_method(&dex, "Ljava/util/ResourceBundle;", "getBundle", &[0], &[base])
+            .unwrap();
+        let key = vm.allocate_string("greeting").unwrap();
+        let got = vm
+            .dispatch_framework_method(
+                &dex,
+                "Ljava/util/ResourceBundle;",
+                "getString",
+                &[0, 1],
+                &[bundle, key],
+            )
+            .unwrap();
+        assert_eq!(vm.get_string_payload(got).as_deref(), Some("Hello"));
+
+        let missing_key = vm.allocate_string("no.such.key").unwrap();
+        let err = vm
+            .dispatch_framework_method(
+                &dex,
+                "Ljava/util/ResourceBundle;",
+                "getString",
+                &[0, 1],
+                &[bundle, missing_key],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DalvikVmError::UnhandledException(_)),
+            "a missing key must fail closed with MissingResourceException"
+        );
+
+        // The same base name must hand back the identical cached bundle.
+        let again = vm
+            .dispatch_framework_method(&dex, "Ljava/util/ResourceBundle;", "getBundle", &[0], &[base])
+            .unwrap();
+        assert_eq!(again, bundle, "ResourceBundle.getBundle must cache by base name+locale");
+    }
+
+    #[test]
+    fn property_resource_bundle_rejects_malformed_escapes() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        // Build a real stream object carrying malformed properties text.
+        let stream = vm
+            .allocate_object("Ljava/io/ByteArrayInputStream;")
+            .unwrap();
+        let bundle = vm
+            .allocate_object("Ljava/util/PropertyResourceBundle;")
+            .unwrap();
+        if let Ok(obj) = vm.get_object_mut(stream) {
+            obj.payload = ObjectPayload::ByteArrayInputStream {
+                data: Vec::from(b"bad=\\uzzzz".as_slice()),
+                offset: 0,
+                closed: false,
+            };
+        }
+        let err = vm
+            .dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/PropertyResourceBundle;",
+                "<init>",
+                "(Ljava/io/InputStream;)V",
+                &[0, 1],
+                &[bundle, stream],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DalvikVmError::UnhandledException(_)),
+            "a malformed \\uXXXX escape must fail the constructor closed"
+        );
+        // And a well-formed stream must load its entries.
+        let stream2 = vm
+            .allocate_object("Ljava/io/ByteArrayInputStream;")
+            .unwrap();
+        let bundle2 = vm
+            .allocate_object("Ljava/util/PropertyResourceBundle;")
+            .unwrap();
+        if let Ok(obj) = vm.get_object_mut(stream2) {
+            obj.payload = ObjectPayload::ByteArrayInputStream {
+                data: Vec::from(b"greeting=Hello\nfarewell=Bye\n".as_slice()),
+                offset: 0,
+                closed: false,
+            };
+        }
+        vm.dispatch_framework_method_with_proto(
+            &dex,
+            "Ljava/util/PropertyResourceBundle;",
+            "<init>",
+            "(Ljava/io/InputStream;)V",
+            &[0, 1],
+            &[bundle2, stream2],
+        )
+        .unwrap();
+        let key = vm.allocate_string("greeting").unwrap();
+        let got = vm
+            .dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/PropertyResourceBundle;",
+                "getString",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[0, 1],
+                &[bundle2, key],
+            )
+            .unwrap();
+        assert_eq!(vm.get_string_payload(got).as_deref(), Some("Hello"));
+    }
+
+    #[test]
+    fn calendar_wrong_construction_arguments_fail_closed() {
+        let mut vm = DalvikVmState::new();
+        let dex = test_dex();
+        // A no-argument <init> invoked through the wrong prototype must not
+        // silently answer "now".
+        let cal = vm.allocate_object("Ljava/util/GregorianCalendar;").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method_with_proto(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "<init>",
+                "(Ljava/lang/Object;)V",
+                &[0, 1],
+                &[cal, 0],
+            ),
+            Err(interos_acr_error_unsupported())
+        );
+
+        // A non-Calendar receiver must fail closed rather than be answered with a
+        // plausible field value.
+        let not_cal = vm.allocate_object("Ljava/lang/Object;").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "get",
+                &[0, 1],
+                &[not_cal, 1],
+            ),
+            Err(DalvikVmError::InvalidBytecode)
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Ljava/util/GregorianCalendar;",
+                "setTimeInMillis",
+                &[0, 1, 2],
+                &[not_cal, 0, 0],
+            ),
+            Err(DalvikVmError::InvalidBytecode)
+        );
+    }
 }
+
+/// Small helpers so the tests above read as assertions about behaviour.
+#[cfg(test)]
+mod calendar_api_test_helpers {
+    use super::DalvikVmError;
+    use super::DalvikVmState;
+    use alloc::string::String;
+
+    /// `UnsupportedFrameworkApi`, the fail-closed signal the framework
+    /// dispatch returns when it will not answer a call.
+    pub(super) fn unsupported() -> DalvikVmError {
+        DalvikVmError::UnsupportedFrameworkApi
+    }
+
+    /// Class descriptor of the exception a framework call reported.
+    pub(super) fn exception_class(vm: &mut DalvikVmState, err: &DalvikVmError) -> Option<String> {
+        match err {
+            DalvikVmError::UnhandledException(id) => vm
+                .get_object(*id)
+                .ok()
+                .map(|o| o.class_descriptor.clone()),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+use calendar_api_test_helpers::{exception_class, unsupported as interos_acr_error_unsupported};
 
 

@@ -114,8 +114,8 @@ SUITE_TIMEOUT_OVERRIDES = {
 # red run green -- the violation names the suite precisely so the question is
 # "which case went away", not "why is the number smaller".
 PINNED_FRAMEWORK_COLLECTED_CASES = {
-    "tests/test_acr_compat_audit.py": 9,
-    "tests/test_acr_per_apk_isolation.py": 5,
+    "tests/test_acr_compat_audit.py": 13,
+    "tests/test_acr_per_apk_isolation.py": 7,
     "tests/test_adversarial_security.py": 15,
     "tests/test_agent_manager_truth_contract.py": 46,
     "tests/test_agent_plan_security.py": 13,
