@@ -22,10 +22,40 @@
 //! - Missing, unreadable, or unverified GGUF artifacts fail closed with
 //!   `KokoroError::Unavailable` (mapped to `STATUS_UNAVAILABLE`).
 //! - Implemented stages: GGUF v3 header/tensor probe (`probe_kokoro_encoder`,
-//!   `probe_kokoro_decoder`) and ALBERT text-encoder blocks (`encode_kokoro_tokens`).
-//! - Not yet implemented: phonemizer, duration/prosody predictor, BiLSTM,
-//!   AdaIN ResBlocks, and full iSTFT waveform decoder (`decode_kokoro_stft_frame`
-//!   only performs a condensed `a.gen.bert_enc` + `conv_post` center-tap probe).
+//!   `probe_kokoro_decoder`), the bounded English text-to-IPA front end
+//!   (`phonemize_english`), and ALBERT text-encoder blocks
+//!   (`encode_kokoro_tokens`).
+//! - What the front end reproduces from the checkpoint's
+//!   `tokenizer.chat_template.tts`, measured against that template rendered
+//!   with the checkpoint's own dictionaries:
+//!   - the trim and the whitespace collapse the template does before it
+//!     scans (lines 490-492), including the ASCII-only whitespace classes
+//!     the template's `%s` and `%S` define;
+//!   - the segment rules: the FOLD table (lines 21-24), the number rules and
+//!     their suffix list (line 497), the money rule and its currency pair
+//!     loop (lines 496 and 336), the symbol table (line 19), the
+//!     punctuation, quote and dash rules (lines 502-505), the whitespace an
+//!     unmatched run keeps and the unmatched text it drops (line 548), and
+//!     the one space the GLUE rules put between two adjacent glued segments
+//!     (lines 537 and 578);
+//!   - the suffix rules for `-s`, `-ed` and `-ing` (lines 193-227).
+//! - What the front end approximates, and does not claim:
+//!   - the pronunciation of a word comes from a compact lexicon of 227
+//!     entries instead of the checkpoint's gold and silver dictionaries, so a
+//!     word outside that table is read by a deterministic letter-to-sound
+//!     fallback rather than by misaki's learned model;
+//!   - there is no POS tagger and no future-vowel context, so a word the
+//!     template reads in a context ("the", "to", "an") is read here in its
+//!     default form;
+//!   - there is no compound, acronym or `wdot` handling: a hyphenated word
+//!     is refused rather than guessed, "Dr." is read as the letters rather
+//!     than as "Doctor", and "U.S.A." is read as the letters with their
+//!     dots;
+//!   - there is no letter-name spelling, so a single letter is read by the
+//!     fallback rather than as its name ("d", not "dee").
+//! - The complete synthesis path remains unavailable to the service while
+//!   `KOKORO_FULL_GRAPH_IMPLEMENTED` is `false`. The front end is real, but
+//!   that gate and the service's heap policy still prevent platform speech.
 //! - Allocating, gated region: while `KOKORO_FULL_GRAPH_IMPLEMENTED` is `false`,
 //!   `synthesize_kokoro_utterance` and the caching branch of
 //!   `vfs_generate_kokoro_frame` are linked into the bare-metal build but
@@ -43,20 +73,19 @@
 //!   `STATUS_UNAVAILABLE`.
 
 use crate::gguf::{align_up, DEFAULT_ALIGNMENT, GGUF_MAGIC, MAX_TENSOR_ALIGNMENT};
-use crate::inference::{f16_to_f32, f32_cos, f32_exp, f32_sin, f32_sqrt, f32_tanh, gelu_tanh};
 use crate::inference::speech::{
     hann_window_20, KokoroStreamSynthesizer, KOKORO_ISTFT_FREQS, KOKORO_ISTFT_HOP,
     KOKORO_ISTFT_N_FFT,
 };
+use crate::inference::{f16_to_f32, f32_cos, f32_exp, f32_sin, f32_sqrt, f32_tanh, gelu_tanh};
 #[cfg(target_os = "none")]
 use interos_std as std;
 
 /// Whether the complete Kokoro-82M speech synthesis graph is implemented.
 ///
-/// Implemented: GGUF v3 probe (`probe_kokoro_encoder`, `probe_kokoro_decoder`)
-/// and ALBERT text-encoder blocks (`encode_kokoro_tokens`).
-/// Not yet implemented: phonemizer, duration/prosody predictor, BiLSTM,
-/// AdaIN ResBlocks, and full iSTFT waveform decoder.
+/// Implemented: GGUF v3 probe, bounded English phonemization, ALBERT
+/// text-encoder blocks, and the host synthesis graph. The platform synthesis
+/// path remains disabled until the full graph and heap policy are cleared.
 pub const KOKORO_FULL_GRAPH_IMPLEMENTED: bool = false;
 
 /// Returns `true` only when the full Kokoro-82M speech synthesis graph is implemented.
@@ -119,6 +148,18 @@ pub const KOKORO_CONV_POST_IN_CH: usize = 128;
 pub const KOKORO_CONV_POST_OUT_CH: usize = KOKORO_ISTFT_FREQS * 2;
 /// Bounded sequence length for zero-allocation encoder execution.
 pub const KOKORO_MAX_SEQ_LEN: usize = 16;
+/// Maximum UTF-8 input accepted by the bounded English phonemizer.
+pub const KOKORO_MAX_PHONEMIZER_INPUT_BYTES: usize = 256;
+/// Maximum UTF-8 IPA output produced by the bounded English phonemizer.
+pub const KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES: usize = 1024;
+/// Maximum token IDs (including the two boundary pads) produced by the phonemizer.
+pub const KOKORO_MAX_PHONEMIZER_TOKENS: usize = 512;
+/// Number of tokens in the checkpoint's verified Kokoro text vocabulary.
+pub const KOKORO_VOCAB_SIZE: usize = 178;
+/// Byte length of the `tokenizer.chat_template.tts` string in this checkpoint.
+pub const KOKORO_TTS_TEMPLATE_BYTES: usize = 29_450;
+/// FNV-1a-64 fingerprint of the checkpoint's embedded English TTS template.
+pub const KOKORO_TTS_TEMPLATE_FNV1A64: u64 = 0x21ec_2edb_ab33_ab14;
 
 const GGML_TYPE_F32: u32 = 0;
 const GGML_TYPE_F16: u32 = 1;
@@ -136,6 +177,34 @@ pub enum KokoroError {
     MissingTensor,
     InvalidTensorShape,
     InvalidArgument,
+}
+
+/// Fail-closed reasons from the bounded English text-to-IPA front end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KokoroPhonemizerError {
+    /// The input exceeded the documented byte or per-word bound.
+    InputTooLong,
+    /// A caller-provided output buffer could not hold the complete result.
+    OutputTooSmall,
+    /// A number's expansion exceeded the bounded internal word list, so no
+    /// caller-visible buffer is involved and a larger one cannot help.
+    WordListOverflow,
+    /// The checkpoint vocabulary did not contain a required emitted symbol.
+    UnknownToken,
+    /// The checkpoint's embedded TTS template was absent or was not the revision
+    /// whose rules this implementation was derived from.
+    UnsupportedTemplate,
+    /// A numeric token was malformed or outside the template's number domain.
+    InvalidNumber,
+}
+
+/// Sizes of a completed Kokoro English phonemization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KokoroPhonemization {
+    /// Number of UTF-8 bytes written to the IPA output buffer.
+    pub phoneme_bytes: usize,
+    /// Number of checkpoint token IDs written, including the two boundary pads.
+    pub token_count: usize,
 }
 
 /// Zero-allocation random-access byte reader for GGUF files.
@@ -298,6 +367,23 @@ impl<'a, R: ByteReader> BufferedCursor<'a, R> {
         Ok(take)
     }
 
+    fn read_string_fingerprint(&mut self) -> Result<(u64, u64), KokoroError> {
+        let len = self.read_u64()?;
+        let mut remaining = len;
+        let mut fingerprint = 0xcbf2_9ce4_8422_2325u64;
+        let mut chunk = [0u8; 256];
+        while remaining > 0 {
+            let take = remaining.min(chunk.len() as u64) as usize;
+            self.read_exact(&mut chunk[..take])?;
+            for &byte in &chunk[..take] {
+                fingerprint ^= byte as u64;
+                fingerprint = fingerprint.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            remaining -= take as u64;
+        }
+        Ok((len, fingerprint))
+    }
+
     fn skip_gguf_value(&mut self, vtype: u32) -> Result<(), KokoroError> {
         match vtype {
             0 | 1 | 7 => self.skip(1),
@@ -378,6 +464,30 @@ impl KokoroTensorSlice {
     }
 }
 
+/// Non-ASCII symbols that the checkpoint's 178-token vocabulary actually
+/// contains. IDs are discovered from `tokenizer.ggml.tokens` at probe time;
+/// nothing in the front end assumes their numeric positions.
+const KOKORO_UNICODE_TOKEN_SYMBOLS: &[&str] = &[
+    "\u{2014}", "\u{2026}", "\u{201C}", "\u{201D}", "\u{0303}", "\u{02A3}", "\u{02A5}", "\u{02A6}",
+    "\u{02A8}", "\u{1D5D}", "\u{1D4A}", "\u{0251}", "\u{0250}", "\u{0252}", "\u{00E6}", "\u{03B2}",
+    "\u{0254}", "\u{0255}", "\u{00E7}", "\u{0256}", "\u{00F0}", "\u{02A4}", "\u{0259}", "\u{025A}",
+    "\u{025B}", "\u{025C}", "\u{025F}", "\u{0261}", "\u{0265}", "\u{0268}", "\u{026A}", "\u{029D}",
+    "\u{026F}", "\u{0270}", "\u{014B}", "\u{0273}", "\u{0272}", "\u{0274}", "\u{00F8}", "\u{0278}",
+    "\u{03B8}", "\u{0153}", "\u{0279}", "\u{027E}", "\u{027B}", "\u{0281}", "\u{027D}", "\u{0282}",
+    "\u{0283}", "\u{0288}", "\u{02A7}", "\u{028A}", "\u{028B}", "\u{028C}", "\u{0263}", "\u{0264}",
+    "\u{03C7}", "\u{028E}", "\u{0292}", "\u{0294}", "\u{02C8}", "\u{02CC}", "\u{02D0}", "\u{02B0}",
+    "\u{02B2}", "\u{1D7B}",
+];
+
+const KOKORO_UNICODE_TOKEN_SYMBOL_COUNT: usize = KOKORO_UNICODE_TOKEN_SYMBOLS.len();
+
+/// The template's exact non-word punctuation set.
+const KOKORO_NQP: &str = ";:,.!?—…";
+
+/// The template's exact symbol-expansion table.
+const KOKORO_SYMBOLS: [(char, &str); 4] =
+    [('%', "percent"), ('&', "and"), ('+', "plus"), ('@', "at")];
+
 /// Verified Kokoro-82M text encoder (`kokoro-82m.gguf`) metadata and tensor map.
 #[derive(Debug, Clone, Copy)]
 pub struct KokoroEncoderSpec {
@@ -393,6 +503,11 @@ pub struct KokoroEncoderSpec {
     pub data_start: u64,
     /// Direct single-byte ASCII -> token ID mapping read from `tokenizer.ggml.tokens`.
     pub ascii_token_map: [u16; 128],
+    /// Token IDs for the supported non-ASCII symbols, in the same order as
+    /// `KOKORO_UNICODE_TOKEN_SYMBOLS` and read from the real token list.
+    pub unicode_token_map: [u16; KOKORO_UNICODE_TOKEN_SYMBOL_COUNT],
+    /// FNV-1a-64 fingerprint of the embedded `tokenizer.chat_template.tts`.
+    pub tts_template_fingerprint: u64,
     pub token_embd: KokoroTensorSlice,
     pub position_embd: KokoroTensorSlice,
     pub token_embd_norm_w: KokoroTensorSlice,
@@ -442,6 +557,2634 @@ impl KokoroEncoderSpec {
             count += 1;
         }
         count
+    }
+}
+
+/// One compact English pronunciation from the checkpoint's TTS inventory.
+///
+/// This is deliberately a small subset of the English words used by a normal
+/// utterance, not a copy of the upstream misaki lexicon. Unknown words use the
+/// deterministic approximation in `fallback_lts` below.
+#[derive(Clone, Copy)]
+struct KokoroLexiconEntry {
+    word: &'static str,
+    ipa: &'static str,
+}
+
+const KOKORO_LEXICON: &[KokoroLexiconEntry] = &[
+    // The template's exact ONES list.
+    //
+    // WHY these are not respelled to a "standard" English form: the template's
+    // `card()` expands a number to one of these *words* and reads it back
+    // through `lookup()`, which returns the checkpoint's own
+    // `tokenizer.tts_dict.gold` value -- so -teen reads nˌIntˈin rather than a
+    // spelling of "nineteen". Upstream misaki's `us_gold.json` carries the same
+    // values, which is the reference this port is named for.
+    KokoroLexiconEntry {
+        word: "zero",
+        ipa: "z\u{02C8}\u{026A}\u{0279}O",
+    },
+    KokoroLexiconEntry {
+        word: "one",
+        ipa: "w\u{02C8}\u{028C}n",
+    },
+    KokoroLexiconEntry {
+        word: "two",
+        ipa: "t\u{02C8}u",
+    },
+    KokoroLexiconEntry {
+        word: "three",
+        ipa: "\u{03B8}\u{0279}\u{02C8}i",
+    },
+    KokoroLexiconEntry {
+        word: "four",
+        ipa: "f\u{02C8}\u{0254}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "five",
+        ipa: "f\u{02C8}Iv",
+    },
+    KokoroLexiconEntry {
+        word: "six",
+        ipa: "s\u{02C8}\u{026A}ks",
+    },
+    KokoroLexiconEntry {
+        word: "seven",
+        ipa: "s\u{02C8}\u{025B}v\u{0259}n",
+    },
+    KokoroLexiconEntry {
+        word: "eight",
+        ipa: "\u{02C8}At",
+    },
+    KokoroLexiconEntry {
+        word: "nine",
+        ipa: "n\u{02C8}In",
+    },
+    KokoroLexiconEntry {
+        word: "ten",
+        ipa: "t\u{02C8}\u{025B}n",
+    },
+    KokoroLexiconEntry {
+        word: "eleven",
+        ipa: "\u{0259}l\u{02C8}\u{025B}v\u{1D4A}n",
+    },
+    KokoroLexiconEntry {
+        word: "twelve",
+        ipa: "tw\u{02C8}\u{025B}lv",
+    },
+    KokoroLexiconEntry {
+        word: "thirteen",
+        ipa: "\u{03B8}\u{02CC}\u{025C}\u{0279}t\u{02C8}in",
+    },
+    KokoroLexiconEntry {
+        word: "fourteen",
+        ipa: "f\u{02CC}\u{0254}\u{0279}t\u{02C8}in",
+    },
+    KokoroLexiconEntry {
+        word: "fifteen",
+        ipa: "f\u{02CC}\u{026A}ft\u{02C8}in",
+    },
+    KokoroLexiconEntry {
+        word: "sixteen",
+        ipa: "s\u{02CC}\u{026A}kst\u{02C8}in",
+    },
+    KokoroLexiconEntry {
+        word: "seventeen",
+        ipa: "s\u{02CC}\u{025B}v\u{0259}nt\u{02C8}in",
+    },
+    KokoroLexiconEntry {
+        word: "eighteen",
+        ipa: "\u{02CC}At\u{02C8}in",
+    },
+    KokoroLexiconEntry {
+        word: "nineteen",
+        ipa: "n\u{02CC}Int\u{02C8}in",
+    },
+    // The template's exact TENS list.
+    KokoroLexiconEntry {
+        word: "twenty",
+        ipa: "tw\u{02C8}\u{025B}nti",
+    },
+    KokoroLexiconEntry {
+        word: "thirty",
+        ipa: "\u{03B8}\u{02C8}\u{025C}\u{0279}\u{027E}i",
+    },
+    KokoroLexiconEntry {
+        word: "forty",
+        ipa: "f\u{02C8}\u{0254}\u{0279}\u{027E}i",
+    },
+    KokoroLexiconEntry {
+        word: "fifty",
+        ipa: "f\u{02C8}\u{026A}fti",
+    },
+    KokoroLexiconEntry {
+        word: "sixty",
+        ipa: "s\u{02C8}\u{026A}ksti",
+    },
+    KokoroLexiconEntry {
+        word: "seventy",
+        ipa: "s\u{02C8}\u{025B}v\u{0259}nti",
+    },
+    KokoroLexiconEntry {
+        word: "eighty",
+        ipa: "\u{02C8}A\u{027E}i",
+    },
+    KokoroLexiconEntry {
+        word: "ninety",
+        ipa: "n\u{02C8}Indi",
+    },
+    // The template's exact SCALES list.
+    KokoroLexiconEntry {
+        word: "hundred",
+        ipa: "h\u{02C8}\u{028C}nd\u{0279}\u{0259}d",
+    },
+    KokoroLexiconEntry {
+        word: "thousand",
+        ipa: "\u{03B8}\u{02C8}Wz\u{1D4A}nd",
+    },
+    KokoroLexiconEntry {
+        word: "million",
+        ipa: "m\u{02C8}\u{026A}lj\u{1D4A}n",
+    },
+    KokoroLexiconEntry {
+        word: "billion",
+        ipa: "b\u{02C8}\u{026A}lj\u{0259}n",
+    },
+    KokoroLexiconEntry {
+        word: "trillion",
+        ipa: "t\u{0279}\u{02C8}\u{026A}lj\u{0259}n",
+    },
+    // The template's irregular ordinal list.
+    KokoroLexiconEntry {
+        word: "zeroth",
+        ipa: "z\u{02C8}\u{026A}\u{0279}O\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "first",
+        ipa: "f\u{02C8}\u{025C}\u{0279}st",
+    },
+    KokoroLexiconEntry {
+        word: "second",
+        ipa: "s\u{02C8}\u{025B}k\u{0259}nd",
+    },
+    KokoroLexiconEntry {
+        word: "third",
+        ipa: "\u{03B8}\u{02C8}\u{025C}\u{0279}d",
+    },
+    KokoroLexiconEntry {
+        word: "fourth",
+        ipa: "f\u{02C8}\u{0254}\u{0279}\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "fifth",
+        ipa: "f\u{02C8}\u{026A}f\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "sixth",
+        ipa: "s\u{02C8}\u{026A}ks\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "seventh",
+        ipa: "s\u{02C8}\u{025B}v\u{0259}n\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "eighth",
+        ipa: "\u{02C8}A\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "ninth",
+        ipa: "n\u{02C8}In\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "tenth",
+        ipa: "t\u{02C8}\u{025B}n\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "eleventh",
+        ipa: "\u{0259}l\u{02C8}\u{025B}v\u{0259}n\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "twelfth",
+        ipa: "tw\u{02C8}\u{025B}lf\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "thirteenth",
+        ipa: "\u{03B8}\u{02CC}\u{025C}\u{0279}t\u{02C8}in\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "fourteenth",
+        ipa: "f\u{02CC}\u{0254}\u{0279}t\u{02C8}in\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "fifteenth",
+        ipa: "f\u{02CC}\u{026A}ft\u{02C8}in\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "sixteenth",
+        ipa: "s\u{02CC}\u{026A}kst\u{02C8}in\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "seventeenth",
+        ipa: "s\u{02CC}\u{025B}v\u{0259}nt\u{02C8}in\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "eighteenth",
+        ipa: "\u{02CC}Att\u{02C8}in\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "nineteenth",
+        ipa: "n\u{02CC}Int\u{02C8}in\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "twentieth",
+        ipa: "tw\u{02C8}\u{025B}nti\u{0259}\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "thirtieth",
+        ipa: "\u{03B8}\u{02C8}\u{025C}\u{0279}\u{027E}i\u{0259}\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "fortieth",
+        ipa: "f\u{02C8}\u{0254}\u{0279}\u{027E}i\u{0259}\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "fiftieth",
+        ipa: "f\u{02C8}\u{026A}fti\u{0259}\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "sixtieth",
+        ipa: "s\u{02C8}\u{026A}ksti\u{0259}\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "seventieth",
+        ipa: "s\u{02C8}\u{025B}v\u{0259}nti\u{0259}\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "eightieth",
+        ipa: "\u{02C8}A\u{027E}i\u{0259}\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "ninetieth",
+        ipa: "n\u{02C8}Indi\u{0259}\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "hundredth",
+        ipa: "h\u{02C8}\u{028C}nd\u{0279}\u{0259}d\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "thousandth",
+        ipa: "\u{03B8}\u{02C8}Wz\u{1D4A}n\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "millionth",
+        ipa: "m\u{02C8}\u{026A}lj\u{0259}n\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "billionth",
+        ipa: "b\u{02C8}\u{026A}lj\u{0259}n\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "trillionth",
+        ipa: "t\u{0279}\u{02C8}\u{026A}lj\u{0259}n\u{03B8}",
+    },
+    // Symbols and common function words.
+    KokoroLexiconEntry {
+        word: "percent",
+        ipa: "p\u{0259}\u{0279}s\u{02C8}\u{025B}nt",
+    },
+    KokoroLexiconEntry {
+        word: "and",
+        ipa: "\u{00E6}nd",
+    },
+    KokoroLexiconEntry {
+        word: "plus",
+        ipa: "pl\u{02C8}\u{028C}s",
+    },
+    KokoroLexiconEntry {
+        word: "at",
+        ipa: "\u{00E6}t",
+    },
+    KokoroLexiconEntry {
+        word: "point",
+        ipa: "p\u{02C8}Ynt",
+    },
+    KokoroLexiconEntry {
+        word: "minus",
+        ipa: "m\u{02C8}In\u{0259}s",
+    },
+    KokoroLexiconEntry {
+        word: "oh",
+        ipa: "\u{02C8}O",
+    },
+    KokoroLexiconEntry {
+        word: "dollar",
+        ipa: "d\u{02C8}\u{0251}l\u{0259}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "dollars",
+        ipa: "d\u{02C8}\u{0251}l\u{0259}\u{0279}z",
+    },
+    KokoroLexiconEntry {
+        word: "cent",
+        ipa: "s\u{02C8}\u{025B}nt",
+    },
+    KokoroLexiconEntry {
+        word: "cents",
+        ipa: "s\u{02C8}\u{025B}nts",
+    },
+    KokoroLexiconEntry {
+        word: "pound",
+        ipa: "p\u{02C8}Wnd",
+    },
+    KokoroLexiconEntry {
+        word: "pounds",
+        ipa: "p\u{02C8}Wndz",
+    },
+    KokoroLexiconEntry {
+        word: "pence",
+        ipa: "p\u{02C8}\u{025B}ns",
+    },
+    KokoroLexiconEntry {
+        word: "euro",
+        ipa: "j\u{02C8}\u{028A}\u{0279}O",
+    },
+    KokoroLexiconEntry {
+        word: "euros",
+        ipa: "j\u{02C8}\u{028A}\u{0279}Oz",
+    },
+    KokoroLexiconEntry {
+        word: "'s",
+        ipa: "s",
+    },
+    KokoroLexiconEntry {
+        word: "a",
+        ipa: "A",
+    },
+    KokoroLexiconEntry {
+        word: "an",
+        ipa: "\u{00E6}n",
+    },
+    KokoroLexiconEntry {
+        word: "are",
+        ipa: "\u{0251}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "as",
+        ipa: "\u{00E6}z",
+    },
+    KokoroLexiconEntry {
+        word: "be",
+        ipa: "bi",
+    },
+    KokoroLexiconEntry {
+        word: "been",
+        ipa: "b\u{026A}n",
+    },
+    KokoroLexiconEntry {
+        word: "but",
+        ipa: "b\u{02CC}\u{028C}t",
+    },
+    KokoroLexiconEntry {
+        word: "by",
+        ipa: "bI",
+    },
+    KokoroLexiconEntry {
+        word: "for",
+        ipa: "f\u{0254}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "from",
+        ipa: "f\u{0279}\u{028C}m",
+    },
+    KokoroLexiconEntry {
+        word: "had",
+        ipa: "h\u{00E6}d",
+    },
+    KokoroLexiconEntry {
+        word: "has",
+        ipa: "h\u{00E6}z",
+    },
+    KokoroLexiconEntry {
+        word: "have",
+        ipa: "h\u{00E6}v",
+    },
+    KokoroLexiconEntry {
+        word: "he",
+        ipa: "hi",
+    },
+    KokoroLexiconEntry {
+        word: "her",
+        ipa: "h\u{025C}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "here",
+        ipa: "h\u{02C8}\u{026A}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "him",
+        ipa: "h\u{02CC}\u{026A}m",
+    },
+    KokoroLexiconEntry {
+        word: "his",
+        ipa: "h\u{026A}z",
+    },
+    KokoroLexiconEntry {
+        word: "i",
+        ipa: "\u{02C8}I",
+    },
+    KokoroLexiconEntry {
+        word: "if",
+        ipa: "\u{026A}f",
+    },
+    KokoroLexiconEntry {
+        word: "in",
+        ipa: "\u{026A}n",
+    },
+    KokoroLexiconEntry {
+        word: "is",
+        ipa: "\u{026A}z",
+    },
+    KokoroLexiconEntry {
+        word: "it",
+        ipa: "\u{026A}t",
+    },
+    KokoroLexiconEntry {
+        word: "its",
+        ipa: "\u{026A}ts",
+    },
+    KokoroLexiconEntry {
+        word: "me",
+        ipa: "m\u{02CC}i",
+    },
+    KokoroLexiconEntry {
+        word: "my",
+        ipa: "mI",
+    },
+    KokoroLexiconEntry {
+        word: "of",
+        ipa: "\u{028C}v",
+    },
+    KokoroLexiconEntry {
+        word: "on",
+        ipa: "\u{02CC}\u{0254}n",
+    },
+    KokoroLexiconEntry {
+        word: "or",
+        ipa: "\u{0254}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "our",
+        ipa: "\u{02CC}W\u{0259}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "out",
+        ipa: "\u{02C8}Wt",
+    },
+    KokoroLexiconEntry {
+        word: "she",
+        ipa: "\u{0283}i",
+    },
+    KokoroLexiconEntry {
+        word: "so",
+        ipa: "s\u{02CC}O",
+    },
+    KokoroLexiconEntry {
+        word: "than",
+        ipa: "\u{00F0}\u{0259}n",
+    },
+    KokoroLexiconEntry {
+        word: "that",
+        ipa: "\u{00F0}\u{00E6}t",
+    },
+    KokoroLexiconEntry {
+        word: "the",
+        ipa: "\u{00F0}i",
+    },
+    KokoroLexiconEntry {
+        word: "their",
+        ipa: "\u{00F0}\u{025B}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "them",
+        ipa: "\u{00F0}\u{02CC}\u{025B}m",
+    },
+    KokoroLexiconEntry {
+        word: "then",
+        ipa: "\u{00F0}\u{02C8}\u{025B}n",
+    },
+    KokoroLexiconEntry {
+        word: "there",
+        ipa: "\u{00F0}\u{025B}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "they",
+        ipa: "\u{00F0}A",
+    },
+    KokoroLexiconEntry {
+        word: "this",
+        ipa: "\u{00F0}\u{026A}s",
+    },
+    KokoroLexiconEntry {
+        word: "to",
+        ipa: "tu",
+    },
+    KokoroLexiconEntry {
+        word: "was",
+        ipa: "w\u{028C}z",
+    },
+    KokoroLexiconEntry {
+        word: "we",
+        ipa: "wi",
+    },
+    KokoroLexiconEntry {
+        word: "were",
+        ipa: "w\u{025C}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "what",
+        ipa: "w\u{02CC}\u{028C}t",
+    },
+    KokoroLexiconEntry {
+        word: "when",
+        ipa: "w\u{02CC}\u{025B}n",
+    },
+    KokoroLexiconEntry {
+        word: "where",
+        ipa: "w\u{02CC}\u{025B}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "which",
+        ipa: "w\u{02CC}\u{026A}\u{02A7}",
+    },
+    KokoroLexiconEntry {
+        word: "who",
+        ipa: "h\u{02CC}u",
+    },
+    KokoroLexiconEntry {
+        word: "why",
+        ipa: "w\u{02CC}I",
+    },
+    KokoroLexiconEntry {
+        word: "will",
+        ipa: "w\u{026A}l",
+    },
+    KokoroLexiconEntry {
+        word: "with",
+        ipa: "w\u{026A}\u{00F0}",
+    },
+    KokoroLexiconEntry {
+        word: "would",
+        ipa: "w\u{028A}d",
+    },
+    KokoroLexiconEntry {
+        word: "you",
+        ipa: "ju",
+    },
+    KokoroLexiconEntry {
+        word: "your",
+        ipa: "j\u{028A}\u{0279}",
+    },
+    // Common words used to exercise the template's suffix rules.
+    KokoroLexiconEntry {
+        word: "hello",
+        ipa: "h\u{0259}l\u{02C8}O",
+    },
+    KokoroLexiconEntry {
+        word: "world",
+        ipa: "w\u{02C8}\u{025C}\u{0279}ld",
+    },
+    KokoroLexiconEntry {
+        word: "test",
+        ipa: "t\u{02C8}\u{025B}st",
+    },
+    // WHY `check` and `tic` are here and `rock`/`tick` are not: the values are
+    // verbatim from the checkpoint's `tokenizer.tts_dict.gold`, and each one is
+    // the stem the template's `stem_ing` rules resolve a `-cking` word to.
+    // `check` is the `word[:-3]` stem (line 223) of "checking"; `tic` is the
+    // `word[:-4]` stem (line 225) of "ticking", which is what exercises the
+    // `ck` half of that one rule.
+    KokoroLexiconEntry {
+        word: "check",
+        ipa: "\u{02A7}\u{02C8}\u{025B}k",
+    },
+    KokoroLexiconEntry {
+        word: "tic",
+        ipa: "t\u{02C8}\u{026A}k",
+    },
+    KokoroLexiconEntry {
+        word: "speech",
+        ipa: "sp\u{02C8}i\u{02A7}",
+    },
+    KokoroLexiconEntry {
+        word: "phone",
+        ipa: "f\u{02C8}On",
+    },
+    KokoroLexiconEntry {
+        word: "system",
+        ipa: "s\u{02C8}\u{026A}st\u{0259}m",
+    },
+    KokoroLexiconEntry {
+        word: "service",
+        ipa: "s\u{02C8}\u{025C}\u{0279}v\u{0259}s",
+    },
+    KokoroLexiconEntry {
+        word: "inter",
+        ipa: "\u{026A}nt\u{02C8}\u{025C}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "os",
+        ipa: "\u{02C8}\u{0251}s",
+    },
+    KokoroLexiconEntry {
+        word: "cat",
+        ipa: "k\u{02C8}\u{00E6}t",
+    },
+    KokoroLexiconEntry {
+        word: "dog",
+        ipa: "d\u{02C8}\u{0254}\u{0261}",
+    },
+    KokoroLexiconEntry {
+        word: "run",
+        ipa: "\u{0279}\u{02C8}\u{028C}n",
+    },
+    KokoroLexiconEntry {
+        word: "want",
+        ipa: "w\u{02C8}\u{0251}nt",
+    },
+    KokoroLexiconEntry {
+        word: "work",
+        ipa: "w\u{02C8}\u{025C}\u{0279}k",
+    },
+    KokoroLexiconEntry {
+        word: "play",
+        ipa: "pl\u{02C8}A",
+    },
+    KokoroLexiconEntry {
+        word: "help",
+        ipa: "h\u{02C8}\u{025B}lp",
+    },
+    KokoroLexiconEntry {
+        word: "call",
+        ipa: "k\u{02C8}\u{0254}l",
+    },
+    KokoroLexiconEntry {
+        word: "talk",
+        ipa: "t\u{02C8}\u{0254}k",
+    },
+    KokoroLexiconEntry {
+        word: "bake",
+        ipa: "b\u{02C8}Ak",
+    },
+    KokoroLexiconEntry {
+        word: "stop",
+        ipa: "st\u{02C8}\u{0251}p",
+    },
+    KokoroLexiconEntry {
+        word: "plan",
+        ipa: "pl\u{02C8}\u{00E6}n",
+    },
+    KokoroLexiconEntry {
+        word: "hope",
+        ipa: "h\u{02C8}Op",
+    },
+    KokoroLexiconEntry {
+        word: "open",
+        ipa: "\u{02C8}Op\u{1D4A}n",
+    },
+    KokoroLexiconEntry {
+        word: "listen",
+        ipa: "l\u{02C8}\u{026A}s\u{1D4A}n",
+    },
+    KokoroLexiconEntry {
+        word: "speak",
+        ipa: "sp\u{02C8}ik",
+    },
+    KokoroLexiconEntry {
+        word: "read",
+        ipa: "\u{0279}\u{02C8}id",
+    },
+    KokoroLexiconEntry {
+        word: "write",
+        ipa: "\u{0279}\u{02C8}It",
+    },
+    KokoroLexiconEntry {
+        word: "send",
+        ipa: "s\u{02C8}\u{025B}nd",
+    },
+    KokoroLexiconEntry {
+        word: "make",
+        ipa: "m\u{02CC}Ak",
+    },
+    KokoroLexiconEntry {
+        word: "take",
+        ipa: "t\u{02C8}Ak",
+    },
+    KokoroLexiconEntry {
+        word: "come",
+        ipa: "k\u{02C8}\u{028C}m",
+    },
+    KokoroLexiconEntry {
+        word: "go",
+        ipa: "\u{0261}\u{02CC}O",
+    },
+    KokoroLexiconEntry {
+        word: "see",
+        ipa: "s\u{02C8}i",
+    },
+    KokoroLexiconEntry {
+        word: "know",
+        ipa: "n\u{02C8}O",
+    },
+    KokoroLexiconEntry {
+        word: "think",
+        ipa: "\u{03B8}\u{02C8}\u{026A}\u{014B}k",
+    },
+    KokoroLexiconEntry {
+        word: "say",
+        ipa: "s\u{02C8}A",
+    },
+    KokoroLexiconEntry {
+        word: "tell",
+        ipa: "t\u{02C8}\u{025B}l",
+    },
+    KokoroLexiconEntry {
+        word: "ask",
+        ipa: "\u{02C8}\u{00E6}sk",
+    },
+    KokoroLexiconEntry {
+        word: "use",
+        ipa: "j\u{02C8}uz",
+    },
+    KokoroLexiconEntry {
+        word: "find",
+        ipa: "f\u{02C8}Ind",
+    },
+    KokoroLexiconEntry {
+        word: "give",
+        ipa: "\u{0261}\u{02C8}\u{026A}v",
+    },
+    KokoroLexiconEntry {
+        word: "need",
+        ipa: "n\u{02C8}id",
+    },
+    KokoroLexiconEntry {
+        word: "feel",
+        ipa: "f\u{02C8}il",
+    },
+    KokoroLexiconEntry {
+        word: "become",
+        ipa: "b\u{0259}k\u{02C8}\u{028C}m",
+    },
+    KokoroLexiconEntry {
+        word: "leave",
+        ipa: "l\u{02C8}iv",
+    },
+    KokoroLexiconEntry {
+        word: "put",
+        ipa: "p\u{02CC}\u{028A}t",
+    },
+    KokoroLexiconEntry {
+        word: "mean",
+        ipa: "m\u{02C8}in",
+    },
+    KokoroLexiconEntry {
+        word: "keep",
+        ipa: "k\u{02C8}ip",
+    },
+    KokoroLexiconEntry {
+        word: "let",
+        ipa: "l\u{02C8}\u{025B}t",
+    },
+    KokoroLexiconEntry {
+        word: "begin",
+        ipa: "b\u{0259}\u{0261}\u{02C8}\u{026A}n",
+    },
+    KokoroLexiconEntry {
+        word: "seem",
+        ipa: "s\u{02C8}im",
+    },
+    KokoroLexiconEntry {
+        word: "walk",
+        ipa: "w\u{02C8}\u{0254}k",
+    },
+    KokoroLexiconEntry {
+        word: "sing",
+        ipa: "s\u{02C8}\u{026A}\u{014B}",
+    },
+    KokoroLexiconEntry {
+        word: "box",
+        ipa: "b\u{02C8}\u{0251}ks",
+    },
+    KokoroLexiconEntry {
+        word: "baby",
+        ipa: "b\u{02C8}Abi",
+    },
+    KokoroLexiconEntry {
+        word: "meet",
+        ipa: "m\u{02C8}it",
+    },
+    KokoroLexiconEntry {
+        word: "yes",
+        ipa: "j\u{02C8}\u{025B}s",
+    },
+    KokoroLexiconEntry {
+        word: "no",
+        ipa: "n\u{02C8}O",
+    },
+    KokoroLexiconEntry {
+        word: "okay",
+        ipa: "\u{02CC}Ok\u{02C8}A",
+    },
+    KokoroLexiconEntry {
+        word: "hi",
+        ipa: "h\u{02C8}I",
+    },
+    KokoroLexiconEntry {
+        word: "hey",
+        ipa: "h\u{02C8}A",
+    },
+    KokoroLexiconEntry {
+        word: "good",
+        ipa: "\u{0261}\u{02C8}\u{028A}d",
+    },
+    KokoroLexiconEntry {
+        word: "morning",
+        ipa: "m\u{02C8}\u{0254}\u{0279}n\u{026A}\u{014B}",
+    },
+    KokoroLexiconEntry {
+        word: "night",
+        ipa: "n\u{02C8}It",
+    },
+    KokoroLexiconEntry {
+        word: "today",
+        ipa: "t\u{0259}d\u{02C8}A",
+    },
+    KokoroLexiconEntry {
+        word: "tomorrow",
+        ipa: "t\u{0259}m\u{02C8}\u{0251}\u{0279}O",
+    },
+    KokoroLexiconEntry {
+        word: "now",
+        ipa: "n\u{02C8}W",
+    },
+    KokoroLexiconEntry {
+        word: "all",
+        ipa: "\u{02C8}\u{0254}l",
+    },
+    KokoroLexiconEntry {
+        word: "some",
+        ipa: "s\u{02CC}\u{028C}m",
+    },
+    KokoroLexiconEntry {
+        word: "any",
+        ipa: "\u{02C8}\u{025B}ni",
+    },
+    KokoroLexiconEntry {
+        word: "each",
+        ipa: "\u{02C8}i\u{02A7}",
+    },
+    KokoroLexiconEntry {
+        word: "every",
+        ipa: "\u{02C8}\u{025B}v\u{0259}\u{0279}i",
+    },
+    KokoroLexiconEntry {
+        word: "both",
+        ipa: "b\u{02C8}O\u{03B8}",
+    },
+    KokoroLexiconEntry {
+        word: "few",
+        ipa: "fj\u{02C8}u",
+    },
+    KokoroLexiconEntry {
+        word: "more",
+        ipa: "m\u{02C8}\u{0254}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "most",
+        ipa: "m\u{02C8}Ost",
+    },
+    KokoroLexiconEntry {
+        word: "other",
+        ipa: "\u{02C8}\u{028C}\u{00F0}\u{0259}\u{0279}",
+    },
+    KokoroLexiconEntry {
+        word: "such",
+        ipa: "s\u{02C8}\u{028C}\u{02A7}",
+    },
+    KokoroLexiconEntry {
+        word: "only",
+        ipa: "\u{02C8}Onli",
+    },
+    KokoroLexiconEntry {
+        word: "own",
+        ipa: "\u{02C8}On",
+    },
+    KokoroLexiconEntry {
+        word: "same",
+        ipa: "s\u{02C8}Am",
+    },
+    KokoroLexiconEntry {
+        word: "very",
+        ipa: "v\u{02C8}\u{025B}\u{0279}i",
+    },
+    KokoroLexiconEntry {
+        word: "can",
+        ipa: "k\u{00E6}n",
+    },
+    KokoroLexiconEntry {
+        word: "just",
+        ipa: "\u{02A4}\u{02C8}\u{028C}st",
+    },
+    KokoroLexiconEntry {
+        word: "should",
+        ipa: "\u{0283}\u{02CC}\u{028A}d",
+    },
+];
+
+const KOKORO_ONES: [&str; 20] = [
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+];
+
+const KOKORO_TENS: [&str; 10] = [
+    "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+];
+
+const KOKORO_SCALES: [(u64, &str); 4] = [
+    (1_000_000_000_000, "trillion"),
+    (1_000_000_000, "billion"),
+    (1_000_000, "million"),
+    (1_000, "thousand"),
+];
+
+#[derive(Clone, Copy)]
+struct KokoroIrregularOrdinal {
+    card_word: &'static str,
+    ordinal_word: &'static str,
+}
+
+/// The template's exact irregular-ordinal map.
+const KOKORO_IRREGULAR_ORDINALS: [KokoroIrregularOrdinal; 7] = [
+    KokoroIrregularOrdinal {
+        card_word: "one",
+        ordinal_word: "first",
+    },
+    KokoroIrregularOrdinal {
+        card_word: "two",
+        ordinal_word: "second",
+    },
+    KokoroIrregularOrdinal {
+        card_word: "three",
+        ordinal_word: "third",
+    },
+    KokoroIrregularOrdinal {
+        card_word: "five",
+        ordinal_word: "fifth",
+    },
+    KokoroIrregularOrdinal {
+        card_word: "eight",
+        ordinal_word: "eighth",
+    },
+    KokoroIrregularOrdinal {
+        card_word: "nine",
+        ordinal_word: "ninth",
+    },
+    KokoroIrregularOrdinal {
+        card_word: "twelve",
+        ordinal_word: "twelfth",
+    },
+];
+
+const KOKORO_MAX_WORD_BYTES: usize = 128;
+const KOKORO_MAX_WORD_LIST_BYTES: usize = 256;
+const KOKORO_MAX_WORD_IPA_BYTES: usize = 512;
+
+/// Bounded UTF-8 IPA builder. It never grows its backing slice.
+struct KokoroPhonemeBuilder<'a> {
+    bytes: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> KokoroPhonemeBuilder<'a> {
+    fn new(bytes: &'a mut [u8]) -> Self {
+        Self { bytes, len: 0 }
+    }
+
+    fn push_str(&mut self, value: &str) -> Result<(), KokoroPhonemizerError> {
+        let end = self
+            .len
+            .checked_add(value.len())
+            .ok_or(KokoroPhonemizerError::OutputTooSmall)?;
+        if end > self.bytes.len() || end > KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES {
+            return Err(KokoroPhonemizerError::OutputTooSmall);
+        }
+        self.bytes[self.len..end].copy_from_slice(value.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+
+    fn push_char(&mut self, value: char) -> Result<(), KokoroPhonemizerError> {
+        let mut encoded = [0u8; 4];
+        self.push_str(value.encode_utf8(&mut encoded))
+    }
+}
+
+/// Bounded list of expansion words. Number expansion never allocates.
+struct KokoroWordList {
+    bytes: [u8; KOKORO_MAX_WORD_LIST_BYTES],
+    len: usize,
+}
+
+impl KokoroWordList {
+    fn new() -> Self {
+        Self {
+            bytes: [0u8; KOKORO_MAX_WORD_LIST_BYTES],
+            len: 0,
+        }
+    }
+
+    // WHY this is not `OutputTooSmall`: the list is this module's own fixed
+    // 256-byte buffer, and the only way to fill it is a number whose expansion
+    // is longer than that (for example `18446744073709551615`). A caller who is
+    // handed `OutputTooSmall` would grow a buffer that is not theirs to grow.
+    fn push_word(&mut self, word: &str) -> Result<(), KokoroPhonemizerError> {
+        let extra = word.len() + usize::from(self.len != 0);
+        let end = self
+            .len
+            .checked_add(extra)
+            .ok_or(KokoroPhonemizerError::WordListOverflow)?;
+        if end > self.bytes.len() {
+            return Err(KokoroPhonemizerError::WordListOverflow);
+        }
+        if self.len != 0 {
+            self.bytes[self.len] = b' ';
+            self.len += 1;
+        }
+        self.bytes[self.len..self.len + word.len()].copy_from_slice(word.as_bytes());
+        self.len += word.len();
+        Ok(())
+    }
+
+    fn last_word_bounds(&self) -> Option<(usize, usize)> {
+        if self.len == 0 {
+            return None;
+        }
+        let mut start = self.len;
+        while start > 0 && self.bytes[start - 1] != b' ' {
+            start -= 1;
+        }
+        Some((start, self.len))
+    }
+
+    fn replace_last_word(&mut self, replacement: &str) -> Result<(), KokoroPhonemizerError> {
+        let (start, _) = self
+            .last_word_bounds()
+            .ok_or(KokoroPhonemizerError::InvalidNumber)?;
+        let end = start + replacement.len();
+        if end > self.bytes.len() {
+            return Err(KokoroPhonemizerError::WordListOverflow);
+        }
+        self.bytes[start..end].copy_from_slice(replacement.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+fn kokoro_lexicon(word: &str) -> Option<&'static str> {
+    KOKORO_LEXICON
+        .iter()
+        .find(|entry| entry.word.as_bytes() == word.as_bytes())
+        .map(|entry| entry.ipa)
+}
+
+/// Whether the template's word rules read this character as a letter.
+///
+/// The template folds an accented Latin letter to its base letter before it
+/// scans (the FOLD table, lines 21-24), so "é" is a letter to it and the
+/// port reads it the same way.
+fn kokoro_is_letter(value: char) -> bool {
+    value.is_ascii_alphabetic() || kokoro_fold_latin(value).is_some()
+}
+
+/// The exact FOLD table from `tokenizer.chat_template.tts`, restricted to the
+/// Latin letters that can occur in an English word.
+fn kokoro_fold_latin(value: char) -> Option<&'static str> {
+    match value {
+        '\u{00E0}' | '\u{00E1}' | '\u{00E2}' | '\u{00E3}' | '\u{00E4}' | '\u{00E5}'
+        | '\u{0101}' | '\u{0103}' => Some("a"),
+        '\u{00C0}' | '\u{00C1}' | '\u{00C2}' | '\u{00C3}' | '\u{00C4}' | '\u{00C5}'
+        | '\u{0100}' | '\u{0102}' => Some("A"),
+        '\u{00E7}' | '\u{0107}' | '\u{010D}' => Some("c"),
+        '\u{00C7}' | '\u{0106}' | '\u{010C}' => Some("C"),
+        '\u{00E8}' | '\u{00E9}' | '\u{00EA}' | '\u{00EB}' | '\u{0113}' | '\u{0117}'
+        | '\u{0119}' | '\u{011B}' => Some("e"),
+        '\u{00C8}' | '\u{00C9}' | '\u{00CA}' | '\u{00CB}' | '\u{0112}' | '\u{0116}'
+        | '\u{0118}' | '\u{011A}' => Some("E"),
+        '\u{00EC}' | '\u{00ED}' | '\u{00EE}' | '\u{00EF}' | '\u{012B}' | '\u{0131}' => Some("i"),
+        '\u{00CC}' | '\u{00CD}' | '\u{00CE}' | '\u{00CF}' | '\u{012A}' | '\u{0130}' => Some("I"),
+        '\u{00F1}' | '\u{0144}' | '\u{0148}' => Some("n"),
+        '\u{00D1}' | '\u{0143}' | '\u{0147}' => Some("N"),
+        '\u{00F2}' | '\u{00F3}' | '\u{00F4}' | '\u{00F5}' | '\u{00F6}' | '\u{00F8}'
+        | '\u{014D}' | '\u{0151}' => Some("o"),
+        '\u{00D2}' | '\u{00D3}' | '\u{00D4}' | '\u{00D5}' | '\u{00D6}' | '\u{00D8}'
+        | '\u{014C}' | '\u{0150}' => Some("O"),
+        '\u{00F9}' | '\u{00FA}' | '\u{00FB}' | '\u{00FC}' | '\u{016B}' | '\u{016F}'
+        | '\u{0171}' => Some("u"),
+        '\u{00D9}' | '\u{00DA}' | '\u{00DB}' | '\u{00DC}' | '\u{016A}' | '\u{016E}'
+        | '\u{0170}' => Some("U"),
+        '\u{00FD}' | '\u{00FF}' => Some("y"),
+        '\u{00DD}' | '\u{0178}' => Some("Y"),
+        '\u{015B}' | '\u{0161}' | '\u{0219}' => Some("s"),
+        '\u{015A}' | '\u{0160}' | '\u{0218}' => Some("S"),
+        '\u{017A}' | '\u{017C}' | '\u{017E}' => Some("z"),
+        '\u{0179}' | '\u{017B}' | '\u{017D}' => Some("Z"),
+        '\u{0142}' => Some("l"),
+        '\u{0141}' => Some("L"),
+        '\u{00DF}' => Some("ss"),
+        '\u{00E6}' => Some("ae"),
+        '\u{00C6}' => Some("AE"),
+        '\u{0153}' => Some("oe"),
+        '\u{0152}' => Some("OE"),
+        _ => None,
+    }
+}
+
+fn kokoro_push_lts_piece(
+    builder: &mut KokoroPhonemeBuilder<'_>,
+    piece: &str,
+    stressed: &mut bool,
+) -> Result<(), KokoroPhonemizerError> {
+    for value in piece.chars() {
+        let is_vowel = matches!(
+            value,
+            'A' | 'E'
+                | 'I'
+                | 'O'
+                | 'U'
+                | 'Y'
+                | 'a'
+                | 'e'
+                | 'i'
+                | 'o'
+                | 'u'
+                | 'y'
+                | '\u{00E6}'
+                | '\u{0251}'
+                | '\u{0259}'
+                | '\u{025B}'
+                | '\u{026A}'
+                | '\u{028A}'
+                | '\u{028C}'
+                | '\u{0254}'
+        );
+        if is_vowel && !*stressed {
+            builder.push_char('\u{02C8}')?;
+            *stressed = true;
+        }
+        builder.push_char(value)?;
+    }
+    Ok(())
+}
+
+/// Deterministic letter-to-sound approximation for words outside the compact
+/// lexicon. It applies the template's doubled-consonant/`ck` normalization,
+/// then a small deterministic grapheme table. This is not misaki's learned LTS
+/// model and must not be presented as one.
+fn kokoro_fallback_lts(
+    word: &str,
+    out: &mut [u8; KOKORO_MAX_WORD_IPA_BYTES],
+) -> Result<usize, KokoroPhonemizerError> {
+    let mut normalized = [0u8; KOKORO_MAX_WORD_BYTES];
+    let mut normalized_len = 0usize;
+    for byte in word.bytes() {
+        if byte == b'\'' {
+            continue;
+        }
+        let lower = byte.to_ascii_lowercase();
+        if normalized_len >= normalized.len() {
+            return Err(KokoroPhonemizerError::InputTooLong);
+        }
+        normalized[normalized_len] = lower;
+        normalized_len += 1;
+    }
+
+    // The template's LTS normalization runs in two passes, and the order
+    // matters: first every doubled consonant says one sound, and then EVERY
+    // `ck` says one sound, wherever it is in the word. The template's own
+    // line is `w.s = w.s | replace('ck', 'k')`, which is a replacement over
+    // the whole word and not a check of its last two characters.
+    //
+    // WHY THE SECOND PASS EXISTS HERE: a trailing-only check read "backpack"
+    // as "backpak" where the template reads it as "bakpack". The word is
+    // outside the compact lexicon either way, so the two answers differ only
+    // in the fallback -- but the fallback is the only place this front end
+    // claims to follow the template's own normalization, so it has to follow
+    // it exactly.
+    let mut collapsed = [0u8; KOKORO_MAX_WORD_BYTES];
+    let mut collapsed_len = 0usize;
+    let mut index = 0usize;
+    while index < normalized_len {
+        let current = normalized[index];
+        let doubled = index + 1 < normalized_len
+            && normalized[index + 1] == current
+            && matches!(
+                current,
+                b'b' | b'c'
+                    | b'd'
+                    | b'f'
+                    | b'g'
+                    | b'h'
+                    | b'j'
+                    | b'k'
+                    | b'l'
+                    | b'm'
+                    | b'n'
+                    | b'p'
+                    | b'q'
+                    | b'r'
+                    | b's'
+                    | b't'
+                    | b'v'
+                    | b'w'
+                    | b'x'
+                    | b'y'
+                    | b'z'
+            );
+        if doubled {
+            index += 1;
+        }
+        if collapsed_len >= collapsed.len() {
+            return Err(KokoroPhonemizerError::InputTooLong);
+        }
+        collapsed[collapsed_len] = current;
+        collapsed_len += 1;
+        index += 1;
+    }
+
+    // The template's second pass: `ck` says one sound, wherever it is.
+    let mut folded = [0u8; KOKORO_MAX_WORD_BYTES];
+    let mut folded_len = 0usize;
+    let mut index = 0usize;
+    while index < collapsed_len {
+        let current = collapsed[index];
+        if current == b'c' && index + 1 < collapsed_len && collapsed[index + 1] == b'k' {
+            if folded_len >= folded.len() {
+                return Err(KokoroPhonemizerError::InputTooLong);
+            }
+            folded[folded_len] = b'k';
+            folded_len += 1;
+            index += 2;
+            continue;
+        }
+        if folded_len >= folded.len() {
+            return Err(KokoroPhonemizerError::InputTooLong);
+        }
+        folded[folded_len] = current;
+        folded_len += 1;
+        index += 1;
+    }
+    let collapsed = folded;
+    let collapsed_len = folded_len;
+
+    let mut builder = KokoroPhonemeBuilder::new(out);
+    let mut stressed = false;
+    let mut index = 0usize;
+    while index < collapsed_len {
+        let remaining = collapsed_len - index;
+        let has = |needle: &[u8]| {
+            remaining >= needle.len() && &collapsed[index..index + needle.len()] == needle
+        };
+        let next_is_vowel = |pos: usize| {
+            pos < collapsed_len && matches!(collapsed[pos], b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+        };
+
+        if has(b"tch") {
+            kokoro_push_lts_piece(&mut builder, "t\u{0283}", &mut stressed)?;
+            index += 3;
+        } else if has(b"ch") {
+            kokoro_push_lts_piece(&mut builder, "t\u{0283}", &mut stressed)?;
+            index += 2;
+        } else if has(b"sh") {
+            kokoro_push_lts_piece(&mut builder, "\u{0283}", &mut stressed)?;
+            index += 2;
+        } else if has(b"th") {
+            kokoro_push_lts_piece(&mut builder, "\u{03B8}", &mut stressed)?;
+            index += 2;
+        } else if has(b"ph") {
+            kokoro_push_lts_piece(&mut builder, "f", &mut stressed)?;
+            index += 2;
+        } else if has(b"ng") {
+            kokoro_push_lts_piece(&mut builder, "\u{014B}", &mut stressed)?;
+            index += 2;
+        } else if has(b"qu") {
+            kokoro_push_lts_piece(&mut builder, "kw", &mut stressed)?;
+            index += 2;
+        } else if has(b"ck") {
+            kokoro_push_lts_piece(&mut builder, "k", &mut stressed)?;
+            index += 2;
+        } else if has(b"gh") {
+            index += 2;
+        } else if has(b"kn") {
+            kokoro_push_lts_piece(&mut builder, "n", &mut stressed)?;
+            index += 2;
+        } else if has(b"wr") {
+            kokoro_push_lts_piece(&mut builder, "\u{0279}", &mut stressed)?;
+            index += 2;
+        } else if has(b"ee") {
+            kokoro_push_lts_piece(&mut builder, "i", &mut stressed)?;
+            index += 2;
+        } else if has(b"ea") {
+            kokoro_push_lts_piece(&mut builder, "i", &mut stressed)?;
+            index += 2;
+        } else if has(b"oo") {
+            kokoro_push_lts_piece(&mut builder, "u", &mut stressed)?;
+            index += 2;
+        } else if has(b"ou") || has(b"ow") {
+            kokoro_push_lts_piece(&mut builder, "a\u{028A}", &mut stressed)?;
+            index += 2;
+        } else if has(b"oi") || has(b"oy") {
+            kokoro_push_lts_piece(&mut builder, "\u{0254}\u{026A}", &mut stressed)?;
+            index += 2;
+        } else if has(b"ai") || has(b"ay") {
+            kokoro_push_lts_piece(&mut builder, "e\u{026A}", &mut stressed)?;
+            index += 2;
+        } else if has(b"au") || has(b"aw") {
+            kokoro_push_lts_piece(&mut builder, "\u{0254}", &mut stressed)?;
+            index += 2;
+        } else if has(b"ar") {
+            kokoro_push_lts_piece(&mut builder, "\u{0251}\u{0279}", &mut stressed)?;
+            index += 2;
+        } else if has(b"or") {
+            kokoro_push_lts_piece(&mut builder, "\u{0254}\u{0279}", &mut stressed)?;
+            index += 2;
+        } else if has(b"er") || has(b"ir") || has(b"ur") {
+            kokoro_push_lts_piece(&mut builder, "\u{0259}\u{0279}", &mut stressed)?;
+            index += 2;
+        } else {
+            let current = collapsed[index];
+            if current == b'e' && index + 1 == collapsed_len && collapsed_len > 2 {
+                index += 1;
+                continue;
+            }
+            let piece: &str = match current {
+                b'a' => "\u{00E6}",
+                b'b' => "b",
+                b'c' => {
+                    if next_is_vowel(index + 1) {
+                        "s"
+                    } else {
+                        "k"
+                    }
+                }
+                b'd' => "d",
+                b'e' => {
+                    if remaining == 1 {
+                        "i"
+                    } else if remaining == 2 && index == 0 {
+                        "i"
+                    } else {
+                        "\u{025B}"
+                    }
+                }
+                b'f' => "f",
+                b'g' => {
+                    if next_is_vowel(index + 1) {
+                        "d\u{0292}"
+                    } else {
+                        "\u{0261}"
+                    }
+                }
+                b'h' => "h",
+                b'i' => "\u{026A}",
+                b'j' => "d\u{0292}",
+                b'k' => "k",
+                b'l' => "l",
+                b'm' => "m",
+                b'n' => "n",
+                b'o' => "\u{0251}",
+                b'p' => "p",
+                b'q' => "k",
+                b'r' => "\u{0279}",
+                b's' => {
+                    if index > 0 && next_is_vowel(index + 1) && next_is_vowel(index - 1) {
+                        "z"
+                    } else {
+                        "s"
+                    }
+                }
+                b't' => "t",
+                b'u' => "\u{028C}",
+                b'v' => "v",
+                b'w' => "w",
+                b'x' => "ks",
+                b'y' => {
+                    if index == 0 {
+                        "j"
+                    } else if index + 1 == collapsed_len {
+                        "i"
+                    } else {
+                        "\u{026A}"
+                    }
+                }
+                b'z' => "z",
+                _ => "",
+            };
+            if !piece.is_empty() {
+                kokoro_push_lts_piece(&mut builder, piece, &mut stressed)?;
+            }
+            index += 1;
+        }
+    }
+
+    if builder.len == 0 {
+        return Err(KokoroPhonemizerError::UnknownToken);
+    }
+    Ok(builder.len)
+}
+
+fn kokoro_sfx_s(
+    stem: &str,
+    out: &mut [u8; KOKORO_MAX_WORD_IPA_BYTES],
+) -> Result<usize, KokoroPhonemizerError> {
+    if stem.is_empty() {
+        return Ok(0);
+    }
+    let mut builder = KokoroPhonemeBuilder::new(out);
+    builder.push_str(stem)?;
+    let suffix = match stem.chars().last() {
+        Some('p') | Some('t') | Some('k') | Some('f') | Some('\u{03B8}') => "s",
+        Some('s') | Some('z') | Some('\u{0283}') | Some('\u{0292}') | Some('\u{02A7}')
+        | Some('\u{02A4}') => "\u{1D7B}z",
+        _ => "z",
+    };
+    builder.push_str(suffix)?;
+    Ok(builder.len)
+}
+
+fn kokoro_sfx_ed(
+    stem: &str,
+    out: &mut [u8; KOKORO_MAX_WORD_IPA_BYTES],
+) -> Result<usize, KokoroPhonemizerError> {
+    let mut builder = KokoroPhonemeBuilder::new(out);
+    let last = stem.chars().last();
+    let previous = stem.chars().rev().nth(1);
+    if last.is_none() {
+        return Ok(0);
+    }
+    match last {
+        Some('p') | Some('k') | Some('f') | Some('\u{03B8}') | Some('\u{0283}') | Some('s')
+        | Some('\u{02A7}') => {
+            builder.push_str(stem)?;
+            builder.push_str("t")?;
+        }
+        Some('d') => {
+            builder.push_str(stem)?;
+            builder.push_str("\u{1D7B}d")?;
+        }
+        Some('t') => {
+            if stem.chars().count() < 2 {
+                builder.push_str(stem)?;
+                builder.push_str("\u{026A}d")?;
+            } else if previous.is_some_and(|value| {
+                "AIOWYiu\u{00E6}\u{0251}\u{0259}\u{025B}\u{026A}\u{0279}\u{028A}\u{028C}"
+                    .contains(value)
+            }) {
+                builder.push_str(&stem[..stem.len() - 1])?;
+                builder.push_str("T\u{1D7B}d")?;
+            } else {
+                builder.push_str(stem)?;
+                builder.push_str("\u{1D7B}d")?;
+            }
+        }
+        Some(_) => {
+            builder.push_str(stem)?;
+            builder.push_str("d")?;
+        }
+        None => return Ok(0),
+    }
+    Ok(builder.len)
+}
+
+fn kokoro_sfx_ing(
+    stem: &str,
+    out: &mut [u8; KOKORO_MAX_WORD_IPA_BYTES],
+) -> Result<usize, KokoroPhonemizerError> {
+    let mut builder = KokoroPhonemeBuilder::new(out);
+    if stem.is_empty() {
+        return Ok(0);
+    }
+    let last = stem.chars().last();
+    let previous = stem.chars().rev().nth(1);
+    if stem.chars().count() > 1
+        && last == Some('t')
+        && previous.is_some_and(|value| {
+            "AIOWYiu\u{00E6}\u{0251}\u{0259}\u{025B}\u{026A}\u{0279}\u{028A}\u{028C}"
+                .contains(value)
+        })
+    {
+        builder.push_str(&stem[..stem.len() - 1])?;
+        builder.push_str("T\u{026A}\u{014B}")?;
+    } else {
+        builder.push_str(stem)?;
+        builder.push_str("\u{026A}\u{014B}")?;
+    }
+    Ok(builder.len)
+}
+
+fn kokoro_try_plural_stem(
+    word: &str,
+    out: &mut [u8; KOKORO_MAX_WORD_IPA_BYTES],
+) -> Result<Option<usize>, KokoroPhonemizerError> {
+    let bytes = word.as_bytes();
+    let len = bytes.len();
+    if len < 3 || !word.ends_with('s') {
+        return Ok(None);
+    }
+    if !word.ends_with("ss") {
+        if let Some(stem) = kokoro_lexicon(&word[..len - 1]) {
+            return Ok(Some(kokoro_sfx_s(stem, out)?));
+        }
+    }
+    if (word.ends_with("'s") || (len > 4 && word.ends_with("es") && !word.ends_with("ies")))
+        && len >= 2
+    {
+        if let Some(stem) = kokoro_lexicon(&word[..len - 2]) {
+            return Ok(Some(kokoro_sfx_s(stem, out)?));
+        }
+    }
+    if len > 4 && word.ends_with("ies") {
+        let mut candidate = [0u8; KOKORO_MAX_WORD_BYTES];
+        candidate[..len - 3].copy_from_slice(&bytes[..len - 3]);
+        candidate[len - 3] = b'y';
+        if let Ok(candidate_text) = core::str::from_utf8(&candidate[..len - 2]) {
+            if let Some(stem) = kokoro_lexicon(candidate_text) {
+                return Ok(Some(kokoro_sfx_s(stem, out)?));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn kokoro_try_ed_stem(
+    word: &str,
+    out: &mut [u8; KOKORO_MAX_WORD_IPA_BYTES],
+) -> Result<Option<usize>, KokoroPhonemizerError> {
+    let bytes = word.as_bytes();
+    let len = bytes.len();
+    if len < 4 || !word.ends_with('d') {
+        return Ok(None);
+    }
+    if !word.ends_with("dd") {
+        if let Some(stem) = kokoro_lexicon(&word[..len - 1]) {
+            return Ok(Some(kokoro_sfx_ed(stem, out)?));
+        }
+    }
+    if len > 4 && word.ends_with("ed") && !word.ends_with("eed") {
+        if let Some(stem) = kokoro_lexicon(&word[..len - 2]) {
+            return Ok(Some(kokoro_sfx_ed(stem, out)?));
+        }
+    }
+    Ok(None)
+}
+
+fn kokoro_try_ing_stem(
+    word: &str,
+    out: &mut [u8; KOKORO_MAX_WORD_IPA_BYTES],
+) -> Result<Option<usize>, KokoroPhonemizerError> {
+    let bytes = word.as_bytes();
+    let len = bytes.len();
+    if len < 5 || !word.ends_with("ing") {
+        return Ok(None);
+    }
+    if len > 5 {
+        if let Some(stem) = kokoro_lexicon(&word[..len - 3]) {
+            return Ok(Some(kokoro_sfx_ing(stem, out)?));
+        }
+    }
+    let mut with_e = [0u8; KOKORO_MAX_WORD_BYTES];
+    with_e[..len - 3].copy_from_slice(&bytes[..len - 3]);
+    with_e[len - 3] = b'e';
+    if let Ok(candidate) = core::str::from_utf8(&with_e[..len - 2]) {
+        if let Some(stem) = kokoro_lexicon(candidate) {
+            return Ok(Some(kokoro_sfx_ing(stem, out)?));
+        }
+    }
+    // The template's `stem_ing` third rule (`tokenizer.chat_template.tts`, line
+    // 225): a doubled consonant or `ck` before `ing` says one sound, so the
+    // stem is the word minus those four characters. `ck` is a two-character
+    // alternative of that one pattern, not a doubled pair, which is why it
+    // needs its own arm.
+    if len > 5 {
+        let pair_start = len - 5;
+        let pair = &bytes[pair_start..pair_start + 2];
+        let doubled = (pair[0] == pair[1]
+            && matches!(
+                pair[0],
+                b'b' | b'c'
+                    | b'd'
+                    | b'g'
+                    | b'k'
+                    | b'l'
+                    | b'm'
+                    | b'n'
+                    | b'p'
+                    | b'r'
+                    | b's'
+                    | b't'
+                    | b'v'
+                    | b'x'
+                    | b'z'
+            ))
+            || pair == b"ck";
+        if doubled {
+            if let Some(stem) = kokoro_lexicon(&word[..len - 4]) {
+                return Ok(Some(kokoro_sfx_ing(stem, out)?));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn kokoro_pronounce_word(
+    word: &str,
+    out: &mut [u8; KOKORO_MAX_WORD_IPA_BYTES],
+) -> Result<usize, KokoroPhonemizerError> {
+    if let Some(ipa) = kokoro_lexicon(word) {
+        let mut builder = KokoroPhonemeBuilder::new(out);
+        builder.push_str(ipa)?;
+        return Ok(builder.len);
+    }
+
+    // WHY the possessive splits here: the template reaches it by two routes. A
+    // known stem goes through `stem_s` (line 187-188), whose own suffix list
+    // names `'s` and therefore takes `sfx_s` -- so "dog's" is the plural of
+    // "dog", `d\u{02C8}\u{0254}\u{0261}z`. Only a stem the lexicon does not know
+    // falls to `word_tok` line 480, which glues `gold("'s")` -- a bare `s` --
+    // onto the fallback reading.
+    if word.ends_with("'s") && word.len() > 2 {
+        let base = &word[..word.len() - 2];
+        let known_base = kokoro_lexicon(base).is_some();
+        let mut base_ipa = [0u8; KOKORO_MAX_WORD_IPA_BYTES];
+        let base_len = if let Some(ipa) = kokoro_lexicon(base) {
+            let mut builder = KokoroPhonemeBuilder::new(&mut base_ipa);
+            builder.push_str(ipa)?;
+            builder.len
+        } else {
+            kokoro_fallback_lts(base, &mut base_ipa)?
+        };
+        let base_text = core::str::from_utf8(&base_ipa[..base_len])
+            .map_err(|_| KokoroPhonemizerError::UnknownToken)?;
+        if known_base {
+            return Ok(kokoro_sfx_s(base_text, out)?);
+        }
+        let mut builder = KokoroPhonemeBuilder::new(out);
+        builder.push_str(base_text)?;
+        builder.push_str("s")?;
+        return Ok(builder.len);
+    }
+
+    if let Some(len) = kokoro_try_plural_stem(word, out)? {
+        return Ok(len);
+    }
+    if let Some(len) = kokoro_try_ed_stem(word, out)? {
+        return Ok(len);
+    }
+    if let Some(len) = kokoro_try_ing_stem(word, out)? {
+        return Ok(len);
+    }
+    kokoro_fallback_lts(word, out)
+}
+
+fn kokoro_append_word_list(
+    builder: &mut KokoroPhonemeBuilder<'_>,
+    words: &KokoroWordList,
+    unstress_point: bool,
+) -> Result<(), KokoroPhonemizerError> {
+    let mut first = true;
+    for word in core::str::from_utf8(&words.bytes[..words.len])
+        .map_err(|_| KokoroPhonemizerError::UnknownToken)?
+        .split(' ')
+    {
+        if word.is_empty() {
+            continue;
+        }
+        if !first {
+            builder.push_char(' ')?;
+        }
+        let ipa = if unstress_point && word == "point" {
+            "pYnt"
+        } else {
+            kokoro_lexicon(word).ok_or(KokoroPhonemizerError::UnknownToken)?
+        };
+        builder.push_str(ipa)?;
+        first = false;
+    }
+    Ok(())
+}
+
+fn kokoro_append_card_words(
+    number: u64,
+    words: &mut KokoroWordList,
+) -> Result<(), KokoroPhonemizerError> {
+    if number < 20 {
+        return words.push_word(KOKORO_ONES[number as usize]);
+    }
+    if number < 100 {
+        words.push_word(KOKORO_TENS[(number / 10) as usize])?;
+        let remainder = (number % 10) as usize;
+        if remainder != 0 {
+            words.push_word(KOKORO_ONES[remainder])?;
+        }
+        return Ok(());
+    }
+    if number < 1_000 {
+        words.push_word(KOKORO_ONES[(number / 100) as usize])?;
+        words.push_word("hundred")?;
+        let remainder = number % 100;
+        if remainder != 0 {
+            kokoro_append_card_words(remainder, words)?;
+        }
+        return Ok(());
+    }
+    for (scale, name) in KOKORO_SCALES {
+        if number >= scale {
+            kokoro_append_card_words(number / scale, words)?;
+            words.push_word(name)?;
+            let remainder = number % scale;
+            if remainder != 0 {
+                kokoro_append_card_words(remainder, words)?;
+            }
+            return Ok(());
+        }
+    }
+    Err(KokoroPhonemizerError::InvalidNumber)
+}
+
+fn kokoro_append_ordinal_words(
+    number: u64,
+    words: &mut KokoroWordList,
+) -> Result<(), KokoroPhonemizerError> {
+    kokoro_append_card_words(number, words)?;
+    let (start, end) = words
+        .last_word_bounds()
+        .ok_or(KokoroPhonemizerError::InvalidNumber)?;
+    let last = core::str::from_utf8(&words.bytes[start..end])
+        .map_err(|_| KokoroPhonemizerError::InvalidNumber)?;
+    if let Some(irregular) = KOKORO_IRREGULAR_ORDINALS
+        .iter()
+        .find(|candidate| candidate.card_word.as_bytes() == last.as_bytes())
+    {
+        return words.replace_last_word(irregular.ordinal_word);
+    }
+    // WHY THE BUFFER IS CHECKED AND NOT ASSUMED: the word being replaced is
+    // one of the template's own card words, so today it is at most nine
+    // bytes and the slice below cannot overrun. "Today" is not a bound. A
+    // word one edit longer would index past the end of a fixed array and
+    // panic a service that has no unwinding, so the length is checked and
+    // the failure is reported as a number the expansion cannot express.
+    const MAX_ORDINAL_WORD: usize = 32;
+    let mut replacement = [0u8; MAX_ORDINAL_WORD];
+    if last.ends_with('y') {
+        let stem = last.len() - 1;
+        let total = stem
+            .checked_add(4)
+            .filter(|value| *value <= MAX_ORDINAL_WORD)
+            .ok_or(KokoroPhonemizerError::InvalidNumber)?;
+        replacement[..stem].copy_from_slice(&last.as_bytes()[..stem]);
+        replacement[stem..total].copy_from_slice(b"ieth");
+        let replacement_text = core::str::from_utf8(&replacement[..total])
+            .map_err(|_| KokoroPhonemizerError::InvalidNumber)?;
+        return words.replace_last_word(replacement_text);
+    }
+    let total = last
+        .len()
+        .checked_add(2)
+        .filter(|value| *value <= MAX_ORDINAL_WORD)
+        .ok_or(KokoroPhonemizerError::InvalidNumber)?;
+    replacement[..last.len()].copy_from_slice(last.as_bytes());
+    replacement[last.len()..total].copy_from_slice(b"th");
+    let replacement_text = core::str::from_utf8(&replacement[..total])
+        .map_err(|_| KokoroPhonemizerError::InvalidNumber)?;
+    words.replace_last_word(replacement_text)
+}
+
+fn kokoro_append_year_words(
+    number: u64,
+    words: &mut KokoroWordList,
+) -> Result<(), KokoroPhonemizerError> {
+    let high = number / 100;
+    let low = number % 100;
+    if high == 0 || (high % 10 == 0 && low < 10) || high >= 100 {
+        return kokoro_append_card_words(number, words);
+    }
+    kokoro_append_card_words(high, words)?;
+    if low == 0 {
+        words.push_word("hundred")?;
+    } else if low < 10 {
+        words.push_word("oh")?;
+        kokoro_append_card_words(low, words)?;
+    } else {
+        kokoro_append_card_words(low, words)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum KokoroNumberSuffix {
+    None,
+    Ordinal,
+    PluralOrPossessive,
+    Ed,
+    Ing,
+}
+
+fn kokoro_parse_unsigned(bytes: &[u8]) -> Result<u64, KokoroPhonemizerError> {
+    let mut value = 0u64;
+    let mut saw_digit = false;
+    for &byte in bytes {
+        if byte == b',' {
+            continue;
+        }
+        if !byte.is_ascii_digit() {
+            return Err(KokoroPhonemizerError::InvalidNumber);
+        }
+        saw_digit = true;
+        value = value
+            .checked_mul(10)
+            .and_then(|current| current.checked_add((byte - b'0') as u64))
+            .ok_or(KokoroPhonemizerError::InvalidNumber)?;
+    }
+    if saw_digit {
+        Ok(value)
+    } else {
+        Err(KokoroPhonemizerError::InvalidNumber)
+    }
+}
+
+fn kokoro_append_number(
+    number: &[u8],
+    suffix: KokoroNumberSuffix,
+    builder: &mut KokoroPhonemeBuilder<'_>,
+) -> Result<(), KokoroPhonemizerError> {
+    let negative = number.first() == Some(&b'-');
+    let unsigned = if negative { &number[1..] } else { number };
+    let mut split = None;
+    for (index, &byte) in unsigned.iter().enumerate() {
+        if byte == b'.' {
+            split = Some(index);
+            break;
+        }
+    }
+    let (integer_bytes, fraction_bytes) = match split {
+        Some(index) => (&unsigned[..index], &unsigned[index + 1..]),
+        None => (unsigned, &[][..]),
+    };
+    let integer = if integer_bytes.is_empty() {
+        0
+    } else {
+        kokoro_parse_unsigned(integer_bytes)?
+    };
+
+    let mut words = KokoroWordList::new();
+    if negative {
+        words.push_word("minus")?;
+    }
+    if fraction_bytes.is_empty() {
+        let is_four_digit_year =
+            !negative && unsigned.len() == 4 && unsigned.iter().all(|byte| byte.is_ascii_digit());
+        match suffix {
+            KokoroNumberSuffix::Ordinal if split.is_none() => {
+                kokoro_append_ordinal_words(integer, &mut words)?;
+            }
+            _ if is_four_digit_year => kokoro_append_year_words(integer, &mut words)?,
+            _ => kokoro_append_card_words(integer, &mut words)?,
+        }
+    } else {
+        if !integer_bytes.is_empty() {
+            kokoro_append_card_words(integer, &mut words)?;
+        }
+        words.push_word("point")?;
+        for &digit in fraction_bytes {
+            if !digit.is_ascii_digit() {
+                return Err(KokoroPhonemizerError::InvalidNumber);
+            }
+            words.push_word(KOKORO_ONES[(digit - b'0') as usize])?;
+        }
+    }
+
+    let mut base_ipa = [0u8; KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES];
+    let mut base_builder = KokoroPhonemeBuilder::new(&mut base_ipa);
+    kokoro_append_word_list(&mut base_builder, &words, true)?;
+    let base_len = base_builder.len;
+    let base = core::str::from_utf8(&base_ipa[..base_len])
+        .map_err(|_| KokoroPhonemizerError::UnknownToken)?;
+
+    let mut suffixed = [0u8; KOKORO_MAX_WORD_IPA_BYTES];
+    let suffixed_len = match suffix {
+        KokoroNumberSuffix::None | KokoroNumberSuffix::Ordinal => base.len(),
+        KokoroNumberSuffix::PluralOrPossessive => kokoro_sfx_s(base, &mut suffixed)?,
+        KokoroNumberSuffix::Ed => kokoro_sfx_ed(base, &mut suffixed)?,
+        KokoroNumberSuffix::Ing => kokoro_sfx_ing(base, &mut suffixed)?,
+    };
+    if matches!(
+        suffix,
+        KokoroNumberSuffix::None | KokoroNumberSuffix::Ordinal
+    ) {
+        builder.push_str(base)?;
+    } else {
+        builder.push_str(
+            core::str::from_utf8(&suffixed[..suffixed_len])
+                .map_err(|_| KokoroPhonemizerError::UnknownToken)?,
+        )?;
+    }
+    Ok(())
+}
+
+fn kokoro_append_currency(
+    currency: char,
+    number: &[u8],
+    builder: &mut KokoroPhonemeBuilder<'_>,
+) -> Result<(), KokoroPhonemizerError> {
+    let (major, minor) = match currency {
+        '$' => ("dollar", "cent"),
+        '\u{00A3}' => ("pound", "pence"),
+        '\u{20AC}' => ("euro", "cent"),
+        _ => return Err(KokoroPhonemizerError::UnknownToken),
+    };
+    let mut split = None;
+    for (index, &byte) in number.iter().enumerate() {
+        if byte == b'.' {
+            split = Some(index);
+            break;
+        }
+    }
+    let (integer_bytes, fraction_bytes) = match split {
+        Some(index) => (&number[..index], &number[index + 1..]),
+        None => (number, &[][..]),
+    };
+    let integer = kokoro_parse_unsigned(integer_bytes)?;
+    let minor_value = if fraction_bytes.is_empty() {
+        0
+    } else {
+        kokoro_parse_unsigned(fraction_bytes)?
+    };
+    let mut words = KokoroWordList::new();
+    // WHY THE MAJOR PAIR IS EMITTED FOR A ZERO AMOUNT: the template's own
+    // loop is
+    //
+    //     for pair in [[a, major], [b, minor]]:
+    //         if pair[0] or (loop.first and not b):
+    //             emit card(pair[0]) + unit
+    //
+    // so the major pair is emitted when the integer is non-zero OR when it
+    // is the first pair and the fraction is zero. "$0" is therefore "zero
+    // dollars" and "£0" is "zero pounds". The port used to read a zero
+    // integer as "there is no major unit" and answered "zero cents", which
+    // is the one currency answer the template never gives.
+    if integer != 0 || minor_value == 0 {
+        kokoro_append_card_words(integer, &mut words)?;
+        words.push_word(if integer == 1 {
+            major
+        } else {
+            kokoro_plural_unit(major)
+        })?;
+    }
+    // The minor pair is emitted when the fraction is non-zero, and the two
+    // are joined by "and" only when both of them are there.
+    if minor_value != 0 {
+        if integer != 0 {
+            words.push_word("and")?;
+        }
+        kokoro_append_card_words(minor_value, &mut words)?;
+        words.push_word(if minor_value == 1 {
+            minor
+        } else {
+            kokoro_plural_unit(minor)
+        })?;
+    }
+    kokoro_append_word_list(builder, &words, false)
+}
+
+// The plural currency units are exact expansions of the singular template
+// words. This helper returns a static spelling so the number path remains
+// allocation-free.
+fn kokoro_plural_unit(unit: &str) -> &'static str {
+    match unit {
+        "dollar" => "dollars",
+        "cent" => "cents",
+        "pound" => "pounds",
+        "pence" => "pence",
+        "euro" => "euros",
+        _ => "",
+    }
+}
+
+fn kokoro_append_symbol(
+    symbol: char,
+    builder: &mut KokoroPhonemeBuilder<'_>,
+) -> Result<(), KokoroPhonemizerError> {
+    let word = KOKORO_SYMBOLS
+        .iter()
+        .find_map(|(candidate, expansion)| (*candidate == symbol).then_some(*expansion))
+        .ok_or(KokoroPhonemizerError::UnknownToken)?;
+    let ipa = kokoro_lexicon(word).ok_or(KokoroPhonemizerError::UnknownToken)?;
+    builder.push_str(ipa)
+}
+
+fn kokoro_is_word_suffix_boundary(text: &[u8], index: usize) -> bool {
+    index >= text.len() || !(text[index].is_ascii_alphanumeric() || text[index] == b'_')
+}
+
+fn kokoro_scan_digit_run(text: &[u8], mut index: usize) -> usize {
+    while index < text.len() && text[index].is_ascii_digit() {
+        index += 1;
+    }
+    index
+}
+
+/// Scans the numeric body used by the template's `num` rule.
+///
+/// Commas are accepted only in complete groups of three digits, and a decimal
+/// point must be followed by at least one digit. `allow_leading_decimal` also
+/// covers the template's `%.%d+` form (for example `.5`).
+fn kokoro_scan_numeric_body(text: &[u8], mut index: usize, allow_leading_decimal: bool) -> usize {
+    if allow_leading_decimal && text.get(index) == Some(&b'.') {
+        index += 1;
+        return kokoro_scan_digit_run(text, index);
+    }
+
+    index = kokoro_scan_digit_run(text, index);
+    loop {
+        let Some(&comma) = text.get(index) else {
+            break;
+        };
+        if comma != b',' || index + 4 > text.len() {
+            break;
+        }
+        if !text[index + 1..index + 4]
+            .iter()
+            .all(|byte| byte.is_ascii_digit())
+        {
+            break;
+        }
+        // A fourth digit means this was not a complete three-digit group.
+        if text
+            .get(index + 4)
+            .is_some_and(|byte| byte.is_ascii_digit())
+        {
+            break;
+        }
+        index += 4;
+    }
+
+    if text.get(index) == Some(&b'.')
+        && text
+            .get(index + 1)
+            .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        index += 1;
+        index = kokoro_scan_digit_run(text, index);
+    }
+    index
+}
+
+/// Trims the utterance and collapses every ASCII whitespace run to one space.
+///
+/// This is the template's own preparation step (`tokenizer.chat_template.tts`,
+/// lines 490-492): it trims the text and then replaces every run of ASCII
+/// whitespace with a single space. Doing it here means the scanner sees the
+/// same text the template's scanner sees, including the one space a currency
+/// symbol may carry into its amount and the collapse that makes "a  b" and
+/// "a b" the same utterance.
+///
+/// The template's whitespace classes are ASCII-only: `%s` is `[ \t\n\v\f\r]`
+/// and `%S` is its complement, so a Unicode space is neither whitespace to
+/// the template nor kept by it. The port reads whitespace the same way, so a
+/// non-breaking space is unmatched text and is dropped.
+fn kokoro_collapse_whitespace(text: &str, out: &mut [u8]) -> Result<usize, KokoroPhonemizerError> {
+    let mut written = 0usize;
+    let mut pending_space = false;
+    let mut started = false;
+    for ch in text.chars() {
+        if ch.is_ascii_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space {
+            // The template trims first, so a leading run never becomes a
+            // space; a run between two words does.
+            if started {
+                if written >= out.len() {
+                    return Err(KokoroPhonemizerError::InputTooLong);
+                }
+                out[written] = b' ';
+                written += 1;
+            }
+            pending_space = false;
+        }
+        started = true;
+        let mut encoded = [0u8; 4];
+        let value = ch.encode_utf8(&mut encoded);
+        if written + value.len() > out.len() {
+            return Err(KokoroPhonemizerError::InputTooLong);
+        }
+        out[written..written + value.len()].copy_from_slice(value.as_bytes());
+        written += value.len();
+    }
+    Ok(written)
+}
+
+/// Emits the whitespace in front of the next segment.
+///
+/// The template keeps the whitespace of an unmatched run (line 548: the `%S`
+/// substitution deletes the non-whitespace characters of the run and leaves
+/// its spaces), and it puts one space between two adjacent segments that are
+/// both in its GLUE list (lines 537 and 578). The two never both apply: a
+/// whitespace run is an unmatched segment, and an unmatched segment ends the
+/// glue chain.
+fn kokoro_emit_leading_space(
+    builder: &mut KokoroPhonemeBuilder<'_>,
+    pending_spaces: &mut u16,
+    glue_next: &mut bool,
+    segment_is_glue: bool,
+) -> Result<(), KokoroPhonemizerError> {
+    if builder.len != 0 {
+        if *pending_spaces > 0 {
+            for _ in 0..*pending_spaces {
+                builder.push_char(' ')?;
+            }
+        } else if *glue_next && segment_is_glue {
+            builder.push_char(' ')?;
+        }
+    }
+    *pending_spaces = 0;
+    *glue_next = false;
+    Ok(())
+}
+
+impl KokoroEncoderSpec {
+    /// Returns the real checkpoint token ID for a supported emitted symbol.
+    ///
+    /// A missing mapping is returned as `None`; the device path never guesses
+    /// an ID or silently substitutes an unrelated token.
+    pub fn token_id_for_char(&self, value: char) -> Option<u32> {
+        if value.is_ascii() {
+            let id = self.ascii_token_map[value as usize];
+            return if id == 0 { None } else { Some(id as u32) };
+        }
+        for (index, symbol) in KOKORO_UNICODE_TOKEN_SYMBOLS.iter().enumerate() {
+            if symbol.chars().next() == Some(value) {
+                let id = self.unicode_token_map[index];
+                return if id == 0 { None } else { Some(id as u32) };
+            }
+        }
+        None
+    }
+
+    /// Converts English text to checkpoint IPA and then to checkpoint token IDs.
+    ///
+    /// This path is `no_std` and heap-free. It reads the rules from the
+    /// checkpoint's embedded `tokenizer.chat_template.tts`, expands numbers and
+    /// symbols, applies the template's suffix rules to a compact lexicon, and
+    /// uses a deterministic letter-to-sound approximation for unknown words.
+    /// Input, output, and token counts are bounded; over-long input and small
+    /// output buffers fail explicitly rather than truncating.
+    pub fn phonemize_english(
+        &self,
+        text: &str,
+        out_phonemes: &mut [u8],
+        out_tokens: &mut [u32],
+    ) -> Result<KokoroPhonemization, KokoroPhonemizerError> {
+        if text.len() > KOKORO_MAX_PHONEMIZER_INPUT_BYTES {
+            return Err(KokoroPhonemizerError::InputTooLong);
+        }
+        if self.tts_template_fingerprint != KOKORO_TTS_TEMPLATE_FNV1A64 {
+            return Err(KokoroPhonemizerError::UnsupportedTemplate);
+        }
+
+        let mut scratch = [0u8; KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES];
+        let mut builder = KokoroPhonemeBuilder::new(&mut scratch);
+        // The template trims the utterance and collapses every whitespace run
+        // before it scans anything, so the scan below reads the prepared text
+        // rather than the raw one.
+        let mut prepared = [0u8; KOKORO_MAX_PHONEMIZER_INPUT_BYTES];
+        let prepared_len = kokoro_collapse_whitespace(text, &mut prepared)?;
+        let source_bytes = &prepared[..prepared_len];
+        let source =
+            core::str::from_utf8(source_bytes).map_err(|_| KokoroPhonemizerError::UnknownToken)?;
+        let mut index = 0usize;
+        // The whitespace the template keeps in front of the next segment, one
+        // space per run. A run that surrounds a dropped character is two runs,
+        // so "one / two" keeps the two spaces the template keeps.
+        let mut pending_spaces: u16 = 0;
+        // Whether the segment just emitted is one of the template's GLUE
+        // rules. The template puts one space between two adjacent glued
+        // segments and nowhere else.
+        let mut glue_next = false;
+
+        while index < source_bytes.len() {
+            let ch = source[index..]
+                .chars()
+                .next()
+                .ok_or(KokoroPhonemizerError::UnknownToken)?;
+            let ch_len = ch.len_utf8();
+
+            if ch.is_ascii_whitespace() {
+                // WHY the count and not a flag: the template keeps the
+                // whitespace of an unmatched run, and a run that surrounds a
+                // dropped character is two runs. "one two" keeps one space;
+                // "one / two" keeps the two the template keeps.
+                pending_spaces = pending_spaces.saturating_add(1);
+                index += ch_len;
+                continue;
+            }
+
+            let starts_digit = ch.is_ascii_digit();
+            let starts_leading_decimal = ch == '.'
+                && source_bytes
+                    .get(index + 1)
+                    .is_some_and(|value| value.is_ascii_digit());
+            let negative_boundary = index == 0
+                || !source_bytes[index - 1].is_ascii_alphanumeric()
+                    && source_bytes[index - 1] != b'_';
+            let starts_negative = ch == '-'
+                && negative_boundary
+                && (source_bytes
+                    .get(index + 1)
+                    .is_some_and(|value| value.is_ascii_digit())
+                    || source_bytes.get(index + 1) == Some(&b'.')
+                        && source_bytes
+                            .get(index + 2)
+                            .is_some_and(|value| value.is_ascii_digit()));
+            if starts_digit || starts_leading_decimal || starts_negative {
+                let start = index;
+                if starts_negative {
+                    index += ch_len;
+                }
+                index = kokoro_scan_numeric_body(source_bytes, index, true);
+                let body_end = index;
+                if body_end - start > KOKORO_MAX_WORD_BYTES {
+                    return Err(KokoroPhonemizerError::InputTooLong);
+                }
+                // The suffix list is the template's own
+                // (`tokenizer.chat_template.tts`, line 497:
+                // `st|nd|rd|th|'s|s|ed|ing`). The `get_number` helper also
+                // knows an apostrophe form of `-ed` (line 350), but no rule
+                // ever hands it one, so the port does not accept it either:
+                // "5'd" is the number five, a dropped apostrophe and the word
+                // "d".
+                let mut suffix = KokoroNumberSuffix::None;
+                let mut segment_end = body_end;
+                let mut suffix_accepted = false;
+                for (text_suffix, parsed_suffix) in [
+                    ("st", KokoroNumberSuffix::Ordinal),
+                    ("nd", KokoroNumberSuffix::Ordinal),
+                    ("rd", KokoroNumberSuffix::Ordinal),
+                    ("th", KokoroNumberSuffix::Ordinal),
+                    ("'s", KokoroNumberSuffix::PluralOrPossessive),
+                    ("s", KokoroNumberSuffix::PluralOrPossessive),
+                    ("ed", KokoroNumberSuffix::Ed),
+                    ("ing", KokoroNumberSuffix::Ing),
+                ] {
+                    let suffix_len = text_suffix.len();
+                    if body_end + suffix_len > source_bytes.len()
+                        || &source_bytes[body_end..body_end + suffix_len] != text_suffix.as_bytes()
+                    {
+                        continue;
+                    }
+                    // The rule ends in `(?!%w)`, so the suffix only counts
+                    // when a non-word character follows it. A suffix that runs
+                    // into a letter fails the whole rule: the shorter
+                    // alternative fails too, because the suffix's own first
+                    // character is a word character.
+                    if !kokoro_is_word_suffix_boundary(source_bytes, body_end + suffix_len) {
+                        break;
+                    }
+                    suffix = parsed_suffix;
+                    segment_end = body_end + suffix_len;
+                    suffix_accepted = true;
+                    break;
+                }
+                if !suffix_accepted && !kokoro_is_word_suffix_boundary(source_bytes, body_end) {
+                    // The `num` rule failed. The template's `dig` rule then
+                    // matches the digits on their own (line 498): no sign, no
+                    // leading decimal point and no suffix.
+                    let mut dig_start = start;
+                    if starts_negative {
+                        dig_start += 1;
+                    }
+                    if source_bytes.get(dig_start) == Some(&b'.') {
+                        dig_start += 1;
+                    }
+                    index = body_end;
+                    kokoro_emit_leading_space(
+                        &mut builder,
+                        &mut pending_spaces,
+                        &mut glue_next,
+                        true,
+                    )?;
+                    kokoro_append_number(
+                        &source_bytes[dig_start..body_end],
+                        KokoroNumberSuffix::None,
+                        &mut builder,
+                    )?;
+                    glue_next = true;
+                    continue;
+                }
+                index = segment_end;
+                kokoro_emit_leading_space(&mut builder, &mut pending_spaces, &mut glue_next, true)?;
+                kokoro_append_number(&source_bytes[start..body_end], suffix, &mut builder)?;
+                glue_next = true;
+                continue;
+            }
+
+            if matches!(ch, '$' | '\u{00A3}' | '\u{20AC}') {
+                // The template's money rule is `([$£€]) ?(digits)` (line 496):
+                // the symbol only carries an amount when a digit follows it.
+                // A symbol with no amount matches no rule, and the template
+                // deletes unmatched text, so "$.50" is the number ".50" and a
+                // bare "$" is nothing at all.
+                let mut amount_start = index + ch_len;
+                if source_bytes.get(amount_start) == Some(&b' ') {
+                    amount_start += 1;
+                }
+                // The rule's amount starts with a digit: `%.%d+` belongs to
+                // the `num` rule, not to the money rule.
+                if !source_bytes
+                    .get(amount_start)
+                    .is_some_and(|value| value.is_ascii_digit())
+                {
+                    glue_next = false;
+                    index += ch_len;
+                    continue;
+                }
+                let amount_end = kokoro_scan_numeric_body(source_bytes, amount_start, false);
+                index = amount_end;
+                kokoro_emit_leading_space(&mut builder, &mut pending_spaces, &mut glue_next, true)?;
+                kokoro_append_currency(ch, &source_bytes[amount_start..amount_end], &mut builder)?;
+                glue_next = true;
+                continue;
+            }
+
+            if matches!(ch, '%' | '&' | '+' | '@') {
+                kokoro_emit_leading_space(&mut builder, &mut pending_spaces, &mut glue_next, true)?;
+                kokoro_append_symbol(ch, &mut builder)?;
+                glue_next = true;
+                index += ch_len;
+                continue;
+            }
+
+            if KOKORO_NQP.contains(ch) || matches!(ch, '(' | ')' | '\u{201C}' | '\u{201D}') {
+                // The template's punctuation rule (line 505) keeps the
+                // character and the whitespace in front of it: the punct
+                // segment is not in the GLUE list, so the space in front of
+                // it is the unmatched run's own whitespace.
+                kokoro_emit_leading_space(
+                    &mut builder,
+                    &mut pending_spaces,
+                    &mut glue_next,
+                    false,
+                )?;
+                builder.push_char(ch)?;
+                glue_next = false;
+                index += ch_len;
+                continue;
+            }
+            if ch == '\u{2013}' {
+                // The template's dash rule (line 502) reads an en dash as an
+                // em dash.
+                kokoro_emit_leading_space(
+                    &mut builder,
+                    &mut pending_spaces,
+                    &mut glue_next,
+                    false,
+                )?;
+                builder.push_char('\u{2014}')?;
+                glue_next = false;
+                index += ch_len;
+                continue;
+            }
+            if ch == '"' {
+                // The template's quote rules (lines 503-504) read a quote that
+                // follows whitespace as an opening one and any other as a
+                // closing one.
+                kokoro_emit_leading_space(
+                    &mut builder,
+                    &mut pending_spaces,
+                    &mut glue_next,
+                    false,
+                )?;
+                let opening = source[..index]
+                    .chars()
+                    .next_back()
+                    .map_or(true, |previous| previous.is_ascii_whitespace());
+                builder.push_char(if opening { '\u{201C}' } else { '\u{201D}' })?;
+                glue_next = false;
+                index += ch_len;
+                continue;
+            }
+            if ch == '-' {
+                // The template's dash rule (line 502) matches a hyphen between
+                // two spaces and a doubled hyphen. A hyphen between letters
+                // is the template's compound rule (line 499), which this
+                // compact front end does not claim: it refuses rather than
+                // dropping the hyphen and pronouncing two separate words.
+                // Every other hyphen matches no rule and is dropped.
+                let double_hyphen = source_bytes.get(index + 1) == Some(&b'-');
+                let previous_is_space = source[..index]
+                    .chars()
+                    .next_back()
+                    .map_or(false, |previous| previous.is_ascii_whitespace());
+                let next_is_space = source_bytes
+                    .get(index + 1)
+                    .is_some_and(|value| value.is_ascii_whitespace());
+                let previous_is_letter = source[..index]
+                    .chars()
+                    .next_back()
+                    .map_or(false, |previous| kokoro_is_letter(previous));
+                let next_is_letter = source[index + ch_len..]
+                    .chars()
+                    .next()
+                    .map_or(false, |next| kokoro_is_letter(next));
+                if previous_is_letter && next_is_letter {
+                    return Err(KokoroPhonemizerError::UnknownToken);
+                }
+                if double_hyphen || (previous_is_space && next_is_space) {
+                    kokoro_emit_leading_space(
+                        &mut builder,
+                        &mut pending_spaces,
+                        &mut glue_next,
+                        false,
+                    )?;
+                    builder.push_char('\u{2014}')?;
+                    glue_next = false;
+                    index += ch_len;
+                    if double_hyphen {
+                        index += 1;
+                    }
+                    continue;
+                }
+                glue_next = false;
+                index += ch_len;
+                continue;
+            }
+
+            let folded = kokoro_fold_latin(ch);
+            let starts_word = ch.is_ascii_alphabetic() || folded.is_some();
+            if starts_word {
+                let mut word = [0u8; KOKORO_MAX_WORD_BYTES];
+                let mut word_len = 0usize;
+                while index < source_bytes.len() {
+                    let current = source[index..]
+                        .chars()
+                        .next()
+                        .ok_or(KokoroPhonemizerError::UnknownToken)?;
+                    let current_len = current.len_utf8();
+                    let current_folded = kokoro_fold_latin(current);
+                    if current.is_ascii_alphabetic() || current_folded.is_some() {
+                        if current.is_ascii_alphabetic() {
+                            if word_len >= word.len() {
+                                return Err(KokoroPhonemizerError::InputTooLong);
+                            }
+                            word[word_len] = current.to_ascii_lowercase() as u8;
+                            word_len += 1;
+                        } else {
+                            let piece =
+                                current_folded.ok_or(KokoroPhonemizerError::UnknownToken)?;
+                            if word_len + piece.len() > word.len() {
+                                return Err(KokoroPhonemizerError::InputTooLong);
+                            }
+                            for source_byte in piece.bytes() {
+                                word[word_len] = source_byte.to_ascii_lowercase();
+                                word_len += 1;
+                            }
+                        }
+                        index += current_len;
+                        continue;
+                    }
+                    if current == '\'' || current == '\u{2019}' || current == '\u{2018}' {
+                        // WHY the bound check is not `word_len != 0` alone: the
+                        // scan can fill all 128 bytes with letters and still be
+                        // inside the 256-byte input cap, so the apostrophe
+                        // would write one byte past the word buffer and panic a
+                        // service that has no handler to recover it. The alpha
+                        // branch above answers `InputTooLong`; the apostrophe
+                        // answers the same.
+                        //
+                        // The template's word rule (line 501) allows
+                        // `['’‘]` after a letter and nowhere else, so the
+                        // apostrophe set here is the template's own.
+                        if word_len != 0 {
+                            if word_len >= word.len() {
+                                return Err(KokoroPhonemizerError::InputTooLong);
+                            }
+                            word[word_len] = b'\'';
+                            word_len += 1;
+                            index += current_len;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if word_len == 0 {
+                    return Err(KokoroPhonemizerError::UnknownToken);
+                }
+                let word_text = core::str::from_utf8(&word[..word_len])
+                    .map_err(|_| KokoroPhonemizerError::UnknownToken)?;
+                kokoro_emit_leading_space(&mut builder, &mut pending_spaces, &mut glue_next, true)?;
+                let mut ipa = [0u8; KOKORO_MAX_WORD_IPA_BYTES];
+                let ipa_len = kokoro_pronounce_word(word_text, &mut ipa)?;
+                builder.push_str(
+                    core::str::from_utf8(&ipa[..ipa_len])
+                        .map_err(|_| KokoroPhonemizerError::UnknownToken)?,
+                )?;
+                glue_next = true;
+                continue;
+            }
+
+            // Any other character is text that none of the template's rules
+            // match. The template deletes unmatched text (line 548), so the
+            // port deletes it too: a stray bracket no longer turns a whole
+            // utterance into a refusal, and the character was never part of
+            // a word.
+            glue_next = false;
+            index += ch_len;
+            continue;
+        }
+
+        // The template's last line emits the phonemes with the reference's
+        // final substitutions: `ɾ` to `T` and `ʔ` to `t`
+        // (`tokenizer.chat_template.tts`, line 584; misaki `en.py`, line 736,
+        // which is the rule that port is named for). The suffix helpers above
+        // already emit the substituted form directly, so this pass is what keeps
+        // a lexicon reading such as `thirty` (θˈɜɹɾi) or `eighty` (ˈAɾi) in the
+        // alphabet the checkpoint was trained on. Without it this front end
+        // would emit a string the checkpoint's own template never produces.
+        let phoneme_len = {
+            let built_len = builder.len;
+            let mut read = 0usize;
+            let mut write = 0usize;
+            while read < built_len {
+                let byte = scratch[read];
+                let (replacement, skip) = match byte {
+                    0xC9 if scratch.get(read + 1) == Some(&0xBE) => (b'T', 2usize),
+                    0xCA if scratch.get(read + 1) == Some(&0x94) => (b't', 2usize),
+                    _ => (byte, 1usize),
+                };
+                scratch[write] = replacement;
+                write += 1;
+                read += skip;
+            }
+            write
+        };
+        let phonemes = core::str::from_utf8(&scratch[..phoneme_len])
+            .map_err(|_| KokoroPhonemizerError::UnknownToken)?;
+        let symbol_count = phonemes.chars().count();
+        let token_count = symbol_count
+            .checked_add(2)
+            .ok_or(KokoroPhonemizerError::OutputTooSmall)?;
+        if token_count > KOKORO_MAX_PHONEMIZER_TOKENS || out_tokens.len() < token_count {
+            return Err(KokoroPhonemizerError::OutputTooSmall);
+        }
+        if out_phonemes.len() < phoneme_len {
+            return Err(KokoroPhonemizerError::OutputTooSmall);
+        }
+
+        // Resolve every ID before publishing either output. An unknown symbol
+        // therefore fails closed without emitting a partial token sequence.
+        let mut resolved = [0u32; KOKORO_MAX_PHONEMIZER_TOKENS];
+        for (position, value) in phonemes.chars().enumerate() {
+            resolved[position + 1] = self
+                .token_id_for_char(value)
+                .ok_or(KokoroPhonemizerError::UnknownToken)?;
+        }
+        resolved[0] = 0;
+        resolved[token_count - 1] = 0;
+
+        out_phonemes[..phoneme_len].copy_from_slice(&scratch[..phoneme_len]);
+        out_tokens[..token_count].copy_from_slice(&resolved[..token_count]);
+        Ok(KokoroPhonemization {
+            phoneme_bytes: phoneme_len,
+            token_count,
+        })
     }
 }
 
@@ -815,6 +3558,9 @@ pub fn probe_kokoro_encoder<R: ByteReader>(
     let mut vocab_size = 0u32;
     let mut alignment = DEFAULT_ALIGNMENT;
     let mut ascii_token_map = [0u16; 128];
+    let mut unicode_token_map = [0u16; KOKORO_UNICODE_TOKEN_SYMBOL_COUNT];
+    let mut tts_template_len = 0u64;
+    let mut tts_template_fingerprint = 0u64;
 
     let mut key_buf = [0u8; 64];
     let mut str_buf = [0u8; 64];
@@ -860,17 +3606,37 @@ pub fn probe_kokoro_encoder<R: ByteReader>(
                 return Err(KokoroError::InvalidMetadata);
             }
             vocab_size = u32::try_from(count).map_err(|_| KokoroError::InvalidMetadata)?;
+            let mut token_buf = [0u8; 8];
             for tok_idx in 0..count {
                 let slen = cur.read_u64()?;
+                let take = slen.min(token_buf.len() as u64) as usize;
+                if take > 0 {
+                    cur.read_exact(&mut token_buf[..take])?;
+                }
                 if slen == 1 {
-                    let b = cur.read_u8()?;
-                    if (b as usize) < 128 && tok_idx <= u16::MAX as u64 {
-                        ascii_token_map[b as usize] = tok_idx as u16;
+                    let byte = token_buf[0];
+                    if (byte as usize) < 128 && tok_idx <= u16::MAX as u64 {
+                        ascii_token_map[byte as usize] = tok_idx as u16;
                     }
-                } else {
-                    cur.skip(slen)?;
+                } else if slen <= token_buf.len() as u64 {
+                    if let Some(symbol_index) = KOKORO_UNICODE_TOKEN_SYMBOLS
+                        .iter()
+                        .position(|symbol| symbol.as_bytes() == &token_buf[..take])
+                    {
+                        if tok_idx <= u16::MAX as u64 {
+                            unicode_token_map[symbol_index] = tok_idx as u16;
+                        }
+                    }
+                }
+                let remaining = slen.saturating_sub(take as u64);
+                if remaining > 0 {
+                    cur.skip(remaining)?;
                 }
             }
+        } else if key == b"tokenizer.chat_template.tts" && vtype == 8 {
+            let (len, fingerprint) = cur.read_string_fingerprint()?;
+            tts_template_len = len;
+            tts_template_fingerprint = fingerprint;
         } else {
             cur.skip_gguf_value(vtype)?;
         }
@@ -883,9 +3649,27 @@ pub fn probe_kokoro_encoder<R: ByteReader>(
         || embedding_length as usize != KOKORO_HIDDEN_DIM
         || feed_forward_length as usize != KOKORO_FFN_DIM
         || head_count as usize != KOKORO_NUM_HEADS
-        || vocab_size == 0
+        || vocab_size as usize != KOKORO_VOCAB_SIZE
     {
         return Err(KokoroError::InvalidMetadata);
+    }
+    if tts_template_len != KOKORO_TTS_TEMPLATE_BYTES as u64
+        || tts_template_fingerprint != KOKORO_TTS_TEMPLATE_FNV1A64
+    {
+        return Err(KokoroError::InvalidMetadata);
+    }
+    if unicode_token_map.iter().any(|&token| token == 0) {
+        return Err(KokoroError::InvalidMetadata);
+    }
+    // These are the ASCII symbols the front end can emit. A checkpoint that
+    // cannot represent one of them is rejected instead of silently dropping it.
+    for byte in b"abcdefhijklmnopqrstuvwxyzAIOQSTWY;:, .!?\"()"
+        .iter()
+        .copied()
+    {
+        if ascii_token_map[byte as usize] == 0 {
+            return Err(KokoroError::InvalidMetadata);
+        }
     }
 
     let mut spec = KokoroEncoderSpec {
@@ -900,6 +3684,8 @@ pub fn probe_kokoro_encoder<R: ByteReader>(
         alignment,
         data_start: 0,
         ascii_token_map,
+        unicode_token_map,
+        tts_template_fingerprint,
         token_embd: KokoroTensorSlice::EMPTY,
         position_embd: KokoroTensorSlice::EMPTY,
         token_embd_norm_w: KokoroTensorSlice::EMPTY,
@@ -1330,7 +4116,11 @@ pub fn probe_kokoro_decoder<R: ByteReader>(
             spec.text_lstm.b_bwd = slice;
         } else if name.starts_with(b"a.gen.text.cnn.") {
             let suffix = &name[b"a.gen.text.cnn.".len()..];
-            if suffix.len() >= 4 && suffix[1] == b'.' && suffix[3] == b'.' && matches!(suffix[0], b'0' | b'1' | b'2') {
+            if suffix.len() >= 4
+                && suffix[1] == b'.'
+                && suffix[3] == b'.'
+                && matches!(suffix[0], b'0' | b'1' | b'2')
+            {
                 let idx = (suffix[0] - b'0') as usize;
                 let sub = suffix[2];
                 let field = &suffix[4..];
@@ -1362,10 +4152,16 @@ pub fn probe_kokoro_decoder<R: ByteReader>(
             spec.dec_asr_res_b = slice;
         } else if name.starts_with(b"a.gen.dec.encode.") || name.starts_with(b"a.gen.dec.decode.") {
             let (blk, field) = if name.starts_with(b"a.gen.dec.encode.") {
-                (Some(&mut spec.dec_encode), &name[b"a.gen.dec.encode.".len()..])
+                (
+                    Some(&mut spec.dec_encode),
+                    &name[b"a.gen.dec.encode.".len()..],
+                )
             } else {
                 let suffix = &name[b"a.gen.dec.decode.".len()..];
-                if suffix.len() >= 2 && suffix[1] == b'.' && matches!(suffix[0], b'0' | b'1' | b'2' | b'3') {
+                if suffix.len() >= 2
+                    && suffix[1] == b'.'
+                    && matches!(suffix[0], b'0' | b'1' | b'2' | b'3')
+                {
                     let idx = (suffix[0] - b'0') as usize;
                     (Some(&mut spec.dec_decode[idx]), &suffix[2..])
                 } else {
@@ -1881,11 +4677,20 @@ pub fn decode_kokoro_stft_frame<R: ByteReader>(
     read_tensor_floats(dec_reader, &dec_spec.conv_post_b, 0, &mut conv_out)?;
     let mut tap_buf = [0.0f32; 7];
     let tap_len = kernel_len.min(tap_buf.len());
-    for (out_ch, slot) in conv_out.iter_mut().enumerate().take(KOKORO_CONV_POST_OUT_CH) {
+    for (out_ch, slot) in conv_out
+        .iter_mut()
+        .enumerate()
+        .take(KOKORO_CONV_POST_OUT_CH)
+    {
         let mut acc = *slot;
         for in_ch in 0..KOKORO_CONV_POST_IN_CH {
             let elem_off = ((out_ch * KOKORO_CONV_POST_IN_CH + in_ch) * kernel_len) as u64;
-            read_tensor_floats(dec_reader, &dec_spec.conv_post_w, elem_off, &mut tap_buf[..tap_len])?;
+            read_tensor_floats(
+                dec_reader,
+                &dec_spec.conv_post_w,
+                elem_off,
+                &mut tap_buf[..tap_len],
+            )?;
             acc += tap_buf[center_k.min(tap_len - 1)] * latent_128[in_ch];
         }
         *slot = acc;
@@ -2161,7 +4966,8 @@ pub fn conv1d_dilated(
         for t in 0..seq_len {
             let mut acc = b;
             for ic in 0..in_ch {
-                let w_slice = &weight[(oc * in_ch + ic) * kernel_size..(oc * in_ch + ic + 1) * kernel_size];
+                let w_slice =
+                    &weight[(oc * in_ch + ic) * kernel_size..(oc * in_ch + ic + 1) * kernel_size];
                 let src_c = &src[ic * seq_len..(ic + 1) * seq_len];
                 for k in 0..kernel_size {
                     let in_t = (t as isize) + ((k * dilation) as isize) - (padding as isize);
@@ -2217,7 +5023,16 @@ pub fn adain_resblock1d(
     let (buf_a, rest) = scratch.split_at_mut(ct);
     let (buf_b, adain_scratch) = rest.split_at_mut(ct);
 
-    adain1d(x, channels, seq_len, style, &weights.adain1, eps, buf_a, adain_scratch)?;
+    adain1d(
+        x,
+        channels,
+        seq_len,
+        style,
+        &weights.adain1,
+        eps,
+        buf_a,
+        adain_scratch,
+    )?;
     for v in buf_a.iter_mut() {
         *v = leaky_relu_f32(*v, neg_slope);
     }
@@ -2233,7 +5048,16 @@ pub fn adain_resblock1d(
         buf_b,
     )?;
 
-    adain1d(buf_b, channels, seq_len, style, &weights.adain2, eps, buf_a, adain_scratch)?;
+    adain1d(
+        buf_b,
+        channels,
+        seq_len,
+        style,
+        &weights.adain2,
+        eps,
+        buf_a,
+        adain_scratch,
+    )?;
     for v in buf_a.iter_mut() {
         *v = leaky_relu_f32(*v, neg_slope);
     }
@@ -2295,7 +5119,12 @@ fn run_streamed_lstm_direction<R: ByteReader>(
             for i in 0..in_dim {
                 acc += row_buf[i] * x_t[i];
             }
-            read_tensor_floats(reader, w_hh, (g * hidden_size) as u64, &mut row_buf[..hidden_size])?;
+            read_tensor_floats(
+                reader,
+                w_hh,
+                (g * hidden_size) as u64,
+                &mut row_buf[..hidden_size],
+            )?;
             for j in 0..hidden_size {
                 acc += row_buf[j] * h_state[j];
             }
@@ -2335,10 +5164,7 @@ pub fn bilstm_layer_streamed<R: ByteReader>(
     if !lstm.is_complete() {
         return Err(KokoroError::MissingTensor);
     }
-    if seq_len == 0
-        || x.len() < seq_len * in_dim
-        || out.len() < seq_len * 2 * hidden_size
-    {
+    if seq_len == 0 || x.len() < seq_len * in_dim || out.len() < seq_len * 2 * hidden_size {
         return Err(KokoroError::InvalidArgument);
     }
     let out_stride = 2 * hidden_size;
@@ -2451,7 +5277,10 @@ pub fn predict_kokoro_durations_with_features<R: ByteReader>(
     durations_out: &mut [f32],
     d_out: Option<&mut [f32]>,
 ) -> Result<usize, KokoroError> {
-    let seq_len = hidden.len().min(durations_out.len()).min(KOKORO_MAX_SEQ_LEN);
+    let seq_len = hidden
+        .len()
+        .min(durations_out.len())
+        .min(KOKORO_MAX_SEQ_LEN);
     if seq_len == 0 {
         return Ok(0);
     }
@@ -2461,8 +5290,14 @@ pub fn predict_kokoro_durations_with_features<R: ByteReader>(
         || !dec_spec.duration_proj_w.present
         || !dec_spec.duration_proj_b.present
         || !dec_spec.pred_dur_lstm.is_complete()
-        || dec_spec.pred_text_enc_lstms.iter().any(|l| !l.is_complete())
-        || dec_spec.pred_text_enc_adains.iter().any(|a| !a.is_complete())
+        || dec_spec
+            .pred_text_enc_lstms
+            .iter()
+            .any(|l| !l.is_complete())
+        || dec_spec
+            .pred_text_enc_adains
+            .iter()
+            .any(|a| !a.is_complete())
     {
         return Err(KokoroError::MissingTensor);
     }
@@ -2836,7 +5671,9 @@ fn adain_resblk1d_streamed<R: ByteReader>(
         )?;
         work_a[..out_ch * out_len].copy_from_slice(&work_b[..out_ch * out_len]);
     }
-    adain1d_channels_first_streamed(reader, &blk.norm2, work_a, out_ch, out_len, style, 1e-5, work_b)?;
+    adain1d_channels_first_streamed(
+        reader, &blk.norm2, work_a, out_ch, out_len, style, 1e-5, work_b,
+    )?;
     for v in work_b[..out_ch * out_len].iter_mut() {
         *v = leaky_relu_f32(*v, 0.2);
     }
@@ -2989,8 +5826,18 @@ pub fn predict_kokoro_f0_n<R: ByteReader>(
 
     // 2. Run F0 and N branches (`[512, total_frames]` -> `[256, 2 * total_frames]` -> `[1, 2 * total_frames]`).
     for (is_f0, blocks, proj_w, proj_b) in [
-        (true, &dec_spec.pred_f0_blocks, &dec_spec.pred_f0_proj_w, &dec_spec.pred_f0_proj_b),
-        (false, &dec_spec.pred_n_blocks, &dec_spec.pred_n_proj_w, &dec_spec.pred_n_proj_b),
+        (
+            true,
+            &dec_spec.pred_f0_blocks,
+            &dec_spec.pred_f0_proj_w,
+            &dec_spec.pred_f0_proj_b,
+        ),
+        (
+            false,
+            &dec_spec.pred_n_blocks,
+            &dec_spec.pred_n_proj_w,
+            &dec_spec.pred_n_proj_b,
+        ),
     ] {
         adain_resblk1d_streamed(
             reader,
@@ -3034,7 +5881,11 @@ pub fn predict_kokoro_f0_n<R: ByteReader>(
             work_b,
             row_buf,
         )?;
-        let out_dst = if is_f0 { &mut f0_out[..up_len] } else { &mut n_out[..up_len] };
+        let out_dst = if is_f0 {
+            &mut f0_out[..up_len]
+        } else {
+            &mut n_out[..up_len]
+        };
         conv1d_streamed(
             reader,
             proj_w,
@@ -3312,7 +6163,11 @@ pub fn decode_kokoro_acoustic_features<R: ByteReader>(
     // 4. `a.gen.dec.decode.{0,1,2,3}`: concat [x (1024), asr_res (64), f0_down (1), n_down (1)] = 1090.
     for (idx, blk) in dec_spec.dec_decode.iter().enumerate() {
         let upsample = idx == 3;
-        let out_ch = if upsample { KOKORO_ACOUSTIC_DIM } else { KOKORO_DECODE_HIDDEN_CH };
+        let out_ch = if upsample {
+            KOKORO_ACOUSTIC_DIM
+        } else {
+            KOKORO_DECODE_HIDDEN_CH
+        };
         buf_in[..KOKORO_DECODE_HIDDEN_CH * total_frames]
             .copy_from_slice(&buf_x[..KOKORO_DECODE_HIDDEN_CH * total_frames]);
         let off1 = KOKORO_DECODE_HIDDEN_CH * total_frames;
@@ -3362,10 +6217,15 @@ fn f32_atan2(y: f32, x: f32) -> f32 {
     }
     let abs_y = if y < 0.0 { -y } else { y };
     let abs_x = if x < 0.0 { -x } else { x };
-    let z = if abs_x >= abs_y { abs_y / abs_x } else { abs_x / abs_y };
+    let z = if abs_x >= abs_y {
+        abs_y / abs_x
+    } else {
+        abs_x / abs_y
+    };
     let z2 = z * z;
     // Minimax rational approximation on [0, 1].
-    let mut a = z * (0.9998660 - z2 * (0.3302995 - z2 * (0.1801410 - z2 * (0.0851330 - z2 * 0.0208351))));
+    let mut a =
+        z * (0.9998660 - z2 * (0.3302995 - z2 * (0.1801410 - z2 * (0.0851330 - z2 * 0.0208351))));
     if abs_y > abs_x {
         a = half_pi - a;
     }
@@ -3506,7 +6366,11 @@ fn snake1d_streamed<R: ByteReader>(
     let mut alpha = [0.0f32; KOKORO_ACOUSTIC_DIM];
     read_tensor_floats(reader, alpha_slice, 0, &mut alpha[..channels])?;
     for c in 0..channels {
-        let a = if alpha[c].abs() < 1e-6 { 1e-6 } else { alpha[c] };
+        let a = if alpha[c].abs() < 1e-6 {
+            1e-6
+        } else {
+            alpha[c]
+        };
         let inv_a = 1.0f32 / a;
         let ch_slice = &mut x[c * seq_len..(c + 1) * seq_len];
         for v in ch_slice.iter_mut() {
@@ -3538,7 +6402,16 @@ fn generator_resblock_streamed<R: ByteReader>(
     for (d, &dil) in dilations.iter().enumerate() {
         let pad1 = (kernel_size - 1) * dil / 2;
         let pad2 = (kernel_size - 1) / 2;
-        adain1d_channels_first_streamed(reader, &blk.adain1[d], x, channels, seq_len, style, 1e-5, work_a)?;
+        adain1d_channels_first_streamed(
+            reader,
+            &blk.adain1[d],
+            x,
+            channels,
+            seq_len,
+            style,
+            1e-5,
+            work_a,
+        )?;
         snake1d_streamed(reader, &blk.alpha1[d], &mut work_a[..ct], channels, seq_len)?;
         conv1d_strided_dilated_streamed(
             reader,
@@ -3555,7 +6428,16 @@ fn generator_resblock_streamed<R: ByteReader>(
             work_b,
             row_buf,
         )?;
-        adain1d_channels_first_streamed(reader, &blk.adain2[d], &work_b[..ct], channels, seq_len, style, 1e-5, work_a)?;
+        adain1d_channels_first_streamed(
+            reader,
+            &blk.adain2[d],
+            &work_b[..ct],
+            channels,
+            seq_len,
+            style,
+            1e-5,
+            work_a,
+        )?;
         snake1d_streamed(reader, &blk.alpha2[d], &mut work_a[..ct], channels, seq_len)?;
         conv1d_strided_dilated_streamed(
             reader,
@@ -3650,7 +6532,11 @@ pub const fn generate_kokoro_waveform_scratch_len(total_frames: usize) -> usize 
     let t_samples = out_frames * 300;
     let plane_128 = 128 * t_stft;
     let plane_256 = 256 * (out_frames * 10);
-    let max_plane = if plane_128 > plane_256 { plane_128 } else { plane_256 };
+    let max_plane = if plane_128 > plane_256 {
+        plane_128
+    } else {
+        plane_256
+    };
     // har_spec + x_cur + x_sum + x_src + work_a + work_b + pcm_pad + row_buf
     KOKORO_CONV_POST_OUT_CH * t_stft + 5 * max_plane + (t_samples + KOKORO_ISTFT_N_FFT) + 5120
 }
@@ -3710,7 +6596,11 @@ pub fn generate_kokoro_waveform<R: ByteReader>(
 
     let plane_128 = 128 * t_stft;
     let plane_256 = 256 * (out_frames * 10);
-    let max_plane = if plane_128 > plane_256 { plane_128 } else { plane_256 };
+    let max_plane = if plane_128 > plane_256 {
+        plane_128
+    } else {
+        plane_256
+    };
 
     let (har_spec, rest) = scratch.split_at_mut(KOKORO_CONV_POST_OUT_CH * t_stft);
     let (x_cur, rest) = rest.split_at_mut(max_plane);
@@ -3916,7 +6806,12 @@ pub fn generate_kokoro_waveform<R: ByteReader>(
 /// Probes VFS on bare-metal InterOS for a verified Kokoro encoder + decoder GGUF pair.
 #[cfg(target_os = "none")]
 #[allow(dead_code)]
-pub fn probe_vfs_kokoro_pair() -> Option<(&'static str, KokoroEncoderSpec, &'static str, KokoroDecoderSpec)> {
+pub fn probe_vfs_kokoro_pair() -> Option<(
+    &'static str,
+    KokoroEncoderSpec,
+    &'static str,
+    KokoroDecoderSpec,
+)> {
     let mut enc = None;
     for &path in KOKORO_ENCODER_PATHS {
         if let Ok(mut reader) = VfsFileReader::open(path) {
@@ -3976,6 +6871,15 @@ struct KokoroUtteranceCache {
 static KOKORO_UTTERANCE_CACHE: crate::TicketSpinLock<Option<KokoroUtteranceCache>> =
     crate::TicketSpinLock::new(None);
 
+/// Selects how an utterance's text is conditioned on the acoustic model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KokoroTextConditioning {
+    /// The checkpoint's intended English path: text -> IPA -> token IDs.
+    EnglishPhonemes,
+    /// The former direct ASCII path, retained only as a host regression oracle.
+    LegacyAsciiComparison,
+}
+
 /// Runs the complete Kokoro-82M utterance pipeline (`TextEncoder` ->
 /// `DurationPredictor` -> `Alignment` -> `F0/N` -> `Decoder` -> iSTFTNet
 /// generator) and returns the synthesized 24 kHz mono PCM samples.
@@ -3994,16 +6898,30 @@ pub fn synthesize_kokoro_utterance<REnc: ByteReader, RDec: ByteReader>(
     dec_spec: &KokoroDecoderSpec,
     text: &str,
     total_frames: usize,
+    conditioning: KokoroTextConditioning,
 ) -> Result<alloc::vec::Vec<i16>, KokoroError> {
     if total_frames == 0 {
         return Err(KokoroError::InvalidTensorShape);
     }
     let mut tokens = [0u32; KOKORO_MAX_SEQ_LEN];
-    let mut tok_n = enc_spec.tokenize_ascii(text, &mut tokens);
-    if tok_n == 0 {
-        tokens[0] = enc_spec.ascii_token_map[b' ' as usize] as u32;
-        tok_n = 1;
-    }
+    let tok_n = match conditioning {
+        KokoroTextConditioning::EnglishPhonemes => {
+            let mut phonemes = [0u8; KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES];
+            enc_spec
+                .phonemize_english(text, &mut phonemes, &mut tokens)
+                .map_err(|_| KokoroError::InvalidArgument)?
+                .token_count
+        }
+        KokoroTextConditioning::LegacyAsciiComparison => {
+            let count = enc_spec.tokenize_ascii(text, &mut tokens);
+            if count == 0 {
+                tokens[0] = enc_spec.ascii_token_map[b' ' as usize] as u32;
+                1
+            } else {
+                count
+            }
+        }
+    };
     let mut hidden = [[0.0f32; KOKORO_HIDDEN_DIM]; KOKORO_MAX_SEQ_LEN];
     let encoded_n = encode_kokoro_tokens(
         enc_reader,
@@ -4205,6 +7123,7 @@ pub fn vfs_generate_kokoro_frame(
             &dec_spec,
             text,
             total_frames,
+            KokoroTextConditioning::EnglishPhonemes,
         )
         .map_err(|_| interos_std::audio::STATUS_UNAVAILABLE)?;
         pcm_slice_to_stft_frame(&pcm, frame_idx, total_frames, mag_out, phase_out);
@@ -4261,10 +7180,24 @@ mod tests {
         None
     }
 
+    fn host_phonemize(spec: &KokoroEncoderSpec, text: &str) -> host_std::string::String {
+        let mut phonemes = [0u8; KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES];
+        let mut tokens = [0u32; KOKORO_MAX_PHONEMIZER_TOKENS];
+        let result = spec
+            .phonemize_english(text, &mut phonemes, &mut tokens)
+            .unwrap_or_else(|error| panic!("phonemize {text:?}: {error:?}"));
+        host_std::string::String::from(
+            core::str::from_utf8(&phonemes[..result.phoneme_bytes]).expect("valid IPA UTF-8"),
+        )
+    }
+
     #[test]
     fn kokoro_probe_rejects_missing_corrupt_and_non_kokoro_gguf() {
         let mut empty = SliceReader::new(&[]);
-        assert_eq!(probe_kokoro_encoder(&mut empty).err(), Some(KokoroError::IoError));
+        assert_eq!(
+            probe_kokoro_encoder(&mut empty).err(),
+            Some(KokoroError::IoError)
+        );
 
         let mut bad_magic = SliceReader::new(b"NOT_GGUF_HEADER_BYTES_1234567890");
         assert_eq!(
@@ -4326,14 +7259,15 @@ mod tests {
         let Some(enc_path) = resolve_depot_model("kokoro-82m.gguf") else {
             return;
         };
-        let mut enc_reader = HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
+        let mut enc_reader =
+            HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
         let enc_spec = probe_kokoro_encoder(&mut enc_reader).expect("probe kokoro-82m.gguf");
         assert_eq!(enc_spec.block_count, 12);
         assert_eq!(enc_spec.context_length, 512);
         assert_eq!(enc_spec.embedding_length, 768);
         assert_eq!(enc_spec.feed_forward_length, 2048);
         assert_eq!(enc_spec.head_count, 12);
-        assert_eq!(enc_spec.vocab_size, 178);
+        assert_eq!(enc_spec.vocab_size as usize, KOKORO_VOCAB_SIZE);
         assert_eq!(enc_spec.tensor_count, 22);
         assert_eq!(enc_spec.token_embd.dims[0], 768);
         assert_eq!(enc_spec.token_embd.dims[1], 178);
@@ -4346,26 +7280,34 @@ mod tests {
         assert_ne!(tokens[1], 0);
 
         let mut hidden = [[0.0f32; KOKORO_HIDDEN_DIM]; 2];
-        let encoded_n = encode_kokoro_tokens(&mut enc_reader, &enc_spec, &tokens[..tok_n], 2, &mut hidden)
-            .expect("run real Kokoro PLBERT encoder");
+        let encoded_n =
+            encode_kokoro_tokens(&mut enc_reader, &enc_spec, &tokens[..tok_n], 2, &mut hidden)
+                .expect("run real Kokoro PLBERT encoder");
         assert_eq!(encoded_n, 2);
         assert!(hidden[0].iter().all(|v| v.is_finite()));
         assert!(hidden[1].iter().all(|v| v.is_finite()));
         let energy: f32 = hidden[0].iter().map(|v| v * v).sum();
-        assert!(energy > 1.0, "real PLBERT hidden state must be non-trivial, got {energy}");
+        assert!(
+            energy > 1.0,
+            "real PLBERT hidden state must be non-trivial, got {energy}"
+        );
         // Distinct tokens must produce distinct encoder representations.
         let diff: f32 = hidden[0]
             .iter()
             .zip(hidden[1].iter())
             .map(|(a, b)| (a - b).abs())
             .sum();
-        assert!(diff > 0.5, "distinct tokens must yield distinct hidden states, diff={diff}");
+        assert!(
+            diff > 0.5,
+            "distinct tokens must yield distinct hidden states, diff={diff}"
+        );
 
         // If the paired mmproj decoder is also in models/, verify the partial
         // projection probe + iSTFT helper (not full StyleTTS2 speech synthesis).
         if let Some(dec_path) = resolve_depot_model("mmproj-Kokoro-82M-F16.gguf") {
-            let mut dec_reader =
-                HostFileReader(host_std::fs::File::open(&dec_path).expect("open mmproj-Kokoro-82M-F16.gguf"));
+            let mut dec_reader = HostFileReader(
+                host_std::fs::File::open(&dec_path).expect("open mmproj-Kokoro-82M-F16.gguf"),
+            );
             let dec_spec = probe_kokoro_decoder(&mut dec_reader).expect("probe mmproj");
             assert_eq!(dec_spec.projection_dim, 768);
             assert_eq!(dec_spec.embedding_length, 512);
@@ -4402,6 +7344,876 @@ mod tests {
                 "synthesized PCM16 from real Kokoro GGUF weights must be non-zero"
             );
         }
+    }
+
+    #[test]
+    fn kokoro_fold_table_matches_embedded_template() {
+        let cases: [(char, &str); 109] = [
+            ('à', "a"),
+            ('á', "a"),
+            ('â', "a"),
+            ('ã', "a"),
+            ('ä', "a"),
+            ('å', "a"),
+            ('ā', "a"),
+            ('ă', "a"),
+            ('À', "A"),
+            ('Á', "A"),
+            ('Â', "A"),
+            ('Ã', "A"),
+            ('Ä', "A"),
+            ('Å', "A"),
+            ('Ā', "A"),
+            ('Ă', "A"),
+            ('ç', "c"),
+            ('ć', "c"),
+            ('č', "c"),
+            ('Ç', "C"),
+            ('Ć', "C"),
+            ('Č', "C"),
+            ('è', "e"),
+            ('é', "e"),
+            ('ê', "e"),
+            ('ë', "e"),
+            ('ē', "e"),
+            ('ė', "e"),
+            ('ę', "e"),
+            ('ě', "e"),
+            ('È', "E"),
+            ('É', "E"),
+            ('Ê', "E"),
+            ('Ë', "E"),
+            ('Ē', "E"),
+            ('Ė', "E"),
+            ('Ę', "E"),
+            ('Ě', "E"),
+            ('ì', "i"),
+            ('í', "i"),
+            ('î', "i"),
+            ('ï', "i"),
+            ('ī', "i"),
+            ('ı', "i"),
+            ('Ì', "I"),
+            ('Í', "I"),
+            ('Î', "I"),
+            ('Ï', "I"),
+            ('Ī', "I"),
+            ('İ', "I"),
+            ('ñ', "n"),
+            ('ń', "n"),
+            ('ň', "n"),
+            ('Ñ', "N"),
+            ('Ń', "N"),
+            ('Ň', "N"),
+            ('ò', "o"),
+            ('ó', "o"),
+            ('ô', "o"),
+            ('õ', "o"),
+            ('ö', "o"),
+            ('ø', "o"),
+            ('ō', "o"),
+            ('ő', "o"),
+            ('Ò', "O"),
+            ('Ó', "O"),
+            ('Ô', "O"),
+            ('Õ', "O"),
+            ('Ö', "O"),
+            ('Ø', "O"),
+            ('Ō', "O"),
+            ('Ő', "O"),
+            ('ù', "u"),
+            ('ú', "u"),
+            ('û', "u"),
+            ('ü', "u"),
+            ('ū', "u"),
+            ('ů', "u"),
+            ('ű', "u"),
+            ('Ù', "U"),
+            ('Ú', "U"),
+            ('Û', "U"),
+            ('Ü', "U"),
+            ('Ū', "U"),
+            ('Ů', "U"),
+            ('Ű', "U"),
+            ('ý', "y"),
+            ('ÿ', "y"),
+            ('Ý', "Y"),
+            ('Ÿ', "Y"),
+            ('ś', "s"),
+            ('š', "s"),
+            ('ș', "s"),
+            ('Ś', "S"),
+            ('Š', "S"),
+            ('Ș', "S"),
+            ('ź', "z"),
+            ('ż', "z"),
+            ('ž', "z"),
+            ('Ź', "Z"),
+            ('Ż', "Z"),
+            ('Ž', "Z"),
+            ('ł', "l"),
+            ('Ł', "L"),
+            ('ß', "ss"),
+            ('æ', "ae"),
+            ('Æ', "AE"),
+            ('œ', "oe"),
+            ('Œ', "OE"),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                kokoro_fold_latin(value),
+                Some(expected),
+                "FOLD mismatch for {value:?}"
+            );
+        }
+
+        assert_eq!(KOKORO_NQP, ";:,.!?—…");
+        assert_eq!(
+            KOKORO_SYMBOLS,
+            [('%', "percent"), ('&', "and"), ('+', "plus"), ('@', "at"),]
+        );
+        assert_eq!(
+            KOKORO_ONES,
+            [
+                "zero",
+                "one",
+                "two",
+                "three",
+                "four",
+                "five",
+                "six",
+                "seven",
+                "eight",
+                "nine",
+                "ten",
+                "eleven",
+                "twelve",
+                "thirteen",
+                "fourteen",
+                "fifteen",
+                "sixteen",
+                "seventeen",
+                "eighteen",
+                "nineteen",
+            ]
+        );
+        assert_eq!(
+            KOKORO_TENS,
+            [
+                "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty",
+                "ninety",
+            ]
+        );
+        assert_eq!(
+            KOKORO_SCALES,
+            [
+                (1_000_000_000_000, "trillion"),
+                (1_000_000_000, "billion"),
+                (1_000_000, "million"),
+                (1_000, "thousand"),
+            ]
+        );
+    }
+
+    #[test]
+    fn kokoro_suffix_rules_match_embedded_template() {
+        let mut output = [0u8; KOKORO_MAX_WORD_IPA_BYTES];
+        let len = kokoro_sfx_s("k\u{02C8}\u{00E6}t", &mut output).expect("plural /s/");
+        assert_eq!(
+            core::str::from_utf8(&output[..len]).expect("valid IPA UTF-8"),
+            "k\u{02C8}\u{00E6}ts"
+        );
+
+        let len = kokoro_sfx_s("b\u{02C8}\u{0251}ks", &mut output).expect("plural /z/");
+        assert_eq!(
+            core::str::from_utf8(&output[..len]).expect("valid IPA UTF-8"),
+            "b\u{02C8}\u{0251}ks\u{1D7B}z"
+        );
+
+        let len = kokoro_sfx_ed("w\u{02C8}\u{0251}nt", &mut output).expect("past /d/");
+        assert_eq!(
+            core::str::from_utf8(&output[..len]).expect("valid IPA UTF-8"),
+            "w\u{02C8}\u{0251}nt\u{1D7B}d"
+        );
+
+        let len = kokoro_sfx_ed("w\u{02C8}\u{0251}t", &mut output).expect("past /t/");
+        assert_eq!(
+            core::str::from_utf8(&output[..len]).expect("valid IPA UTF-8"),
+            "w\u{02C8}\u{0251}T\u{1D7B}d"
+        );
+
+        let len = kokoro_sfx_ing("w\u{02C8}\u{0251}t", &mut output).expect("gerund /t/");
+        assert_eq!(
+            core::str::from_utf8(&output[..len]).expect("valid IPA UTF-8"),
+            "w\u{02C8}\u{0251}T\u{026A}\u{014B}"
+        );
+
+        let len = kokoro_sfx_ing("w\u{02C8}\u{0251}nt", &mut output).expect("gerund /t/");
+        assert_eq!(
+            core::str::from_utf8(&output[..len]).expect("valid IPA UTF-8"),
+            "w\u{02C8}\u{0251}nt\u{026A}\u{014B}"
+        );
+
+        // The template's third `stem_ing` rule (line 225) resolves the stem
+        // itself: a doubled consonant for `running`, and the `ck` alternative --
+        // not a doubled pair -- for `ticking`, whose stem is the word minus the
+        // four matched characters. Asserting that the rule resolves is the point:
+        // before it carried `ck`, both words fell through to the letter-to-sound
+        // approximation, and for a short word that approximation coincidentally
+        // spells the same answer, so only a direct probe of the rule shows it.
+        let len = kokoro_try_ing_stem("running", &mut output)
+            .expect("the bounded stem lookup must not fail")
+            .expect("the doubled-consonant alternative must resolve running");
+        assert_eq!(
+            core::str::from_utf8(&output[..len]).expect("valid IPA UTF-8"),
+            "\u{0279}\u{02C8}\u{028C}n\u{026A}\u{014B}"
+        );
+        let len = kokoro_try_ing_stem("ticking", &mut output)
+            .expect("the bounded stem lookup must not fail")
+            .expect("the ck alternative must resolve ticking through tic");
+        assert_eq!(
+            core::str::from_utf8(&output[..len]).expect("valid IPA UTF-8"),
+            "t\u{02C8}\u{026A}k\u{026A}\u{014B}"
+        );
+    }
+
+    #[test]
+    fn kokoro_currency_expansion_follows_the_template_pair_loop() {
+        // WHY THIS EXISTS: the template's currency branch is a pair loop
+        //
+        //     for pair in [[a, major], [b, minor]]:
+        //         if pair[0] or (loop.first and not b):
+        //             emit card(pair[0]) + unit
+        //
+        // so a ZERO amount is spoken with the MAJOR unit -- "$0" is "zero
+        // dollars" -- and a zero fraction beside a non-zero integer drops
+        // the minor unit entirely -- "$3" is "three dollars". The port used
+        // to read a zero integer as "there is no major unit" and answered
+        // "zero cents", which is the one currency answer the template never
+        // gives.
+        //
+        // WHY THE EXPECTED TEXT IS BUILT FROM THE LEXICON: the question
+        // under test is which unit the port chooses, and in what order, not
+        // what the checkpoint's gold dictionary says a word sounds like. The
+        // dictionary is the source for the port and for the expectation
+        // alike, so the expectation cannot drift away from the port's own
+        // spelling of a word.
+        fn words(parts: &[&str]) -> host_std::string::String {
+            let mut out = host_std::string::String::new();
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    out.push(' ');
+                }
+                out.push_str(
+                    kokoro_lexicon(part)
+                        .unwrap_or_else(|| panic!("the lexicon has no entry for {part:?}")),
+                );
+            }
+            out
+        }
+        fn currency(symbol: char, number: &str) -> host_std::string::String {
+            let mut scratch = [0u8; KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES];
+            let mut builder = KokoroPhonemeBuilder::new(&mut scratch);
+            kokoro_append_currency(symbol, number.as_bytes(), &mut builder)
+                .expect("the currency expansion must not fail");
+            host_std::string::String::from(
+                core::str::from_utf8(&builder.bytes[..builder.len]).expect("valid IPA UTF-8"),
+            )
+        }
+
+        // A zero amount is the major unit, never the minor one.
+        assert_eq!(currency('$', "0"), words(&["zero", "dollars"]));
+        assert_eq!(currency('\u{00A3}', "0"), words(&["zero", "pounds"]));
+        assert_eq!(currency('\u{20AC}', "0"), words(&["zero", "euros"]));
+
+        // A zero fraction beside a non-zero integer drops the minor unit.
+        assert_eq!(currency('$', "3"), words(&["three", "dollars"]));
+        assert_eq!(currency('$', "1"), words(&["one", "dollar"]));
+
+        // A non-zero fraction beside a zero integer drops the major unit.
+        assert_eq!(currency('$', "0.50"), words(&["fifty", "cents"]));
+
+        // Both halves present are joined with the template's own "and".
+        assert_eq!(
+            currency('$', "1.01"),
+            words(&["one", "dollar", "and", "one", "cent"])
+        );
+        assert_eq!(
+            currency('$', "2.30"),
+            words(&["two", "dollars", "and", "thirty", "cents"])
+        );
+
+        // The minor unit of the pound is "pence" whatever the count, which
+        // is what the template's own rule does with it.
+        assert_eq!(
+            currency('\u{00A3}', "1.01"),
+            words(&["one", "pound", "and", "one", "pence"])
+        );
+    }
+
+    #[test]
+    fn kokoro_english_phonemizer_matches_embedded_template_and_real_vocabulary() {
+        let enc_path = resolve_depot_model("kokoro-82m.gguf")
+            .expect("models/kokoro-82m.gguf is required for the Kokoro phonemizer contract");
+        let mut enc_reader =
+            HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
+        let enc_spec = probe_kokoro_encoder(&mut enc_reader).expect("probe kokoro-82m.gguf");
+        assert_eq!(enc_spec.vocab_size as usize, KOKORO_VOCAB_SIZE);
+        assert_eq!(
+            enc_spec.tts_template_fingerprint,
+            KOKORO_TTS_TEMPLATE_FNV1A64
+        );
+        // WHY this is not a comparison of the table with its own length: the table
+        // exists to map every non-ASCII symbol this front end can emit to a real
+        // token ID, so what must hold is that the real vocabulary holds each of
+        // them and that `unicode_token_map` resolved them at probe time.
+        assert_eq!(
+            KOKORO_UNICODE_TOKEN_SYMBOLS.len(),
+            KOKORO_UNICODE_TOKEN_SYMBOL_COUNT,
+            "the symbol table must fill the map that is sized from it"
+        );
+        for (index, symbol) in KOKORO_UNICODE_TOKEN_SYMBOLS.iter().enumerate() {
+            let value = symbol
+                .chars()
+                .next()
+                .expect("every inventory symbol is one char");
+            let token = enc_spec
+                .token_id_for_char(value)
+                .unwrap_or_else(|| panic!("the vocabulary has no token for {value:?}"));
+            assert_eq!(
+                token,
+                u32::from(enc_spec.unicode_token_map[index]),
+                "{value:?} must resolve through its own map slot"
+            );
+            assert!(token < enc_spec.vocab_size as u32);
+        }
+        // And the map has no slot the table does not describe, so a future
+        // symbol cannot be silently reachable through a stale index.
+        assert_eq!(
+            KOKORO_UNICODE_TOKEN_SYMBOL_COUNT,
+            enc_spec.unicode_token_map.len()
+        );
+
+        // Every compact-lexicon symbol must be a real token in this file.
+        for entry in KOKORO_LEXICON {
+            for value in entry.ipa.chars() {
+                let token = enc_spec.token_id_for_char(value).unwrap_or_else(|| {
+                    panic!("{} contains an unknown symbol {:?}", entry.word, value)
+                });
+                assert!(token < enc_spec.vocab_size as u32);
+            }
+        }
+
+        let mut phonemes = [0u8; KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES];
+        let mut tokens = [0u32; KOKORO_MAX_PHONEMIZER_TOKENS];
+        for text in [
+            "Hi",
+            "42",
+            "25%",
+            "hello world",
+            "42nd",
+            "3.14",
+            "1984",
+            "42's",
+            ".5",
+            "20th",
+            "100th",
+            "$1.50",
+            "-2",
+            "1,000",
+            "café",
+            "xylophonic",
+            "cats",
+            "wanted",
+            "running",
+            "%;:,.!?—…\"()",
+            "& + @",
+        ] {
+            let result = enc_spec
+                .phonemize_english(text, &mut phonemes, &mut tokens)
+                .unwrap_or_else(|error| panic!("phonemize {text:?}: {error:?}"));
+            assert_eq!(
+                tokens[0], 0,
+                "{text:?} must start with the checkpoint boundary pad"
+            );
+            assert_eq!(
+                tokens[result.token_count - 1],
+                0,
+                "{text:?} must end with the checkpoint boundary pad"
+            );
+            let ipa =
+                core::str::from_utf8(&phonemes[..result.phoneme_bytes]).expect("valid IPA UTF-8");
+            assert_eq!(result.token_count, ipa.chars().count() + 2);
+            for (index, value) in ipa.chars().enumerate() {
+                let token = enc_spec
+                    .token_id_for_char(value)
+                    .unwrap_or_else(|| panic!("{text:?} emitted unknown symbol {value:?}"));
+                assert_eq!(tokens[index + 1], token);
+                assert!(token < enc_spec.vocab_size as u32);
+            }
+        }
+
+        // Exact template-derived expansions and pronunciations.
+        let hi_result = enc_spec
+            .phonemize_english("Hi", &mut phonemes, &mut tokens)
+            .expect("phonemize Hi");
+        let hi_ipa =
+            core::str::from_utf8(&phonemes[..hi_result.phoneme_bytes]).expect("valid IPA UTF-8");
+        let mut legacy_tokens = [0u32; KOKORO_MAX_SEQ_LEN];
+        let legacy_count = enc_spec.tokenize_ascii("Hi", &mut legacy_tokens);
+        host_std::eprintln!(
+            "Kokoro Hi conditioning: legacy_ascii_tokens={:?}, phoneme_ipa={:?}, \
+             phoneme_tokens={:?}",
+            &legacy_tokens[..legacy_count],
+            hi_ipa,
+            &tokens[..hi_result.token_count]
+        );
+        // WHY the `forty`-family values carry a substituted `T` and not the tap the
+        // lexicons spell: the template's last line emits `ɾ` as `T` (line 584)
+        // and the reference it ports does the same (misaki `en.py`, line 736),
+        // so `f\u{02C8}\u{0254}\u{0279}Ti` -- spelled `fˈɔɹɾi` in the checkpoint's
+        // gold lexicon -- is what this checkpoint's own template produces.
+        assert_eq!(
+            host_phonemize(&enc_spec, "42"),
+            "f\u{02C8}\u{0254}\u{0279}Ti t\u{02C8}u"
+        );
+        assert_eq!(
+            host_phonemize(&enc_spec, "25%"),
+            "tw\u{02C8}\u{025B}nti f\u{02C8}Iv p\u{0259}\u{0279}s\u{02C8}\u{025B}nt"
+        );
+        assert_eq!(
+            host_phonemize(&enc_spec, "hello world"),
+            "h\u{0259}l\u{02C8}O w\u{02C8}\u{025C}\u{0279}ld"
+        );
+        assert_eq!(
+            host_phonemize(&enc_spec, "42nd"),
+            "f\u{02C8}\u{0254}\u{0279}Ti s\u{02C8}\u{025B}k\u{0259}nd"
+        );
+        assert_eq!(
+            host_phonemize(&enc_spec, "3.14"),
+            "\u{03B8}\u{0279}\u{02C8}i pYnt w\u{02C8}\u{028C}n f\u{02C8}\u{0254}\u{0279}"
+        );
+        assert_eq!(host_phonemize(&enc_spec, ".5"), "pYnt f\u{02C8}Iv");
+        // 1984 is a four-digit year, so the template's `yearw` reads it as
+        // "nineteen eighty four". Each of those words is read through the
+        // checkpoint's own gold lexicon: `n\u{02CC}Int\u{02C8}in`,
+        // `\u{02C8}ATi`, `f\u{02C8}\u{0254}\u{0279}`.
+        assert_eq!(
+            host_phonemize(&enc_spec, "1984"),
+            "n\u{02CC}Int\u{02C8}in \u{02C8}ATi f\u{02C8}\u{0254}\u{0279}"
+        );
+        assert_eq!(
+            host_phonemize(&enc_spec, "42's"),
+            "f\u{02C8}\u{0254}\u{0279}Ti t\u{02C8}uz"
+        );
+        // WHY "42'd" is the number, a dropped apostrophe and the letter "d":
+        // the template's `num` rule (line 497) ends with the suffix list
+        // `st|nd|rd|th|'s|s|ed|ing`, and no rule hands `get_number` the
+        // apostrophe form of `-ed` that its own `sfx in ['ed', "'d"]` arm
+        // (line 350) knows about. The apostrophe matches no rule, so the
+        // template deletes it (line 548) and reads "d" as a word.
+        assert_eq!(
+            host_phonemize(&enc_spec, "42'd"),
+            "f\u{02C8}\u{0254}\u{0279}Ti t\u{02C8}ud"
+        );
+        // "8'd" separates the two readings: a number with an `-ed` suffix
+        // would be "eighty-d" ("\u{02C8}\u{027E}\u{1D7B}d" in the template's
+        // own suffix rule, line 199), while the number and the letter are
+        // "\u{02C8}At" and "d".
+        assert_eq!(host_phonemize(&enc_spec, "8'd"), "\u{02C8}Atd");
+        assert_eq!(
+            host_phonemize(&enc_spec, "20th"),
+            "tw\u{02C8}\u{025B}nti\u{0259}\u{03B8}"
+        );
+        assert_eq!(
+            host_phonemize(&enc_spec, "100th"),
+            "w\u{02C8}\u{028C}n h\u{02C8}\u{028C}nd\u{0279}\u{0259}d\u{03B8}"
+        );
+        assert_eq!(
+            host_phonemize(&enc_spec, "$1.50"),
+            "w\u{02C8}\u{028C}n d\u{02C8}\u{0251}l\u{0259}\u{0279} \u{00E6}nd f\u{02C8}\u{026A}fti s\u{02C8}\u{025B}nts"
+        );
+
+        // The whole -teen family, from the checkpoint's `tts_dict.gold` values
+        // the template's `card()` expands to. One entry drifting from the
+        // reference is a red test here, not a silent pronunciation change.
+        for (word, ipa) in [
+            ("thirteen", "\u{03B8}\u{02CC}\u{025C}\u{0279}t\u{02C8}in"),
+            ("fourteen", "f\u{02CC}\u{0254}\u{0279}t\u{02C8}in"),
+            ("fifteen", "f\u{02CC}\u{026A}ft\u{02C8}in"),
+            ("sixteen", "s\u{02CC}\u{026A}kst\u{02C8}in"),
+            ("seventeen", "s\u{02CC}\u{025B}v\u{0259}nt\u{02C8}in"),
+            ("eighteen", "\u{02CC}At\u{02C8}in"),
+            ("nineteen", "n\u{02CC}Int\u{02C8}in"),
+        ] {
+            assert_eq!(
+                host_phonemize(&enc_spec, word),
+                ipa,
+                "{word} must match gold"
+            );
+        }
+
+        // `checking` resolves through the template's first `stem_ing` rule
+        // (`is_known(word[:-3])`, line 223) and `ticking` through its `ck`
+        // alternative (line 225); both land on the checkpoint's own values.
+        assert_eq!(
+            host_phonemize(&enc_spec, "checking"),
+            "\u{02A7}\u{02C8}\u{025B}k\u{026A}\u{014B}"
+        );
+        assert_eq!(
+            host_phonemize(&enc_spec, "ticking"),
+            "t\u{02C8}\u{026A}k\u{026A}\u{014B}"
+        );
+        // A possessive on a known stem takes the template's plural suffix.
+        assert_eq!(
+            host_phonemize(&enc_spec, "dog's"),
+            "d\u{02C8}\u{0254}\u{0261}z"
+        );
+
+        // FOLD is exact for the supported Latin set.
+        let folded = enc_spec
+            .phonemize_english("café", &mut phonemes, &mut tokens)
+            .expect("phonemize café");
+        let folded_ipa = host_std::string::String::from(
+            core::str::from_utf8(&phonemes[..folded.phoneme_bytes]).expect("valid IPA UTF-8"),
+        );
+        let unfolded = enc_spec
+            .phonemize_english("cafe", &mut phonemes, &mut tokens)
+            .expect("phonemize cafe");
+        let unfolded_ipa =
+            core::str::from_utf8(&phonemes[..unfolded.phoneme_bytes]).expect("valid IPA UTF-8");
+        assert_eq!(folded_ipa, unfolded_ipa);
+
+        // An unknown word uses the documented deterministic approximation: it is
+        // non-empty, stressed, IPA-only, and not the former ASCII conditioning.
+        let unknown = enc_spec
+            .phonemize_english("xylophonic", &mut phonemes, &mut tokens)
+            .expect("phonemize unknown word");
+        let unknown_ipa =
+            core::str::from_utf8(&phonemes[..unknown.phoneme_bytes]).expect("valid IPA UTF-8");
+        assert!(unknown_ipa.contains('\u{02C8}'));
+        assert!(unknown_ipa
+            .chars()
+            .all(|value| enc_spec.token_id_for_char(value).is_some()));
+        assert_ne!(unknown_ipa, "xylophonic");
+
+        // The bounded path fails explicitly rather than truncating or guessing.
+        let overlong_bytes = [b'a'; KOKORO_MAX_PHONEMIZER_INPUT_BYTES + 1];
+        let overlong = core::str::from_utf8(&overlong_bytes).expect("ASCII overlong input");
+        assert_eq!(
+            enc_spec.phonemize_english(overlong, &mut phonemes, &mut tokens),
+            Err(KokoroPhonemizerError::InputTooLong)
+        );
+        let mut tiny_tokens = [0u32; 2];
+        assert_eq!(
+            enc_spec.phonemize_english("hello", &mut phonemes, &mut tiny_tokens),
+            Err(KokoroPhonemizerError::OutputTooSmall)
+        );
+        // A character no rule matches is unmatched text, and the template
+        // deletes unmatched text (line 548): the emoji is dropped and the
+        // rest of the utterance is still spoken. Before this matched the
+        // template, one stray character refused the whole utterance.
+        let emoji = enc_spec
+            .phonemize_english("hello \u{1F600}", &mut phonemes, &mut tokens)
+            .expect("phonemize text with an unmatched character");
+        let emoji_ipa =
+            core::str::from_utf8(&phonemes[..emoji.phoneme_bytes]).expect("valid IPA UTF-8");
+        assert_eq!(emoji_ipa, "h\u{0259}l\u{02C8}O");
+        // Empty input is a legal utterance: the template trims and emits nothing,
+        // so the only output is the pair of boundary pads.
+        let empty = enc_spec
+            .phonemize_english("", &mut phonemes, &mut tokens)
+            .expect("phonemize empty input");
+        assert_eq!(empty.phoneme_bytes, 0);
+        assert_eq!(empty.token_count, 2);
+        assert_eq!(tokens[0], 0);
+        assert_eq!(tokens[1], 0);
+        // A hyphenated word is the template's compound rule, which this compact
+        // front end does not claim; it says so instead of guessing.
+        assert_eq!(
+            enc_spec.phonemize_english("well-known", &mut phonemes, &mut tokens),
+            Err(KokoroPhonemizerError::UnknownToken)
+        );
+        // Twenty digits overflow the u64 the expansion works in.
+        assert_eq!(
+            enc_spec.phonemize_english("99999999999999999999", &mut phonemes, &mut tokens),
+            Err(KokoroPhonemizerError::InvalidNumber)
+        );
+        // The bounded internal word list is 256 bytes and the template spells
+        // every fraction digit out, so sixty-two fraction digits overflow it.
+        // That is an internal bound, not the caller's buffer, which is why it is
+        // no longer reported as one.
+        let mut long_fraction = host_std::string::String::from("0.");
+        for _ in 0..62 {
+            long_fraction.push('1');
+        }
+        assert_eq!(
+            enc_spec.phonemize_english(long_fraction.as_str(), &mut phonemes, &mut tokens),
+            Err(KokoroPhonemizerError::WordListOverflow)
+        );
+        // A spec whose embedded template is not the revision these rules were
+        // derived from fails closed before emitting anything.
+        let mut template_mismatch = enc_spec;
+        template_mismatch.tts_template_fingerprint ^= 1;
+        let mut cloned_phonemes = [0x5Au8; KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES];
+        let mut cloned_tokens = [0x5Au32; KOKORO_MAX_PHONEMIZER_TOKENS];
+        assert_eq!(
+            template_mismatch.phonemize_english("hello", &mut cloned_phonemes, &mut cloned_tokens),
+            Err(KokoroPhonemizerError::UnsupportedTemplate)
+        );
+        assert!(cloned_phonemes.iter().all(|&value| value == 0x5A));
+        assert!(cloned_tokens.iter().all(|&value| value == 0x5A));
+
+        // A missing vocabulary symbol fails closed on the device path.
+        let mut broken_spec = enc_spec;
+        let schwa_index = KOKORO_UNICODE_TOKEN_SYMBOLS
+            .iter()
+            .position(|symbol| *symbol == "\u{0259}")
+            .expect("schwa in Unicode token inventory");
+        broken_spec.unicode_token_map[schwa_index] = 0;
+        let mut poisoned_phonemes = [0xA5u8; KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES];
+        let mut poisoned_tokens = [0xA5u32; KOKORO_MAX_PHONEMIZER_TOKENS];
+        assert_eq!(
+            broken_spec.phonemize_english("hello", &mut poisoned_phonemes, &mut poisoned_tokens),
+            Err(KokoroPhonemizerError::UnknownToken)
+        );
+        assert!(poisoned_phonemes.iter().all(|&value| value == 0xA5));
+        assert!(poisoned_tokens.iter().all(|&value| value == 0xA5));
+    }
+
+    /// A specification that carries the template revision the front end
+    /// checks and a vocabulary that resolves every symbol the front end can
+    /// emit.
+    ///
+    /// The segment rules depend on the template revision, not on the weights,
+    /// so they can be measured without the 82 MB checkpoint. The checkpoint's
+    /// own vocabulary is measured separately, by
+    /// `kokoro_english_phonemizer_matches_embedded_template_and_real_vocabulary`,
+    /// which needs the real artifact.
+    fn host_phonemizer_spec() -> KokoroEncoderSpec {
+        let mut ascii_token_map = [0u16; 128];
+        for (index, value) in ascii_token_map.iter_mut().enumerate() {
+            *value = (index + 1) as u16;
+        }
+        let mut unicode_token_map = [0u16; KOKORO_UNICODE_TOKEN_SYMBOL_COUNT];
+        for (index, value) in unicode_token_map.iter_mut().enumerate() {
+            *value = (index + 1) as u16;
+        }
+        KokoroEncoderSpec {
+            block_count: 0,
+            context_length: 0,
+            embedding_length: 0,
+            feed_forward_length: 0,
+            head_count: 0,
+            layer_norm_eps: 0.0,
+            vocab_size: KOKORO_VOCAB_SIZE as u32,
+            tensor_count: 0,
+            alignment: DEFAULT_ALIGNMENT,
+            data_start: 0,
+            ascii_token_map,
+            unicode_token_map,
+            tts_template_fingerprint: KOKORO_TTS_TEMPLATE_FNV1A64,
+            token_embd: KokoroTensorSlice::EMPTY,
+            position_embd: KokoroTensorSlice::EMPTY,
+            token_embd_norm_w: KokoroTensorSlice::EMPTY,
+            token_embd_norm_b: KokoroTensorSlice::EMPTY,
+            token_embd_proj_w: KokoroTensorSlice::EMPTY,
+            token_embd_proj_b: KokoroTensorSlice::EMPTY,
+            blk0_attn_q_w: KokoroTensorSlice::EMPTY,
+            blk0_attn_q_b: KokoroTensorSlice::EMPTY,
+            blk0_attn_k_w: KokoroTensorSlice::EMPTY,
+            blk0_attn_k_b: KokoroTensorSlice::EMPTY,
+            blk0_attn_v_w: KokoroTensorSlice::EMPTY,
+            blk0_attn_v_b: KokoroTensorSlice::EMPTY,
+            blk0_attn_out_w: KokoroTensorSlice::EMPTY,
+            blk0_attn_out_b: KokoroTensorSlice::EMPTY,
+            blk0_attn_out_norm_w: KokoroTensorSlice::EMPTY,
+            blk0_attn_out_norm_b: KokoroTensorSlice::EMPTY,
+            blk0_ffn_up_w: KokoroTensorSlice::EMPTY,
+            blk0_ffn_up_b: KokoroTensorSlice::EMPTY,
+            blk0_ffn_down_w: KokoroTensorSlice::EMPTY,
+            blk0_ffn_down_b: KokoroTensorSlice::EMPTY,
+            blk0_layer_out_norm_w: KokoroTensorSlice::EMPTY,
+            blk0_layer_out_norm_b: KokoroTensorSlice::EMPTY,
+        }
+    }
+
+    /// The front end's segment rules, measured against the checkpoint's own
+    /// template.
+    ///
+    /// The template scans the utterance into segments and then reads each one
+    /// (`tokenizer.chat_template.tts`, lines 494-584). Four of those rules
+    /// decide what happens between the segments: the whitespace of an
+    /// unmatched run is kept (line 548), the GLUE rules put one space
+    /// between two adjacent glued segments (line 578), unmatched text is
+    /// deleted (line 548), and the money rule needs a digit after its symbol
+    /// (line 496).
+    ///
+    /// Every expectation below is a string the checkpoint's template produces
+    /// for the same input. The expectations were measured by rendering that
+    /// template with the checkpoint's own dictionaries, not by reading the
+    /// port's answer back.
+    #[test]
+    fn kokoro_phonemizer_follows_the_template_segment_rules() {
+        let spec = host_phonemizer_spec();
+
+        // The whitespace in front of a punctuation mark belongs to the
+        // unmatched run that carries it, so the template keeps it: the
+        // punctuation is not in the GLUE list, and the GLUE rule only ever
+        // adds a space.
+        assert_eq!(
+            host_phonemize(&spec, "one ( two ) three"),
+            "w\u{02C8}\u{028C}n ( t\u{02C8}u ) \u{03B8}\u{0279}\u{02C8}i"
+        );
+        assert_eq!(
+            host_phonemize(&spec, "one - two"),
+            "w\u{02C8}\u{028C}n \u{2014} t\u{02C8}u"
+        );
+        assert_eq!(
+            host_phonemize(&spec, "dash -- test"),
+            "d\u{02C8}\u{00E6}\u{0283} \u{2014} t\u{02C8}\u{025B}st"
+        );
+        assert_eq!(
+            host_phonemize(&spec, "one...two"),
+            "w\u{02C8}\u{028C}n...t\u{02C8}u"
+        );
+        assert_eq!(
+            host_phonemize(&spec, "one \u{2026} two"),
+            "w\u{02C8}\u{028C}n \u{2026} t\u{02C8}u"
+        );
+        assert_eq!(
+            host_phonemize(&spec, "one , two"),
+            "w\u{02C8}\u{028C}n , t\u{02C8}u"
+        );
+        assert_eq!(
+            host_phonemize(&spec, "one,two"),
+            "w\u{02C8}\u{028C}n,t\u{02C8}u"
+        );
+
+        // A character no rule matches is unmatched text, and the template
+        // deletes it. The whitespace around it stays, and the two spaces of
+        // "one / two" are the two the template keeps: the unmatched run is
+        // " / ", and only its non-whitespace characters are deleted.
+        assert_eq!(
+            host_phonemize(&spec, "[one two]"),
+            "w\u{02C8}\u{028C}n t\u{02C8}u"
+        );
+        assert_eq!(
+            host_phonemize(&spec, "one [ two ]"),
+            "w\u{02C8}\u{028C}n  t\u{02C8}u"
+        );
+        assert_eq!(
+            host_phonemize(&spec, "one / two"),
+            "w\u{02C8}\u{028C}n  t\u{02C8}u"
+        );
+
+        // The money rule needs a digit after its symbol, so a symbol with no
+        // amount is unmatched text: "$.50" is the number ".50", read "point
+        // five zero", and a bare "$" is nothing at all.
+        assert_eq!(
+            host_phonemize(&spec, "$.50"),
+            "pYnt f\u{02C8}Iv z\u{02C8}\u{026A}\u{0279}O"
+        );
+        assert_eq!(host_phonemize(&spec, "$."), ".");
+        assert_eq!(host_phonemize(&spec, "$"), "");
+
+        // Two adjacent glued segments get the template's one space, and a
+        // dropped character between them takes that space away: "50/50" is
+        // two numbers with no space between them, because the unmatched
+        // "/" ends the glue chain.
+        assert_eq!(
+            host_phonemize(&spec, "20%"),
+            "tw\u{02C8}\u{025B}nti p\u{0259}\u{0279}s\u{02C8}\u{025B}nt"
+        );
+        assert_eq!(
+            host_phonemize(&spec, "50/50"),
+            "f\u{02C8}\u{026A}ftif\u{02C8}\u{026A}fti"
+        );
+
+        // The number rules carry no apostrophe form of `-ed`: "8'd" is the
+        // number eight, a deleted apostrophe and the letter "d". The letter
+        // itself is read by the compact lexicon's fallback, which is the
+        // approximation this front end documents.
+        assert_eq!(host_phonemize(&spec, "8'd"), "\u{02C8}Atd");
+    }
+
+    // WHY the input is 128 letters plus an apostrophe: 129 bytes still sits inside
+    // the 256-byte input cap, so the word scan reaches `word_len == 128` with an
+    // apostrophe still to write. Before the guard existed that write landed one
+    // byte past `[u8; 128]` and took the service down, because a panic in this
+    // `no_std` daemon has no recovery path.
+    #[test]
+    fn kokoro_phonemizer_rejects_an_apostrophe_at_the_word_bound() {
+        let enc_path = resolve_depot_model("kokoro-82m.gguf")
+            .expect("models/kokoro-82m.gguf is required for the Kokoro phonemizer contract");
+        let mut enc_reader =
+            HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
+        let enc_spec = probe_kokoro_encoder(&mut enc_reader).expect("probe kokoro-82m.gguf");
+
+        let mut letters_and_apostrophe = [0u8; KOKORO_MAX_WORD_BYTES + 1];
+        letters_and_apostrophe[..KOKORO_MAX_WORD_BYTES].fill(b'a');
+        letters_and_apostrophe[KOKORO_MAX_WORD_BYTES] = b'\'';
+        let overlong_word = core::str::from_utf8(&letters_and_apostrophe)
+            .expect("ASCII letters plus an apostrophe");
+        let mut phonemes = [0u8; KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES];
+        let mut tokens = [0u32; KOKORO_MAX_PHONEMIZER_TOKENS];
+        assert_eq!(
+            enc_spec.phonemize_english(overlong_word, &mut phonemes, &mut tokens),
+            Err(KokoroPhonemizerError::InputTooLong)
+        );
+
+        // A short word with a possessive still takes the apostrophe path, and
+        // reads as the plural of the stem per the template's `'s` rule.
+        assert_eq!(
+            host_phonemize(&enc_spec, "dog's"),
+            "d\u{02C8}\u{0254}\u{0261}z"
+        );
+    }
+
+    // WHY this test exists at all: the `voiced` daemon runs this front end on a
+    // kernel-allocated user thread stack -- `USER_STACK_SIZE` is 256 KiB with a
+    // 4 KiB guard page under it, and `map_user_thread_stack` hands each thread
+    // its own stack on a 1 MiB stride (`kernel/src/task/user.rs`). Every buffer
+    // of the phonemizer is a stack resident of that path, not a heap object, so
+    // growing one has to fail here rather than fault on the device.
+    //
+    /// WHY 128 KiB and not the measured number: measured on the host (x86-64,
+    /// opt-level 3) with the stack pre-consumed until the call overflowed, the
+    /// deepest path -- `phonemize_english` nesting `kokoro_append_number` over
+    /// the longest expansion that still fits `u64` -- needs about 60 KiB
+    /// including the caller's own phoneme and token buffers. That is a quarter
+    /// of the daemon's thread stack, so the budget is set at half of it: slack
+    /// for a different toolchain, not a licence to grow the buffers.
+    #[test]
+    fn kokoro_phonemizer_fits_the_voiced_thread_stack_budget() {
+        let enc_path = resolve_depot_model("kokoro-82m.gguf")
+            .expect("models/kokoro-82m.gguf is required for the Kokoro phonemizer contract");
+        let spec = {
+            let mut enc_reader =
+                HostFileReader(host_std::fs::File::open(&enc_path).expect("open kokoro-82m.gguf"));
+            probe_kokoro_encoder(&mut enc_reader).expect("probe kokoro-82m.gguf")
+        };
+        // The longest expansion the number path can build: `u64::MAX` reaches
+        // every scale word, and `1984's` and `42nd` add the suffix rules.
+        let utterance = "18446744073709551615 and 1984's xylophonic checking ticking running";
+        let handle = host_std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let owner = host_std::string::String::from(utterance);
+                let mut phonemes = [0u8; KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES];
+                let mut tokens = [0u32; KOKORO_MAX_PHONEMIZER_TOKENS];
+                spec.phonemize_english(&owner, &mut phonemes, &mut tokens)
+                    .map(|result| result.token_count)
+            })
+            .expect("spawn the bounded-stack thread");
+        let tokens = handle
+            .join()
+            .expect("the phonemizer must fit a 128 KiB thread stack")
+            .expect("the worst-case utterance must phonemize on a bounded stack");
+        assert!(
+            tokens > 100,
+            "the worst-case utterance must be non-trivial, got {tokens}"
+        );
     }
 
     #[test]
@@ -4442,16 +8254,34 @@ mod tests {
         let mut out_b = alloc::vec![0.0f32; seq_len * 2 * hidden];
         let mut scratch = alloc::vec![0.0f32; bilstm_scratch_len(hidden)];
 
-        bilstm_layer(&x_a, seq_len, in_dim, hidden, &bi, &mut out_a, &mut scratch).expect("bilstm a");
-        bilstm_layer(&x_future_changed, seq_len, in_dim, hidden, &bi, &mut out_b, &mut scratch).expect("bilstm b");
+        bilstm_layer(&x_a, seq_len, in_dim, hidden, &bi, &mut out_a, &mut scratch)
+            .expect("bilstm a");
+        bilstm_layer(
+            &x_future_changed,
+            seq_len,
+            in_dim,
+            hidden,
+            &bi,
+            &mut out_b,
+            &mut scratch,
+        )
+        .expect("bilstm b");
 
         // Forward half at t=0 must be identical when only t=2 changed.
         for j in 0..hidden {
-            assert!((out_a[j] - out_b[j]).abs() < 1e-6, "forward t=0 changed by future t=2");
+            assert!(
+                (out_a[j] - out_b[j]).abs() < 1e-6,
+                "forward t=0 changed by future t=2"
+            );
         }
         // Backward half at t=0 MUST differ when t=2 changed.
-        let bwd_diff: f32 = (hidden..2 * hidden).map(|j| (out_a[j] - out_b[j]).abs()).sum();
-        assert!(bwd_diff > 1e-3, "backward t=0 must reflect t=2 change, diff={bwd_diff}");
+        let bwd_diff: f32 = (hidden..2 * hidden)
+            .map(|j| (out_a[j] - out_b[j]).abs())
+            .sum();
+        assert!(
+            bwd_diff > 1e-3,
+            "backward t=0 must reflect t=2 change, diff={bwd_diff}"
+        );
     }
 
     #[test]
@@ -4461,41 +8291,72 @@ mod tests {
         // fc_w: [2*C, style_dim] = [4, 2]; gamma0 = s0, gamma1 = s1, beta0 = 2*s0, beta1 = -s1
         let fc_w = [
             1.0f32, 0.0, // gamma[0]
-            0.0, 1.0,    // gamma[1]
-            2.0, 0.0,    // beta[0]
-            0.0, -1.0,   // beta[1]
+            0.0, 1.0, // gamma[1]
+            2.0, 0.0, // beta[0]
+            0.0, -1.0, // beta[1]
         ];
         let fc_b = [0.0f32; 4];
-        let adain_w = AdaIN1dWeights { fc_w: &fc_w, fc_b: &fc_b };
+        let adain_w = AdaIN1dWeights {
+            fc_w: &fc_w,
+            fc_b: &fc_b,
+        };
 
         let x = [
             1.0f32, 2.0, 3.0, 4.0, // ch 0: mean=2.5, std=sqrt(1.25)
-            -2.0, 0.0, 2.0, 0.0,   // ch 1: mean=0.0, std=sqrt(2.0)
+            -2.0, 0.0, 2.0, 0.0, // ch 1: mean=0.0, std=sqrt(2.0)
         ];
         let style_zero = [0.0f32, 0.0];
         let mut out_zero = [0.0f32; 8];
         let mut adain_scratch = [0.0f32; adain1d_scratch_len(2)];
-        adain1d(&x, channels, seq_len, &style_zero, &adain_w, 1e-5, &mut out_zero, &mut adain_scratch)
-            .expect("adain1d zero style");
+        adain1d(
+            &x,
+            channels,
+            seq_len,
+            &style_zero,
+            &adain_w,
+            1e-5,
+            &mut out_zero,
+            &mut adain_scratch,
+        )
+        .expect("adain1d zero style");
 
         // With zero style (gamma=0, beta=0), each channel is normalized to mean ~0, var ~1.
         for c in 0..channels {
             let ch = &out_zero[c * seq_len..(c + 1) * seq_len];
             let mean: f32 = ch.iter().sum::<f32>() / (seq_len as f32);
-            let var: f32 = ch.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / (seq_len as f32);
+            let var: f32 =
+                ch.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / (seq_len as f32);
             assert!(mean.abs() < 1e-5, "zero-style mean should be 0, got {mean}");
-            assert!((var - 1.0).abs() < 1e-3, "zero-style var should be 1, got {var}");
+            assert!(
+                (var - 1.0).abs() < 1e-3,
+                "zero-style var should be 1, got {var}"
+            );
         }
 
         // With style=[0.5, -0.25]: ch0 gets scale=1.5, shift=1.0; ch1 gets scale=0.75, shift=0.25.
         let style_a = [0.5f32, -0.25];
         let mut out_styled = [0.0f32; 8];
-        adain1d(&x, channels, seq_len, &style_a, &adain_w, 1e-5, &mut out_styled, &mut adain_scratch)
-            .expect("adain1d styled");
+        adain1d(
+            &x,
+            channels,
+            seq_len,
+            &style_a,
+            &adain_w,
+            1e-5,
+            &mut out_styled,
+            &mut adain_scratch,
+        )
+        .expect("adain1d styled");
         let ch0_mean: f32 = out_styled[0..seq_len].iter().sum::<f32>() / (seq_len as f32);
         let ch1_mean: f32 = out_styled[seq_len..2 * seq_len].iter().sum::<f32>() / (seq_len as f32);
-        assert!((ch0_mean - 1.0).abs() < 1e-5, "ch0 mean should equal beta[0]=1.0, got {ch0_mean}");
-        assert!((ch1_mean - 0.25).abs() < 1e-5, "ch1 mean should equal beta[1]=0.25, got {ch1_mean}");
+        assert!(
+            (ch0_mean - 1.0).abs() < 1e-5,
+            "ch0 mean should equal beta[0]=1.0, got {ch0_mean}"
+        );
+        assert!(
+            (ch1_mean - 0.25).abs() < 1e-5,
+            "ch1 mean should equal beta[1]=0.25, got {ch1_mean}"
+        );
 
         // Exercise full AdaINResBlock1d with dilated conv (k=3, dilation=2) + leaky-ReLU + residual.
         let conv_w = alloc::vec![0.2f32; channels * channels * 3];
@@ -4513,12 +8374,37 @@ mod tests {
         let mut res_a = x;
         let mut res_b = x;
         let mut res_scratch = alloc::vec![0.0f32; adain_resblock1d_scratch_len(channels, seq_len)];
-        adain_resblock1d(&mut res_a, channels, seq_len, &style_zero, &res_blk, 0.1, 1e-5, &mut res_scratch)
-            .expect("resblock zero style");
-        adain_resblock1d(&mut res_b, channels, seq_len, &style_a, &res_blk, 0.1, 1e-5, &mut res_scratch)
-            .expect("resblock styled");
-        let style_diff: f32 = res_a.iter().zip(res_b.iter()).map(|(a, b)| (a - b).abs()).sum();
-        assert!(style_diff > 0.1, "AdaINResBlock1d must condition on style, diff={style_diff}");
+        adain_resblock1d(
+            &mut res_a,
+            channels,
+            seq_len,
+            &style_zero,
+            &res_blk,
+            0.1,
+            1e-5,
+            &mut res_scratch,
+        )
+        .expect("resblock zero style");
+        adain_resblock1d(
+            &mut res_b,
+            channels,
+            seq_len,
+            &style_a,
+            &res_blk,
+            0.1,
+            1e-5,
+            &mut res_scratch,
+        )
+        .expect("resblock styled");
+        let style_diff: f32 = res_a
+            .iter()
+            .zip(res_b.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            style_diff > 0.1,
+            "AdaINResBlock1d must condition on style, diff={style_diff}"
+        );
     }
 
     #[test]
@@ -4541,7 +8427,10 @@ mod tests {
         assert!(dec_spec.pred_shared_lstm.is_complete());
         assert!(dec_spec.duration_proj_b.present);
         assert!(dec_spec.pred_text_enc_lstms.iter().all(|l| l.is_complete()));
-        assert!(dec_spec.pred_text_enc_adains.iter().all(|a| a.is_complete()));
+        assert!(dec_spec
+            .pred_text_enc_adains
+            .iter()
+            .all(|a| a.is_complete()));
 
         let mut tokens = [0u32; 8];
         let tok_n = enc_spec.tokenize_ascii("hi!", &mut tokens);
@@ -4632,7 +8521,10 @@ mod tests {
         assert!(f0.iter().all(|v| v.is_finite()));
         assert!(n.iter().all(|v| v.is_finite()));
         let f0_var: f32 = f0.windows(2).map(|w| (w[0] - w[1]).abs()).sum();
-        assert!(f0_var > 1e-4, "F0 contour must vary over frames, var={f0_var}");
+        assert!(
+            f0_var > 1e-4,
+            "F0 contour must vary over frames, var={f0_var}"
+        );
     }
 
     #[test]
@@ -4737,7 +8629,10 @@ mod tests {
         assert_eq!(out_frames, 2 * total_frames);
         assert!(dec_out.iter().all(|v| v.is_finite()));
         let energy: f32 = dec_out.iter().map(|v| v * v).sum();
-        assert!(energy > 1.0, "acoustic decoder output must be non-trivial, energy={energy}");
+        assert!(
+            energy > 1.0,
+            "acoustic decoder output must be non-trivial, energy={energy}"
+        );
     }
 
     #[test]
@@ -4756,14 +8651,24 @@ mod tests {
         );
         let dec_spec = probe_kokoro_decoder(&mut dec_reader).expect("probe mmproj");
 
-        let mut tokens = [0u32; 4];
-        let tok_n = enc_spec.tokenize_ascii("hi!", &mut tokens);
-        let mut hidden = [[0.0f32; KOKORO_HIDDEN_DIM]; 3];
-        let encoded_n =
-            encode_kokoro_tokens(&mut enc_reader, &enc_spec, &tokens[..tok_n], 2, &mut hidden)
-                .expect("encode kokoro tokens");
+        let mut tokens = [0u32; KOKORO_MAX_SEQ_LEN];
+        let mut phonemes = [0u8; KOKORO_MAX_PHONEMIZER_OUTPUT_BYTES];
+        let tok_n = enc_spec
+            .phonemize_english("hi!", &mut phonemes, &mut tokens)
+            .expect("phonemize hi!")
+            .token_count;
+        assert!(tok_n <= KOKORO_MAX_SEQ_LEN);
+        let mut hidden = [[0.0f32; KOKORO_HIDDEN_DIM]; KOKORO_MAX_SEQ_LEN];
+        let encoded_n = encode_kokoro_tokens(
+            &mut enc_reader,
+            &enc_spec,
+            &tokens[..tok_n],
+            2,
+            &mut hidden[..tok_n],
+        )
+        .expect("encode kokoro tokens");
 
-        let mut durations = [0.0f32; 3];
+        let mut durations = [0.0f32; KOKORO_MAX_SEQ_LEN];
         let mut d_feats = alloc::vec![0.0f32; encoded_n * KOKORO_ACOUSTIC_DIM];
         predict_kokoro_durations_with_features(
             &mut dec_reader,
@@ -4802,8 +8707,13 @@ mod tests {
         .expect("predict F0/N");
 
         let mut text_enc_out = alloc::vec![0.0f32; encoded_n * KOKORO_ACOUSTIC_DIM];
-        encode_kokoro_text_encoder(&mut dec_reader, &dec_spec, &tokens[..tok_n], &mut text_enc_out)
-            .expect("text encoder");
+        encode_kokoro_text_encoder(
+            &mut dec_reader,
+            &dec_spec,
+            &tokens[..tok_n],
+            &mut text_enc_out,
+        )
+        .expect("text encoder");
         let mut aligned_asr = alloc::vec![0.0f32; total_frames * KOKORO_ACOUSTIC_DIM];
         expand_kokoro_alignment(
             &text_enc_out,
@@ -4832,7 +8742,8 @@ mod tests {
         .expect("decode acoustic features");
 
         let mut pcm = alloc::vec![0i16; 2 * total_frames * 300 + KOKORO_ISTFT_N_FFT];
-        let mut gen_scratch = alloc::vec![0.0f32; generate_kokoro_waveform_scratch_len(total_frames)];
+        let mut gen_scratch =
+            alloc::vec![0.0f32; generate_kokoro_waveform_scratch_len(total_frames)];
         let n_samples = generate_kokoro_waveform(
             &mut dec_reader,
             &dec_spec,
@@ -4853,7 +8764,10 @@ mod tests {
             })
             .sum();
         let rms = (sum_sq / (n_samples as f64)).sqrt();
-        assert!(rms > 0.005, "synthesized Kokoro PCM must be non-silent, rms={rms}");
+        assert!(
+            rms > 0.005,
+            "synthesized Kokoro PCM must be non-silent, rms={rms}"
+        );
 
         let utt_pcm = synthesize_kokoro_utterance(
             &mut enc_reader,
@@ -4862,9 +8776,63 @@ mod tests {
             &dec_spec,
             "hi!",
             total_frames,
+            KokoroTextConditioning::EnglishPhonemes,
         )
         .expect("synthesize_kokoro_utterance");
         assert_eq!(utt_pcm.len(), n_samples);
+        let legacy_pcm = synthesize_kokoro_utterance(
+            &mut enc_reader,
+            &enc_spec,
+            &mut dec_reader,
+            &dec_spec,
+            "hi!",
+            total_frames,
+            KokoroTextConditioning::LegacyAsciiComparison,
+        )
+        .expect("synthesize legacy ASCII comparison waveform");
+        assert_eq!(legacy_pcm.len(), utt_pcm.len());
+
+        let rms = |samples: &[i16]| -> f64 {
+            let sum_sq: f64 = samples
+                .iter()
+                .map(|&sample| {
+                    let value = (sample as f64) / 32768.0;
+                    value * value
+                })
+                .sum();
+            (sum_sq / (samples.len() as f64)).sqrt()
+        };
+        let phoneme_rms = rms(&utt_pcm);
+        let legacy_rms = rms(&legacy_pcm);
+        assert!(
+            phoneme_rms > 0.005,
+            "phonemized Kokoro PCM must be non-silent, rms={phoneme_rms}"
+        );
+        assert!(
+            legacy_rms > 0.005,
+            "legacy ASCII Kokoro PCM must be non-silent, rms={legacy_rms}"
+        );
+        let difference_rms = (utt_pcm
+            .iter()
+            .zip(legacy_pcm.iter())
+            .map(|(&left, &right)| {
+                let difference = (left as i32 - right as i32) as f64 / 32768.0;
+                difference * difference
+            })
+            .sum::<f64>()
+            / (utt_pcm.len() as f64))
+            .sqrt();
+        assert!(
+            difference_rms > 0.0001,
+            "phonemized and legacy ASCII conditioning must produce different waveforms, difference_rms={difference_rms}"
+        );
+        host_std::eprintln!(
+            "Kokoro real-weight waveform comparison: phoneme_rms={phoneme_rms:.9}, \
+             legacy_ascii_rms={legacy_rms:.9}, difference_rms={difference_rms:.9}, \
+             samples={}",
+            utt_pcm.len()
+        );
+
         let mut mag = [0.0f32; KOKORO_ISTFT_FREQS];
         let mut phase = [0.0f32; KOKORO_ISTFT_FREQS];
         pcm_slice_to_stft_frame(&utt_pcm, 0, total_frames, &mut mag, &mut phase);
