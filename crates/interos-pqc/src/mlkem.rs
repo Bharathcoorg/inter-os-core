@@ -764,9 +764,11 @@ fn kpke_encrypt(
 
     zeroize_i16(&mut tmp);
     zeroize_i16(&mut u_i);
-    for p in r_hat.iter_mut() {
-        zeroize_i16(p);
-    }
+    // WHY r_hat is not wiped here: it is held in a `Zeroizing` guard, and
+    // the guard wipes it when the scope ends -- which is this line's own
+    // exit. A second, hand-written wipe beside the guard states a second
+    // convention in the same file, and a reader cannot tell which one is
+    // the contract.
     Ok(())
 }
 
@@ -934,7 +936,7 @@ pub fn ml_kem_768_decapsulate(
     let mut g = Sha3_512::new();
     g.update(&m_prime[..]);
     g.update(h_ek);
-    let mut kr_prime = Zeroizing::new(g.finalize());
+    let kr_prime = Zeroizing::new(g.finalize());
 
     let mut k_prime = Zeroizing::new([0u8; 32]);
     let mut r_prime = Zeroizing::new([0u8; 32]);

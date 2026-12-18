@@ -740,6 +740,25 @@ requires.
   `crates/interos-pqc/src/sha3.rs`, the SHA3-512 instance in
   `crates/interos-pqc/src/mlkem.rs`, the ML-DSA `SecretKey` in
   `crates/interos-pqc/src/mldsa.rs`, and the kernel's `HardwareRng`.
+- `crates/interos-pqc/src/zeroize.rs` also provides the `Zeroizing<T>` guard, a
+  wrapper whose `Drop` wipes the value it owns. WHY A GUARD AND NOT A WIPE CALL:
+  a wipe written on the success path is skipped by every early return a `?`
+  takes, so a secret that survived an error was a secret nobody wiped. The
+  secret-producing paths now *return* the guard — `expand_s`, `expand_mask`,
+  `matrix_vector_mul` and `vector_mul_by_poly` in `crates/interos-pqc/src/mldsa.rs`,
+  and `sigma`, `r_hat`, `m_prime`, `k_prime` and `r_prime` in
+  `crates/interos-pqc/src/mlkem.rs` — so the secret never exists unwrapped. The
+  guard deliberately has no `clone` and no `into_inner`, and the ML-DSA
+  `SecretKey` is not `Clone` either, so a wrapped secret cannot acquire a
+  second owner by copying the object. The guard's guarantee is about the value
+  it owns: it wipes that value on scope exit, including the early return a
+  `?` takes. It is not a proof that no copy of the bytes ever existed — the
+  guard derefs to the value it holds, and a `Copy` type can therefore be read
+  out by value — so the call sites that do that wrap the copy again, and every
+  copy of a secret in this crate is owned by a guard. The ML-DSA XOF streams
+  `Xof128` and `Xof256` wipe the block they absorbed in their own `Drop`, and
+  `DecodedSecretKey` holds its decoded vectors in the same guard, so a
+  non-canonical secret key wipes what it had already decoded.
 
 The lifetime rules these helpers serve:
 
@@ -752,7 +771,11 @@ The lifetime rules these helpers serve:
 - the hardware RNG wipes the entropy pool it replaces and the pool it owns when
   it is dropped;
 - ML-KEM's decapsulation wipes the recovered message polynomial `w` and the
-  accumulator `acc` after the shared secret is derived.
+  accumulator `acc` as soon as the message is recovered, before the ciphertext is
+  re-encrypted and before the shared secret is derived;
+- the ML-DSA signer's seed material, its NTT-form working vectors and its hint
+  input are scoped, so a rejection-sampling attempt that gives up leaves nothing
+  behind.
 
 The zeroization helpers themselves are not independently verified: the
 repository asserts the observable behaviour it can (for example

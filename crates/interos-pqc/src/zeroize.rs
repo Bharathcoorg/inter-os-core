@@ -47,8 +47,20 @@ impl<T: Zeroize, const N: usize> Zeroize for [T; N] {
 }
 
 /// Owns secret working state and wipes it on every scope exit, including early
-/// returns and errors. There is deliberately no `clone` or `into_inner`: a
+/// returns and errors. There is deliberately no `clone` and no `into_inner`: a
 /// secret must not silently acquire another owner that outlives the wipe.
+///
+/// WHAT THE GUARD GUARANTEES, PRECISELY: the value it owns is wiped when the
+/// scope ends, and the wipe cannot be optimized away. It is NOT a proof that
+/// no copy of the bytes ever existed -- `Deref` hands out the value it holds,
+/// and a `Copy` type can therefore be read out by value. The call sites that
+/// do that wrap the copy again, so every copy in this crate is owned by a
+/// guard and every guard wipes what it owns; what the guard does not do is
+/// stop a caller from copying the bytes into a buffer of its own.
+///
+/// WHY the guard is preferred to a wipe call: a wipe written on the success
+/// path is skipped by every early return a `?` takes, so a secret that
+/// survived an error was a secret nobody wiped.
 pub(crate) struct Zeroizing<T: Zeroize>(T);
 
 impl<T: Zeroize> Zeroizing<T> {

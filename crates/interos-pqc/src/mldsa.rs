@@ -204,7 +204,10 @@ impl<const LEN: usize> AsRef<[u8]> for PublicKey<LEN> {
 }
 
 /// A secret key: the bytes a signer needs, wiped when the key is dropped.
-#[derive(Clone)]
+///
+/// WHY there is no `Clone`: a secret that can be cloned is a secret that can
+/// acquire a second owner, and the second owner is one more thing that has to
+/// be remembered to be wiped. Nothing in this crate clones one.
 pub struct SecretKey<const LEN: usize> {
     bytes: [u8; LEN],
 }

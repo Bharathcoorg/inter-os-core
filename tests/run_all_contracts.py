@@ -21,6 +21,14 @@ except ModuleNotFoundError:
     # unavailable, which is the truth about a runner that cannot see them.
     model_artifacts = None
 
+try:
+    import artifact_cases  # noqa: E402 - the case table sits beside this runner
+except ModuleNotFoundError:
+    # WHY this is not fatal either: the same copy-the-runner case applies, and
+    # a runner that cannot see the table says nothing about the Rust cases
+    # rather than claiming they were measured.
+    artifact_cases = None
+
 
 # Explicit, auditable skip list for genuinely runtime-dependent tests
 # that require live QEMU or external device environments.
@@ -61,6 +69,24 @@ RUNTIME_DEPENDENT_SKIPPED_FILES = frozenset({
 # Minimum expected contract test suite floor to prevent silent gate shrinkage
 MIN_EXPECTED_CONTRACT_SUITES = 50
 
+# WHY this table exists: two suites in this tree are META-suites -- one drives
+# the runner itself against deliberately broken inputs and the kernel suite
+# under several orderings, and one builds and runs the service's host test
+# binary to measure which of its cases need the published artifacts. Both
+# take longer than the per-suite budget a normal suite gets, and a suite that
+# is cut off reports no cases at all: it is reported as "NOT RUN" and its
+# collected count is zero, which is a floor violation against a suite that
+# passed.
+#
+# WHY the budget is declared per suite and not raised globally: a global
+# budget long enough for a meta-suite would let every ordinary suite hang
+# for that long before it was reported, and the point of a per-suite budget
+# is that a slow suite is the only one that is lost.
+SUITE_TIMEOUT_OVERRIDES = {
+    "tests/test_runner_integrity.py": 2400,
+    "tests/test_artifact_dependent_rust_cases_contract.py": 2400,
+}
+
 # WHAT THIS TABLE IS: the collected-case floor of every framework suite, per
 # suite, as measured by this runner's own JUnit accounting on the bytes of
 # commit 4ef7707a (three consecutive runs, identical numbers each time -- see
@@ -85,90 +111,151 @@ MIN_EXPECTED_CONTRACT_SUITES = 50
 # red run green -- the violation names the suite precisely so the question is
 # "which case went away", not "why is the number smaller".
 PINNED_FRAMEWORK_COLLECTED_CASES = {
+    "tests/test_acr_compat_audit.py": 9,
     "tests/test_acr_per_apk_isolation.py": 5,
-    "tests/test_adversarial_security.py": 10,
+    "tests/test_adversarial_security.py": 15,
     "tests/test_agent_manager_truth_contract.py": 39,
     "tests/test_agent_plan_security.py": 13,
+    "tests/test_ai_liveness_contract.py": 3,
+    "tests/test_ai_search_authorization_contract.py": 3,
     "tests/test_ai_service_trust_and_reservation_adversarial.py": 6,
     "tests/test_android_apk_container_contract.py": 4,
     "tests/test_android_app_verification_contract.py": 6,
+    "tests/test_android_bionic_jni_contract.py": 4,
     "tests/test_android_compat_contract.py": 3,
     "tests/test_android_guest_contract.py": 3,
+    "tests/test_android_looper_lifecycle_contract.py": 3,
+    "tests/test_android_manifest_components_contract.py": 6,
+    "tests/test_android_multidex_contract.py": 3,
+    "tests/test_android_opcode_completeness_contract.py": 3,
+    "tests/test_android_parser_bounds.py": 7,
+    "tests/test_android_resources_arsc_contract.py": 3,
+    "tests/test_android_ring3_acceptance.py": 6,
     "tests/test_android_runtime_contract.py": 9,
-    "tests/test_appmcp_contract.py": 11,
+    "tests/test_android_signature_scheme_contract.py": 5,
+    "tests/test_android_view_hierarchy_contract.py": 4,
+    "tests/test_apk_trust_revocation_contract.py": 7,
+    "tests/test_app_acceptance_matrix_contract.py": 7,
+    "tests/test_app_capability_declaration_contract.py": 10,
     "tests/test_app_launch_bench.py": 25,
+    "tests/test_app_runtime_constraints_contract.py": 6,
+    "tests/test_appmcp_authority_contract.py": 15,
+    "tests/test_appmcp_contract.py": 11,
+    "tests/test_artifact_dependent_rust_cases_contract.py": 5,
     "tests/test_bench_harness.py": 26,
+    "tests/test_board_image_build_contract.py": 6,
     "tests/test_boot_profile_contract.py": 2,
+    "tests/test_bringup_checklist_contract.py": 2,
+    "tests/test_browser_cookie_persistence_contract.py": 7,
+    "tests/test_browser_cookie_policy_contract.py": 7,
     "tests/test_browser_http_contract.py": 31,
     "tests/test_browser_media_transfer_contract.py": 13,
     "tests/test_browser_navigation_truth_contract.py": 7,
+    "tests/test_browser_public_suffix_contract.py": 7,
+    "tests/test_browser_same_site_contract.py": 8,
     "tests/test_browser_surface_truth_contract.py": 9,
-    "tests/test_calculator_truth_contract.py": 12,
+    "tests/test_calculator_truth_contract.py": 13,
     "tests/test_calendar_truth_contract.py": 10,
+    "tests/test_capability_matrix_contract.py": 7,
     "tests/test_capability_slot_contract.py": 6,
+    "tests/test_ci_workflow_truth_contract.py": 10,
+    "tests/test_cli_acceptance_truth.py": 8,
     "tests/test_command_space_fail_closed.py": 5,
     "tests/test_content_intent_contract.py": 36,
     "tests/test_contrast_contract.py": 5,
     "tests/test_design_system_contract.py": 7,
+    "tests/test_device_attestation_contract.py": 8,
     "tests/test_dialer_handset_glyph_contract.py": 8,
     "tests/test_dialer_truth_contract.py": 8,
     "tests/test_display_contract.py": 1,
     "tests/test_dynamic_appmcp_lifecycle.py": 3,
+    "tests/test_dynamic_rapp_appmcp.py": 4,
     "tests/test_e2b_generation_journey_decisions_contract.py": 15,
     "tests/test_e2b_guest_orchestrator_contract.py": 15,
     "tests/test_entropy_capability_contract.py": 6,
+    "tests/test_fastboot_flasher.py": 25,
+    "tests/test_fdt_parser_contract.py": 4,
     "tests/test_file_manager_truth_contract.py": 21,
     "tests/test_framebuffer_verification.py": 14,
     "tests/test_gallery_truth_contract.py": 18,
     "tests/test_hal_boundary_contract.py": 4,
+    "tests/test_hal_provenance_reality_contract.py": 6,
     "tests/test_harness_truthfulness.py": 10,
     "tests/test_heap_bench.py": 16,
+    "tests/test_hybrid_envelope_contract.py": 4,
     "tests/test_idle_console_quiet_contract.py": 5,
     "tests/test_image_format_truth_contract.py": 4,
     "tests/test_inference_engine_graph_contract.py": 19,
     "tests/test_inference_service_truth_contract.py": 66,
-    "tests/test_input_contract.py": 7,
+    "tests/test_input_contract.py": 9,
     "tests/test_input_coordinate_contract.py": 26,
     "tests/test_input_double_tap_contract.py": 5,
+    "tests/test_ipc_memory_message_contract.py": 5,
+    "tests/test_kernel_page_cache_contract.py": 8,
     "tests/test_kernel_test_diagnostics.py": 16,
     "tests/test_keystore_domain_authorization.py": 7,
     "tests/test_keystore_package_isolation.py": 3,
+    "tests/test_keystore_sealed_seed_contract.py": 3,
+    "tests/test_keystored_contract.py": 4,
     "tests/test_launcher_dirty_band_contract.py": 21,
     "tests/test_launcher_power_menu_contract.py": 9,
     "tests/test_launcher_present_truth_contract.py": 13,
-    "tests/test_launcher_search_truth_contract.py": 8,
+    "tests/test_launcher_search_truth_contract.py": 14,
     "tests/test_launcher_volume_hud_contract.py": 6,
     "tests/test_licence_contracts.py": 3,
+    "tests/test_matrix_citation_tool_contract.py": 8,
     "tests/test_memory_retirement_notice_contract.py": 9,
     "tests/test_messages_keyboard_truth_contract.py": 9,
     "tests/test_messages_truth_contract.py": 19,
     "tests/test_mmu_contracts.py": 7,
+    "tests/test_model_acceptance_e2b.py": 21,
+    "tests/test_model_acceptance_eg2.py": 19,
+    "tests/test_model_artifact_lifecycle_integration_contract.py": 20,
+    "tests/test_model_command_delivery_contract.py": 6,
     "tests/test_model_provisioning_contract.py": 31,
+    "tests/test_model_registry_contract.py": 22,
+    "tests/test_model_verb_contract.py": 8,
     "tests/test_music_truth_contract.py": 20,
     "tests/test_native_ui_truth_contract.py": 34,
     "tests/test_no_shadowed_test_contract.py": 5,
     "tests/test_notes_truth_contract.py": 17,
     "tests/test_notification_contract.py": 6,
-    "tests/test_ota_durable_ab.py": 7,
+    "tests/test_ota_durable_ab.py": 9,
     "tests/test_ota_signed_package.py": 8,
+    "tests/test_ota_slot_payload_contract.py": 4,
+    "tests/test_ota_update_journey.py": 7,
     "tests/test_package_kind_registry.py": 4,
+    "tests/test_package_signer_binding.py": 9,
     "tests/test_package_update_continuity.py": 6,
+    "tests/test_packaging_determinism.py": 4,
+    "tests/test_parser_fuzz_contract.py": 4,
+    "tests/test_permission_mapping_contract.py": 23,
     "tests/test_permission_policy_contract.py": 6,
+    "tests/test_persistent_intents.py": 5,
     "tests/test_platform_reality.py": 74,
-    "tests/test_post_quantum_crypto_contract.py": 8,
-    "tests/test_qemu_phone_profile_contract.py": 3,
+    "tests/test_post_quantum_crypto_contract.py": 15,
+    "tests/test_pqc_envelope_source_contracts.py": 11,
+    "tests/test_qemu_phone_profile_contract.py": 5,
+    "tests/test_qemu_pointer_input.py": 6,
+    "tests/test_rapp_hybrid_envelope_contract.py": 12,
     "tests/test_rapp_trust_contract.py": 8,
-    "tests/test_runner_integrity.py": 15,
-    "tests/test_runtime_storage_package_contract.py": 54,
+    "tests/test_runner_integrity.py": 17,
+    "tests/test_runtime_storage_package_contract.py": 55,
+    "tests/test_sdk_syscall_parity_contract.py": 7,
+    "tests/test_serial_debug_production_exclusion.py": 16,
     "tests/test_serial_dispatch_checkpoint_contract.py": 5,
+    "tests/test_serial_trust_boundary.py": 4,
     "tests/test_service_contract.py": 2,
     "tests/test_service_lifecycle_contract.py": 4,
     "tests/test_settings_reality_contract.py": 4,
     "tests/test_settings_truth_contract.py": 24,
+    "tests/test_ssrf_pinning_adversarial.py": 8,
     "tests/test_status_band_truth_contract.py": 9,
-    "tests/test_studio_security.py": 17,
+    "tests/test_studio_data_disk_safety.py": 6,
+    "tests/test_studio_reboot_contract.py": 20,
+    "tests/test_studio_security.py": 28,
     "tests/test_studio_serial_cursor_contract.py": 11,
-    "tests/test_studio_truth_contract.py": 25,
+    "tests/test_studio_truth_contract.py": 28,
     "tests/test_surface_composite_contract.py": 8,
     "tests/test_system_contracts.py": 25,
     "tests/test_tap_latency_bench.py": 49,
@@ -176,15 +263,18 @@ PINNED_FRAMEWORK_COLLECTED_CASES = {
     "tests/test_tracked_artefact_contract.py": 5,
     "tests/test_type_scale_contract.py": 10,
     "tests/test_ui_design_goal_contract.py": 5,
+    "tests/test_update_service_admission_contract.py": 8,
     "tests/test_user_account_contract.py": 5,
-    "tests/test_vault_truth_contract.py": 12,
+    "tests/test_vault_truth_contract.py": 17,
     "tests/test_video_player_audio_truth_contract.py": 8,
     "tests/test_video_player_surface_truth_contract.py": 10,
     "tests/test_video_player_truth_contract.py": 12,
     "tests/test_virtual_smartphone_acceptance_contract.py": 12,
     "tests/test_virtual_smartphone_contract.py": 30,
+    "tests/test_voice_graph_gate_truth_contract.py": 9,
     "tests/test_wallpaper_contract.py": 14,
-    "tests/test_web_porting_contract.py": 5,
+    "tests/test_web_import_security_contract.py": 34,
+    "tests/test_web_porting_contract.py": 6,
 }
 
 
@@ -290,10 +380,23 @@ def check_case_floors(pt_results, framework_tests):
     suite loses a case and another gains one, which is exactly the drift this
     gate is supposed to make loud. A pinned suite that disappears from
     discovery entirely is a violation too, reported as collected 0.
+
+    WHY a skipped suite may not carry a pin: a skipped suite collects no
+    cases, so a pin on it is not a floor -- it is a guaranteed false
+    violation, reported against a suite the runner never intended to run.
+    The pin is rejected here rather than quietly ignored, because a pin that
+    does nothing is worse than no pin: it looks like the suite is protected.
     """
     violations = []
     for p in sorted(PINNED_FRAMEWORK_COLLECTED_CASES):
         pin = PINNED_FRAMEWORK_COLLECTED_CASES[p]
+        if p in RUNTIME_DEPENDENT_SKIPPED_FILES:
+            violations.append(
+                f"FLOOR VIOLATION: {p} is pinned at {pin} but is on the "
+                "runtime-dependent skip list, so it collects no cases and the "
+                "pin can never hold. Remove the pin or remove the suite from "
+                "the skip list.")
+            continue
         stats = pt_results.get(p)
         if stats is None:
             violations.append(
@@ -495,6 +598,20 @@ def missing_artifacts(names):
     return missing
 
 
+def artifact_dependent_rust_cases():
+    """The Rust cases that cannot run without the published artifacts.
+
+    WHY the runner names them: these cases are the measurements against the
+    real weights, and a report that does not say they did not happen reads
+    as a report of a sweep that measured everything. The list is the same one
+    the CI sweep excludes by, and
+    `tests/test_artifact_dependent_rust_cases_contract.py` measures it.
+    """
+    if artifact_cases is None:
+        return []
+    return list(artifact_cases.ARTIFACT_DEPENDENT_RUST_CASES)
+
+
 def run_contracts(target_files=None):
     report_model_fixtures()
     all_test_files = sorted(
@@ -561,6 +678,13 @@ def run_contracts(target_files=None):
             print(f"  - Suites not run for want of a published artifact: {len(artifact_skipped)}")
             for path, absent in artifact_skipped:
                 print(f"    NOT RUN: {path} (not on this host: {', '.join(absent)})")
+        rust_not_run = artifact_dependent_rust_cases()
+        if rust_not_run:
+            print(f"  - Rust cases that measure the published artifacts: {len(rust_not_run)}")
+            print("    (these run only where the depot holds the artifacts; they refuse to")
+            print("     report a measurement they did not make)")
+            for case in rust_not_run:
+                print(f"    NOT RUN HERE: {case}")
 
     framework_cases_passed = 0
     framework_cases_skipped = 0
@@ -644,7 +768,8 @@ def run_contracts(target_files=None):
         if batch_counts is None:
             pt_results = {}
             for p in framework_tests:
-                ok, detail, stats = run_framework_suite(p, file_timeout)
+                ok, detail, stats = run_framework_suite(
+                    p, SUITE_TIMEOUT_OVERRIDES.get(p, file_timeout))
                 if stats is None:
                     stats = {"passed": 0, "failed": 0, "errored": 0, "skipped": 0}
                 pt_results[p] = stats
