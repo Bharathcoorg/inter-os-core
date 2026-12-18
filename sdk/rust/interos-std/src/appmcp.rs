@@ -504,6 +504,20 @@ impl ToolConsentClass {
 }
 
 /// Deterministically computes a 32-bit tool ID from a package identity and tool name.
+///
+/// WHY FNV-1a and not a cryptographic hash: the value names a tool, and it has
+/// to be reproducible by a publisher's own tooling on a host with no
+/// cryptographic library, in the same way the platform reproduces it. The
+/// input is `package_id`, then `/`, then `tool_name`, and the result is the
+/// 32-bit FNV-1a of those bytes.
+///
+/// WHY the result carries no reserved bit: the value is the hash and nothing
+/// more. The canonical tool ids are four ASCII bytes, so their top byte is a
+/// letter, and a dynamic id that collides with a canonical one is refused at
+/// registration (`register`) instead of overwriting it. A caller that assumed
+/// the top bit marked "dynamic" would be reading a coincidence -- the pinned
+/// vectors in `the_dynamic_tool_id_is_the_platform_fnv1a_of_package_and_name`
+/// show one value with the bit set and one without.
 pub const fn compute_dynamic_tool_id(package_id: &[u8], tool_name: &[u8]) -> u32 {
     let mut hash = 0x811c9dc5u32;
     let prime = 0x01000193u32;
@@ -1462,6 +1476,51 @@ mod tests {
         assert_eq!(removed, 1);
         assert_eq!(reg.count, initial_count);
         assert!(reg.find_by_id(custom_id).is_none());
+    }
+
+    #[test]
+    fn the_dynamic_tool_id_is_the_platform_fnv1a_of_package_and_name() {
+        // WHY a golden value and not a re-computation: a test that recomputes
+        // the algorithm inside the test proves only that the test agrees with
+        // itself. These numbers are what a publisher's own tooling has to
+        // reproduce to name a tool the platform will recognise, so they are
+        // pinned here AND in the Python contract (`tests/test_dynamic_rapp_appmcp.py`),
+        // which had been mirroring a DIFFERENT algorithm entirely.
+        assert_eq!(
+            compute_dynamic_tool_id(b"com.thirdparty.translator", b"translate.text"),
+            0x4F20_960D
+        );
+        assert_eq!(
+            compute_dynamic_tool_id(b"com.thirdparty.translator", b"translate.voice"),
+            0x8126_75C0
+        );
+        assert_eq!(
+            compute_dynamic_tool_id(b"org.interos.notes", b"create_note"),
+            0x2C5E_913E
+        );
+        assert_eq!(
+            compute_dynamic_tool_id(b"com.example.budget", b"budget.record_expense"),
+            0xE921_5329
+        );
+
+        // WHY the high bit is NOT asserted: it is not a flag. The value is the
+        // FNV-1a hash and nothing more -- `translate.voice` happens to land
+        // with the top bit set and `translate.text` does not. A caller that
+        // treated the top bit as "this is a dynamic tool" would be reading a
+        // coincidence. The canonical tool ids are four ASCII bytes, so their
+        // top byte is a letter; a dynamic id that collides with one is refused
+        // at registration rather than silently overwriting it (see
+        // `test_hash_collision_prevention`).
+        assert_eq!(
+            compute_dynamic_tool_id(b"com.thirdparty.translator", b"translate.text")
+                & 0x8000_0000,
+            0
+        );
+        assert_ne!(
+            compute_dynamic_tool_id(b"com.thirdparty.translator", b"translate.voice")
+                & 0x8000_0000,
+            0
+        );
     }
 
     #[test]

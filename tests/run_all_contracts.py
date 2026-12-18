@@ -143,7 +143,7 @@ PINNED_FRAMEWORK_COLLECTED_CASES = {
     "tests/test_app_launch_bench.py": 25,
     "tests/test_app_runtime_constraints_contract.py": 6,
     "tests/test_appmcp_authority_contract.py": 15,
-    "tests/test_appmcp_contract.py": 11,
+    "tests/test_appmcp_contract.py": 13,
     "tests/test_artifact_dependent_rust_cases_contract.py": 5,
     "tests/test_bench_harness.py": 26,
     "tests/test_board_image_build_contract.py": 6,

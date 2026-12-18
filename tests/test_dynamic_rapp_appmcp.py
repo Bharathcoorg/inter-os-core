@@ -69,7 +69,15 @@ def make_third_party_rapp(
     pkg += hashlib.sha256(payload).digest()  # 32-byte sha256 payload digest
     pkg += b"\0" * 64  # placeholder for 64-byte Ed25519 signature
     pkg += len(payload).to_bytes(4, "little")  # payload length
-    pkg += (15).to_bytes(2, "little")  # capability 15 = AgentTask
+    # Capability 15 is the shared-memory producer grant ("shm.producer") in the
+    # manifest capability ladder (`kernel/src/task/user.rs`). It used to be
+    # labelled "AgentTask" here, which is wrong twice over: the agent-task
+    # authority is capability type 33, and 33 is deliberately NOT declarable
+    # in a manifest (ids 33..=39 and 43 are consent-gated or have no consumer,
+    # so a manifest may never name them). A third-party package that wants to
+    # be invoked through AppMCP is given that authority by the consent broker
+    # at runtime, not by asking for it in its own manifest.
+    pkg += (15).to_bytes(2, "little")  # capability 15 = shm.producer
     pkg += payload
 
     # Sign the package with zeroed signature field
@@ -115,11 +123,27 @@ def verify_rapp_container(pkg: bytes) -> tuple[str, list[dict]]:
 
 
 def compute_dynamic_tool_id(package_id: str, tool_name: str) -> int:
-    """Mirrors `interos_std::appmcp::compute_dynamic_tool_id` using SHA-256 prefix."""
-    full = f"{package_id}.{tool_name}".encode("utf-8")
-    digest = hashlib.sha256(full).digest()
-    val = int.from_bytes(digest[:4], "little")
-    return 0x8000_0000 | (val & 0x7FFF_FFFF)
+    """Mirrors `interos_std::appmcp::compute_dynamic_tool_id` exactly.
+
+    WHY this mirrors FNV-1a and not a cryptographic hash: the platform
+    computes the id as the 32-bit FNV-1a of `package_id`, then `/`, then
+    `tool_name` (`sdk/rust/interos-std/src/appmcp.rs`). This function used to
+    mirror a SHA-256 prefix with the high bit forced on, which is a different
+    algorithm: a publisher following this file would have named tools the
+    platform does not recognise. The same golden values are pinned in the
+    SDK's own test, so the two sides cannot drift apart again.
+    """
+    hash_value = 0x811C9DC5
+    prime = 0x01000193
+    for byte in package_id.encode("utf-8"):
+        hash_value ^= byte
+        hash_value = (hash_value * prime) & 0xFFFFFFFF
+    hash_value ^= ord("/")
+    hash_value = (hash_value * prime) & 0xFFFFFFFF
+    for byte in tool_name.encode("utf-8"):
+        hash_value ^= byte
+        hash_value = (hash_value * prime) & 0xFFFFFFFF
+    return hash_value
 
 
 def test_dynamic_package_installation_and_signature_verification() -> None:
@@ -137,8 +161,23 @@ def test_dynamic_tool_id_generation_and_collision_resistance() -> None:
 
     assert id1 != id2, "Different tools in same package must have unique IDs"
     assert id1 != id3, "Tools across packages must have unique IDs"
-    assert (id1 & 0x8000_0000) != 0, "Dynamic tools must have high bit 0x8000_0000 set"
-    assert (id2 & 0x8000_0000) != 0, "Dynamic tools must have high bit 0x8000_0000 set"
+
+    # WHY the golden values and not a property: the platform's id is the
+    # 32-bit FNV-1a of package_id, '/', tool_name, and nothing reserves the
+    # top bit -- `translate.text` lands with it clear and `translate.voice`
+    # with it set. These numbers are pinned in the SDK's own test as well, so
+    # a change to either side breaks one of them.
+    assert id1 == 0x4F20_960D, f"the platform's id for translate.text is 0x4F20960D, not {id1:#010x}"
+    assert id2 == 0x8126_75C0, f"the platform's id for translate.voice is 0x812675C0, not {id2:#010x}"
+    assert id3 == 0x2C5E_913E, f"the platform's id for create_note is 0x2C5E913E, not {id3:#010x}"
+
+    # WHY the top bit is not a flag: it is a coincidence of the hash, so a
+    # caller must not read "this id is dynamic" out of it. The canonical tool
+    # ids are four ASCII bytes whose top byte is a letter, and the registry
+    # refuses a second tool claiming an id that is already registered.
+    assert (id1 & 0x8000_0000) == 0, "the top bit is not reserved for dynamic tools"
+    assert (id2 & 0x8000_0000) != 0, "the top bit is not reserved for dynamic tools"
+    assert "0x8000_0000 |" not in APPMCP_SRC, "the SDK must not force a reserved bit into a dynamic id"
 
 
 def test_adversarial_tampered_package_rejection() -> None:

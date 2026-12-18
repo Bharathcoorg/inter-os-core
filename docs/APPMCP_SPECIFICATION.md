@@ -68,22 +68,93 @@ pub const APPMCP_STATUS_NOT_FOUND: u32          = 8;
 
 ## 2. Tool Action Catalog
 
-| Application | Tool ID | Constant | Required Capability | Mutation & Output |
-| :--- | :--- | :--- | :--- | :--- |
-| `notes` | `0x4E54_4352` | `TOOL_ID_NOTES_CREATE` | `AgentTask` (Write) | Appends note to `NotesStore`, syncs with Fletcher-32 CRC. Returns note count. |
-| `notes` | `0x4E54_4C53` | `TOOL_ID_NOTES_LIST` | `AgentTask` (Read) | Returns note count and active note summaries. |
-| `notes` | `0x4E54_444C` | `TOOL_ID_NOTES_DELETE` | `AgentTask` (Write) | Deletes note by index or title. |
-| `messages` | `0x4D53_534E` | `TOOL_ID_MESSAGES_SEND_SMS` | `AgentTask` (Invoke) | Appends SMS to thread store, synchronizes ledger. |
-| `messages` | `0x4D53_4C53` | `TOOL_ID_MESSAGES_LIST` | `AgentTask` (Read) | Returns thread count (`threads:N`). |
-| `messages` | `0x4D53_444C` | `TOOL_ID_MESSAGES_DELETE` | `AgentTask` (Write) | Removes conversation thread by recipient. |
-| `calendar` | `0x4341_5343` | `TOOL_ID_CALENDAR_SCHEDULE` | `AgentTask` (Write) | Schedules civil calendar event with RTC sync. |
-| `calendar` | `0x4341_4454` | `TOOL_ID_CALENDAR_GET_DATE` | `AgentTask` (Read) | Returns current civil date and active events count. |
-| `calendar` | `0x4341_4C53` | `TOOL_ID_CALENDAR_LIST` | `AgentTask` (Read) | Lists events for selected day. |
-| `settings` | `0x5354_4754` | `TOOL_ID_SETTINGS_GET` | `AgentTask` (Read) | Reads system setting key (`search.dimension`, etc.). |
-| `settings` | `0x5354_5354` | `TOOL_ID_SETTINGS_SET` | `AgentTask` (Write) | Updates platform setting key/value pair. |
-| `file_manager` | `0x464D_4C53` | `TOOL_ID_FILES_LIST` | `AgentTask` (Read) | Lists directory contents and returns entry count (`entries:N`). |
-| `file_manager` | `0x464D_5244` | `TOOL_ID_FILES_READ` | `AgentTask` (Read) | Reads file content safely from VFS storage. |
-| `file_manager` | `0x464D_5752` | `TOOL_ID_FILES_WRITE` | `AgentTask` (Write) | Writes file content safely via format `path\|data`. |
+This table is the tools the platform **registers today** — the list in
+`DynamicToolRegistry::populate_canonical`
+(`sdk/rust/interos-std/src/appmcp.rs`). Every one of them is served by a
+native application that answers `APPMCP_MSG_INVOKE` in its own event loop.
+
+The required authority is the same for all of them: the kernel's
+`CapabilityType::AgentTask` (raw type 33, NOT the permission-space number
+15, which is `ShmProducer`), exercised with `Rights::INVOKE` and scoped to
+the bounded tool domain `0x1F`. The receiver-side check is syscall 166
+(`sys_appmcp_authorize`), which resolves the handle in the **sender's** own
+capability table by generation; the sender's request cannot name the
+authority, because the sender is the router's stamp and not the request's
+word.
+
+What differs per tool is the **risk class** (what the tool does) and the
+**consent class** (whether the person is asked first). Platform policy
+clamps the consent class: a security-sensitive tool can never be
+`AlwaysAllow` or `AllowSession`, a tool with an external consequence can
+never be `AlwaysAllow`, and a registering application can never grant
+itself `AllowOnce`.
+
+| Application | Tool | Constant | Risk class | Consent class | Mutation & output |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `notes` | `notes.create` | `TOOL_ID_NOTES_CREATE` | PersonalMutation | AlwaysAsk | Appends text to user notes. |
+| `notes` | `notes.list` | `TOOL_ID_NOTES_LIST` | Observe | AlwaysAllow | Lists existing note summaries. |
+| `notes` | `notes.read` | `TOOL_ID_NOTES_READ` | Observe | AlwaysAllow | Reads the full text of a note by id. |
+| `notes` | `notes.delete` | `TOOL_ID_NOTES_DELETE` | PersonalMutation | AlwaysAsk | Removes a note permanently. |
+| `messages` | `messages.send` | `TOOL_ID_MESSAGES_SEND_SMS` | ExternalConsequence | AlwaysAsk | Sends a text message to a contact. |
+| `messages` | `messages.list` | `TOOL_ID_MESSAGES_LIST` | Observe | AlwaysAllow | Lists conversation threads. |
+| `messages` | `messages.read` | `TOOL_ID_MESSAGES_READ` | Observe | AlwaysAllow | Reads the messages in a thread. |
+| `calendar` | `calendar.schedule` | `TOOL_ID_CALENDAR_SCHEDULE` | PersonalMutation | AlwaysAsk | Creates a calendar appointment. |
+| `calendar` | `calendar.list` | `TOOL_ID_CALENDAR_LIST` | Observe | AlwaysAllow | Lists scheduled calendar events. |
+| `calendar` | `calendar.date` | `TOOL_ID_CALENDAR_GET_DATE` | Observe | AlwaysAllow | Reads the current system date and time. |
+| `file_manager` | `files.list` | `TOOL_ID_FILES_LIST` | Observe | AlwaysAllow | Lists files in an authorized directory. |
+| `file_manager` | `files.read` | `TOOL_ID_FILES_READ` | Observe | AlwaysAllow | Reads file contents. |
+| `file_manager` | `files.write` | `TOOL_ID_FILES_WRITE` | PersonalMutation | AlwaysAsk | Writes data to a file. |
+| `file_manager` | `files.stat` | `TOOL_ID_FILES_STAT` | Observe | AlwaysAllow | Queries file attributes and size. |
+| `settings` | `settings.get` | `TOOL_ID_SETTINGS_GET` | Observe | AlwaysAllow | Reads a system configuration value. |
+| `settings` | `settings.set` | `TOOL_ID_SETTINGS_SET` | Reversible | AlwaysAsk | Modifies a system setting. |
+| `calculator` | `calculator.eval` | `TOOL_ID_CALCULATOR_EVAL` | Observe | AlwaysAllow | Evaluates an arithmetic expression. |
+| `dialer` | `dialer.call` | `TOOL_ID_DIALER_CALL` | ExternalConsequence | AlwaysAsk | Initiates a telephony voice call. |
+| `dialer` | `dialer.logs` | `TOOL_ID_DIALER_LOGS` | Observe | AlwaysAllow | Reads recent call history. |
+| `music` | `music.play` | `TOOL_ID_MUSIC_PLAY` | Reversible | AlwaysAllow | Starts audio playback. |
+| `music` | `music.pause` | `TOOL_ID_MUSIC_PAUSE` | Reversible | AlwaysAllow | Pauses active playback. |
+| `music` | `music.status` | `TOOL_ID_MUSIC_STATUS` | Observe | AlwaysAllow | Queries track and playing state. |
+
+### 2.1 What is NOT a tool today
+
+This list is the boundary of the platform, and a contributor reading the
+specification should not have to guess where it ends.
+
+- **Two of the constants are aliases.** `TOOL_ID_MESSAGES_LIST` is
+  `TOOL_ID_MESSAGES_LIST_THREADS`, and `TOOL_ID_CALENDAR_LIST` is
+  `TOOL_ID_CALENDAR_LIST_EVENTS`. They are the same wire value; the table
+  names the one the registry itself uses.
+
+- **Tool ids that exist but are not registered.** `TOOL_ID_MESSAGES_DELETE`,
+  `TOOL_ID_DIALER_HANGUP` and `TOOL_ID_MUSIC_LIST` are defined in the SDK
+  because the ids are a wire namespace, but no application registers them
+  and no receiver answers them. A caller that sends one gets the
+  not-found answer; it is not a tool that silently does nothing.
+- **`APPMCP_MSG_DISCOVER` (`MCPD`) and `APPMCP_MSG_MANIFEST` (`MCPM`) are
+  reserved and unused.** They are defined, pinned by tests and specified,
+  but nothing sends or answers them. Discovery today is in-process: the
+  registry is populated by the service and consulted directly. A protocol
+  that carries discovery over the wire does not exist yet.
+- **No third-party tool registration is wired to production.** The SDK's
+  `register_manifest_tool` / `revoke_package_tools` exist, and a package
+  may carry a manifest payload, but no production caller registers a
+  package's tools, and the kernel's install path parses no tool manifest.
+  The lifecycle is SDK-and-test only.
+- **Only native applications are providers.** Android intents, Android
+  content providers, browser DOM interaction, remote MCP servers and the
+  platform's own service APIs (inference, search, voice) are **not**
+  AppMCP providers today. The services are reachable only through their own
+  message types. "AppMCP as the primary structured execution interface" is
+  the direction of travel, not the current state.
+
+### 2.2 How a dynamic tool is named
+
+A tool that no canonical constant names gets its id from
+`compute_dynamic_tool_id(package_id, tool_name)`: the 32-bit FNV-1a of the
+package id, then `/`, then the tool name. The value is the hash and nothing
+more — no bit is reserved for "dynamic", so a caller must not read one out
+of it. The canonical ids are four ASCII bytes whose top byte is a letter,
+and a dynamic id that collides with a registered one is **refused** at
+registration rather than overwriting it.
 
 ---
 

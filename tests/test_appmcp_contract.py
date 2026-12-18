@@ -7,9 +7,13 @@ WHAT THIS FILE IS FOR: AppMCP is the zero-allocation model context protocol
 allowing local AI models (Gemma 4 Mobile Lite, EmbeddingGemma 2, Whisper, Kokoro)
 and the Agent Manager to invoke application functions autonomously.
 
-ZERO AMBIENT AUTHORITY: Every tool request must carry an explicit CapHandle
-(e.g., SensitivePermission::AgentTask = 15). A tool request lacking a capability
-token is strictly rejected with APPMCP_STATUS_PERMISSION_DENIED.
+ZERO AMBIENT AUTHORITY: Every tool request must carry an explicit CapHandle.
+The capability the receiver checks is the kernel's `CapabilityType::AgentTask`
+(raw type 33, exercised with `Rights::INVOKE`), NOT the permission-space
+number 15 -- in the kernel's capability space 15 is `ShmProducer`, so
+passing the permission number would verify the wrong authority entirely.
+A tool request lacking a capability token is strictly rejected with
+APPMCP_STATUS_PERMISSION_DENIED.
 
 BOUNDED INVARIANT: Request and Response layouts must be exactly 64 bytes (`repr(C)`),
 matching the microkernel's IPC_MAX_PAYLOAD = 64 mailbox capacity.
@@ -184,3 +188,89 @@ def test_music_dual_mode_appmcp_reactor():
     assert "std::appmcp::TOOL_ID_MUSIC_LIST" in music_src
     assert "Headless AppMCP tool executed successfully." in music_src
     assert "std::EVENT_IPC_MSG" in music_src
+
+
+def _registered_tools() -> dict[str, str]:
+    """The tools the platform actually registers, from the SDK's own list.
+
+    WHY the SDK and not a hand-written list here: the specification's catalog
+    and the registry are two descriptions of one thing, and the registry is the
+    thing that answers a request. A hand-written copy of the catalog in the
+    test would drift from both and would prove nothing.
+    """
+    import re
+
+    src = _read_appmcp_rs()
+    body = src.split("pub fn populate_canonical", 1)
+    assert len(body) == 2, "the SDK no longer has populate_canonical"
+    entries = re.findall(
+        r"\(\s*(TOOL_ID_[A-Z0-9_]+),\s*b\"([a-z]+\.[a-z_]+)\",",
+        body[1],
+    )
+    assert entries, "the canonical tool list is empty or has changed shape"
+    return {constant: name for constant, name in entries}
+
+
+def test_the_specification_catalog_is_the_registry() -> None:
+    """The documented catalog and the registered tools are the same set.
+
+    WHY this case exists: the specification's table had drifted from the
+    registry -- it omitted eight registered tools (notes.read, messages.read,
+    calendar.date, files.stat, calculator.eval, dialer.call, dialer.logs,
+    music.play, music.pause and music.status) and listed a tool no
+    application registers. A contributor reading the table would have been
+    told about a tool that does not exist and not told about ten that do.
+    """
+    import re
+
+    spec = (ROOT / "docs" / "APPMCP_SPECIFICATION.md").read_text(encoding="utf-8")
+    table = spec.split("## 2. Tool Action Catalog", 1)
+    assert len(table) == 2, "the specification no longer has the tool catalog"
+    documented = {
+        constant: name
+        for constant, name in re.findall(
+            r"\|\s*`[a-z_]+`\s*\|\s*`([a-z]+\.[a-z_]+)`\s*\|\s*`(TOOL_ID_[A-Z0-9_]+)`",
+            table[1],
+        )
+    }
+    # The regex above captures (tool, constant); flip it to constant -> tool.
+    documented = {constant: tool for tool, constant in documented.items()}
+    registered = _registered_tools()
+
+    missing = sorted(set(registered) - set(documented))
+    assert not missing, (
+        "the specification's catalog omits registered tools: "
+        + ", ".join(f"{name} ({constant})" for constant, name in registered.items() if constant in missing)
+    )
+    extra = sorted(set(documented) - set(registered))
+    assert not extra, (
+        "the specification's catalog lists tools no application registers: "
+        + ", ".join(f"{name} ({constant})" for constant, name in documented.items() if constant in extra)
+    )
+    for constant, name in registered.items():
+        assert documented[constant] == name, (
+            f"the specification names {documented[constant]} for {constant}, "
+            f"but the registry names {name}"
+        )
+
+
+def test_the_specification_marks_the_unused_parts_as_unused() -> None:
+    """The specification must not present an unimplemented protocol as live.
+
+    WHY: `APPMCP_MSG_DISCOVER` and `APPMCP_MSG_MANIFEST` are defined and
+    pinned by tests, but nothing sends or answers them, and the third-party
+    tool-registration path has no production caller. A specification that
+    lists them beside the working verbs reads as a description of the
+    platform's behaviour.
+    """
+    spec = (ROOT / "docs" / "APPMCP_SPECIFICATION.md").read_text(encoding="utf-8")
+    assert "reserved and unused" in spec, (
+        "the specification must say that the discovery and manifest verbs are unused"
+    )
+    assert "register_manifest_tool" in spec, (
+        "the specification must name the third-party registration path that is not wired"
+    )
+    for provider in ("Android intents", "browser DOM", "remote MCP"):
+        assert provider in spec, (
+            f"the specification must say that {provider} is not a provider today"
+        )
