@@ -657,7 +657,7 @@ document -- the per-service budgets beside it live in `resource_limits`
 - `ServiceId::Voice` holds no `MemoryHeap`
   (`kernel/src/services.rs:502`-`511`), so the Whisper/Kokoro full-graph
   gates cannot lift without a capability grant (see
-  `docs/WHISPER_GAP_ANALYSIS.md`).
+  `docs/SPEECH_RECOGNITION.md`).
 
 ## Gaps
 

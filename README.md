@@ -297,16 +297,26 @@ For experimental bring-up and image documentation, see [docs/PHYSICAL_HARDWARE_F
 
 ### Reliability & Platform Specifications
 - [Platform Reality Contract](docs/PLATFORM_REALITY_CONTRACT.md) — canonical implementation vs. verification terminology.
+- [Platform Porting Contract](docs/PLATFORM_PORTING_CONTRACT.md) — what a new architecture port must satisfy.
 - [Cryptography Architecture](docs/CRYPTOGRAPHY_ARCHITECTURE.md) — post-quantum readiness, hybrid signature envelope, and key exchange architecture.
 - [System Architecture](docs/ARCHITECTURE.md) — deep-dive into microkernel isolation, IPC, and security.
+- [Graphics & Interaction Architecture](docs/GRAPHICS_AND_INTERACTION_ARCHITECTURE.md) — compositor, surfaces, and input handling.
 - [QEMU Phone Platform](docs/QEMU_PHONE_PLATFORM.md) — virtual hardware and transport specification.
 - [RAPP Package Format](docs/RAPP_FORMAT.md) — deterministic binary package specification.
+- [AppMCP Specification](docs/APPMCP_SPECIFICATION.md) — the wire protocol, tool-action catalogue, and authority model apps use to reach the platform.
+- [Android Compatibility](docs/ANDROID_COMPATIBILITY.md) — what the Android compatibility boundary implements today, and what it refuses.
 - [Capability Matrix](docs/CAPABILITY_MATRIX.md) — the authority each native application holds, derived from the kernel's own checks.
+- [Application Acceptance Matrix](docs/APP_ACCEPTANCE_MATRIX.md) — per-application acceptance evidence and the gaps that remain.
+- [On-device Speech Recognition](docs/SPEECH_RECOGNITION.md) — the speech path stage by stage, and the gate that keeps it fail-closed.
 - [Syscall Pointer Safety](docs/SYSCALL_POINTER_SAFETY.md) — memory trust boundary invariants.
 - [System Services](docs/SYSTEM_SERVICES.md) — Isolated userspace service lifecycle and contracts (Ring 3 / EL0 / U-Mode).
 - [Recovery and Secure Updates](docs/RECOVERY_AND_UPDATES.md) — authenticated A/B transactions and rollback.
 - [Diagnostics and Performance](docs/DIAGNOSTICS_AND_PERFORMANCE.md) — bounded diagnostics and telemetry.
 - [Developer Guide](docs/DEVELOPER_GUIDE.md) — comprehensive CLI and workflow manual.
+
+### Physical Bring-Up (source-only; nothing here has run on silicon)
+- [Physical Bring-Up Blockers](docs/hardware/PHYSICAL_BRINGUP_BLOCKERS.md) — the engineering blockers between the QEMU baseline and a device.
+- [SM8250 First Boot Plan](docs/hardware/SM8250_FIRST_BOOT_PLAN.md) — the non-destructive tethered bring-up procedure for OnePlus 8 Pro.
 
 ---
 

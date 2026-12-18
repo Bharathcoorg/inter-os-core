@@ -1,8 +1,8 @@
-# Whisper Speech Recognition Gap Analysis
+# On-device speech recognition
 
 InterOS Core is an open-source research prototype of a smartphone operating system, running in QEMU only. It is not a commercial product. External contributions are not accepted at this stage and will open after the first stable release.
 
-This document records what the on-device speech recognition path (`audio in -> text out`) can do today, what it cannot, and the single constant that separates the two: `WHISPER_FULL_GRAPH_IMPLEMENTED` in `userspace/system-service/src/whisper.rs`, which is `false`.
+This document is the platform's own account of its on-device speech recognition path (`audio in -> text out`): what it can do today, what it cannot, and the single constant that separates the two, `WHISPER_FULL_GRAPH_IMPLEMENTED` in `userspace/system-service/src/whisper.rs`, which is `false`. It is the reference for the path's stages, its open gaps, and the claims a contributor may and may not make about it.
 
 Verification classes follow the platform's own convention (`docs/PLATFORM_REALITY_CONTRACT.md`): *source-only*, *unit-tested*, *QEMU-verified*, *hardware-verified*. Nothing on the Whisper path is QEMU-verified or hardware-verified. No transcript has ever been produced by this platform.
 

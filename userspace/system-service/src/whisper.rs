@@ -33,7 +33,7 @@
 //!   been compared against, only the first 64 vocabulary tokens carry text, the
 //!   `voiced` IPC loop hands the graph at most 8 mel frames where Whisper's
 //!   window is 30 s, and `voiced` holds no `MemoryHeap`.
-//!   `docs/WHISPER_GAP_ANALYSIS.md` numbers all of it.
+//!   `docs/SPEECH_RECOGNITION.md` numbers all of it.
 //! - Repository artifact note: `models/ggml-tiny.en.bin` is a legacy GGML
 //!   binary (`LEGACY_GGML_MAGIC = 0x67676d6c`), not a verified Whisper GGUF.
 //! - Allocating, gated region: while `WHISPER_FULL_GRAPH_IMPLEMENTED` is `false`,
@@ -69,7 +69,7 @@ use super::kokoro::VfsFileReader;
 /// supplies at most 8 mel frames where the graph expects a 30 s window, and
 /// `voiced` holds no `MemoryHeap` capability for the scratch the streamed path
 /// allocates. Each of those has to arrive with the gate; see
-/// `docs/WHISPER_GAP_ANALYSIS.md`.
+/// `docs/SPEECH_RECOGNITION.md`.
 pub const WHISPER_FULL_GRAPH_IMPLEMENTED: bool = false;
 
 /// Returns `true` only when the full Whisper transcription graph is implemented.
