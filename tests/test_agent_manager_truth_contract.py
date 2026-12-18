@@ -1798,6 +1798,159 @@ def test_transcript_persistence_requires_explicit_consent():
 
 
 # -----------------------------------------------------------------------------
+# The gaps the second audit found
+# -----------------------------------------------------------------------------
+
+def _memory_control_faults(lib: str, main: str) -> list:
+    """Every way a memory-clear control reports an outcome nobody read.
+
+    WHY the detector reads shapes and not one word: the fault was two faults
+    wearing one label. The path the control unlinked --
+    `/data/agent_memory.bin` -- is written and read by no component of this
+    platform (the SDK's own memory store, where one exists, is
+    `/data/companion/memory.bin`), and the result of the unlink was thrown
+    away with `let _ =` while the action band printed "AI memory cleared."
+    in the success colour. An honest control names a path the platform
+    holds and reads the answer before it names an outcome.
+    """
+    faults = []
+    code = _code(lib + main)
+    if "agent_memory" in code:
+        faults.append(
+            "the app names /data/agent_memory.bin, a path no component of "
+            "this platform writes or reads"
+        )
+    body = _body_if(main, "fn clear_ai_memory")
+    if body and "fs_unlink" in body:
+        if ".is_ok()" not in body and ".is_err()" not in body and "match " not in body:
+            faults.append(
+                "the memory-clear control states an outcome without reading "
+                "the unlink's answer"
+            )
+    if re.search(r"ai memory cleared", code, re.IGNORECASE):
+        faults.append('the action band prints "AI memory cleared." unconditionally')
+    return faults
+
+
+def test_the_sheet_offers_no_control_over_memory_the_platform_does_not_hold():
+    """The overflow sheet used to carry "Clear AI memory".
+
+    The row unlinked `/data/agent_memory.bin` -- a file no component of the
+    platform creates, and a concept the platform does not hold -- discarded
+    the result with `let _ =`, and painted "AI memory cleared." in the
+    success colour whatever the kernel answered. A person reading the green
+    line was told an outcome the app never observed, about a store the
+    device does not have. The conversation is the memory this app actually
+    keeps, and its erase is gated, consent-checked, and reported from the
+    platform's answer (`toggle_chat_consent`, `clear_chat`).
+
+    WHY this case reads the mirrored crate and not every copy: the canonical
+    crate lives in the separate RAPP repository and is refreshed by the
+    mirroring tool there, so a gate in this repository must not turn into a
+    report about a sibling checkout's freshness.
+    """
+    lib, main, _theme = _read(MIRRORED)
+    faults = _memory_control_faults(lib, main)
+    assert not faults, f"{MIRRORED}: {faults}"
+
+    # The detector has to catch the control as it shipped...
+    shipped = (
+        "pub fn clear_ai_memory(&mut self) {\n"
+        "    let _ = std::fs_unlink(\"/data/agent_memory.bin\");\n"
+        "    self.set_action(b\"AI memory cleared.\", Tone::Good);\n"
+        "    self.rebuild();\n"
+        "}\n"
+    )
+    faults = _memory_control_faults("", shipped)
+    assert len(faults) == 3, (
+        f"the memory detector does not catch the shipped control: {faults}"
+    )
+    # ...and the shape, not the name, is the fault: a control that reads the
+    # unlink's answer before it reports may exist.
+    honest = (
+        "pub fn clear_ai_memory(&mut self) {\n"
+        "    match std::fs_unlink(\"/data/ai/state.bin\") {\n"
+        "        Ok(()) => self.set_action(b\"Erased.\", Tone::Good),\n"
+        "        Err(_) => self.set_action(\n"
+        "            b\"The platform refused the erase.\", Tone::Unavailable),\n"
+        "    }\n"
+        "}\n"
+    )
+    assert not _memory_control_faults("", honest), (
+        "the memory detector fires on a control that reports the platform's answer"
+    )
+
+
+def _appmcp_card_faults(main: str) -> list:
+    """Every way the AppMCP card presents the SDK's table as a live reading.
+
+    WHY the card is checked inside `build_access`'s body and not over the
+    whole file: the fault is where the card is built, and a rule scoped to
+    the file would fire on the comment that explains the fix.
+    """
+    body = _body_if(main, "fn build_access")
+    if not body:
+        return ["the access surface no longer builds a body"]
+    faults = []
+    if "Registered tools" in body:
+        faults.append(
+            "the AppMCP card labels the SDK's compile-time table "
+            '"Registered tools", a registration this app never queried'
+        )
+    if "canonical tool table" not in body:
+        faults.append("the AppMCP card does not say where its table came from")
+    return faults
+
+
+def test_the_appmcp_card_names_the_table_it_counts():
+    """The access surface used to show "Registered tools: 21".
+
+    The count is `DynamicToolRegistry::populate_canonical()` -- the SDK's
+    compile-time catalogue of the platform's tool verbs, copied into a
+    local struct. No query was sent, and whether the apps that own those
+    tools are installed is not asked. Under the old label the count read
+    as a registration the device had made. The search-sources card already
+    marks the one row of its four that came from a table rather than a
+    query; the AppMCP card now does the same.
+
+    WHY this case reads the mirrored crate and not every copy: the canonical
+    crate lives in the separate RAPP repository and is refreshed by the
+    mirroring tool there, so a gate in this repository must not turn into a
+    report about a sibling checkout's freshness.
+    """
+    _lib, main, _theme = _read(MIRRORED)
+    faults = _appmcp_card_faults(main)
+    assert not faults, f"{MIRRORED}: {faults}"
+
+    fabricated = (
+        "fn build_access(&mut self) {\n"
+        "    let mut reg = interos_std::appmcp::DynamicToolRegistry::new();\n"
+        "    reg.populate_canonical();\n"
+        "    let mut count_buf = [0u8; 16];\n"
+        "    let cn = format_u32(reg.count as u32, &mut count_buf);\n"
+        "    self.add_line(b\"Registered tools\", &count_buf[..cn], Tone::Plain);\n"
+        "}\n"
+    )
+    faults = _appmcp_card_faults(fabricated)
+    assert len(faults) == 2, (
+        f"the AppMCP detector does not catch the fabricated label: {faults}"
+    )
+    # A card that names its table is not this fault.
+    honest = (
+        "fn build_access(&mut self) {\n"
+        "    self.add_line(b\"SDK catalogue\", &count_buf[..cn], Tone::Plain);\n"
+        "    self.add_wide(\n"
+        "        b\"Entries of the SDK's canonical tool table, read at build time.\",\n"
+        "        Tone::Muted,\n"
+        "    );\n"
+        "}\n"
+    )
+    assert not _appmcp_card_faults(honest), (
+        "the AppMCP detector fires on a card that names its table"
+    )
+
+
+# -----------------------------------------------------------------------------
 # The contract has to be able to fail
 # -----------------------------------------------------------------------------
 

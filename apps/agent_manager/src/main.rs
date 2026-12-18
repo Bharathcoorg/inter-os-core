@@ -1181,8 +1181,6 @@ pub enum Action {
     OpenChat,
     /// Revoke bounded agent tools authority.
     RevokeTools,
-    /// Clear AI memory.
-    ClearMemory,
 }
 
 /// A bottom action bar button.
@@ -1668,13 +1666,6 @@ impl AgentManagerApp {
                 ),
             }
         }
-        self.rebuild();
-    }
-
-    /// Clears persistent AI memory files.
-    pub fn clear_ai_memory(&mut self) {
-        let _ = std::fs_unlink("/data/agent_memory.bin");
-        self.set_action(b"AI memory cleared.", Tone::Good);
         self.rebuild();
     }
 
@@ -3368,12 +3359,12 @@ impl AgentManagerApp {
             self.add_wide(b"Nothing is missing: every capability asked about was granted.", Tone::Muted);
         }
 
-        self.begin_card(b"AppMCP Dynamic Tools", Tone::Plain);
+        self.begin_card(b"AppMCP tool catalogue", Tone::Plain);
         let mut reg = interos_std::appmcp::DynamicToolRegistry::new();
         reg.populate_canonical();
         let mut count_buf = [0u8; 16];
         let cn = format_u32(reg.count as u32, &mut count_buf);
-        self.add_line(b"Registered tools", &count_buf[..cn], Tone::Plain);
+        self.add_line(b"SDK catalogue", &count_buf[..cn], Tone::Plain);
         for i in 0..reg.count.min(10) {
             if let Some(tool) = &reg.tools[i] {
                 let tone = match tool.risk_class {
@@ -3386,6 +3377,16 @@ impl AgentManagerApp {
                 self.add_chip(tool.name_str().as_bytes(), tool.consent_class.as_str().as_bytes(), tone);
             }
         }
+        // WHY the card names its own source: the count is the SDK's
+        // compile-time table of the platform's tool verbs, copied into a
+        // local struct, and no query was sent. Under "Registered tools" the
+        // count read as a registration this device had made; the search
+        // card already marks its one row that came from a table rather
+        // than a query, and this card does the same.
+        self.add_wide(
+            b"These entries are the SDK's canonical tool table, read at build time. The app sent no query, so the count names the catalogue, not a live registration on this device.",
+            Tone::Muted,
+        );
     }
 
     /// Builds the runtime status surface.
@@ -5528,12 +5529,11 @@ const SHEET_PAD: usize = 8;
 /// WHY the sheet holds the actions and not the surfaces: the surfaces are
 /// already in the segmented control, and a sheet that repeats them is a
 /// sheet with nothing in it.
-const SHEET_ROWS: [(Icon, &str, Action); 5] = [
+const SHEET_ROWS: [(Icon, &str, Action); 4] = [
     (Icon::Refresh, "Re-measure device", Action::Refresh),
     (Icon::Activity, "Run self-test", Action::RunTest),
     (Icon::Send, "Open chat", Action::OpenChat),
     (Icon::Close, "Clear conversation", Action::ClearChat),
-    (Icon::Trash, "Clear AI memory", Action::ClearMemory),
 ];
 
 /// The sheet's rectangle.
@@ -6339,7 +6339,6 @@ fn handle_tap(app: &mut AgentManagerApp, x: u32, y: u32) -> Tap {
                         app.rebuild();
                     }
                     Action::ClearChat => app.clear_chat(),
-                    Action::ClearMemory => app.clear_ai_memory(),
                     _ => {}
                 }
                 return Tap::Redraw;
@@ -6428,7 +6427,6 @@ fn handle_tap(app: &mut AgentManagerApp, x: u32, y: u32) -> Tap {
                 app.rebuild();
             }
             Action::RevokeTools => app.revoke_tools(),
-            Action::ClearMemory => app.clear_ai_memory(),
         }
         return Tap::Redraw;
     }
