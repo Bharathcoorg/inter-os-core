@@ -3770,8 +3770,8 @@ fn get_video_pixel(x: usize, y: usize, app: &VideoApp) -> u32 {
                 return COLOR_SURFACE_SUNKEN;
             }
 
-            // An AVI that carries audio is stated as such: this player has no
-            // audio decoder and does not pretend the volume bar drives it.
+            // An AVI whose audio this player cannot decode is stated as such:
+            // PCM audio is decoded and played; every other format is refused.
             if app.avi_audio_unavailable() {
                 let notice = b"Audio stream: unavailable";
                 let nx = CANVAS_X0 + 12;
