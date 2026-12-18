@@ -13,8 +13,9 @@
 //! - Multi-chunk 1 MiB Merkle-tree content digest verification (SHA-256)
 //! - Pure-Rust `no_std` cryptographic signature verification over `SignedData`
 //!   using the public key extracted from the X.509 certificate's
-//!   SubjectPublicKeyInfo (RSASSA-PKCS1-v1_5 with SHA-256 and ECDSA NIST P-256
-//!   with SHA-256), with strict certificate-to-SPKI binding
+//!   SubjectPublicKeyInfo (RSASSA-PSS with SHA-256, RSASSA-PKCS1-v1_5 with
+//!   SHA-256, and ECDSA NIST P-256 with SHA-256), with strict
+//!   certificate-to-SPKI binding
 //! - Distinct reporting of content-integrity failures (`ContentDigestMismatch`)
 //!   versus signature-authenticity failures (`SignatureVerificationFailed`)
 //!
@@ -49,6 +50,14 @@ pub const SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA512: u32 = 0x0104;
 pub const SIG_ALGO_ECDSA_WITH_SHA256: u32 = 0x0201;
 pub const SIG_ALGO_ECDSA_WITH_SHA512: u32 = 0x0202;
 pub const SIG_ALGO_DSA_WITH_SHA256: u32 = 0x0301;
+pub const SIG_ALGO_ED25519: u32 = 0x0203;
+
+// WHY 1024 bytes: a DER RSA SPKI at the 4096-bit ceiling is much smaller than
+// this, so ordinary keys fit while an oversized attacker-controlled DER walk is refused.
+const MAX_SPKI_DER_BYTES: usize = 1024;
+// WHY 64 KiB: ordinary APK signing certificates and their extensions fit, but
+// certificate parsing and SPKI extraction cannot be driven over an enormous DER value.
+const MAX_CERTIFICATE_DER_BYTES: usize = 64 * 1024;
 
 /// Chunk size for APK content digest calculation (1 MiB).
 pub const CONTENT_DIGEST_CHUNK_SIZE: usize = 1024 * 1024;
@@ -570,6 +579,15 @@ fn read_u32_le_bounded(bytes: &[u8], cursor: &mut usize, limit: usize) -> Result
     Ok(val)
 }
 
+fn is_implemented_signature_algorithm(algorithm: u32) -> bool {
+    matches!(
+        algorithm,
+        SIG_ALGO_RSA_PSS_WITH_SHA256
+            | SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256
+            | SIG_ALGO_ECDSA_WITH_SHA256
+    )
+}
+
 /// Parses and cryptographically verifies an APK Signature Scheme v2 or v3 payload.
 ///
 /// Authenticity (certificate-to-SPKI binding and cryptographic signature over
@@ -644,13 +662,34 @@ fn parse_and_verify_v2_or_v3_payload_checked(
             }
             let algo = read_u32_le_bounded(payload, &mut cursor, entry_end)?;
             let digest_len = read_u32_le_bounded(payload, &mut cursor, entry_end)? as usize;
-            if digest_len != 32 || cursor.checked_add(digest_len) != Some(entry_end) {
+            let digest_len_is_valid = match algo {
+                SIG_ALGO_RSA_PSS_WITH_SHA512
+                | SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA512
+                | SIG_ALGO_ECDSA_WITH_SHA512 => digest_len == 64,
+                SIG_ALGO_RSA_PSS_WITH_SHA256
+                | SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256
+                | SIG_ALGO_ECDSA_WITH_SHA256
+                | SIG_ALGO_DSA_WITH_SHA256
+                | SIG_ALGO_ED25519 => digest_len == 32,
+                // WHY both AOSP digest widths are accepted for an unknown ID:
+                // this build cannot know a future algorithm's width. The
+                // signature classifier will report it as unsupported instead
+                // of falsely calling a 32- or 64-byte entry malformed.
+                _ => digest_len == 32 || digest_len == 64,
+            };
+            if !digest_len_is_valid || cursor.checked_add(digest_len) != Some(entry_end) {
                 return Err(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock));
             }
-            let mut d = [0u8; 32];
-            d.copy_from_slice(&payload[cursor..entry_end]);
+            // WHY retain only 32-byte entries: this verifier computes only the
+            // SHA-256 chunked content root. A 64-byte entry is never compared
+            // with, or truncated into, that root; its unsupported algorithm is
+            // classified by the signature loop.
+            if digest_len == 32 {
+                let mut d = [0u8; 32];
+                d.copy_from_slice(&payload[cursor..entry_end]);
+                declared_digests.push((algo, d));
+            }
             cursor = entry_end;
-            declared_digests.push((algo, d));
         }
 
         // Certificates sequence
@@ -666,6 +705,9 @@ fn parse_and_verify_v2_or_v3_payload_checked(
         let mut first_cert_fp = None;
         while cursor < certs_end {
             let cert_len = read_u32_le_bounded(payload, &mut cursor, certs_end)? as usize;
+            if cert_len > MAX_CERTIFICATE_DER_BYTES {
+                return Err(ApkAdmissionError::SignatureVerificationFailed);
+            }
             let cert_end = cursor
                 .checked_add(cert_len)
                 .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
@@ -750,6 +792,9 @@ fn parse_and_verify_v2_or_v3_payload_checked(
 
         // 3. Public Key bytes (SubjectPublicKeyInfo) must consume Signer exactly
         let pubkey_len = read_u32_le_bounded(payload, &mut cursor, signer_end)? as usize;
+        if pubkey_len > MAX_SPKI_DER_BYTES {
+            return Err(ApkAdmissionError::SignatureVerificationFailed);
+        }
         let pubkey_end = cursor
             .checked_add(pubkey_len)
             .ok_or(ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock))?;
@@ -769,6 +814,21 @@ fn parse_and_verify_v2_or_v3_payload_checked(
             return Err(ApkAdmissionError::SignatureVerificationFailed);
         }
 
+        // WHY classify before verification: an unimplemented signature must not
+        // prevent a later implemented signature in the same signer from being
+        // verified. A non-empty set containing no implemented algorithm is
+        // UnsupportedSignatureAlgorithm; an empty set, or a set in which every
+        // implemented candidate fails, is SignatureVerificationFailed.
+        let has_implemented_signature = signatures
+            .iter()
+            .any(|(algorithm, _)| is_implemented_signature_algorithm(*algorithm));
+        if !has_implemented_signature {
+            if signatures.is_empty() {
+                return Err(ApkAdmissionError::SignatureVerificationFailed);
+            }
+            return Err(ApkAdmissionError::UnsupportedSignatureAlgorithm);
+        }
+
         let parsed_pk = pk_verify::parse_spki(spki_bytes)
             .ok_or(ApkAdmissionError::SignatureVerificationFailed)?;
 
@@ -778,16 +838,25 @@ fn parse_and_verify_v2_or_v3_payload_checked(
         let mut verified_algo_digest: Option<(u32, [u8; 32])> = None;
 
         for &(algo, sig_bytes) in &signatures {
+            if !is_implemented_signature_algorithm(algo) {
+                continue;
+            }
             let declared_content_digest = match declared_digests.iter().find(|(a, _)| *a == algo) {
                 Some((_, d)) => *d,
                 None => continue,
             };
 
+            // WHY a dummy candidate is skipped: it cannot verify, but it must
+            // not hide a later valid candidate. If no candidate verifies, the
+            // common post-loop refusal remains SignatureVerificationFailed.
             if sig_bytes.is_empty() || sig_bytes.iter().all(|&b| b == 0x7A || b == 0x00) {
-                return Err(ApkAdmissionError::SignatureVerificationFailed);
+                continue;
             }
 
             let valid = match (algo, &parsed_pk) {
+                (SIG_ALGO_RSA_PSS_WITH_SHA256, pk_verify::ParsedPublicKey::Rsa { n, e }) => {
+                    pk_verify::verify_rsa_pss_sha256(n, e, sig_bytes, &signed_data_hash)
+                }
                 (SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256, pk_verify::ParsedPublicKey::Rsa { n, e }) => {
                     pk_verify::verify_rsa_pkcs1_v1_5(n, e, sig_bytes, &signed_data_hash)
                 }
@@ -804,7 +873,6 @@ fn parse_and_verify_v2_or_v3_payload_checked(
                         false
                     }
                 }
-                (0x0203, _) => return Err(ApkAdmissionError::UnsupportedSignatureAlgorithm),
                 _ => false,
             };
 
@@ -1052,11 +1120,68 @@ pub fn create_test_v2_signing_block(
     block
 }
 
-/// Pure `#![no_std]` verification-only public-key math (RSA PKCS#1 v1.5, ECDSA P-256,
-/// ASN.1 DER SPKI, and X.509 certificate SPKI extraction) ported from
-/// `crates/interos-android-format/src/crypto.rs`.
+/// Pure `#![no_std]` verification-only public-key math (RSA-PSS, RSA PKCS#1
+/// v1.5, ECDSA P-256, ASN.1 DER SPKI, and X.509 certificate SPKI extraction)
+/// ported from `crates/interos-android-format/src/crypto.rs`.
 mod pk_verify {
     use alloc::vec::Vec;
+    use sha2::{Digest, Sha256};
+
+    #[cfg(test)]
+    std::thread_local! {
+        static RSA_MOD_POW_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub fn reset_rsa_mod_pow_calls_for_test() {
+        RSA_MOD_POW_CALLS.with(|calls| calls.set(0));
+    }
+
+    #[cfg(test)]
+    pub fn rsa_mod_pow_calls_for_test() -> usize {
+        RSA_MOD_POW_CALLS.with(|calls| calls.get())
+    }
+
+    // WHY 4096 bits: this is the RSA ceiling the ported module documentation
+    // declares. Enforcing it bounds the bit-serial modular arithmetic instead of
+    // allowing an attacker-controlled modulus to stall Ring 0 for hours.
+    const MAX_RSA_MODULUS_BITS: usize = 4096;
+    // WHY 64 bits: mod_pow performs one squaring per exponent bit. This ceiling
+    // bounds that loop while permitting real RSA public exponents other than 65537.
+    const MAX_RSA_EXPONENT_BITS: usize = 64;
+
+    fn big_endian_bit_len(bytes: &[u8]) -> Option<usize> {
+        let (first_index, first) = bytes.iter().enumerate().find(|(_, byte)| **byte != 0)?;
+        let remaining_bits = 8 - first.leading_zeros() as usize;
+        (bytes.len() - first_index - 1)
+            .checked_mul(8)?
+            .checked_add(remaining_bits)
+    }
+
+    fn exponent_is_odd_and_at_least_three(e_bytes: &[u8]) -> bool {
+        let Some(first_nonzero) = e_bytes.iter().position(|&byte| byte != 0) else {
+            return false;
+        };
+        let exponent = &e_bytes[first_nonzero..];
+        exponent.last().is_some_and(|last| last & 1 == 1)
+            && (exponent.len() > 1 || exponent[0] >= 3)
+    }
+
+    fn rsa_parameters_supported(n_bytes: &[u8], e_bytes: &[u8]) -> bool {
+        // WHY cap encoded lengths too: leading zero octets add no bits but would
+        // otherwise drive an unbounded BigUint allocation on direct verifier calls.
+        if n_bytes.len() > MAX_RSA_MODULUS_BITS / 8
+            || e_bytes.len() > MAX_RSA_EXPONENT_BITS / 8
+        {
+            return false;
+        }
+        let modulus_bits = big_endian_bit_len(n_bytes).unwrap_or(usize::MAX);
+        let exponent_bits = big_endian_bit_len(e_bytes).unwrap_or(usize::MAX);
+        modulus_bits >= 2
+            && modulus_bits <= MAX_RSA_MODULUS_BITS
+            && exponent_bits <= MAX_RSA_EXPONENT_BITS
+            && exponent_is_odd_and_at_least_three(e_bytes)
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum ParsedPublicKey {
@@ -1288,6 +1413,8 @@ mod pk_verify {
         }
 
         fn mod_pow(&self, exp: &Self, modulus: &Self) -> Option<Self> {
+            #[cfg(test)]
+            RSA_MOD_POW_CALLS.with(|calls| calls.set(calls.get() + 1));
             if modulus.is_zero() {
                 return None;
             }
@@ -1305,10 +1432,145 @@ mod pk_verify {
         }
     }
 
+    #[cfg(test)]
+    pub fn rsa_private_operation_for_test(
+        n_bytes: &[u8],
+        d_bytes: &[u8],
+        encoded_message: &[u8],
+    ) -> Option<Vec<u8>> {
+        let n = BigUint::from_be_bytes(n_bytes);
+        let d = BigUint::from_be_bytes(d_bytes);
+        let message = BigUint::from_be_bytes(encoded_message);
+        if message.cmp_val(&n) != core::cmp::Ordering::Less {
+            return None;
+        }
+        Some(message.mod_pow(&d, &n)?.to_be_bytes(n_bytes.len()))
+    }
+
+    #[cfg(test)]
+    pub fn rsa_modulus_bit_len_for_test(n_bytes: &[u8]) -> usize {
+        BigUint::from_be_bytes(n_bytes).bit_len()
+    }
+
     const SHA256_DIGEST_INFO: [u8; 19] = [
         0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
         0x05, 0x00, 0x04, 0x20,
     ];
+
+    /// Verifies an RSASSA-PSS signature over a SHA-256 digest using MGF1 with
+    /// SHA-256 and the APK-mandated 32-byte salt.
+    pub fn verify_rsa_pss_sha256(
+        n_bytes: &[u8],
+        e_bytes: &[u8],
+        sig_bytes: &[u8],
+        digest: &[u8],
+    ) -> bool {
+        if digest.len() != 32
+            || sig_bytes.is_empty()
+            || n_bytes.is_empty()
+            || e_bytes.is_empty()
+            || sig_bytes.len() != n_bytes.len()
+            || !rsa_parameters_supported(n_bytes, e_bytes)
+        {
+            return false;
+        }
+
+        let n = BigUint::from_be_bytes(n_bytes);
+        let e = BigUint::from_be_bytes(e_bytes);
+        let s = BigUint::from_be_bytes(sig_bytes);
+        let mod_bits = n.bit_len();
+        if mod_bits < 2 || e.is_zero() || s.cmp_val(&n) != core::cmp::Ordering::Less {
+            return false;
+        }
+
+        let m = match s.mod_pow(&e, &n) {
+            Some(m) => m,
+            None => return false,
+        };
+        let full_em = m.to_be_bytes(n_bytes.len());
+        verify_rsa_pss_encoded_message(&full_em, mod_bits, digest)
+    }
+
+    /// Checks a modulus-width PSS representative without repeating the RSA
+    /// operation. This is private to the kernel's public-key module.
+    pub fn verify_rsa_pss_encoded_message(
+        full_em: &[u8],
+        mod_bits: usize,
+        digest: &[u8],
+    ) -> bool {
+        const H_LEN: usize = 32;
+        const SALT_LEN: usize = 32;
+
+        if digest.len() != H_LEN || mod_bits < 2 {
+            return false;
+        }
+
+        // WHY derive the width instead of assuming k - 1: RFC 8017 uses
+        // emBits = modBits - 1 and emLen = ceil(emBits / 8). For a 2048-bit
+        // modulus emLen is 256 (k), with one unused high bit in maskedDB;
+        // emLen is k - 1 for other alignments, such as a 2049-bit modulus.
+        // The right-aligned encoding and checks on every discarded high bit
+        // handle both cases without accepting non-canonical representatives.
+        let em_bits = mod_bits - 1;
+        let em_len = (em_bits + 7) / 8;
+        if em_len < H_LEN + SALT_LEN + 2 || full_em.len() < em_len {
+            return false;
+        }
+        let em_start = full_em.len() - em_len;
+        if full_em[..em_start].iter().any(|&byte| byte != 0) {
+            return false;
+        }
+        let em = &full_em[em_start..];
+        if em[em_len - 1] != 0xbc {
+            return false;
+        }
+
+        let db_len = em_len - H_LEN - 1;
+        let (masked_db, rest) = em.split_at(db_len);
+        let h = &rest[..H_LEN];
+        let unused_bits = 8 * em_len - em_bits;
+        if unused_bits > 0 && masked_db[0] >> (8 - unused_bits) != 0 {
+            return false;
+        }
+
+        // MGF1(seed = H, maskLen = dbLen), with a big-endian 32-bit counter.
+        let mut db = masked_db.to_vec();
+        for (counter, chunk) in db.chunks_mut(H_LEN).enumerate() {
+            let counter = match u32::try_from(counter) {
+                Ok(counter) => counter.to_be_bytes(),
+                Err(_) => return false,
+            };
+            let mut hasher = Sha256::new();
+            hasher.update(h);
+            hasher.update(counter);
+            let mask = hasher.finalize();
+            for (byte, mask_byte) in chunk.iter_mut().zip(mask.iter()) {
+                *byte ^= mask_byte;
+            }
+        }
+        if unused_bits > 0 {
+            db[0] &= 0xff >> unused_bits;
+        }
+
+        // WHY the separator is fixed here: APK RSA-PSS-SHA256 uses
+        // sLen = hLen = 32. A variable salt length would authenticate a
+        // different parameter set than the signing-block algorithm ID names.
+        let separator = db_len - SALT_LEN - 1;
+        if db[..separator].iter().any(|&byte| byte != 0) || db[separator] != 0x01 {
+            return false;
+        }
+        let salt = &db[separator + 1..];
+        if salt.len() != SALT_LEN {
+            return false;
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update([0u8; 8]);
+        hasher.update(digest);
+        hasher.update(salt);
+        let expected_h = hasher.finalize();
+        expected_h.as_slice() == h
+    }
 
     pub fn verify_rsa_pkcs1_v1_5(
         n_bytes: &[u8],
@@ -1316,7 +1578,12 @@ mod pk_verify {
         sig_bytes: &[u8],
         digest: &[u8],
     ) -> bool {
-        if digest.len() != 32 || sig_bytes.is_empty() || n_bytes.is_empty() || e_bytes.is_empty() {
+        if digest.len() != 32
+            || sig_bytes.is_empty()
+            || n_bytes.is_empty()
+            || e_bytes.is_empty()
+            || !rsa_parameters_supported(n_bytes, e_bytes)
+        {
             return false;
         }
         let k = n_bytes.len();
@@ -1738,6 +2005,9 @@ mod pk_verify {
     }
 
     pub fn parse_spki(spki_bytes: &[u8]) -> Option<ParsedPublicKey> {
+        if spki_bytes.len() > super::MAX_SPKI_DER_BYTES {
+            return None;
+        }
         let (spki_tag, spki_body, spki_total) = parse_der_element(spki_bytes)?;
         if spki_tag != 0x30 || spki_total != spki_bytes.len() {
             return None;
@@ -1799,6 +2069,9 @@ mod pk_verify {
                 }
             }
 
+            if !rsa_parameters_supported(mod_bytes, exp_bytes) {
+                return None;
+            }
             return Some(ParsedPublicKey::Rsa {
                 n: mod_bytes.to_vec(),
                 e: exp_bytes.to_vec(),
@@ -1824,6 +2097,9 @@ mod pk_verify {
     }
 
     pub fn extract_spki_from_certificate(cert_der: &[u8]) -> Option<&[u8]> {
+        if cert_der.len() > super::MAX_CERTIFICATE_DER_BYTES {
+            return None;
+        }
         let (tag, cert_body, _) = parse_der_element(cert_der)?;
         if tag != 0x30 {
             return None;
@@ -2086,6 +2362,352 @@ mod tests {
         apk
     }
 
+    // Deterministic test-only RSA material. Fixtures perform the private
+    // operation with the kernel BigUint, so they need no host crypto library.
+    const TEST_RSA_N_HEX: &str = concat!(
+        "bed8537d0c54126284cfcf97a4db8d7d27d419f8e9a7184c422d0f4a4d96bd46",
+        "ebc157582417212a8c59096b7be86a358f196e8ad0be87bd81698d2c2b0d5966",
+        "81349cf88f9e1f00cfedbb566579132ff8ec7b9deb0b37c2aefa31b037d91389",
+        "ef21f358416a78c1f32f6d7eae1bb1bc0b37ae5bee91e1c139003a7c5e3b07f2",
+        "34a36c3c94f5bb408858cb437ad97fd2bc252b8cc12fe6cff26577f9d1daacb8",
+        "9b3f1c8cfa9ef699abb937b621fc498e21415d7d06e694c9ea89ed194dbd0d20",
+        "6b429463a6417226c329dddb0eff2bc73c4f94df9445c61df0b092e607bc8e63",
+        "faa042e0c36b7a2c175420327a01a9b4a9fa278a46e2a5e6d8bf3a48015c959f"
+    );
+    const TEST_RSA_D_HEX: &str = concat!(
+        "3e8564248d4b65927cec0f98205c04e8418a0cd02ccb9efc2c99d26e8728a0ed",
+        "81029ff8b22a19a574c11e82e5dee81c8fbac72a16e4b45772f3ff59bee8eaa6",
+        "d821426373b95b72caab9939de98619ecfafb977acaeca1faf6f2ba40d47c24c",
+        "e7d8797e2a40153b84cdbed3477aaf29698b5e45a3cc8ae6e023a10569617162",
+        "68e1d740168a955bc4405de009cb1af79c9a6a4fcbbf4b87ef52810798d4db95",
+        "8e837c2456f4fc2728988c7b5e2d3f955bf59c864a06ad145ff8a90f861dda3a",
+        "578282f03c36185226e63b15ddb987800cc99c4304413ad3257200c0df1ba517",
+        "6b0af5914217ae87fe723d1fd99cbedec3c8f0fdaa876338148134b00f343cf1"
+    );
+
+    // Independently generated 4096-bit test vector; not a device trust key.
+    const TEST_RSA_4096_N_HEX: &str = concat!(
+        "b3d0dc6bb72538cd8d45e2407d5501a7147a2972e3dfed9b43b57f9018a943dca9c85a1f76eabc6847926a2f3749c7de",
+        "809134563a78bb1b185e9696ec3e3bcecdbd41da950e995e69cdd4c714a687c88dd149bd0c5841998d7dba740ea0a0d9",
+        "32dac451e34c343bd72c5ccfc34ec4410ee0f7b283e1afafb737c04475be4398346adfb2543237170da45ba806e1e5f5",
+        "7f64a48bdc82acf701f0255b88f004905477986375bd6abc85950e7a1def5e7a1f89da2fa6947e19650c8c1d2beb6c14",
+        "d7c0e26866f5d9ddf38a2d271c70dbe1a0a4cde662ecebe0587d4ea7ba9f77f32c9800cc51d4beb43b92166d4040f796",
+        "05ac65feee2a6ac282405a2630623a82f458809b5685acc749d371e4b0da81340a572f4280b4c5d4277e952e2561ebe5",
+        "a0ef46f29cb689e017d4d8b42cfa9c2425c091a57b26fad34855880a6a612fc74af15fa2d8d2af5400723f3288ed4cab",
+        "d8e7e9eb2d2bfdf6f52fe8426147fc5eaed6f72964b6a66d35a8c8104b3833785fc22feab8d50987f153ff33e1749d40",
+        "4b48d7135f7410ec9a1f4a4a6f3b730c6653003417efbc093758592df6a07bbb42daf846527542b2a9a59ff22204586b",
+        "de90852a4b70bdd67db9f5fbedc9055fcdf060032540ba1bced7d6d2af2db4fcca734478ce797cf4ed19460670dbac40",
+        "905fa723e2bb93384832eec781b1803ab795a80decd1bb02b14a92c7bd51a2fb"
+    );
+    const TEST_RSA_4096_DIGEST_HEX: &str =
+        "313c1577db8226d5e3a5ccc19c69dc291898624d9d6816caec77e5ceaae236f4";
+    const TEST_RSA_4096_PKCS_HEX: &str = concat!(
+        "a64aa4b65a6b6983253f64b468da8be8a6205cbfc08ad5e3902a68d3dda2c1a21401346d1f077233949be5985d04f137",
+        "81cbb027c9a398a89c213584d0a4deacc9bbec2ca28f5e750a1c7b9c1c0bbd565cad8ffb442c98b7df48b401c1f2889a",
+        "1d352cae5a796b0fc97b88aa90a589f3d50d7aa192286674d3fd5d4c80186df3c4a45afa2c64ea97847d6782620c64b6",
+        "948ed558dcbbcc3e94ea21fe24e7c0b8b6061960823794ef0ee87797c5def5e017ec86622d787d4899f8b9f7e4537efc",
+        "c9d2ee5fb5a64ffb6b24063f1cc2597779a7de77b53cfb027e8fc45545795c71b77434fb459aa44ed3c6700d56398eb5",
+        "d5be4d06501ba120452bad35abd37cf035e36554dda6478cda7e5c5e312d66c928679ae4c4e0f4b52b489825393ffc9e",
+        "9ebd77033c12f733e261956deabaf279c3abdf3aa83990129629de751af2ec1e5b13a28ec657c60e89248d8f13d06ec9",
+        "494cef8434feb191fab703c0f8b19f0518d3438d19825ce1f1454befac2f5c6f7419a5c180fb8cb1921befa5aea0cc99",
+        "8a2c80ecda19e50a179af2bff8519592c9a762e209a1deb3f1687555bf6561f0fe56d901e708c61736b52c838adcd51c",
+        "9d3c28f216841de505973362ba70c13acbc1f29db0c3bd176ed016af10bdbeaf6193668ae9bf62ba2aca0b6075664c61",
+        "c95bf8c7847671cd3d22b4b51ca9b8cfd4bb01b1d92aee33dad575e5f36a5063"
+    );
+    const TEST_RSA_4096_PSS_HEX: &str = concat!(
+        "00e2680f500c98e2c2bd9cbb8e86397c1d2dbae8848fd715e6650ebf244ca58fe35ced1bb6f61ce2c5006fe76e5cc4dc",
+        "3e42309161cd03de22092b3900e83f0a9b8059946a6254d2003fd9ad59ba7f5f40f077e82241d3939b527d3be4dbc2de",
+        "0f56a990a81a566256124a7b6ac511a344d194637c9af46b92cdb9ebe29e5afe440e26236e3af64e04a5b5e953c09c96",
+        "55b341f7922db7b58e9b38f769385229ef4a4842ca7b234b1eaa736af18d4564a3726304fb7e284b533a17d8ac41c4d7",
+        "81a729cbeb481301460d2052a5d048ca89e87b068820a94b155e260c9066c0c246239855217e906a75a6c6b66c35e8c1",
+        "711a4222dd727a904f9e2c096af9515fb19c4af6dbae8c33983b7e17fc63b0c6e16e8a787a6e501db1e8edfbc0529995",
+        "0c3cad7653e2a1df04f5526443ce4c2f93711009cb963bc9988ba9ce2a838d18b7a22eafda928f3d23a202056abee14c",
+        "d905fc046355645cf491571526ab5b91fa599dae9a19253c91a9bba2df2d645e3c65923031cc18ed322d3c36de458952",
+        "a1f2c09f10c09ffcd724cce0536e0fbaed66a0efb1a2c2f9308cde8b156d1c46d41980a259b88256cb00cce1772882b2",
+        "1f3e3f010e285c0aa2fef5262cbf7bc5566bba882d3f1b3dee3bd2b522c3b7a1c9ee40c1cb1727826b927a84854c6d7f",
+        "8a359b33cf93b3aadd3f7122433606ff259ed01fc2eb68086c1169e39f2885a9"
+    );
+
+    fn test_hex_bytes(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0);
+        hex.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                let digit = |byte: u8| match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    b'a'..=b'f' => byte - b'a' + 10,
+                    _ => panic!("invalid test hex"),
+                };
+                (digit(pair[0]) << 4) | digit(pair[1])
+            })
+            .collect()
+    }
+
+    fn test_rsa_key() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        (
+            test_hex_bytes(TEST_RSA_N_HEX),
+            alloc::vec![0x01, 0x00, 0x01],
+            test_hex_bytes(TEST_RSA_D_HEX),
+        )
+    }
+
+    fn test_sha256(parts: &[&[u8]]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        for part in parts {
+            hasher.update(part);
+        }
+        hasher.finalize().into()
+    }
+
+    fn test_mgf1_sha256(seed: &[u8], output_len: usize) -> Vec<u8> {
+        let mut output = Vec::with_capacity(output_len);
+        let mut counter = 0u32;
+        while output.len() < output_len {
+            output.extend_from_slice(&test_sha256(&[seed, &counter.to_be_bytes()]));
+            counter += 1;
+        }
+        output.truncate(output_len);
+        output
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum TestPssMutation {
+        None,
+        BadTrailer,
+        NonZeroPadding,
+        WrongSeparator,
+        WrongSaltLength,
+        ChangedSalt,
+        UnusedHighBit,
+    }
+
+    fn test_pss_encoded_message(
+        digest: &[u8; 32],
+        mutation: TestPssMutation,
+        mod_bits: usize,
+    ) -> Vec<u8> {
+        let salt_len = if matches!(mutation, TestPssMutation::WrongSaltLength) {
+            31
+        } else {
+            32
+        };
+        let mut salt = alloc::vec![0x5au8; salt_len];
+        let h = test_sha256(&[&[0u8; 8], digest, &salt]);
+        if matches!(mutation, TestPssMutation::ChangedSalt) {
+            salt[0] ^= 0x01;
+        }
+
+        let em_bits = mod_bits - 1;
+        let em_len = (em_bits + 7) / 8;
+        let modulus_len = (mod_bits + 7) / 8;
+        assert!(modulus_len >= em_len);
+        let db_len = em_len - 33;
+        let separator = db_len - salt_len - 1;
+        let mut db = alloc::vec![0u8; db_len];
+        db[separator] = 0x01;
+        db[separator + 1..].copy_from_slice(&salt);
+        match mutation {
+            TestPssMutation::NonZeroPadding => db[0] = 0x01,
+            TestPssMutation::WrongSeparator => db[separator] = 0x02,
+            _ => {}
+        }
+
+        let mask = test_mgf1_sha256(&h, db_len);
+        for (byte, mask_byte) in db.iter_mut().zip(mask.iter()) {
+            *byte ^= mask_byte;
+        }
+        let unused_bits = 8 * em_len - em_bits;
+        if unused_bits > 0 {
+            db[0] &= 0xff >> unused_bits;
+        }
+        if matches!(mutation, TestPssMutation::UnusedHighBit) {
+            assert!(unused_bits > 0);
+            db[0] = 0x80;
+        }
+
+        let mut encoded = alloc::vec![0u8; modulus_len - em_len];
+        encoded.extend_from_slice(&db);
+        encoded.extend_from_slice(&h);
+        encoded.push(if matches!(mutation, TestPssMutation::BadTrailer) {
+            0xbd
+        } else {
+            0xbc
+        });
+        encoded
+    }
+
+    fn test_rsa_pss_signature_with_mutation(
+        digest: &[u8; 32],
+        mutation: TestPssMutation,
+    ) -> Vec<u8> {
+        let (n, _, _) = test_rsa_key();
+        let mod_bits = pk_verify::rsa_modulus_bit_len_for_test(&n);
+        let encoded = test_pss_encoded_message(digest, mutation, mod_bits);
+        pk_verify::rsa_private_operation_for_test(&n, &test_rsa_key().2, &encoded)
+            .unwrap_or_else(|| panic!("test RSA private operation failed for {mutation:?}"))
+    }
+
+    fn test_rsa_pss_signature(digest: &[u8; 32]) -> Vec<u8> {
+        test_rsa_pss_signature_with_mutation(digest, TestPssMutation::None)
+    }
+
+    fn test_der_element(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = alloc::vec![tag];
+        assert!(body.len() <= u16::MAX as usize);
+        if body.len() < 0x80 {
+            out.push(body.len() as u8);
+        } else {
+            out.extend_from_slice(&[0x82, (body.len() >> 8) as u8, body.len() as u8]);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn test_rsa_spki_with_parameters(n: &[u8], e: &[u8]) -> Vec<u8> {
+        let mut n_integer = alloc::vec![0x00];
+        n_integer.extend_from_slice(&n);
+        let mut rsa_key_body = test_der_element(0x02, &n_integer);
+        rsa_key_body.extend_from_slice(&test_der_element(0x02, &e));
+        let rsa_key = test_der_element(0x30, &rsa_key_body);
+        let algorithm = [
+            0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+            0x05, 0x00,
+        ];
+        let mut bit_string_body = alloc::vec![0x00];
+        bit_string_body.extend_from_slice(&rsa_key);
+        let mut spki_body = algorithm.to_vec();
+        spki_body.extend_from_slice(&test_der_element(0x03, &bit_string_body));
+        test_der_element(0x30, &spki_body)
+    }
+
+    fn test_rsa_spki() -> Vec<u8> {
+        let (n, e, _) = test_rsa_key();
+        test_rsa_spki_with_parameters(&n, &e)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum TestDummySignature {
+        Empty,
+        AllDummy,
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct TestPayloadOptions {
+        dummy_signature: Option<(u32, TestDummySignature)>,
+        digest_len_override: Option<(u32, usize)>,
+    }
+
+    fn test_algorithm_digest_len(algorithm: u32) -> usize {
+        match algorithm {
+            SIG_ALGO_RSA_PSS_WITH_SHA512
+            | SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA512
+            | SIG_ALGO_ECDSA_WITH_SHA512 => 64,
+            _ => 32,
+        }
+    }
+
+    fn build_rsa_payload_with_options(
+        algorithms: &[u32],
+        expected_digest: &[u8; 32],
+        options: TestPayloadOptions,
+    ) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
+        let spki = test_rsa_spki();
+        let certificate = pk_verify::build_test_certificate_der(&spki);
+        let mut digests = Vec::new();
+        for &algorithm in algorithms {
+            let digest_len = options
+                .digest_len_override
+                .filter(|(override_algorithm, _)| *override_algorithm == algorithm)
+                .map(|(_, digest_len)| digest_len)
+                .unwrap_or_else(|| test_algorithm_digest_len(algorithm));
+            digests.extend_from_slice(&((8 + digest_len) as u32).to_le_bytes());
+            digests.extend_from_slice(&algorithm.to_le_bytes());
+            digests.extend_from_slice(&(digest_len as u32).to_le_bytes());
+            if digest_len == 32 {
+                digests.extend_from_slice(expected_digest);
+            } else {
+                digests.extend_from_slice(&alloc::vec![0x24u8; digest_len]);
+            }
+        }
+        let mut certificates = Vec::new();
+        certificates.extend_from_slice(&(certificate.len() as u32).to_le_bytes());
+        certificates.extend_from_slice(&certificate);
+        let mut signed_data = Vec::new();
+        signed_data.extend_from_slice(&(digests.len() as u32).to_le_bytes());
+        signed_data.extend_from_slice(&digests);
+        signed_data.extend_from_slice(&(certificates.len() as u32).to_le_bytes());
+        signed_data.extend_from_slice(&certificates);
+        signed_data.extend_from_slice(&0u32.to_le_bytes());
+
+        let signed_data_digest: [u8; 32] = Sha256::digest(&signed_data).into();
+        let mut signature_entries = Vec::new();
+        let mut signatures = Vec::new();
+        for &algorithm in algorithms {
+            let signature = match options.dummy_signature {
+                Some((dummy_algorithm, TestDummySignature::Empty))
+                    if dummy_algorithm == algorithm =>
+                {
+                    Vec::new()
+                }
+                Some((dummy_algorithm, TestDummySignature::AllDummy))
+                    if dummy_algorithm == algorithm =>
+                {
+                    alloc::vec![0x7a; 32]
+                }
+                _ if algorithm == SIG_ALGO_RSA_PSS_WITH_SHA256 => {
+                    test_rsa_pss_signature(&signed_data_digest)
+                }
+                _ => alloc::vec![0x51; 32],
+            };
+            signature_entries.extend_from_slice(&((8 + signature.len()) as u32).to_le_bytes());
+            signature_entries.extend_from_slice(&algorithm.to_le_bytes());
+            signature_entries.extend_from_slice(&(signature.len() as u32).to_le_bytes());
+            signature_entries.extend_from_slice(&signature);
+            signatures.push((algorithm, signature));
+        }
+
+        let mut signer = Vec::new();
+        signer.extend_from_slice(&(signed_data.len() as u32).to_le_bytes());
+        signer.extend_from_slice(&signed_data);
+        signer.extend_from_slice(&(signature_entries.len() as u32).to_le_bytes());
+        signer.extend_from_slice(&signature_entries);
+        signer.extend_from_slice(&(spki.len() as u32).to_le_bytes());
+        signer.extend_from_slice(&spki);
+        let mut signers = Vec::new();
+        signers.extend_from_slice(&(signer.len() as u32).to_le_bytes());
+        signers.extend_from_slice(&signer);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(signers.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&signers);
+        (payload, signatures)
+    }
+
+    fn build_rsa_signed_apk(algorithms: &[u32]) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
+        build_rsa_signed_apk_with_options(algorithms, TestPayloadOptions::default())
+    }
+
+    fn build_rsa_signed_apk_with_options(
+        algorithms: &[u32],
+        options: TestPayloadOptions,
+    ) -> (Vec<u8>, Vec<(u32, Vec<u8>)>) {
+        let (sizing_payload, _) =
+            build_rsa_payload_with_options(algorithms, &[0u8; 32], options);
+        let sizing_apk = build_apk_with_raw_pairs(&[(
+            APK_SIGNATURE_SCHEME_V2_BLOCK_ID,
+            &sizing_payload,
+        )]);
+        let bounds = find_apk_signing_block(&sizing_apk).expect("sizing signing block");
+        let actual_digest = compute_apk_content_digest(&sizing_apk, &bounds)
+            .expect("sizing APK content digest");
+        let (payload, signatures) =
+            build_rsa_payload_with_options(algorithms, &actual_digest, options);
+        assert_eq!(payload.len(), sizing_payload.len());
+        (
+            build_apk_with_raw_pairs(&[(APK_SIGNATURE_SCHEME_V2_BLOCK_ID, &payload)]),
+            signatures,
+        )
+    }
+
     fn build_single_signer_record(digest: &[u8; 32], cert: &[u8]) -> Vec<u8> {
         let mut digests = Vec::new();
         digests.extend_from_slice(&40u32.to_le_bytes());
@@ -2260,6 +2882,297 @@ mod tests {
         assert_ne!(
             auth_err, integrity_err,
             "signature authenticity refusal and content-digest integrity refusal must be distinct"
+        );
+    }
+
+    #[test]
+    fn apk_with_rsa_pss_sha256_signature_admitted_and_tampering_refused() {
+        let (apk, signatures) = build_rsa_signed_apk(&[SIG_ALGO_RSA_PSS_WITH_SHA256]);
+        let details = verify_apk_admission(&apk).expect("valid RSA-PSS-SHA256 APK must verify");
+        assert_eq!(details.scheme, ApkSignatureScheme::V2);
+        assert_eq!(details.signers_count, 1);
+        assert_eq!(details.algorithm_id, SIG_ALGO_RSA_PSS_WITH_SHA256);
+
+        let signature = &signatures[0].1;
+        let signature_offset = apk
+            .windows(signature.len())
+            .position(|window| window == signature)
+            .expect("PSS signature must occur in the fixture");
+        let mut tampered = apk;
+        tampered[signature_offset] ^= 0x01;
+        assert_eq!(
+            verify_apk_admission(&tampered).unwrap_err(),
+            ApkAdmissionError::SignatureVerificationFailed,
+            "a wrong signature for an implemented algorithm is an authenticity failure"
+        );
+    }
+
+    #[test]
+    fn rsa_pss_sha256_rejects_each_noncanonical_signature_case() {
+        let digest = test_sha256(&[b"kernel RSA-PSS negative cases"]);
+        let (n, e, _) = test_rsa_key();
+        let valid = test_rsa_pss_signature(&digest);
+        assert!(pk_verify::verify_rsa_pss_sha256(
+            &n, &e, &valid, &digest
+        ));
+
+        for (case, mutation) in [
+            ("bad trailer byte", TestPssMutation::BadTrailer),
+            ("non-zero padding", TestPssMutation::NonZeroPadding),
+            ("wrong separator", TestPssMutation::WrongSeparator),
+            ("31-byte salt", TestPssMutation::WrongSaltLength),
+            ("changed salt", TestPssMutation::ChangedSalt),
+            ("unused high bit set", TestPssMutation::UnusedHighBit),
+        ] {
+            let signature = test_rsa_pss_signature_with_mutation(&digest, mutation);
+            assert!(
+                !pk_verify::verify_rsa_pss_sha256(&n, &e, &signature, &digest),
+                "PSS mutation must fail: {case}"
+            );
+        }
+
+        let mut flipped_digest = digest;
+        flipped_digest[0] ^= 0x01;
+        assert!(
+            !pk_verify::verify_rsa_pss_sha256(&n, &e, &valid, &flipped_digest),
+            "flipped signed-data digest must fail"
+        );
+        assert!(
+            !pk_verify::verify_rsa_pss_sha256(&n, &e, &valid[..valid.len() - 1], &digest),
+            "short signature must fail"
+        );
+        let mut long_signature = valid.clone();
+        long_signature.push(0);
+        assert!(
+            !pk_verify::verify_rsa_pss_sha256(&n, &e, &long_signature, &digest),
+            "long signature must fail"
+        );
+        assert!(
+            !pk_verify::verify_rsa_pss_sha256(&n, &e, &n, &digest),
+            "signature representative equal to n must fail"
+        );
+    }
+
+    #[test]
+    fn rsa_pss_encoded_message_width_follows_em_bits_boundary() {
+        let digest = test_sha256(&[b"PSS emBits boundary"]);
+        for (mod_bits, modulus_len, em_len, unused_bits) in [
+            (2048usize, 256usize, 256usize, 1usize),
+            (2047, 256, 256, 2),
+            (2049, 257, 256, 0),
+        ] {
+            let encoded = test_pss_encoded_message(&digest, TestPssMutation::None, mod_bits);
+            assert_eq!(encoded.len(), modulus_len);
+            assert_eq!((mod_bits - 1 + 7) / 8, em_len);
+            assert!(encoded[..modulus_len - em_len]
+                .iter()
+                .all(|&byte| byte == 0));
+            assert!(pk_verify::verify_rsa_pss_encoded_message(
+                &encoded, mod_bits, &digest
+            ));
+
+            if unused_bits > 0 {
+                let mut high_bit_set = encoded.clone();
+                high_bit_set[modulus_len - em_len] |= 0x80;
+                assert!(
+                    !pk_verify::verify_rsa_pss_encoded_message(
+                        &high_bit_set,
+                        mod_bits,
+                        &digest
+                    ),
+                    "unused high bits must be zero for modBits = {mod_bits}"
+                );
+            } else {
+                let mut non_zero_prefix = encoded;
+                non_zero_prefix[0] = 0x01;
+                assert!(!pk_verify::verify_rsa_pss_encoded_message(
+                    &non_zero_prefix,
+                    mod_bits,
+                    &digest
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn rsa_spki_enforces_operand_limits_and_public_exponent() {
+        let n_4096 = test_hex_bytes(TEST_RSA_4096_N_HEX);
+        assert_eq!(n_4096.len(), 512);
+        assert!(pk_verify::parse_spki(&test_rsa_spki_with_parameters(
+            &n_4096,
+            &[0x01, 0x00, 0x01]
+        ))
+        .is_some());
+
+        for modulus_len in [513, 8192] {
+            let oversized_modulus = alloc::vec![0x80; modulus_len];
+            assert!(
+                pk_verify::parse_spki(&test_rsa_spki_with_parameters(
+                    &oversized_modulus,
+                    &[0x01, 0x00, 0x01]
+                ))
+                .is_none(),
+                "a {modulus_len}-byte RSA modulus must be refused"
+            );
+        }
+        for invalid_exponent in [
+            alloc::vec![0x01; 9],
+            alloc::vec![0x01],
+            alloc::vec![0x02],
+            alloc::vec![0x01, 0x00, 0x00],
+        ] {
+            assert!(
+                pk_verify::parse_spki(&test_rsa_spki_with_parameters(
+                    &n_4096,
+                    &invalid_exponent
+                ))
+                .is_none(),
+                "invalid RSA public exponent must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn rsa_verifiers_reject_oversized_operands_before_mod_pow() {
+        let n = alloc::vec![0x80; 513];
+        let e = [0x03];
+        let signature = alloc::vec![0x01; 513];
+        let digest = [0x42; 32];
+        let start = std::time::Instant::now();
+
+        pk_verify::reset_rsa_mod_pow_calls_for_test();
+        assert!(!pk_verify::verify_rsa_pkcs1_v1_5(
+            &n, &e, &signature, &digest
+        ));
+        let pkcs_calls = pk_verify::rsa_mod_pow_calls_for_test();
+        pk_verify::reset_rsa_mod_pow_calls_for_test();
+        assert!(!pk_verify::verify_rsa_pss_sha256(
+            &n, &e, &signature, &digest
+        ));
+        let pss_calls = pk_verify::rsa_mod_pow_calls_for_test();
+
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "oversized operands must be rejected promptly"
+        );
+        assert_eq!(
+            (pkcs_calls, pss_calls),
+            (0, 0),
+            "oversized operands must be rejected before modular exponentiation"
+        );
+    }
+
+    #[test]
+    fn rsa_4096_bit_pkcs1_and_pss_vectors_verify() {
+        let n = test_hex_bytes(TEST_RSA_4096_N_HEX);
+        let digest = test_hex_bytes(TEST_RSA_4096_DIGEST_HEX);
+        let pkcs = test_hex_bytes(TEST_RSA_4096_PKCS_HEX);
+        let pss = test_hex_bytes(TEST_RSA_4096_PSS_HEX);
+        let e = [0x01, 0x00, 0x01];
+        assert!(pk_verify::verify_rsa_pkcs1_v1_5(
+            &n, &e, &pkcs, &digest
+        ));
+        assert!(pk_verify::verify_rsa_pss_sha256(
+            &n, &e, &pss, &digest
+        ));
+    }
+
+    #[test]
+    fn unsupported_algorithms_are_not_reported_as_signature_tampering() {
+        for algorithm in [
+            SIG_ALGO_RSA_PSS_WITH_SHA512,
+            SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA512,
+            SIG_ALGO_ECDSA_WITH_SHA512,
+            SIG_ALGO_DSA_WITH_SHA256,
+            SIG_ALGO_ED25519,
+            0xdeadbeef,
+        ] {
+            let (apk, _) = build_rsa_signed_apk(&[algorithm]);
+            assert_eq!(
+                verify_apk_admission(&apk).unwrap_err(),
+                ApkAdmissionError::UnsupportedSignatureAlgorithm,
+                "unimplemented algorithm {algorithm:#x} must not look like tampering"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_signature_does_not_abort_valid_supported_signature_search() {
+        // The unsupported SHA-512 entry deliberately precedes the valid PSS
+        // entry and carries its real 64-byte declared content-digest width.
+        let (apk, _) = build_rsa_signed_apk(&[
+            SIG_ALGO_RSA_PSS_WITH_SHA512,
+            SIG_ALGO_RSA_PSS_WITH_SHA256,
+        ]);
+        let details = verify_apk_admission(&apk)
+            .expect("an unsupported signature must not hide a valid supported signature");
+        assert_eq!(details.algorithm_id, SIG_ALGO_RSA_PSS_WITH_SHA256);
+    }
+
+    #[test]
+    fn dummy_implemented_signature_does_not_abort_valid_signature_search() {
+        for dummy in [TestDummySignature::Empty, TestDummySignature::AllDummy] {
+            let (apk, _) = build_rsa_signed_apk_with_options(
+                &[
+                    SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256,
+                    SIG_ALGO_RSA_PSS_WITH_SHA256,
+                ],
+                TestPayloadOptions {
+                    dummy_signature: Some((SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256, dummy)),
+                    ..TestPayloadOptions::default()
+                },
+            );
+            let details = verify_apk_admission(&apk)
+                .expect("a dummy candidate must not hide the following valid PSS signature");
+            assert_eq!(details.algorithm_id, SIG_ALGO_RSA_PSS_WITH_SHA256);
+        }
+    }
+
+    #[test]
+    fn only_dummy_implemented_signature_is_signature_verification_failure() {
+        for dummy in [TestDummySignature::Empty, TestDummySignature::AllDummy] {
+            let (apk, _) = build_rsa_signed_apk_with_options(
+                &[SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256],
+                TestPayloadOptions {
+                    dummy_signature: Some((SIG_ALGO_RSA_PKCS1_V1_5_WITH_SHA256, dummy)),
+                    ..TestPayloadOptions::default()
+                },
+            );
+            assert_eq!(
+                verify_apk_admission(&apk).unwrap_err(),
+                ApkAdmissionError::SignatureVerificationFailed,
+                "a signer with no verifying candidate must still fail closed for {dummy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_algorithm_with_64_byte_digest_is_unsupported() {
+        const UNKNOWN_ALGORITHM: u32 = 0xdeadbeef;
+        let (apk, _) = build_rsa_signed_apk_with_options(
+            &[UNKNOWN_ALGORITHM],
+            TestPayloadOptions {
+                digest_len_override: Some((UNKNOWN_ALGORITHM, 64)),
+                ..TestPayloadOptions::default()
+            },
+        );
+        assert_eq!(
+            verify_apk_admission(&apk).unwrap_err(),
+            ApkAdmissionError::UnsupportedSignatureAlgorithm,
+            "an unknown algorithm's 64-byte digest must not be called malformed"
+        );
+
+        let (invalid_width_apk, _) = build_rsa_signed_apk_with_options(
+            &[UNKNOWN_ALGORITHM],
+            TestPayloadOptions {
+                digest_len_override: Some((UNKNOWN_ALGORITHM, 31)),
+                ..TestPayloadOptions::default()
+            },
+        );
+        assert_eq!(
+            verify_apk_admission(&invalid_width_apk).unwrap_err(),
+            ApkAdmissionError::MalformedArtifact(ApkError::MalformedSigningBlock),
+            "a width outside the two AOSP digest widths remains malformed"
         );
     }
 }

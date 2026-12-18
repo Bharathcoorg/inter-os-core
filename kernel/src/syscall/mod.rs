@@ -7689,10 +7689,20 @@ pub fn sys_package_register_apk(
     // Authenticity failures are refused distinctly from content-integrity failures.
     let artifact_signer = crate::compat::android::signing::apk_signer_identity_checked(&candidate.bytes)
         .map_err(|err| match err {
-            crate::compat::android::signing::ApkAdmissionError::SignatureVerificationFailed
-            | crate::compat::android::signing::ApkAdmissionError::UnsupportedSignatureAlgorithm => {
+            crate::compat::android::signing::ApkAdmissionError::SignatureVerificationFailed => {
                 crate::serial_println!(
                     "[PACKAGE] registration rejected (authenticity): cryptographic signature verification failed for '{}'",
+                    package_id
+                );
+                SyscallResult::PermissionDenied
+            }
+            crate::compat::android::signing::ApkAdmissionError::UnsupportedSignatureAlgorithm => {
+                // WHY the refusal names the algorithm and not the signature: the
+                // platform did not check this signature because it cannot check
+                // this algorithm, and reporting a verification failure would
+                // accuse an artifact that may be perfectly valid of tampering.
+                crate::serial_println!(
+                    "[PACKAGE] registration rejected (authenticity): the APK's signature algorithm is not one this platform implements, so the signature was not checked for '{}'",
                     package_id
                 );
                 SyscallResult::PermissionDenied
@@ -10306,9 +10316,16 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
                     serial_println!("[PACKAGE] launch refused (authenticity): stored APK signer mismatch for '{}'", app_id);
                     return Err(SyscallResult::PermissionDenied);
                 }
-                Err(crate::compat::android::signing::ApkAdmissionError::SignatureVerificationFailed)
-                | Err(crate::compat::android::signing::ApkAdmissionError::UnsupportedSignatureAlgorithm) => {
+                Err(crate::compat::android::signing::ApkAdmissionError::SignatureVerificationFailed) => {
                     serial_println!("[PACKAGE] launch refused (authenticity): stored APK signature verification failed for '{}'", app_id);
+                    return Err(SyscallResult::PermissionDenied);
+                }
+                Err(crate::compat::android::signing::ApkAdmissionError::UnsupportedSignatureAlgorithm) => {
+                    // WHY the refusal names the algorithm and not the signature: the
+                    // platform did not check this signature because it cannot check
+                    // this algorithm, and reporting a verification failure would
+                    // accuse an artifact that may be perfectly valid of tampering.
+                    serial_println!("[PACKAGE] launch refused (authenticity): the stored APK's signature algorithm is not one this platform implements, so the signature was not checked for '{}'", app_id);
                     return Err(SyscallResult::PermissionDenied);
                 }
                 Err(crate::compat::android::signing::ApkAdmissionError::ContentDigestMismatch)

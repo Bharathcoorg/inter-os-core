@@ -1823,10 +1823,19 @@ fn handle_rapp_command(s: &str) -> bool {
                 serial_println!("[APK_HOST] REJECT trust handle not found");
                 return true;
             };
-            match crate::compat::android::signing::apk_signer_identity(&candidate.bytes) {
+            match crate::compat::android::signing::apk_signer_identity_checked(&candidate.bytes) {
                 Ok(signer) => signer,
+                // WHY the algorithm is named separately: the platform did not
+                // check this signature because it cannot check this algorithm,
+                // and calling that a missing signing block would report the
+                // artifact as unsigned when it is signed with something this
+                // build does not implement.
+                Err(crate::compat::android::signing::ApkAdmissionError::UnsupportedSignatureAlgorithm) => {
+                    serial_println!("[APK_HOST] REJECT the staged artifact's signature algorithm is not one this platform implements; the signature was not checked");
+                    return true;
+                }
                 Err(_) => {
-                    serial_println!("[APK_HOST] REJECT staged artifact carries no signing block");
+                    serial_println!("[APK_HOST] REJECT staged artifact carries no verifiable signing block");
                     return true;
                 }
             }
