@@ -489,7 +489,9 @@ mod tests {
                 },
             ],
         };
-        let message = envelope.signed_message();
+        let message = envelope
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
         envelope.entries[0].signature = ed25519.sign(&message).to_bytes().to_vec();
         let pq_signature = ml_dsa_65_sign_deterministic(pq, &message, &[])
             .expect("ML-DSA-65 signing succeeds");
@@ -514,7 +516,9 @@ mod tests {
             payload_digest: digest,
             entries,
         };
-        let message = envelope.signed_message();
+        let message = envelope
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
         let sig = signing_key.sign(&message);
         envelope.entries[0].signature = sig.to_bytes().to_vec();
         envelope
@@ -801,7 +805,9 @@ mod tests {
             .insert(pubkey, String::from("test-policy-pub"));
 
         let envelope = sign_envelope_ed25519(digest, &signing_key, key_id, &[]);
-        let bytes = envelope.to_bytes();
+        let bytes = envelope
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
         assert_eq!(
             bytes.len(),
             interos_pqc::ENVELOPE_HEADER_LEN + 2 + KEY_ID_LEN + 2 + SIGNATURE_LEN,

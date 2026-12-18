@@ -1611,6 +1611,11 @@ ENVELOPE_SIGNING_DOMAIN = b"INTEROS-SIG-ENV-V1"
 ENVELOPE_KEY_ID_LEN = 32
 ENVELOPE_DIGEST_LEN = 32
 ENVELOPE_MAX_SIGNATURES = 4
+ENVELOPE_MAX_SIGNATURE_LEN = 8192
+ENVELOPE_MAX_ENVELOPE_BYTES = (
+    ENVELOPE_HEADER_LEN
+    + ENVELOPE_MAX_SIGNATURES * (2 + ENVELOPE_KEY_ID_LEN + 2 + ENVELOPE_MAX_SIGNATURE_LEN)
+)
 ENVELOPE_ALGORITHM_ED25519 = 1
 ENVELOPE_ALGORITHM_MLDSA65 = 2
 ED25519_SIGNATURE_LEN = 64
@@ -1712,6 +1717,35 @@ def _rapp_v5_encode_prefix(package_id, publisher_key, version, arch_id, capabili
     return prefix, _rapp_v5_package_digest(prefix, len(prefix))
 
 
+def _check_envelope_shape(signature_lengths):
+    """Refuses an envelope the format cannot carry.
+
+    WHY THE WRITER CHECKS: the algorithm count and every signature length are
+    fixed-width fields, so an entry that does not fit would have its length
+    truncated and been written out as an envelope that means something else.
+    A writer that cannot express the envelope must refuse.
+    """
+    if not signature_lengths or len(signature_lengths) > ENVELOPE_MAX_SIGNATURES:
+        raise ValueError(
+            f"an envelope carries one to {ENVELOPE_MAX_SIGNATURES} signatures, "
+            f"not {len(signature_lengths)}"
+        )
+    for length in signature_lengths:
+        if length <= 0 or length > ENVELOPE_MAX_SIGNATURE_LEN:
+            raise ValueError(
+                f"a signature of {length} bytes is outside the format's "
+                f"1..={ENVELOPE_MAX_SIGNATURE_LEN} byte range"
+            )
+    total = ENVELOPE_HEADER_LEN + len(signature_lengths) * (
+        2 + ENVELOPE_KEY_ID_LEN + 2
+    ) + sum(signature_lengths)
+    if total > ENVELOPE_MAX_ENVELOPE_BYTES:
+        raise ValueError(
+            f"an envelope of {total} bytes is past the format's "
+            f"{ENVELOPE_MAX_ENVELOPE_BYTES} byte ceiling"
+        )
+
+
 def _signature_envelope_signed_message(payload_digest, entries):
     """The message every signature in an envelope covers.
 
@@ -1722,6 +1756,7 @@ def _signature_envelope_signed_message(payload_digest, entries):
     signature or swaps an algorithm identifier invalidates every signature in
     the envelope.
     """
+    _check_envelope_shape([entry[2] for entry in entries])
     message = bytearray()
     message += ENVELOPE_SIGNING_DOMAIN
     message += b"\0"
@@ -1739,6 +1774,7 @@ def _signature_envelope_signed_message(payload_digest, entries):
 
 def _signature_envelope_bytes(payload_digest, entries):
     """The envelope trailer: the header, then one entry per signature."""
+    _check_envelope_shape([len(entry[2]) for entry in entries])
     out = bytearray()
     out += ENVELOPE_MAGIC
     out += bytes([ENVELOPE_VERSION])
@@ -1763,6 +1799,10 @@ def _parse_signature_envelope(data):
     """
     if len(data) < ENVELOPE_HEADER_LEN:
         raise ValueError("the envelope is shorter than its header")
+    if len(data) > ENVELOPE_MAX_ENVELOPE_BYTES:
+        raise ValueError(
+            f"the envelope is longer than the format's {ENVELOPE_MAX_ENVELOPE_BYTES} byte ceiling"
+        )
     if data[:4] != ENVELOPE_MAGIC:
         raise ValueError("the envelope does not begin with its magic")
     if data[4] != ENVELOPE_VERSION:
@@ -1783,6 +1823,13 @@ def _parse_signature_envelope(data):
         cursor += 2 + ENVELOPE_KEY_ID_LEN
         signature_len = int.from_bytes(data[cursor:cursor + 2], "little")
         cursor += 2
+        if signature_len == 0:
+            raise ValueError("the envelope carries an empty signature")
+        if signature_len > ENVELOPE_MAX_SIGNATURE_LEN:
+            raise ValueError(
+                f"the envelope carries a {signature_len} byte signature, past the "
+                f"format's {ENVELOPE_MAX_SIGNATURE_LEN} byte limit"
+            )
         if cursor + signature_len > len(data):
             raise ValueError("the envelope is shorter than one signature")
         signature = data[cursor:cursor + signature_len]

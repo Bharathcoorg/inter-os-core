@@ -1275,19 +1275,27 @@ pub(crate) mod tests {
                 },
             ],
         };
-        let msg = env.signed_message();
+        let msg = env
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
         env.entries[0].signature = ed_sk.sign(&msg).to_bytes().to_vec();
         env.entries[1].signature = ml_dsa_65_sign_deterministic(&pq_sk, &msg, &[])
             .expect("mldsa65 sign")
             .as_slice()
             .to_vec();
-        let env_bytes = env.to_bytes();
+        let env_bytes = env
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
 
         // Tamper ML-DSA-65 signature while keeping Ed25519 intact -> must fail closed.
         let mut tampered_env = env.clone();
         tampered_env.entries[1].signature[0] ^= 0xFF;
         let mut tampered_pkg = classical_only_pkg.clone();
-        tampered_pkg.extend_from_slice(&tampered_env.to_bytes());
+        tampered_pkg.extend_from_slice(
+            &tampered_env
+                .to_bytes()
+                .expect("the envelope writes bytes the format allows"),
+        );
         let res_tampered = stage_verified_package_on_device(
             &mut dev,
             layout,
@@ -1381,13 +1389,17 @@ pub(crate) mod tests {
                 },
             ],
         };
-        let msg = env.signed_message();
+        let msg = env
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
         env.entries[0].signature = ed_sk.sign(&msg).to_bytes().to_vec();
         env.entries[1].signature = ml_dsa_65_sign_deterministic(&pq_sk, &msg, &[])
             .expect("mldsa65 sign")
             .as_slice()
             .to_vec();
-        let env_bytes = env.to_bytes();
+        let env_bytes = env
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
         let mut hybrid_pkg = classical_only_pkg.clone();
         hybrid_pkg.extend_from_slice(&env_bytes);
 

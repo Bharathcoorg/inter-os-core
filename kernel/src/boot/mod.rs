@@ -941,7 +941,9 @@ mod tests {
                     },
                 ],
             };
-            let msg = env.signed_message();
+            let msg = env
+                .signed_message()
+                .expect("the envelope signs over a message it can compute");
             env.entries[0].signature = key.sign(&msg).to_bytes().to_vec();
             env.entries[1].signature = ml_dsa_65_sign_deterministic(&pq_sk, &msg, &[])
                 .expect("mldsa65 sign")
@@ -950,7 +952,10 @@ mod tests {
             if tamper_pq {
                 env.entries[1].signature[0] ^= 0xFF;
             }
-            pkg.extend_from_slice(&env.to_bytes());
+            pkg.extend_from_slice(
+                &env.to_bytes()
+                    .expect("the envelope writes bytes the format allows"),
+            );
             pkg
         };
 
@@ -1160,13 +1165,18 @@ mod tests {
                 },
             ],
         };
-        let msg = env.signed_message();
+        let msg = env
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
         env.entries[0].signature = ed_key.sign(&msg).to_bytes().to_vec();
         env.entries[1].signature = ml_dsa_65_sign_deterministic(pq_sk, &msg, &[])
             .expect("mldsa65 sign")
             .as_slice()
             .to_vec();
-        pkg.extend_from_slice(&env.to_bytes());
+        pkg.extend_from_slice(
+            &env.to_bytes()
+                .expect("the envelope writes bytes the format allows"),
+        );
         pkg
     }
 
@@ -1342,9 +1352,15 @@ mod tests {
                 signature: alloc::vec![0u8; 64],
             }],
         };
-        let msg = cl_env.signed_message();
+        let msg = cl_env
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
         cl_env.entries[0].signature = key.sign(&msg).to_bytes().to_vec();
-        classical_env_pkg.extend_from_slice(&cl_env.to_bytes());
+        classical_env_pkg.extend_from_slice(
+            &cl_env
+                .to_bytes()
+                .expect("the envelope writes bytes the format allows"),
+        );
         store.write_slot(Slot::SlotB, &classical_env_pkg).unwrap();
         let s2 = promote_to_testing(
             &stage_candidate(
@@ -1397,13 +1413,19 @@ mod tests {
                 },
             ],
         };
-        let msg3 = mm_env.signed_message();
+        let msg3 = mm_env
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
         mm_env.entries[0].signature = other_key.sign(&msg3).to_bytes().to_vec();
         mm_env.entries[1].signature = ml_dsa_65_sign_deterministic(&pq_sk, &msg3, &[])
             .unwrap()
             .as_slice()
             .to_vec();
-        mismatched_pkg.extend_from_slice(&mm_env.to_bytes());
+        mismatched_pkg.extend_from_slice(
+            &mm_env
+                .to_bytes()
+                .expect("the envelope writes bytes the format allows"),
+        );
         store.write_slot(Slot::SlotB, &mismatched_pkg).unwrap();
         let s3 = promote_to_testing(
             &stage_candidate(

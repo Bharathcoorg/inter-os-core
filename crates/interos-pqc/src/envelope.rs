@@ -67,6 +67,16 @@ pub const KEY_ID_LEN: usize = 32;
 /// largest signature any current standard produces).
 pub const MAX_SIGNATURE_LEN: usize = 8192;
 
+/// The largest envelope the format allows.
+///
+/// WHY THIS IS A CONSTANT AND NOT AN ACCIDENT OF THE PARSER: the format bounds
+/// the algorithm count and every signature length, so the largest envelope is
+/// the header plus four entries of the longest signature the format allows.
+/// Naming the bound lets the reader refuse an oversized envelope before it
+/// walks it, and lets the writer refuse to produce one it could not read back.
+pub const MAX_ENVELOPE_BYTES: usize =
+    ENVELOPE_HEADER_LEN + MAX_SIGNATURES * (2 + KEY_ID_LEN + 2 + MAX_SIGNATURE_LEN);
+
 /// The domain separator every signature in an envelope is computed over.
 pub const SIGNING_DOMAIN: &[u8] = b"INTEROS-SIG-ENV-V1";
 
@@ -230,6 +240,8 @@ pub enum SignatureError {
     EmptySignature,
     /// A signature is larger than the format allows.
     SignatureTooLong,
+    /// The envelope is larger than the format allows.
+    EnvelopeTooLarge,
     /// The bytes continue past the end of the envelope.
     TrailingBytes,
     /// The device policy is empty or inconsistent.
@@ -257,6 +269,7 @@ impl SignatureError {
             SignatureError::DuplicateAlgorithm => "the envelope names one algorithm twice",
             SignatureError::EmptySignature => "a signature entry is empty",
             SignatureError::SignatureTooLong => "a signature is larger than the format allows",
+            SignatureError::EnvelopeTooLarge => "the envelope is larger than the format allows",
             SignatureError::TrailingBytes => "the bytes continue past the end of the envelope",
             SignatureError::InvalidPolicy => "the device policy is empty or inconsistent",
             SignatureError::AlgorithmNotPermitted => "the envelope carries an algorithm this device does not permit",
@@ -310,6 +323,13 @@ impl SignatureEnvelope {
     pub fn parse(bytes: &[u8]) -> Result<Self, SignatureError> {
         if bytes.len() < ENVELOPE_HEADER_LEN {
             return Err(SignatureError::TooShort);
+        }
+        // WHY THE SIZE IS REFUSED BEFORE THE HEADER IS READ: an envelope is
+        // attacker-controlled input, and the format's own bounds already put a
+        // ceiling on how large one can be. A reader that walks an oversized
+        // envelope is spending time on bytes the format says cannot be there.
+        if bytes.len() > MAX_ENVELOPE_BYTES {
+            return Err(SignatureError::EnvelopeTooLarge);
         }
         if bytes[..4] != ENVELOPE_MAGIC {
             return Err(SignatureError::BadMagic);
@@ -386,38 +406,66 @@ impl SignatureEnvelope {
     }
 
     /// Writes the envelope as bytes.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    ///
+    /// WHY THIS REFUSES AN INVALID ENVELOPE: the algorithm count and every
+    /// signature length are written as fixed-width fields, so an envelope that
+    /// carried more entries or a longer signature than the format allows
+    /// would have had its lengths truncated and written out as an envelope the
+    /// reader cannot read back. Refusing is the honest answer; a truncated
+    /// envelope is a corrupt one.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, SignatureError> {
+        self.validate()?;
+        let count = u8::try_from(self.entries.len()).map_err(|_| SignatureError::BadAlgorithmCount)?;
         let mut out = Vec::with_capacity(ENVELOPE_HEADER_LEN + self.entries.len() * 64);
         out.extend_from_slice(&ENVELOPE_MAGIC);
         out.push(ENVELOPE_VERSION);
-        out.push(self.entries.len() as u8);
+        out.push(count);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&self.payload_digest);
         for entry in &self.entries {
+            let length =
+                u16::try_from(entry.signature.len()).map_err(|_| SignatureError::SignatureTooLong)?;
             out.extend_from_slice(&entry.algorithm.id().to_le_bytes());
             out.extend_from_slice(&entry.key_id);
-            out.extend_from_slice(&(entry.signature.len() as u16).to_le_bytes());
+            out.extend_from_slice(&length.to_le_bytes());
             out.extend_from_slice(&entry.signature);
         }
-        out
+        debug_assert!(out.len() <= MAX_ENVELOPE_BYTES);
+        Ok(out)
     }
 
     /// The message every signature in this envelope is computed over.
-    pub fn signed_message(&self) -> Vec<u8> {
+    ///
+    /// WHY THE SIGNATURE LENGTH IS PART OF THE MESSAGE: the length is one of
+    /// the fields every signature covers, so an attacker who swaps a signature
+    /// for a longer one changes the message the other signatures were made
+    /// over and invalidates them.
+    ///
+    /// WHY A SIGNER NEEDS A PLACEHOLDER: the length is in the message, so the
+    /// signer has to know it before it signs. Every scheme this format allows
+    /// has a fixed signature length, so the signer writes a placeholder of that
+    /// length, computes this message, and replaces the placeholder with the
+    /// signature. The length does not change, so the message the signature
+    /// covers is the one the verifier computes.
+    pub fn signed_message(&self) -> Result<Vec<u8>, SignatureError> {
+        self.validate()?;
+        let count = u8::try_from(self.entries.len()).map_err(|_| SignatureError::BadAlgorithmCount)?;
         let mut message = Vec::with_capacity(SIGNING_DOMAIN.len() + ENVELOPE_HEADER_LEN + 64);
         message.extend_from_slice(SIGNING_DOMAIN);
         message.push(0u8);
         message.extend_from_slice(&ENVELOPE_MAGIC);
         message.push(ENVELOPE_VERSION);
-        message.push(self.entries.len() as u8);
+        message.push(count);
         message.extend_from_slice(&0u16.to_le_bytes());
         message.extend_from_slice(&self.payload_digest);
         for entry in &self.entries {
+            let length =
+                u16::try_from(entry.signature.len()).map_err(|_| SignatureError::SignatureTooLong)?;
             message.extend_from_slice(&entry.algorithm.id().to_le_bytes());
             message.extend_from_slice(&entry.key_id);
-            message.extend_from_slice(&(entry.signature.len() as u16).to_le_bytes());
+            message.extend_from_slice(&length.to_le_bytes());
         }
-        message
+        Ok(message)
     }
 
     /// Validates structural invariants on a `SignatureEnvelope` (including
@@ -601,7 +649,7 @@ impl SignaturePolicy {
                 return Err(SignatureError::MissingRequiredAlgorithm);
             }
         }
-        let message = envelope.signed_message();
+        let message = envelope.signed_message()?;
         for algorithm in algorithm_list(self.required) {
             let entry = envelope
                 .entries
@@ -730,7 +778,9 @@ mod tests {
                 signature: vec![0u8; signature_len],
             });
         }
-        let message = envelope.signed_message();
+        let message = envelope
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
         for entry in envelope.entries.iter_mut() {
             let mut signature = message.clone();
             signature.push(entry.algorithm.id() as u8);
@@ -747,7 +797,9 @@ mod tests {
             SignatureAlgorithm::Ed25519,
             SignatureAlgorithm::MlDsa65,
         ]);
-        let bytes = envelope.to_bytes();
+        let bytes = envelope
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
         let parsed = SignatureEnvelope::parse(&bytes).expect("the envelope parses");
         assert_eq!(parsed, envelope);
         assert_eq!(parsed.entries.len(), 2);
@@ -933,7 +985,9 @@ mod tests {
     #[test]
     fn malformed_envelopes_are_refused() {
         let envelope = envelope_with(&[SignatureAlgorithm::Ed25519]);
-        let bytes = envelope.to_bytes();
+        let bytes = envelope
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
 
         assert_eq!(
             SignatureEnvelope::parse(&bytes[..bytes.len() - 1]).expect_err("a short envelope"),
@@ -991,7 +1045,9 @@ mod tests {
     #[test]
     fn the_artifact_cannot_choose_its_own_policy() {
         let envelope = envelope_with(&[SignatureAlgorithm::Ed25519]);
-        let bytes = envelope.to_bytes();
+        let bytes = envelope
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
         assert_eq!(
             bytes.len(),
             ENVELOPE_HEADER_LEN + 2 + KEY_ID_LEN + 2 + envelope.entries[0].signature.len(),
@@ -1024,7 +1080,9 @@ mod tests {
     #[test]
     fn a_duplicated_algorithm_is_refused() {
         let envelope = envelope_with(&[SignatureAlgorithm::Ed25519]);
-        let mut bytes = envelope.to_bytes();
+        let mut bytes = envelope
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
         bytes[5] = 2;
         let entry = envelope.entries[0].clone();
         bytes.extend_from_slice(&entry.algorithm.id().to_le_bytes());
@@ -1042,7 +1100,9 @@ mod tests {
     #[test]
     fn an_oversized_signature_is_refused() {
         let envelope = envelope_with(&[SignatureAlgorithm::Ed25519]);
-        let mut bytes = envelope.to_bytes();
+        let mut bytes = envelope
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
         bytes[40 + 2 + KEY_ID_LEN] = 0xff;
         bytes[40 + 2 + KEY_ID_LEN + 1] = 0xff;
         assert_eq!(
@@ -1053,23 +1113,33 @@ mod tests {
 
     #[test]
     fn empty_signature_and_excessive_count_and_high_flags_are_refused() {
-        // Empty signature entry (signature_len = 0) must be rejected.
-        let mut empty_sig = SignatureEnvelope {
+        // Empty signature entry (signature_len = 0) must be rejected. The
+        // writer refuses it first: before the writer refused, this envelope
+        // was serialised with a zero length and the refusal only happened
+        // when somebody read the bytes back.
+        let empty_sig = SignatureEnvelope {
             payload_digest: [0x12u8; DIGEST_LEN],
             entries: vec![SignatureEntry {
                 algorithm: SignatureAlgorithm::Ed25519,
                 key_id: [1u8; KEY_ID_LEN],
                 signature: Vec::new(),
             }],
-        }
-        .to_bytes();
+        };
         assert_eq!(
-            SignatureEnvelope::parse(&empty_sig).expect_err("empty signature must be refused"),
+            empty_sig.to_bytes().expect_err("empty signature must be refused"),
+            SignatureError::EmptySignature
+        );
+        assert_eq!(
+            empty_sig
+                .signed_message()
+                .expect_err("an empty signature has no message to sign"),
             SignatureError::EmptySignature
         );
 
         // High-byte flag bits must also be rejected.
-        let mut high_flag = envelope_with(&[SignatureAlgorithm::Ed25519]).to_bytes();
+        let mut high_flag = envelope_with(&[SignatureAlgorithm::Ed25519])
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
         high_flag[7] = 0x80;
         assert_eq!(
             SignatureEnvelope::parse(&high_flag).expect_err("high flag bit must be refused"),
@@ -1077,10 +1147,80 @@ mod tests {
         );
 
         // Algorithm count above MAX_SIGNATURES (4) must be rejected.
-        empty_sig[5] = (MAX_SIGNATURES + 1) as u8;
+        let mut too_many = envelope_with(&[SignatureAlgorithm::Ed25519])
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
+        too_many[5] = (MAX_SIGNATURES + 1) as u8;
         assert_eq!(
-            SignatureEnvelope::parse(&empty_sig).expect_err("count > MAX_SIGNATURES"),
+            SignatureEnvelope::parse(&too_many).expect_err("count > MAX_SIGNATURES"),
             SignatureError::BadAlgorithmCount
+        );
+    }
+
+    /// The writer refuses an envelope the format cannot carry, and the reader
+    /// refuses an oversized one, so no envelope exists that the writer wrote
+    /// and the reader would not read back.
+    ///
+    /// WHY THIS MATTERS: the algorithm count and every signature length are
+    /// fixed-width fields. Before the writer refused, an envelope with a
+    /// signature longer than the format allows had that length truncated by
+    /// the cast and was written out as bytes that no longer described the
+    /// envelope -- a corrupt artifact rather than a refusal.
+    #[test]
+    fn the_writer_refuses_what_the_format_cannot_carry() {
+        // A signature one byte longer than the format allows.
+        let overlong = SignatureEnvelope {
+            payload_digest: [0x33u8; DIGEST_LEN],
+            entries: vec![SignatureEntry {
+                algorithm: SignatureAlgorithm::Ed25519,
+                key_id: [2u8; KEY_ID_LEN],
+                signature: vec![0u8; MAX_SIGNATURE_LEN + 1],
+            }],
+        };
+        assert_eq!(
+            overlong
+                .to_bytes()
+                .expect_err("a signature over the format's limit is not written"),
+            SignatureError::SignatureTooLong
+        );
+        assert_eq!(
+            overlong
+                .signed_message()
+                .expect_err("a signature over the format's limit has no message"),
+            SignatureError::SignatureTooLong
+        );
+
+        // More entries than the format's algorithm count allows.
+        let too_many = SignatureEnvelope {
+            payload_digest: [0x33u8; DIGEST_LEN],
+            entries: (0..=MAX_SIGNATURES)
+                .map(|index| SignatureEntry {
+                    algorithm: SignatureAlgorithm::Ed25519,
+                    key_id: [index as u8; KEY_ID_LEN],
+                    signature: vec![0u8; 8],
+                })
+                .collect(),
+        };
+        assert_eq!(
+            too_many
+                .to_bytes()
+                .expect_err("more entries than the format allows is not written"),
+            SignatureError::BadAlgorithmCount
+        );
+
+        // A reader refuses bytes past the format's own ceiling before it
+        // walks them.
+        let oversized = vec![0u8; MAX_ENVELOPE_BYTES + 1];
+        assert_eq!(
+            SignatureEnvelope::parse(&oversized).expect_err("an oversized envelope"),
+            SignatureError::EnvelopeTooLarge
+        );
+
+        // And the ceiling is the one the format describes: the header plus
+        // four entries of the longest signature it allows.
+        assert_eq!(
+            MAX_ENVELOPE_BYTES,
+            ENVELOPE_HEADER_LEN + MAX_SIGNATURES * (2 + KEY_ID_LEN + 2 + MAX_SIGNATURE_LEN)
         );
     }
 

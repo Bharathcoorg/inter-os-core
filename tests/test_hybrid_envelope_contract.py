@@ -208,6 +208,85 @@ def test_the_kernel_reads_the_same_bytes_the_tool_writes():
     )
 
 
+def py_const_in(text: str, name: str) -> str:
+    """The value of a `NAME = <value>` line in the host CLI."""
+    match = re.search(rf"^{name} = (.+)$", text, flags=re.M)
+    return match.group(1).strip() if match else ""
+
+
+def test_no_writer_truncates_a_length_and_every_reader_bounds_the_envelope():
+    """The algorithm count and every signature length are fixed-width fields, so a
+    writer that cast them instead of checking them would emit bytes that no longer
+    describe the envelope it holds. Every writer refuses, and every reader bounds
+    the envelope the way the kernel's reader does."""
+    crate = read(CRATE_ENVELOPE)
+    tool = read(TOOL)
+    cli = read(CLI)
+
+    # The crate's writer refuses instead of casting.
+    must(
+        "pub fn to_bytes(&self) -> Result<Vec<u8>, SignatureError>" in crate,
+        "the crate's writer must return a refusal rather than truncated bytes",
+    )
+    must(
+        "u16::try_from(entry.signature.len())" in crate,
+        "the crate's writer must check the signature length it writes",
+    )
+
+    # The tool's writer refuses too, and it mirrors the crate's bounds.
+    start = tool.index("mod envelope {")
+    end = tool.index("\n}", start)
+    tool_envelope = tool[start:end]
+    for name in ("MAX_SIGNATURES", "MAX_SIGNATURE_LEN"):
+        must(
+            const_in(tool_envelope, name) == const_in(crate, name),
+            f"the tool's {name} must be the crate's",
+        )
+    must(
+        const_in(tool_envelope, "MAX_ENVELOPE_BYTES").replace(
+            "HEADER_LEN", "ENVELOPE_HEADER_LEN"
+        )
+        == const_in(crate, "MAX_ENVELOPE_BYTES"),
+        "the tool's envelope ceiling must be the crate's",
+    )
+    must(
+        "fn write_envelope(" in tool and "-> Result<(), String>" in tool,
+        "the tool's writer must return a refusal rather than truncated bytes",
+    )
+    must(
+        "signature.len() > envelope::MAX_SIGNATURE_LEN" in tool,
+        "the tool's writer must check the signature length it writes",
+    )
+
+    # The host CLI's writers refuse, and its reader bounds the envelope the same
+    # way the kernel's reader does.
+    must(
+        "_check_envelope_shape" in cli,
+        "the host CLI's writers must check the envelope they write",
+    )
+    must(
+        "signature_len == 0" in cli and "signature_len > ENVELOPE_MAX_SIGNATURE_LEN" in cli,
+        "the host CLI's reader must refuse the empty and the oversized signature "
+        "the kernel's reader refuses",
+    )
+    must(
+        "len(data) > ENVELOPE_MAX_ENVELOPE_BYTES" in cli,
+        "the host CLI's reader must refuse an envelope past the format's ceiling",
+    )
+    must(
+        py_const_in(cli, "ENVELOPE_MAX_SIGNATURES") == const_in(crate, "MAX_SIGNATURES")
+        and py_const_in(cli, "ENVELOPE_MAX_SIGNATURE_LEN")
+        == const_in(crate, "MAX_SIGNATURE_LEN"),
+        "the host CLI's bounds must be the crate's bounds",
+    )
+    must(
+        "ENVELOPE_MAX_ENVELOPE_BYTES = (" in cli
+        and "ENVELOPE_MAX_SIGNATURES * (2 + ENVELOPE_KEY_ID_LEN + 2 + ENVELOPE_MAX_SIGNATURE_LEN)"
+        in cli,
+        "the host CLI's ceiling must be the ceiling the crate computes",
+    )
+
+
 def main():
     print("Running hybrid envelope format contract tests...")
 
@@ -219,6 +298,9 @@ def main():
 
     test_the_python_cli_writes_the_same_envelope()
     print("  [PASS] The Python host CLI writes the same envelope")
+
+    test_no_writer_truncates_a_length_and_every_reader_bounds_the_envelope()
+    print("  [PASS] No writer truncates a length and every reader bounds the envelope")
 
     test_the_kernel_reads_the_same_bytes_the_tool_writes()
     print("  [PASS] The kernel reads the same bytes the tool writes")

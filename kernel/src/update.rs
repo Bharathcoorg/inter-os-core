@@ -726,9 +726,13 @@ mod tests {
                 signature: alloc::vec![0u8; 64],
             }],
         };
-        let ed_msg = classical_env.signed_message();
+        let ed_msg = classical_env
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
         classical_env.entries[0].signature = signing_key.sign(&ed_msg).to_bytes().to_vec();
-        let classical_bytes = classical_env.to_bytes();
+        let classical_bytes = classical_env
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
 
         let mut tx_classical = UpdateTransaction::stage(manifest.clone(), payload, 1).unwrap();
         assert_eq!(
@@ -761,13 +765,17 @@ mod tests {
                 },
             ],
         };
-        let hybrid_msg = hybrid_env.signed_message();
+        let hybrid_msg = hybrid_env
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
         hybrid_env.entries[0].signature = signing_key.sign(&hybrid_msg).to_bytes().to_vec();
         hybrid_env.entries[1].signature = ml_dsa_65_sign_deterministic(&ml_sk, &hybrid_msg, &[])
             .unwrap()
             .as_slice()
             .to_vec();
-        let hybrid_bytes = hybrid_env.to_bytes();
+        let hybrid_bytes = hybrid_env
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
 
         let mut tx_hybrid = UpdateTransaction::stage(manifest, payload, 1).unwrap();
         let report = tx_hybrid

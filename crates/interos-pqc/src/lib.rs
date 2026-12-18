@@ -53,8 +53,8 @@ mod zeroize;
 pub use envelope::{
     AlgorithmSet, ProtectionLevel, ProtectionReport, SignatureAlgorithm, SignatureEntry,
     SignatureEnvelope, SignatureError, SignaturePolicy, SignatureVerifier, DIGEST_LEN,
-    ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_VERSION, KEY_ID_LEN, MAX_SIGNATURES,
-    MAX_SIGNATURE_LEN, SIGNING_DOMAIN,
+    ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_VERSION, KEY_ID_LEN, MAX_ENVELOPE_BYTES,
+    MAX_SIGNATURES, MAX_SIGNATURE_LEN, SIGNING_DOMAIN,
 };
 pub use mlkem::{
     ml_kem_768_check_dk, ml_kem_768_check_ek, ml_kem_768_decapsulate, ml_kem_768_encapsulate,

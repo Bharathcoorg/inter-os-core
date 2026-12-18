@@ -115,6 +115,14 @@ because the public keys of the post-quantum schemes are larger than 32 bytes
 (ML-DSA-65: 1952 bytes; ML-KEM-768 encapsulation key: 1184 bytes) while the
 identifier field is fixed at 32 bytes.
 
+The format has a ceiling. At most four entries, each carrying at most 8192
+signature bytes, so the largest envelope the format allows is 32 952 bytes
+(`MAX_ENVELOPE_BYTES` in `crates/interos-pqc/src/envelope.rs`). A reader
+refuses a larger envelope before it walks it, and the writer refuses to
+produce one. There is therefore no envelope the writer wrote that the reader
+would refuse to read back, and no length field that can be truncated into a
+value that means something else.
+
 ### 3.3 What each signature covers
 
 Every signature in an envelope is computed over:

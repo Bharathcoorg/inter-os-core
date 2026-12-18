@@ -86,6 +86,49 @@ def test_the_parser_validates_the_fixed_header_before_it_reads_any_length() -> N
     assert "_ => None" in decoder
 
 
+def test_the_writer_refuses_an_envelope_the_format_cannot_carry() -> None:
+    """The algorithm count and every signature length are fixed-width fields, so a
+    writer that cast them instead of checking them would emit bytes that no longer
+    describe the envelope it holds. The writer must refuse, and the reader must
+    refuse an oversized envelope before it walks the bytes."""
+    envelope = _read(ENVELOPE)
+
+    writer = _item(
+        envelope,
+        r"\n    pub fn to_bytes\(&self\) -> Result<Vec<u8>, SignatureError> \{[\s\S]*?\n    \}\n",
+    )
+    # The envelope is validated before a single byte is written.
+    _before(writer, "self.validate()?", "let mut out = Vec::with_capacity")
+    # No length is truncated into a field that then means something else.
+    assert "as u16" not in writer, "a signature length must not be cast into its field"
+    assert "as u8" not in writer, "the algorithm count must not be cast into its field"
+    assert "u16::try_from(entry.signature.len())" in writer
+    assert "u8::try_from(self.entries.len())" in writer
+
+    message = _item(
+        envelope,
+        r"\n    pub fn signed_message\(&self\) -> Result<Vec<u8>, SignatureError> \{[\s\S]*?\n    \}\n",
+    )
+    _before(message, "self.validate()?", "let mut message = Vec::with_capacity")
+    assert "as u16" not in message
+    assert "as u8" not in message
+
+    # The reader refuses an envelope past the format's own ceiling before it
+    # reads the header, so it never walks bytes the format says cannot be there.
+    parser = _item(envelope, r"\n    pub fn parse\(bytes: &\[u8\]\)[\s\S]*?\n    \}\n")
+    _before(parser, "bytes.len() > MAX_ENVELOPE_BYTES", "bytes[..4] != ENVELOPE_MAGIC")
+    assert "SignatureError::EnvelopeTooLarge" in parser
+
+    # The documentation states the same ceiling the constant computes, so the
+    # number in the prose cannot drift away from the number in the code.
+    doc = _read(CRYPTO_DOC)
+    assert "MAX_ENVELOPE_BYTES" in doc
+    ceiling = 40 + 4 * (2 + 32 + 2 + 8192)
+    assert f"{ceiling:,}".replace(",", " ") in doc, (
+        "the documented envelope ceiling must be the ceiling the format computes"
+    )
+
+
 def test_the_policy_verify_loop_covers_every_required_algorithm() -> None:
     """A policy that requires two signatures has to check two signatures. The loop
     runs over the whole required set and nothing inside it can return success."""
@@ -98,7 +141,7 @@ def test_the_policy_verify_loop_covers_every_required_algorithm() -> None:
     assert loops >= 2, "the required set must be walked once for presence and once to verify"
 
     # Every required algorithm must be present before any signature is checked.
-    _before(body, "MissingRequiredAlgorithm", "let message = envelope.signed_message()")
+    _before(body, "MissingRequiredAlgorithm", "let message = envelope.signed_message()?")
 
     # The signature check is a single guarded call, not a disjunction that could
     # accept one of the two.
@@ -145,8 +188,8 @@ def test_the_policy_cannot_be_widened_or_narrowed_by_the_artifact() -> None:
 
     # Neither writer emits a policy byte, so the signed message covers no policy.
     for writer in (
-        r"\n    pub fn to_bytes\(&self\) -> Vec<u8> \{[\s\S]*?\n    \}\n",
-        r"\n    pub fn signed_message\(&self\) -> Vec<u8> \{[\s\S]*?\n    \}\n",
+        r"\n    pub fn to_bytes\(&self\) -> Result<Vec<u8>, SignatureError> \{[\s\S]*?\n    \}\n",
+        r"\n    pub fn signed_message\(&self\) -> Result<Vec<u8>, SignatureError> \{[\s\S]*?\n    \}\n",
     ):
         written = _item(envelope, writer)
         assert not re.search(r"policy|required|allowed|protection", written), (

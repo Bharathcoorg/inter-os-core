@@ -242,13 +242,17 @@ mod envelope_integration {
                 signature: vec![0u8; ML_DSA_65_SIGNATURE_LEN],
             }],
         };
-        let msg = env.signed_message();
+        let msg = env
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
         env.entries[0].signature = ml_dsa_65_sign_deterministic(&sk65, &msg, &[])
             .expect("sign 65")
             .as_slice()
             .to_vec();
 
-        let bytes = env.to_bytes();
+        let bytes = env
+            .to_bytes()
+            .expect("the envelope writes bytes the format allows");
         let parsed = SignatureEnvelope::parse(&bytes).expect("parse");
         let pq_only = SignaturePolicy::try_new(
             &[SignatureAlgorithm::MlDsa65],
@@ -291,7 +295,9 @@ mod envelope_integration {
                 signature: vec![0u8; ML_DSA_87_SIGNATURE_LEN],
             }],
         };
-        let msg87 = env87.signed_message();
+        let msg87 = env87
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
         env87.entries[0].signature = ml_dsa_87_sign_deterministic(&sk87, &msg87, &[])
             .expect("sign 87")
             .as_slice()

@@ -680,15 +680,22 @@ mod envelope {
     pub const VERSION: u8 = 1;
     /// The fixed part of the header (`envelope.rs:55`).
     pub const HEADER_LEN: usize = 40;
-    /// The domain separator every signature is computed over (`envelope.rs:71`).
+    /// The domain separator every signature is computed over (`envelope.rs:81`).
     pub const SIGNING_DOMAIN: &[u8] = b"INTEROS-SIG-ENV-V1";
     /// The length of a key identifier (`envelope.rs:64`).
     pub const KEY_ID_LEN: usize = 32;
     /// The length of the payload digest (`envelope.rs:61`).
     pub const DIGEST_LEN: usize = 32;
-    /// The algorithm identifier of Ed25519 (`envelope.rs:77`).
+    /// The most signatures an envelope can carry (`envelope.rs:58`).
+    pub const MAX_SIGNATURES: usize = 4;
+    /// The largest signature the format allows (`envelope.rs:68`).
+    pub const MAX_SIGNATURE_LEN: usize = 8192;
+    /// The largest envelope the format allows (`envelope.rs:77`).
+    pub const MAX_ENVELOPE_BYTES: usize =
+        HEADER_LEN + MAX_SIGNATURES * (2 + KEY_ID_LEN + 2 + MAX_SIGNATURE_LEN);
+    /// The algorithm identifier of Ed25519 (`envelope.rs:87`).
     pub const ALGORITHM_ED25519: u16 = 1;
-    /// The algorithm identifier of ML-DSA-65 (`envelope.rs:80`).
+    /// The algorithm identifier of ML-DSA-65 (`envelope.rs:90`).
     pub const ALGORITHM_MLDSA65: u16 = 2;
     /// The byte length of an Ed25519 signature.
     pub const ED25519_SIGNATURE_LEN: usize = 64;
@@ -726,7 +733,42 @@ fn envelope_signed_message(payload_digest: &[u8; 32], entries: &[(u16, [u8; 32],
 }
 
 /// Writes the envelope: its header, then each entry's header and signature.
-fn write_envelope(out: &mut Vec<u8>, payload_digest: &[u8; 32], entries: &[EnvelopeEntry<'_>]) {
+///
+/// WHY THIS REFUSES INSTEAD OF TRUNCATING: the algorithm count and every
+/// signature length are fixed-width fields, so an entry that does not fit
+/// would have had its length truncated by the cast and been written out as
+/// an envelope that means something else. The kernel is the only party that
+/// decides, so a writer that cannot express the envelope must refuse.
+fn write_envelope(
+    out: &mut Vec<u8>,
+    payload_digest: &[u8; 32],
+    entries: &[EnvelopeEntry<'_>],
+) -> Result<(), String> {
+    if entries.is_empty() || entries.len() > envelope::MAX_SIGNATURES {
+        return Err(format!(
+            "an envelope carries one to {} signatures, not {}",
+            envelope::MAX_SIGNATURES,
+            entries.len()
+        ));
+    }
+    let mut total = envelope::HEADER_LEN;
+    for (_, _, signature) in entries {
+        if signature.is_empty() || signature.len() > envelope::MAX_SIGNATURE_LEN {
+            return Err(format!(
+                "a signature of {} bytes is outside the format's 1..={} byte range",
+                signature.len(),
+                envelope::MAX_SIGNATURE_LEN
+            ));
+        }
+        total += 2 + envelope::KEY_ID_LEN + 2 + signature.len();
+    }
+    if total > envelope::MAX_ENVELOPE_BYTES {
+        return Err(format!(
+            "an envelope of {} bytes is past the format's {} byte ceiling",
+            total,
+            envelope::MAX_ENVELOPE_BYTES
+        ));
+    }
     out.extend_from_slice(&envelope::MAGIC);
     out.push(envelope::VERSION);
     out.push(entries.len() as u8);
@@ -738,6 +780,7 @@ fn write_envelope(out: &mut Vec<u8>, payload_digest: &[u8; 32], entries: &[Envel
         out.extend_from_slice(&(signature.len() as u16).to_le_bytes());
         out.extend_from_slice(signature);
     }
+    Ok(())
 }
 
 /// Builds a signed OTA package, with a hybrid envelope when a post-quantum
@@ -814,7 +857,7 @@ fn build_signed_package(
                     pq_signature.as_slice(),
                 ),
             ],
-        );
+        )?;
         pq_public_key = Some(pq_public.as_slice().to_vec());
     }
 
