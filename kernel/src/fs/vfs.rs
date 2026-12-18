@@ -543,6 +543,28 @@ struct CachePage {
     data: Vec<u8>,
 }
 
+/// What a demand read of one page found.
+///
+/// WHY the failures are separate answers and not one `bool`: the read path has
+/// to tell "the cache could not take this page" from "the device will not give
+/// this page back". The first is a slower read; the second is a report that the
+/// file is not what the inode tree says it is, and folding them together would
+/// turn a corrupted payload into a silent short read.
+enum PageFill {
+    /// The page is cached and holds every byte the device has for it.
+    Cached,
+    /// The heap would not spare the slot's buffer, so the page is not cached.
+    ///
+    /// WHY this is not a read failure: the caller asked for bytes, and the
+    /// bytes are still readable straight from the device. Only the cache was
+    /// refused, and a cache that cannot hold a page must not fail the read.
+    NoSlot,
+    /// The device gave back fewer bytes than the inode records for this page.
+    Short(usize),
+    /// The device holds no payload at this page's position.
+    Missing,
+}
+
 /// A bounded page cache for block-backed regular files.
 ///
 /// WHY a fixed slot array with a clock hand and not an LRU map: the cache
@@ -566,6 +588,18 @@ struct PageCache {
     pinned: bool,
     /// The slot the hand points at, where the next eviction starts looking.
     next_victim: usize,
+    /// Slices the cache answered from a page it already held. Test-only.
+    ///
+    /// WHY it is counted: the only honest way to say whether a cache is useful
+    /// is to count the reads it answered without asking the device, and a test
+    /// that cannot see that number can only assert that the bytes came back.
+    /// A slice served out of a page that was filled in the same call is *not*
+    /// counted -- that is the demand read paying its own way, not a reuse.
+    #[cfg(test)]
+    served_slices: u64,
+    /// Bytes the cache answered from a page it already held. Test-only.
+    #[cfg(test)]
+    served_bytes: u64,
 }
 
 impl PageCache {
@@ -575,6 +609,10 @@ impl PageCache {
             max_slots: if max_slots == 0 { 1 } else { max_slots },
             pinned: false,
             next_victim: 0,
+            #[cfg(test)]
+            served_slices: 0,
+            #[cfg(test)]
+            served_bytes: 0,
         }
     }
 
@@ -586,6 +624,10 @@ impl PageCache {
             max_slots: if max_slots == 0 { 1 } else { max_slots },
             pinned: true,
             next_victim: 0,
+            #[cfg(test)]
+            served_slices: 0,
+            #[cfg(test)]
+            served_bytes: 0,
         }
     }
 
@@ -603,30 +645,77 @@ impl PageCache {
     /// wants again, and the eviction hand gives a marked page one more turn
     /// before it takes it.
     fn get(&mut self, inode: u64, page_index: u64) -> Option<&CachePage> {
-        let cap = self.cap();
-        let index = self
-            .slots
-            .iter()
-            .take(cap)
-            .position(|slot| slot.present && slot.inode == inode && slot.page_index == page_index)?;
-        let slot = &mut self.slots[index];
-        slot.referenced = true;
-        Some(slot)
+        let index = self.find(inode, page_index)?;
+        self.slots[index].referenced = true;
+        Some(&self.slots[index])
     }
 
-    /// Inserts `bytes` as the page at `(inode, page_index)`, evicting once the
-    /// cache is full.
+    /// The slot holding `(inode, page_index)`, if the cache may hold it.
+    fn find(&self, inode: u64, page_index: u64) -> Option<usize> {
+        let cap = self.cap();
+        self.slots
+            .iter()
+            .take(cap)
+            .position(|slot| slot.present && slot.inode == inode && slot.page_index == page_index)
+    }
+
+    /// Copies `n` bytes at `in_page` of a cached page into `out` without
+    /// marking the page.
     ///
-    /// WHY the allocation is fallible: the cache lives in the kernel's heap, and
-    /// a heap that cannot spare one page must not take the kernel down with it.
-    /// A page the cache cannot hold is a page the device is asked for again --
-    /// slower, but correct. The `alloc::vec!` this replaced would have aborted
-    /// the kernel on a full heap, in the middle of a read.
+    /// WHY the mark is left alone: this is the copy that answers the read the
+    /// page was just loaded for. Marking it here would give every page of a
+    /// sequential scan the second chance the rule reserves for a page the
+    /// reader came back to, and a scan of a two-gigabyte model would then hold
+    /// the whole cache in marks that never get cleared until the next sweep.
+    /// The rule is "served since the hand last passed", and a page loaded for
+    /// this very read has not been asked for twice.
+    fn copy_slice(&self, index: usize, in_page: usize, n: usize, out: &mut [u8]) -> bool {
+        let Some(slot) = self.slots.get(index) else { return false };
+        if n == 0 {
+            return true;
+        }
+        if slot.valid < in_page + n {
+            return false;
+        }
+        out[..n].copy_from_slice(&slot.data[in_page..in_page + n]);
+        true
+    }
+
+    /// Reads the page at `(inode, page_index)` straight out of the device and
+    /// into the slot that will hold it.
     ///
-    /// WHY it copies into a slot the cache already owns: a slot's buffer is
-    /// allocated once, when the slot is first pushed, so an insert into a full
-    /// cache overwrites the victim's bytes in place and allocates nothing.
-    fn insert(&mut self, inode: u64, page_index: u64, bytes: &[u8]) -> bool {
+    /// WHY the device is written into the slot's own buffer and not into a
+    /// scratch the read path owns: a scratch costs the kernel a page-sized
+    /// allocation, a page-sized zero fill and a page-sized copy on every miss,
+    /// and the read that misses is asked for four kilobytes. The syscall layer
+    /// hands the VFS a 4 KiB window per call (`FsReadAt` chunks a request
+    /// through a 4 KiB bounce buffer), so a scratch makes the kernel move
+    /// sixteen times the bytes the reader asked for before any of them leave.
+    /// Reading into the slot makes a page fill one device read and no other
+    /// memory traffic at all.
+    ///
+    /// WHY the allocation is still fallible: the cache lives in the kernel's
+    /// heap, and a heap that cannot spare one page must not take the kernel
+    /// down with it. A page the cache cannot hold is a page the device is asked
+    /// for again -- slower, but correct.
+    ///
+    /// WHY the slot's identity is cleared before the device is asked and
+    /// committed only after it answers: the device writes into the slot's own
+    /// buffer, so a read that comes back short leaves that buffer holding the
+    /// page that failed to load. A slot that still named the page it held
+    /// before would serve those bytes to the next reader of that page. A
+    /// failed fill therefore empties the slot: the page it held is read again
+    /// from the device (slower, and correct) instead of being served from a
+    /// buffer that no longer holds it.
+    fn load_from_device(
+        &mut self,
+        inode: u64,
+        page_index: u64,
+        read_at: fn(&str, u64, &mut [u8]) -> Option<usize>,
+        name: &str,
+        page_start: usize,
+        page_bytes: usize,
+    ) -> PageFill {
         let cap = self.cap();
         // WHY the slots past the cap are dropped and their buffers released: the
         // RAM telemetry may lower the cap after the cache was built, and a slot
@@ -637,7 +726,14 @@ impl PageCache {
             slot.referenced = false;
             slot.data = Vec::new();
         }
-        if self.slots.len() < cap {
+        // WHY the slot is chosen before the device is asked: the victim is the
+        // slot the cache may take, and choosing it after the read would leave
+        // the bytes that came back with nowhere to go.
+        let index = if self.slots.len() < cap { self.slots.len() } else { self.victim(cap) };
+        if index >= cap {
+            return PageFill::NoSlot;
+        }
+        if index == self.slots.len() {
             let mut slot = CachePage {
                 inode,
                 page_index,
@@ -646,46 +742,63 @@ impl PageCache {
                 referenced: false,
                 data: Vec::new(),
             };
-            if !Self::fill_page(&mut slot, inode, page_index, bytes) {
-                return false;
+            if !Self::ensure_buffer(&mut slot) {
+                return PageFill::NoSlot;
             }
             self.slots.push(slot);
-            return true;
+        } else if !Self::ensure_buffer(&mut self.slots[index]) {
+            return PageFill::NoSlot;
         }
-        let victim = self.victim(cap);
-        let slot = &mut self.slots[victim];
-        Self::fill_page(slot, inode, page_index, bytes)
+        let slot = &mut self.slots[index];
+        // WHY the slot is emptied BEFORE the device is asked: the device writes
+        // into this buffer, so a read that comes back short leaves the buffer
+        // holding the new page's bytes in front of the old page's bytes. A
+        // slot that still named the old page would hand those bytes to the
+        // next reader of that page -- a page the reader never asked the
+        // device for. An empty slot can only be refilled, so a failed fill is
+        // a hole and not a lie about what the cache holds.
+        // WHY the slot is emptied BEFORE the device is asked: the device writes
+        // into this buffer, so a read that comes back short leaves the buffer
+        // holding the new page's bytes in front of the old page's bytes. A
+        // slot that still named the old page would hand those bytes to the
+        // next reader of that page -- a page the reader never asked the
+        // device for. An empty slot can only be refilled, so a failed fill is
+        // a hole and not a lie about what the cache holds.
+        slot.present = false;
+        slot.referenced = false;
+        slot.valid = 0;
+        let read = match read_at(name, page_start as u64, &mut slot.data[..page_bytes]) {
+            Some(read) if read == page_bytes => read,
+            Some(read) => return PageFill::Short(read),
+            None => return PageFill::Missing,
+        };
+        slot.inode = inode;
+        slot.page_index = page_index;
+        slot.valid = read;
+        slot.present = true;
+        // WHY the mark starts clear: a page that has just been loaded has not
+        // been served since the hand last passed it, and the hand owes it the
+        // same second chance it gives any other page. The read that follows
+        // serves it and marks it, which is the same second chance a hit gets.
+        slot.referenced = false;
+        PageFill::Cached
     }
 
-    /// Puts `bytes` into `slot` as the page at `(inode, page_index)`.
+    /// Makes sure `slot` owns a whole page buffer, allocating it once.
     ///
     /// WHY the buffer is grown here and not at construction: a slot that was
     /// released when the cap fell may be taken again when it rises, and a slot
     /// that was never filled still owes the cache its buffer.
-    fn fill_page(
-        slot: &mut CachePage,
-        inode: u64,
-        page_index: u64,
-        bytes: &[u8],
-    ) -> bool {
-        let valid = bytes.len().min(PAGE_CACHE_PAGE_SIZE);
-        if slot.data.len() < PAGE_CACHE_PAGE_SIZE {
-            let mut data = Vec::new();
-            if data.try_reserve_exact(PAGE_CACHE_PAGE_SIZE).is_err() {
-                return false;
-            }
-            data.resize(PAGE_CACHE_PAGE_SIZE, 0);
-            slot.data = data;
+    fn ensure_buffer(slot: &mut CachePage) -> bool {
+        if slot.data.len() >= PAGE_CACHE_PAGE_SIZE {
+            return true;
         }
-        slot.inode = inode;
-        slot.page_index = page_index;
-        slot.valid = valid;
-        slot.present = true;
-        // WHY the mark starts clear: a page that has just been loaded has not
-        // been served since the hand last passed it, and the hand owes it the
-        // same second chance it gives any other page.
-        slot.referenced = false;
-        slot.data[..valid].copy_from_slice(&bytes[..valid]);
+        let mut data = Vec::new();
+        if data.try_reserve_exact(PAGE_CACHE_PAGE_SIZE).is_err() {
+            return false;
+        }
+        data.resize(PAGE_CACHE_PAGE_SIZE, 0);
+        slot.data = data;
         true
     }
 
@@ -764,6 +877,24 @@ impl PageCache {
     #[cfg(test)]
     fn present(&self) -> usize {
         self.slots.iter().filter(|slot| slot.present).count()
+    }
+
+    /// Records that the cache answered a slice from a page it already held.
+    ///
+    /// Test-only because a production read has no business paying for a counter
+    /// it never reads; the number exists so a test can state what the cache
+    /// actually did rather than what it was asked to do.
+    #[cfg(test)]
+    fn note_served(&mut self, bytes: usize) {
+        self.served_slices += 1;
+        self.served_bytes += bytes as u64;
+    }
+
+    /// The slices and bytes the cache served from pages it already held.
+    /// Test-only.
+    #[cfg(test)]
+    fn served(&self) -> (u64, u64) {
+        (self.served_slices, self.served_bytes)
     }
 }
 
@@ -1113,6 +1244,17 @@ impl Vfs {
     #[cfg(test)]
     fn page_cache_present_for_test(&self) -> usize {
         self.page_cache.borrow().present()
+    }
+
+    /// The slices and bytes the page cache served from pages it already held.
+    /// Test-only.
+    ///
+    /// WHY it exists beside [`Self::page_cache_present_for_test`]: "the cache
+    /// holds N pages" and "the cache answered M bytes" are different facts, and
+    /// only the second one says whether the cache earned its memory.
+    #[cfg(test)]
+    fn page_cache_served_for_test(&self) -> (u64, u64) {
+        self.page_cache.borrow().served()
     }
 
     /// Allocates a new InodeId.
@@ -2423,6 +2565,16 @@ impl Vfs {
     /// through here, and a `ReadOnlySystem` inode is never `block_backed`, so a
     /// protected read never reaches this function and is never cached. The
     /// Merkle-verified resident path is untouched.
+    ///
+    /// WHY there is no scratch page: a read may begin and end mid-page, and the
+    /// cache holds whole pages, so the device has to be asked for the whole page
+    /// even when the caller asked for four kilobytes of it. Reading the device
+    /// straight into the slot that will hold the page answers that with one
+    /// device read and one copy -- into the slot -- and then one copy out to the
+    /// caller. A scratch page the read path owned would have made it a
+    /// page-sized allocation, a page-sized zero fill and a page-sized copy on
+    /// every miss, which for a four-kilobyte read is sixteen times the memory
+    /// traffic the reader asked for.
     fn stream_read(
         &self,
         inode: InodeId,
@@ -2436,25 +2588,6 @@ impl Vfs {
         }
         let want = core::cmp::min(size - offset, buf.len());
 
-        // WHY one scratch page and not a read straight into the caller's buffer:
-        // a read may begin and end mid-page, and the cache holds whole pages, so
-        // the bytes of the first and last page the caller did not ask for still
-        // have to be read to fill the page. The scratch is one page, reused for
-        // every miss in this call.
-        //
-        // WHY the device read is done without the cache borrowed: the device read
-        // is the slow part, and holding the cache borrow across it would make the
-        // borrow span the very I/O the VFS lock already spans. The borrow is held
-        // only across the two short sections that touch the slot array.
-        let mut scratch: Vec<u8> = Vec::new();
-        if scratch.try_reserve(PAGE_CACHE_PAGE_SIZE).is_err() {
-            // The heap could not spare one page: fall back to an uncached read
-            // rather than fail the read. Correctness is unchanged; only the cache
-            // is skipped for this call.
-            return self.stream_read_uncached(name, offset, want, buf);
-        }
-        scratch.resize(PAGE_CACHE_PAGE_SIZE, 0);
-
         let mut done = 0usize;
         while done < want {
             let position = offset + done;
@@ -2464,31 +2597,66 @@ impl Vfs {
             let take = core::cmp::min(PAGE_CACHE_PAGE_SIZE - in_page, want - done);
 
             // A cached, present page answers this slice without touching the
-            // device. The borrow ends before the miss path's device read.
-            let mut served = false;
+            // device.
             {
                 let mut cache = self.page_cache.borrow_mut();
                 if let Some(slot) = cache.get(inode.0, page_index) {
                     let avail = slot.valid.saturating_sub(in_page);
-                    let n = core::cmp::min(take, avail);
-                    if n == take {
-                        buf[done..done + take]
-                            .copy_from_slice(&slot.data[in_page..in_page + take]);
+                    if avail >= take {
+                        buf[done..done + take].copy_from_slice(&slot.data[in_page..in_page + take]);
+                        drop(cache);
+                        #[cfg(test)]
+                        self.page_cache.borrow_mut().note_served(take);
                         done += take;
-                        served = true;
+                        continue;
                     }
                 }
             }
-            if served {
-                continue;
-            }
 
-            // Miss: fill the whole page from the device, cache it, then copy out
-            // the slice this read asked for.
+            // Miss: fill the whole page from the device into the slot that will
+            // hold it, then copy out the slice this read asked for. The borrow
+            // spans the device read, which the VFS lock already spans, so it
+            // holds out no caller that was not already held out.
             let page_bytes = core::cmp::min(PAGE_CACHE_PAGE_SIZE, size - page_start);
-            match (self.spill.read_at)(name, page_start as u64, &mut scratch[..page_bytes]) {
-                Some(read) if read == page_bytes => {}
-                Some(read) => {
+            let fill = {
+                let mut cache = self.page_cache.borrow_mut();
+                cache.load_from_device(
+                    inode.0,
+                    page_index,
+                    self.spill.read_at,
+                    name,
+                    page_start,
+                    page_bytes,
+                )
+            };
+            match fill {
+                PageFill::Cached => {
+                    // WHY the slice is copied out without the mark: this is the
+                    // read the page was loaded for, not a second use of it.
+                    let served = {
+                        let cache = self.page_cache.borrow();
+                        cache
+                            .find(inode.0, page_index)
+                            .map(|index| cache.copy_slice(index, in_page, take, &mut buf[done..done + take]))
+                            .unwrap_or(false)
+                    };
+                    if served {
+                        done += take;
+                        continue;
+                    }
+                    // A page the cache holds that cannot cover the slice asked
+                    // for is a page that is not the file's. Read the slice
+                    // directly rather than hand over a short answer.
+                    let read = self.stream_read_uncached(name, position, take, &mut buf[done..done + take])?;
+                    done += read;
+                }
+                PageFill::NoSlot => {
+                    // The heap could not spare the slot's buffer: fall back to
+                    // an uncached read rather than fail the read. Correctness is
+                    // unchanged; only the cache is skipped for this call.
+                    return self.stream_read_uncached(name, offset, want, buf);
+                }
+                PageFill::Short(read) => {
                     crate::serial_println!(
                         "[VFS STREAM] {} gave {} of the {} bytes it is recorded to hold at {}",
                         name,
@@ -2498,7 +2666,7 @@ impl Vfs {
                     );
                     return Err(FsError::IntegrityViolation);
                 }
-                None => {
+                PageFill::Missing => {
                     crate::serial_println!(
                         "[VFS STREAM] {} holds no payload at {}; the file is not intact",
                         name,
@@ -2507,21 +2675,18 @@ impl Vfs {
                     return Err(FsError::IntegrityViolation);
                 }
             }
-            self.page_cache
-                .borrow_mut()
-                .insert(inode.0, page_index, &scratch[..page_bytes]);
-            let n = core::cmp::min(take, page_bytes.saturating_sub(in_page));
-            buf[done..done + n].copy_from_slice(&scratch[in_page..in_page + n]);
-            done += n;
         }
         Ok(want)
     }
 
-    /// The uncached read, used when the heap cannot spare a scratch page.
+    /// The uncached read, used when the cache cannot take a page and when a page
+    /// the cache holds does not cover the slice the caller asked for.
     ///
     /// WHY it keeps the original single-call shape and messages: it is the exact
-    /// path the VFS took before the cache existed, so a failed scratch
-    /// allocation degrades to the old behaviour rather than to a different one.
+    /// path the VFS took before the cache existed, so a cache that cannot hold a
+    /// page degrades to the old behaviour rather than to a different one, and a
+    /// device that will not confirm a page still says the same thing it always
+    /// said.
     fn stream_read_uncached(
         &self,
         name: &str,
@@ -5821,9 +5986,28 @@ mod tests {
     /// report another test's reads.
     static MEMORY_READS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
+    /// How many bytes the in-memory store handed out for each file.
+    ///
+    /// WHY bytes are counted beside reads: a read is one round trip whatever it
+    /// carried, and the cost this suite has to be able to state is the bytes the
+    /// medium moved, not the number of times it was asked.
+    static MEMORY_READ_BYTES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
     /// The number of device reads the store served for one file.
     fn memory_read_count(name: &str) -> u64 {
         MEMORY_READS.lock().get(name).copied().unwrap_or(0)
+    }
+
+    /// The number of bytes the store handed out for one file.
+    fn memory_read_bytes(name: &str) -> u64 {
+        MEMORY_READ_BYTES.lock().get(name).copied().unwrap_or(0)
+    }
+
+    /// Forgets what the store is recorded to have read, so a case measures only
+    /// its own traffic.
+    fn memory_reset_reads(name: &str) {
+        MEMORY_READS.lock().remove(name);
+        MEMORY_READ_BYTES.lock().remove(name);
     }
 
     /// Writes a whole payload into the in-memory store.
@@ -5852,6 +6036,10 @@ mod tests {
         let start = offset as usize;
         let take = core::cmp::min(out.len(), file.published as usize - start);
         out[..take].copy_from_slice(&file.bytes[start..start + take]);
+        {
+            let mut bytes = MEMORY_READ_BYTES.lock();
+            *bytes.entry(String::from(name)).or_insert(0) += take as u64;
+        }
         Some(take)
     }
 
@@ -6748,6 +6936,105 @@ mod tests {
         );
     }
 
+    /// The offset the fake device refuses to serve whole.
+    ///
+    /// WHY it is a static and not a captured value: the spill store is reached
+    /// through function pointers, which cannot capture, so the state has to live
+    /// somewhere the pointer can name.
+    static SHORT_READ_OFFSET: Mutex<Option<u64>> = Mutex::new(None);
+
+    /// A device that gives back a prefix of one page and says so.
+    ///
+    /// WHY the bytes it hands back are marked: a short read that leaves the
+    /// page it failed to load in the buffer is invisible to a reader unless
+    /// the bytes that came back are different from the bytes that should be
+    /// there.
+    fn short_read_at(name: &str, offset: u64, out: &mut [u8]) -> Option<usize> {
+        let refuses = *SHORT_READ_OFFSET.lock();
+        if refuses == Some(offset) {
+            let take = core::cmp::min(out.len(), 64);
+            for byte in out[..take].iter_mut() {
+                *byte = 0xEE;
+            }
+            return Some(take);
+        }
+        memory_read_at(name, offset, out)
+    }
+
+    /// The store the short-read case installs in place of the block device.
+    fn short_read_store() -> SpillStore {
+        let base = memory_store();
+        SpillStore {
+            read_at: short_read_at,
+            write: base.write,
+            file_len: base.file_len,
+            remove: base.remove,
+            reserve: base.reserve,
+            write_at: base.write_at,
+            truncate: base.truncate,
+            journal: base.journal,
+            seal: base.seal,
+            open: base.open,
+        }
+    }
+
+    /// A device that will not give a whole page back cannot leave that page's
+    /// bytes in the cache.
+    ///
+    /// WHY this matters: the read path fills a page by reading the device
+    /// straight into the cache slot that will hold it, so a read that comes
+    /// back short leaves the new page's bytes in front of the old page's bytes
+    /// in that buffer. If the slot still named the page it held before, the
+    /// next reader of THAT page would be served bytes it never asked the
+    /// device for -- a silently wrong answer from a cache.
+    ///
+    /// WHY the cache holds one slot: with one slot the page that fails to load
+    /// is served by the very slot that held the page the reader asks for
+    /// afterwards, which is the case that goes wrong.
+    #[test]
+    fn vfs_a_short_device_read_cannot_leave_another_pages_bytes_in_the_cache() {
+        let mut vfs = Vfs::with_spill_store(short_read_store());
+        vfs.set_page_cache_slots_for_test(1);
+        let path = "/data/models/.staging/short.gguf";
+        vfs.mkdir("/data");
+        vfs.mkdir("/data/models");
+        let name = stage_block_backed_artifact(&mut vfs, path, 2, 0x51);
+
+        // The first page is read whole and lands in the cache.
+        let mut first = alloc::vec![0u8; 4096];
+        assert_eq!(vfs.read_file_range(path, 0, &mut first).expect("first page"), 4096);
+        let expected = first.clone();
+
+        // The device now refuses to serve the second page whole.
+        *SHORT_READ_OFFSET.lock() = Some(PAGE_CACHE_PAGE_SIZE as u64);
+        let mut second = alloc::vec![0u8; 4096];
+        assert_eq!(
+            vfs.read_file_range(path, PAGE_CACHE_PAGE_SIZE, &mut second).err(),
+            Some(FsError::IntegrityViolation),
+            "a page the device did not serve whole is reported, not filled with zeroes"
+        );
+        *SHORT_READ_OFFSET.lock() = None;
+
+        // The first page is asked for again. The slot that held it was the one
+        // the failed fill wrote into, so the answer has to come from the
+        // device and has to be the bytes the device holds.
+        let mut again = alloc::vec![0u8; 4096];
+        assert_eq!(
+            vfs.read_file_range(path, 0, &mut again).expect("first page again"),
+            4096
+        );
+        assert_eq!(
+            &again[..],
+            &expected[..],
+            "the cache served bytes the device never gave for this page"
+        );
+        assert!(
+            !again.iter().all(|byte| *byte == 0xEE),
+            "the failed page's bytes were served for a page the device still holds"
+        );
+        let _ = name;
+    }
+
     /// The eviction order is the second chance, not the position in the ring.
     ///
     /// WHY this matters to the device: the model loader alternates between
@@ -7047,6 +7334,411 @@ mod tests {
         );
     }
 
+    /// Lays a device-held payload of `pages` pages at `path` and returns the
+    /// block-store name that owns it.
+    ///
+    /// WHY the payload is written in page-sized chunks and not in one call: the
+    /// write is the install path's own shape, and a case that wrote the whole
+    /// artifact at once would not be reading back what an install leaves on the
+    /// device.
+    fn stage_block_backed_artifact(
+        vfs: &mut Vfs,
+        path: &str,
+        pages: usize,
+        seed: u8,
+    ) -> String {
+        vfs.mkdir("/data");
+        vfs.mkdir("/data/models");
+        let id = vfs.create_block_backed_file(path);
+        let task_id = TaskId(u64::from(seed) + 1600);
+        let caps = stream_caps(task_id);
+        let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
+        for page in 0..pages {
+            let chunk: Vec<u8> = (0..PAGE_CACHE_PAGE_SIZE)
+                .map(|i| (i.wrapping_mul(31).wrapping_add(page).wrapping_add(seed as usize)) as u8)
+                .collect();
+            vfs.write(task_id, &caps, 0, fd, &chunk).expect("artifact chunk");
+            let table = vfs.task_file_tables.get_mut(&task_id).expect("table");
+            table[fd.0 as usize].as_mut().expect("handle").offset += PAGE_CACHE_PAGE_SIZE;
+        }
+        spill_path_for(path)
+    }
+
+    /// The read window the kernel's `FsReadAt` arm hands the VFS.
+    ///
+    /// WHY 4 KiB and not the 64 KiB a model loader asks for: the syscall arm
+    /// walks a request through a 4 KiB bounce buffer
+    /// (`kernel/src/syscall/mod.rs`, the `164 =>` dispatch), so every 64 KiB the
+    /// loader asks for arrives here as sixteen 4 KiB reads. A cache measured at
+    /// the loader's window would hide the cost the VFS actually pays.
+    const SYSCALL_READ_WINDOW: usize = 4096;
+
+    /// The stdout the measurement prints on.
+    ///
+    /// WHY it is imported here and not at the module root: the kernel crate is
+    /// `no_std` and links `std` only under `cfg(test)`, so the macro is not in
+    /// scope for a test module unless that module asks for it.
+    use std::println;
+
+    /// Scans `bytes` bytes of `path` in [`SYSCALL_READ_WINDOW`] reads and
+    /// reports what the cache and the medium each did.
+    ///
+    /// WHY the numbers are printed: the claim this case makes is a measurement
+    /// -- a cache either answers bytes or it does not -- and a claim a test
+    /// cannot show is a claim nobody can check. Run it with
+    /// `cargo test --manifest-path kernel/Cargo.toml -- --nocapture` to read
+    /// them.
+    fn scan_artifact(vfs: &Vfs, path: &str, bytes: usize) -> (usize, u64) {
+        let mut window = alloc::vec![0u8; SYSCALL_READ_WINDOW];
+        let mut done = 0usize;
+        let mut checksum = 0u64;
+        while done < bytes {
+            let want = SYSCALL_READ_WINDOW.min(bytes - done);
+            let read = vfs.read_file_range(path, done, &mut window[..want]).expect("scan");
+            assert_eq!(read, want, "the scan read what it asked for");
+            checksum = checksum.wrapping_add(u64::from(window[0]));
+            done += read;
+        }
+        assert!(checksum > 0, "the scan moved bytes");
+        (done, checksum)
+    }
+
+    /// The measurement: a large sequential artifact is scanned twice, and the
+    /// second scan is answered by the cache without touching the medium.
+    ///
+    /// WHY this is the case that matters for a model file: the E2B checkpoint
+    /// is 2.08 GB, so no cache of the size this kernel may hold can make a
+    /// single sequential pass of it hit. What a cache *can* do, and what this
+    /// pins, is answer every byte of a scan it has already made -- which is
+    /// what the loader does when it walks the tensors of one layer more than
+    /// once, and what decides whether a warm scan costs the medium anything.
+    #[test]
+    fn vfs_a_repeated_scan_of_a_large_artifact_is_served_from_the_cache() {
+        const PAGES: usize = 64;
+        const ARTIFACT_BYTES: usize = PAGES * PAGE_CACHE_PAGE_SIZE;
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.set_page_cache_slots_for_test(PAGES * 2);
+        let path = "/data/models/.staging/scan.gguf";
+        let name = stage_block_backed_artifact(&mut vfs, path, PAGES, 0x11);
+        memory_reset_reads(&name);
+
+        let first = scan_artifact(&vfs, path, ARTIFACT_BYTES);
+        let (slices_after_first, bytes_after_first) = vfs.page_cache_served_for_test();
+        let reads_after_first = memory_read_count(&name);
+        let device_bytes_after_first = memory_read_bytes(&name);
+
+        let second = scan_artifact(&vfs, path, ARTIFACT_BYTES);
+        let (slices_after_second, bytes_after_second) = vfs.page_cache_served_for_test();
+        let reads_after_second = memory_read_count(&name);
+        let device_bytes_after_second = memory_read_bytes(&name);
+
+        assert_eq!(first.0, ARTIFACT_BYTES);
+        assert_eq!(second.0, ARTIFACT_BYTES, "the second scan read the same bytes back");
+        assert_eq!(
+            reads_after_first, PAGES as u64,
+            "the first scan asked the medium once per 64 KiB page"
+        );
+        assert_eq!(
+            reads_after_second, reads_after_first,
+            "the second scan asked the medium for nothing"
+        );
+        assert_eq!(
+            device_bytes_after_second, device_bytes_after_first,
+            "no byte of the second scan left the cache"
+        );
+        assert_eq!(
+            bytes_after_first,
+            (ARTIFACT_BYTES - PAGES * SYSCALL_READ_WINDOW) as u64,
+            "every slice of the first scan after each page's first was served from the cache"
+        );
+        assert_eq!(
+            bytes_after_second - bytes_after_first,
+            ARTIFACT_BYTES as u64,
+            "the second scan was served entirely from the cache"
+        );
+        assert_eq!(
+            slices_after_second - slices_after_first,
+            (ARTIFACT_BYTES / SYSCALL_READ_WINDOW) as u64,
+            "every 4 KiB read of the second scan was a cache answer"
+        );
+        assert_eq!(
+            vfs.page_cache_present_for_test(),
+            PAGES,
+            "the whole artifact is resident, and no more than it"
+        );
+
+        println!(
+            "[page-cache] artifact {} bytes, {} x {} byte reads, {} cache slots of {} bytes",
+            ARTIFACT_BYTES,
+            ARTIFACT_BYTES / SYSCALL_READ_WINDOW,
+            SYSCALL_READ_WINDOW,
+            PAGES * 2,
+            PAGES * 2 * PAGE_CACHE_PAGE_SIZE
+        );
+        println!(
+            "[page-cache] first scan : {} device reads, {} device bytes, {} cache slices, {} cache bytes ({}% of the scan)",
+            reads_after_first,
+            device_bytes_after_first,
+            slices_after_first,
+            bytes_after_first,
+            bytes_after_first * 100 / ARTIFACT_BYTES as u64
+        );
+        println!(
+            "[page-cache] second scan: {} device reads, {} device bytes, {} cache slices, {} cache bytes ({}% of the scan)",
+            reads_after_second,
+            device_bytes_after_second,
+            slices_after_second - slices_after_first,
+            bytes_after_second - bytes_after_first,
+            (bytes_after_second - bytes_after_first) * 100 / ARTIFACT_BYTES as u64
+        );
+    }
+
+    /// The warm scan: what a scan the cache has already made costs.
+    ///
+    /// WHY this is timed and not only counted: the defect it pins was paid in
+    /// memory traffic, not in device round trips. The read path used to
+    /// allocate and zero a whole 64 KiB scratch page at the top of *every*
+    /// block-backed read -- before it looked at the cache at all -- so a four
+    /// kilobyte read the cache answered outright still zero-filled sixty-four
+    /// kilobytes of kernel heap first. A scan the cache holds was therefore
+    /// paying a page of zeroing per read to avoid a device read, which is why a
+    /// big artifact's cache was not earning its eight megabytes. The case scans
+    /// the same artifact twice and states what the medium did each time, so the
+    /// number on the console is the medium's and the time is the kernel's.
+    ///
+    /// WHY the artifact is sixteen megabytes: at the 4 KiB window the syscall
+    /// layer hands the VFS, that is 4,096 reads, and a defect paid per read has
+    /// to be measured over enough reads to be visible above the noise.
+    #[test]
+    fn vfs_a_warm_scan_of_a_large_artifact_costs_the_medium_nothing() {
+        use std::time::Instant;
+        const PAGES: usize = 256;
+        const ARTIFACT_BYTES: usize = PAGES * PAGE_CACHE_PAGE_SIZE;
+        const READS: usize = ARTIFACT_BYTES / SYSCALL_READ_WINDOW;
+        /// How many times each scan is run before the figure is reported.
+        ///
+        /// WHY the minimum and not the average: the host test binary shares a
+        /// machine with everything else on it, and one slow round says more about
+        /// the scheduler than about the read path. The fastest round is the one
+        /// that was least interrupted.
+        const ROUNDS: usize = 5;
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.set_page_cache_slots_for_test(PAGES * 2);
+        let path = "/data/models/.staging/warm.gguf";
+        let name = stage_block_backed_artifact(&mut vfs, path, PAGES, 0x33);
+        let staged_reads = memory_read_count(&name);
+
+        // The cold scan is the one pass the cache has not made. It is run once:
+        // a second pass would be a warm scan whatever it is called, and the
+        // number that matters is what the medium is asked for when the pages
+        // are not there.
+        let before = memory_read_count(&name);
+        let started = Instant::now();
+        let (cold, _) = scan_artifact(&vfs, path, ARTIFACT_BYTES);
+        let cold_ms = started.elapsed().as_millis();
+        let cold_reads = memory_read_count(&name) - before;
+        assert_eq!(cold, ARTIFACT_BYTES);
+
+        let mut warm_ms = u128::MAX;
+        let mut warm_reads = 0u64;
+        for _ in 0..ROUNDS {
+            let before = memory_read_count(&name);
+            let started = Instant::now();
+            let (warm, _) = scan_artifact(&vfs, path, ARTIFACT_BYTES);
+            warm_ms = warm_ms.min(started.elapsed().as_millis());
+            warm_reads = memory_read_count(&name) - before;
+            assert_eq!(warm, ARTIFACT_BYTES, "the warm scan read every byte of the artifact back");
+        }
+
+        assert_eq!(cold_reads, PAGES as u64, "the cold scan asked the medium once per page");
+        assert_eq!(warm_reads, 0, "the warm scan asked the medium for nothing");
+
+        println!(
+            "[page-cache] warm-scan: {} bytes in {} x {} byte reads over {} rounds; cold {} ms with {} device reads, warm {} ms with {} device reads",
+            ARTIFACT_BYTES, READS, SYSCALL_READ_WINDOW, ROUNDS, cold_ms, cold_reads, warm_ms, warm_reads
+        );
+    }
+
+    /// The demand path must not move more memory than the read asked for.
+    ///
+    /// WHY this is a case and not a comment: the read path used to allocate and
+    /// zero a whole 64 KiB scratch page on every call, and the syscall layer
+    /// hands the VFS a 4 KiB window, so a four-kilobyte read moved sixty-four
+    /// kilobytes of zeroes and then sixty-four kilobytes of device bytes to
+    /// serve four. That is sixteen times the reader's traffic, paid per read,
+    /// and it is invisible to every assertion that only checks the bytes came
+    /// back. The case states the bound the path has to keep: the medium is asked
+    /// for exactly the page the read lands in, and nothing else is touched.
+    #[test]
+    fn vfs_a_four_kibibyte_read_of_a_cold_page_asks_the_medium_for_one_page() {
+        const PAGES: usize = 8;
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.set_page_cache_slots_for_test(PAGES * 2);
+        let path = "/data/models/.staging/window.gguf";
+        let name = stage_block_backed_artifact(&mut vfs, path, PAGES, 0x22);
+        memory_reset_reads(&name);
+
+        // A read that starts in the middle of a page, as a positioned read of a
+        // tensor that does not begin on a page boundary does.
+        let mut window = alloc::vec![0u8; SYSCALL_READ_WINDOW];
+        let read = vfs.read_file_range(path, 100, &mut window).expect("read");
+        assert_eq!(read, SYSCALL_READ_WINDOW);
+        assert_eq!(
+            memory_read_count(&name),
+            1,
+            "one cold read costs one device read, of the page it lands in"
+        );
+        assert_eq!(
+            memory_read_bytes(&name),
+            PAGE_CACHE_PAGE_SIZE as u64,
+            "the device read is the whole page the cache holds, and nothing more"
+        );
+
+        // The reads that follow inside that same page touch no device. Fourteen more
+        // windows fit after byte 100 without crossing into the next page.
+        for step in 1..15 {
+            let offset = 100 + step * SYSCALL_READ_WINDOW;
+            assert!(offset + SYSCALL_READ_WINDOW <= PAGE_CACHE_PAGE_SIZE);
+            let read = vfs.read_file_range(path, offset, &mut window).expect("read");
+            assert_eq!(read, SYSCALL_READ_WINDOW);
+        }
+        assert_eq!(
+            memory_read_count(&name),
+            1,
+            "the rest of the page is served from the cache"
+        );
+        let (slices, served) = vfs.page_cache_served_for_test();
+        assert_eq!(slices, 14, "fourteen further slices were answered by the cache");
+        assert_eq!(served, 14 * SYSCALL_READ_WINDOW as u64);
+
+        // Walking the whole artifact this way asks the medium once per page.
+        let _ = scan_artifact(&vfs, path, PAGES * PAGE_CACHE_PAGE_SIZE);
+        assert_eq!(
+            memory_read_count(&name),
+            PAGES as u64,
+            "a full scan of the artifact costs one device read per page"
+        );
+        assert_eq!(
+            memory_read_bytes(&name),
+            (PAGES * PAGE_CACHE_PAGE_SIZE) as u64,
+            "and the medium moved each byte of it exactly once"
+        );
+    }
+
+    /// A resident page is not authority to read one.
+    ///
+    /// WHY this is the isolation case for the cache: the cache is one table
+    /// shared by every task, so the question that has to be answered is whether
+    /// a page another task brought into it can be reached by a caller the VFS
+    /// would have refused. Task A reads the artifact's first page, so the page
+    /// is resident. Task B holds a filesystem capability scoped to a different
+    /// inode and a descriptor on the same file; its positioned read is refused
+    /// exactly as it would be with an empty cache, and the cache still holds
+    /// the page it was asked for.
+    #[test]
+    fn vfs_a_cached_page_is_not_a_way_past_the_capability_check() {
+        const PAGES: usize = 2;
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.set_page_cache_slots_for_test(PAGES * 2);
+        let path = "/data/models/.staging/isolated.gguf";
+        let model_id = vfs.create_block_backed_file(path);
+        let reader = TaskId(1601);
+        let stranger = TaskId(1602);
+        let reader_caps = stream_caps(reader);
+        let reader_fd = vfs
+            .allocate_fd(reader, model_id, Rights::READ | Rights::WRITE)
+            .expect("the reader's descriptor");
+        let payload: Vec<u8> = (0..PAGES * PAGE_CACHE_PAGE_SIZE).map(|i| (i % 251) as u8).collect();
+        vfs.write(reader, &reader_caps, 0, reader_fd, &payload).expect("payload");
+
+        let mut window = alloc::vec![0u8; SYSCALL_READ_WINDOW];
+        vfs.read_file_range(path, 0, &mut window).expect("the reader's scan");
+        assert_eq!(&window[..payload.len().min(window.len())], &payload[..payload.len().min(window.len())]);
+        vfs.read_file_range(path, PAGE_CACHE_PAGE_SIZE, &mut window).expect("the reader's second page");
+        assert_eq!(
+            vfs.page_cache_present_for_test(),
+            PAGES,
+            "the artifact's pages are resident in the cache"
+        );
+
+        // The stranger holds a descriptor on the same inode -- the state a
+        // confused deputy or a recycled fd table entry reaches -- but a
+        // capability that names another file.
+        let mut scoped_elsewhere = CapabilityTable::new_for_task(stranger, 8);
+        let stranger_fd = vfs
+            .allocate_fd(stranger, model_id, Rights::READ)
+            .expect("the stranger's descriptor");
+        let other = vfs.create_file("/data/models/.staging/other.gguf", b"another payload", false);
+        scoped_elsewhere
+            .insert(Capability {
+                id: CapabilityId(16021),
+                cap_type: CapabilityType::FileSystemRead,
+                rights: Rights::READ,
+                object_id: other.0,
+            })
+            .expect("a read capability scoped to another inode");
+        assert_eq!(
+            vfs.read_at(stranger, &scoped_elsewhere, 0, stranger_fd, 0, &mut window)
+                .err(),
+            Some(FsError::PermissionDenied),
+            "a resident page grants no read to a caller without authority over it"
+        );
+        assert_eq!(
+            vfs.read_at(stranger, &scoped_elsewhere, 0, stranger_fd, PAGE_CACHE_PAGE_SIZE, &mut window)
+                .err(),
+            Some(FsError::PermissionDenied),
+            "and naming a position inside the resident page changes nothing"
+        );
+
+        // The reader is still served, from the page the refusal did not drop.
+        vfs.read_file_range(path, 0, &mut window).expect("the reader still reads");
+        assert_eq!(&window[..payload.len().min(window.len())], &payload[..payload.len().min(window.len())]);
+        assert_eq!(
+            vfs.page_cache_present_for_test(),
+            PAGES,
+            "a refused read neither serves the cache's bytes nor drops the page"
+        );
+    }
+
+    /// What the removed scratch cost, measured so the number is on record.
+    ///
+    /// WHY it stays: the read path used to allocate and zero a whole 64 KiB page
+    /// at the top of every block-backed read, before it looked at the cache at
+    /// all, and the only way to keep that from coming back is to know what one
+    /// of them costs. This case measures exactly that work -- a 64 KiB vector, a
+    /// zero fill, a drop -- over the same 4,096 reads the scan makes, so anyone
+    /// comparing a future read path against this one has the figure in front of
+    /// them rather than a memory of it.
+    #[test]
+    fn vfs_a_page_sized_scratch_costs_more_than_the_read_it_serves() {
+        use std::time::Instant;
+        const READS: usize = 4096;
+        const ROUNDS: usize = 5;
+        let mut best_us = u128::MAX;
+        for _ in 0..ROUNDS {
+            let started = Instant::now();
+            for _ in 0..READS {
+                let mut scratch: Vec<u8> = Vec::new();
+                assert!(scratch.try_reserve(PAGE_CACHE_PAGE_SIZE).is_ok());
+                scratch.resize(PAGE_CACHE_PAGE_SIZE, 0);
+                // WHY the black box: without a use the optimiser is free to
+                // drop the zero fill, and then the case would measure nothing
+                // and report it as cheap.
+                core::hint::black_box(&scratch);
+            }
+            best_us = best_us.min(started.elapsed().as_micros());
+        }
+        let per_read_us = best_us as f64 / READS as f64;
+        println!(
+            "[page-cache] one 64 KiB scratch page costs {:.2} us per read ({} reads, {} rounds, min {} us)",
+            per_read_us, READS, ROUNDS, best_us
+        );
+        assert!(
+            per_read_us > 1.0,
+            "a whole page of kernel heap zeroed for a four-kilobyte read is not free: {} us per read",
+            per_read_us
+        );
+    }
     /// Resizing a device-held file has to resize the device's copy, or the next
     /// restore undoes the call.
     #[test]
