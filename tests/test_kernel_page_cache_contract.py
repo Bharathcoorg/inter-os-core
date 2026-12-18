@@ -40,7 +40,14 @@ def test_the_cache_is_bounded_by_a_kernel_constant_and_never_zero():
 def test_the_cache_evicts_and_keeps_a_served_page_over_a_colder_one():
     region = _cache_region()
     assert "fn victim(&mut self, cap: usize) -> usize" in region
-    assert "slot.referenced = true;" in region
+    # The page served by get() is the one the hand protects: the referenced mark
+    # is set in get() and nowhere else ever sets a page referenced, so the page
+    # merely loaded for the read it was loaded for is deliberately left unmarked.
+    assert "self.slots[index].referenced = true;" in region
+    assert region.count("referenced = true;") == 1
+    # The load-path copy that answers the read a page was just loaded for is the
+    # second-chance rule's boundary -- it must exist and it must not mark.
+    assert "fn copy_slice(&self, index: usize, in_page: usize, n: usize, out: &mut [u8]) -> bool" in region
     assert "fn invalidate(&mut self, inode: u64)" in region
     assert "fn invalidate_range(&mut self, inode: u64, offset: usize, len: usize)" in region
     # The page range a write covers is computed without wrapping.
@@ -67,8 +74,14 @@ def test_the_cache_never_serves_bytes_past_the_recorded_length():
     # The read is clamped by the inode's own length before the cache is asked.
     assert "let want = core::cmp::min(size - offset, buf.len());" in VFS
     # A page whose backing is shorter than the slice asked for is a miss, not
-    # a short answer.
-    assert "if n == take {" in VFS
+    # a short answer: the copy out of a cached page is bounded by the bytes the
+    # device actually recorded.
+    assert "if slot.valid < in_page + n {" in VFS
+    # The cached-serve path clamps with the recorded length, computed without
+    # wrapping, and only answers a slice that length can cover.
+    assert "let avail = slot.valid.saturating_sub(in_page);" in VFS
+    assert "if avail >= take {" in VFS
+    assert "buf[done..done + take].copy_from_slice(&slot.data[in_page..in_page + take]);" in VFS
 
 
 def test_the_cache_cannot_abort_the_kernel_on_a_full_heap():

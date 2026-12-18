@@ -757,13 +757,6 @@ impl PageCache {
         // next reader of that page -- a page the reader never asked the
         // device for. An empty slot can only be refilled, so a failed fill is
         // a hole and not a lie about what the cache holds.
-        // WHY the slot is emptied BEFORE the device is asked: the device writes
-        // into this buffer, so a read that comes back short leaves the buffer
-        // holding the new page's bytes in front of the old page's bytes. A
-        // slot that still named the old page would hand those bytes to the
-        // next reader of that page -- a page the reader never asked the
-        // device for. An empty slot can only be refilled, so a failed fill is
-        // a hole and not a lie about what the cache holds.
         slot.present = false;
         slot.referenced = false;
         slot.valid = 0;
@@ -6877,6 +6870,84 @@ mod tests {
         assert_eq!(&read_back[..CHUNK_BYTES], &first[..], "the restored bytes are the written bytes");
     }
 
+    /// A restart that re-creates a device-held file under the same persisted
+    /// inode id must not serve the pages the earlier payload left in the cache.
+    ///
+    /// WHY this is the case the cache has to get right: a restart re-creates
+    /// inodes under the ids the snapshot carries, so the id that named one
+    /// payload can name another holding different bytes -- a fresh install over
+    /// the same block-store name. The cache is keyed by that id, so a page left
+    /// from the previous payload would be served for the file the id names now,
+    /// and the reader would see bytes the device no longer holds. The restore
+    /// drops the cache before it rebuilds, so the read after it answers from the
+    /// device.
+    #[test]
+    fn vfs_a_restore_under_a_persisted_id_does_not_serve_the_previous_files_pages() {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.test_backing_device.set(Some(true));
+        vfs.mkdir("/data");
+        vfs.mkdir("/data/models");
+        vfs.mkdir("/data/models/.staging");
+        let path = "/data/models/.staging/persisted.gguf";
+        let id = vfs.create_block_backed_file(path);
+        let persisted = id.0;
+        let name = spill_path_for(path);
+        let task_id = TaskId(1602);
+        let caps = stream_caps(task_id);
+        let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
+        let first: Vec<u8> = (0..PAGE_CACHE_PAGE_SIZE * 2)
+            .map(|i| (i.wrapping_mul(3).wrapping_add(5) % 251) as u8)
+            .collect();
+        vfs.write(task_id, &caps, 0, fd, &first).expect("first payload");
+
+        // Warm the cache: page 0 is resident under the persisted id.
+        let mut warm = alloc::vec![0u8; PAGE_CACHE_PAGE_SIZE];
+        assert_eq!(
+            vfs.read_file_range(path, 0, &mut warm).expect("warm read"),
+            PAGE_CACHE_PAGE_SIZE
+        );
+        assert_eq!(&warm[..], &first[..PAGE_CACHE_PAGE_SIZE]);
+        assert_eq!(
+            vfs.page_cache_present_for_test(),
+            1,
+            "page 0 is cached under the persisted id"
+        );
+
+        // Persist the tree, so a later restart re-creates the inode under the
+        // id it holds now.
+        vfs.persist_metadata_snapshot().expect("the metadata half is published");
+        vfs.persist_data_snapshot().expect("the data half is published");
+
+        // The device now holds a different payload for the same name.
+        let second: Vec<u8> = (0..PAGE_CACHE_PAGE_SIZE * 2)
+            .map(|i| 0xE0u8.wrapping_add((i % 31) as u8))
+            .collect();
+        memory_write(&name, &second);
+
+        // The restart: both halves restore, re-creating the inode under the
+        // persisted id with the bytes the device holds now.
+        vfs.restore_metadata_snapshot();
+        vfs.restore_data_snapshot();
+        let restored_id = vfs.lookup(path).expect("the file is restored");
+        assert_eq!(restored_id.0, persisted, "the id is the persisted one");
+
+        let mut after = alloc::vec![0u8; PAGE_CACHE_PAGE_SIZE];
+        assert_eq!(
+            vfs.read_file_range(path, 0, &mut after).expect("read after the restore"),
+            PAGE_CACHE_PAGE_SIZE
+        );
+        assert_eq!(
+            &after[..],
+            &second[..PAGE_CACHE_PAGE_SIZE],
+            "the reader sees the device's current bytes, not the earlier payload's pages"
+        );
+        assert_eq!(
+            vfs.page_cache_present_for_test(),
+            1,
+            "the fresh read cached the restored page, so the cache no longer holds the old one"
+        );
+    }
+
     /// A length that came from the device is a promise the device has to keep.
     #[test]
     fn vfs_a_device_held_file_the_device_lost_reports_integrity_loss() {
@@ -7739,6 +7810,285 @@ mod tests {
             per_read_us
         );
     }
+    /// A device-held file shortened and then grown back must not serve the pages
+    /// it held before the shrink.
+    ///
+    /// WHY this is its own case: a truncate is a resize, and a resize that moves
+    /// the file's end twice -- down and then back up -- leaves the device
+    /// publishing bytes the earlier payload did not have: zeroes in the region
+    /// between the new, shrunk end and the old one. The resize drops the whole
+    /// inode's pages, so the grow is answered from the device; a resize that did
+    /// not would hand the reader the pages cached for the longer file, and the
+    /// reader would see a length the device no longer publishes.
+    #[test]
+    fn vfs_a_shorten_then_regrow_resize_never_serves_the_removed_pages() {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.set_page_cache_slots_for_test(4);
+        vfs.mkdir("/data");
+        vfs.mkdir("/data/models");
+        let path = "/data/models/.staging/regrow.gguf";
+        let id = vfs.create_block_backed_file(path);
+        let task_id = TaskId(1601);
+        let caps = stream_caps(task_id);
+        let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
+        let pages = 3usize;
+        let payload: Vec<u8> = (0..PAGE_CACHE_PAGE_SIZE * pages)
+            .map(|i| (i.wrapping_mul(7).wrapping_add(1) % 251) as u8)
+            .collect();
+        vfs.write(task_id, &caps, 0, fd, &payload).expect("payload");
+
+        // Warm the cache: every page of the long payload is resident.
+        let mut whole = alloc::vec![0u8; payload.len()];
+        assert_eq!(vfs.read_file_range(path, 0, &mut whole).expect("read"), payload.len());
+        assert_eq!(&whole[..], &payload[..]);
+        assert_eq!(vfs.page_cache_present_for_test(), pages, "the whole payload is resident");
+
+        // Shrink to a stub, then grow back to the original length. The device now
+        // publishes zeroes for everything past byte 128.
+        vfs.truncate(task_id, fd, 128).expect("shrink");
+        vfs.truncate(task_id, fd, PAGE_CACHE_PAGE_SIZE * pages).expect("grow back");
+        assert_eq!(vfs.inodes[&id].size, PAGE_CACHE_PAGE_SIZE * pages);
+
+        // Page 1 is entirely inside the region the grow zero-filled, so it has to
+        // be all zeroes -- not the bytes the long payload once had.
+        let mut second = alloc::vec![0u8; PAGE_CACHE_PAGE_SIZE];
+        assert_eq!(
+            vfs.read_file_range(path, PAGE_CACHE_PAGE_SIZE, &mut second).expect("page 1 again"),
+            PAGE_CACHE_PAGE_SIZE
+        );
+        assert!(
+            second.iter().all(|byte| *byte == 0),
+            "a page the grow zero-filled is served as zeroes, not the removed payload's bytes"
+        );
+        // Page 0 shows the surviving head beside the zero-filled tail.
+        let mut first = alloc::vec![0u8; PAGE_CACHE_PAGE_SIZE];
+        assert_eq!(
+            vfs.read_file_range(path, 0, &mut first).expect("page 0 again"),
+            PAGE_CACHE_PAGE_SIZE
+        );
+        assert_eq!(&first[..128], &payload[..128], "the bytes under the new, shrunk end survive");
+        assert!(
+            first[128..].iter().all(|byte| *byte == 0),
+            "the bytes past the shrunk end are the device's zeroes, not the removed payload's"
+        );
+    }
+
+    /// A device `read_at` for the cache's own unit tests that answers a whole
+    /// page whose bytes are the offset, so a slot a later fill wrote is
+    /// distinguishable from one an earlier payload left behind.
+    fn cache_probe_read_at(_name: &str, offset: u64, out: &mut [u8]) -> Option<usize> {
+        let mut marker = offset;
+        for byte in out.iter_mut() {
+            *byte = (marker & 0xff) as u8;
+            marker = marker.wrapping_add(1);
+        }
+        Some(out.len())
+    }
+
+    /// A device `read_at` for the cache's own unit tests that answers only a
+    /// prefix of the page asked for, as a device whose payload is shorter than
+    /// the inode records does.
+    fn short_probe_read_at(_name: &str, _offset: u64, out: &mut [u8]) -> Option<usize> {
+        let take = core::cmp::min(out.len(), 64);
+        for byte in out[..take].iter_mut() {
+            *byte = 0xEE;
+        }
+        Some(take)
+    }
+
+    /// A cached page that holds fewer bytes than the read asks for must not
+    /// answer that read.
+    ///
+    /// WHY this is its own case: a page is filled with the bytes the device
+    /// held for it at the time, so a page cached while the file was short
+    /// holds only those bytes. The file can then grow under a write that lands
+    /// on a LATER page -- that write invalidates the pages it covers, not the
+    /// pages before them -- so the short page stays cached while the file is
+    /// now longer. A read that spans the old, short page and the region past
+    /// it asks for more bytes than the cached page holds. The cache must
+    /// answer that read from the device, because the page it holds is a prefix
+    /// of the file and not the file.
+    ///
+    /// WHY the assertion is about what the cache DID and not about the bytes
+    /// the reader got: the bytes past the short page are zeroes in the cached
+    /// page's buffer and zeroes in the device's gap, so the reader sees the
+    /// same bytes either way. What differs is where they came from, and the
+    /// cache's own served-byte counter is the instrument that says so. The
+    /// counter exists for exactly this: a test that can state what the cache
+    /// actually did rather than what it was asked to do.
+    #[test]
+    fn vfs_a_cached_page_shorter_than_the_read_does_not_answer_it() {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.mkdir("/data");
+        vfs.mkdir("/data/models");
+        vfs.mkdir("/data/models/.staging");
+        let path = "/data/models/.staging/grow.gguf";
+        let id = vfs.create_block_backed_file(path);
+        let task_id = TaskId(1603);
+        let caps = stream_caps(task_id);
+        let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
+
+        // A short file. Its only page is filled with the sixteen bytes it
+        // holds, so the cached page records sixteen valid bytes.
+        let head: Vec<u8> = (0..16u8).collect();
+        vfs.write(task_id, &caps, 0, fd, &head).expect("the short payload");
+        let mut first = alloc::vec![0u8; 16];
+        assert_eq!(vfs.read_file_range(path, 0, &mut first).expect("read"), 16);
+        assert_eq!(&first[..], &head[..]);
+
+        // The file grows under a write that lands two pages on, so the first
+        // page's cached copy is NOT among the pages the write invalidates.
+        let table = vfs.task_file_tables.get_mut(&task_id).expect("table");
+        table[fd.0 as usize]
+            .as_mut()
+            .expect("handle")
+            .offset = PAGE_CACHE_PAGE_SIZE * 2;
+        vfs.write(task_id, &caps, 0, fd, &head)
+            .expect("the far write");
+        assert_eq!(vfs.inodes[&id].size, PAGE_CACHE_PAGE_SIZE * 2 + 16);
+
+        // A read that asks for more than the cached page holds.
+        let (slices_before, bytes_before) = vfs.page_cache_served_for_test();
+        let mut wide = alloc::vec![0u8; 4096];
+        assert_eq!(
+            vfs.read_file_range(path, 0, &mut wide).expect("the wide read"),
+            4096
+        );
+        assert_eq!(
+            &wide[..16],
+            &head[..],
+            "the bytes the device holds are the bytes the reader gets"
+        );
+        assert!(
+            wide[16..].iter().all(|byte| *byte == 0),
+            "the region the device never held reads as zeroes"
+        );
+
+        let (slices_after, bytes_after) = vfs.page_cache_served_for_test();
+        assert_eq!(
+            (slices_after, bytes_after),
+            (slices_before, bytes_before),
+            "the cache answered a read its page could not cover: it served {} \
+             bytes from a page that held 16",
+            bytes_after - bytes_before
+        );
+    }
+
+    /// The cache must refuse a slot its runtime cap no longer covers, on both
+    /// the fill path and the serve path.
+    ///
+    /// WHY this is the case the shrinking cap needs: the runtime RAM telemetry
+    /// may lower the cap after the cache was built, so slots the cap no longer
+    /// covers are still in the vector. The fill path releases them and their
+    /// buffers, and the serve path must never reach them either -- otherwise a
+    /// page the cache may no longer hold would still be served from a slot the
+    /// telemetry had ruled out.
+    #[test]
+    fn vfs_the_cache_respects_a_cap_the_ram_telemetry_lowered() {
+        let name = "/probe";
+        let mut cache = PageCache::pinned(4);
+        for page in 0..4u64 {
+            let fill = cache.load_from_device(
+                9,
+                page,
+                cache_probe_read_at,
+                name,
+                (page as usize) * PAGE_CACHE_PAGE_SIZE,
+                PAGE_CACHE_PAGE_SIZE,
+            );
+            assert!(matches!(fill, PageFill::Cached), "page {} filled while the cap was four", page);
+        }
+        assert_eq!(cache.present(), 4, "four slots hold pages");
+        assert!(cache.find(9, 3).is_some(), "page 3 is reachable while the cache may hold four slots");
+
+        // The RAM telemetry lowers the ceiling to two slots at runtime.
+        cache.max_slots = 2;
+        assert_eq!(cache.cap(), 2, "the cache may hold two slots now");
+
+        // The fill path releases the slots the lowered cap no longer covers.
+        let fill = cache.load_from_device(
+            9,
+            4,
+            cache_probe_read_at,
+            name,
+            4 * PAGE_CACHE_PAGE_SIZE,
+            PAGE_CACHE_PAGE_SIZE,
+        );
+        assert!(matches!(fill, PageFill::Cached), "page 4 fills within the lowered cap");
+        assert!(!cache.slots[2].present, "the fill path dropped the slot past the cap");
+        assert!(!cache.slots[3].present, "the fill path dropped the other slot past the cap");
+        assert_eq!(cache.slots[2].data.len(), 0, "the dropped slot released its buffer");
+
+        // The serve path must refuse a slot past the lowered cap even when that
+        // slot is present again and names the page being sought: the `.take(cap)`
+        // in `find`, not the slot's own state, is what keeps it unreachable.
+        cache.slots[2].inode = 9;
+        cache.slots[2].page_index = 0;
+        cache.slots[2].valid = PAGE_CACHE_PAGE_SIZE;
+        cache.slots[2].data = alloc::vec![0xEEu8; PAGE_CACHE_PAGE_SIZE];
+        cache.slots[2].present = true;
+        cache.slots[0].inode = 42;
+        assert!(cache.find(9, 0).is_none(), "a slot past the lowered cap is not served");
+        assert!(cache.get(9, 0).is_none(), "and get() refuses it too");
+    }
+
+    /// Copying a slice out of a cached page must never read past the page's
+    /// valid bytes, even when the caller asks for more.
+    ///
+    /// WHY this is fail-closed and not a short answer: `valid` is the only count
+    /// of bytes the device actually gave, and the tail of a page buffer past it
+    /// is not the file's. Handing those bytes over would answer a read with
+    /// content the inode tree cannot vouch for, so the copy refuses instead.
+    #[test]
+    fn vfs_copying_a_page_refuses_bytes_past_its_valid_end() {
+        let mut cache = PageCache::pinned(2);
+        cache.slots.push(CachePage {
+            inode: 5,
+            page_index: 0,
+            valid: 100,
+            present: true,
+            referenced: false,
+            data: alloc::vec![0x11u8; PAGE_CACHE_PAGE_SIZE],
+        });
+        let mut out = alloc::vec![0u8; 200];
+        assert!(
+            !cache.copy_slice(0, 0, 200, &mut out),
+            "copy_slice refuses a slice that ends past valid"
+        );
+        assert!(
+            !cache.copy_slice(0, 50, 60, &mut out),
+            "and one that starts inside valid but ends past it"
+        );
+        assert!(
+            cache.copy_slice(0, 0, 100, &mut out),
+            "a slice entirely inside valid is served"
+        );
+        assert!(out[..100].iter().all(|byte| *byte == 0x11), "and it carries the page's bytes");
+        assert!(!cache.present().eq(&0), "the page is still present after a refused copy");
+    }
+
+    /// A page the device will not fill whole leaves valid at the empty boundary,
+    /// not the short count it handed back.
+    ///
+    /// WHY this matters: the read path fills a page by reading the device
+    /// straight into the slot, so a short read puts the new page's bytes in front
+    /// of whatever the slot held. If that short count were committed as the
+    /// page's valid length, a later reader would be served those partial bytes
+    /// for the page; keeping valid at zero and the slot empty means the reader
+    /// is told the payload is not intact instead.
+    #[test]
+    fn vfs_a_page_the_device_will_not_fill_whole_leaves_valid_at_zero_not_the_short_count() {
+        let mut cache = PageCache::pinned(2);
+        let fill = cache.load_from_device(3, 0, short_probe_read_at, "/probe", 0, PAGE_CACHE_PAGE_SIZE);
+        assert!(
+            matches!(fill, PageFill::Short(_)),
+            "a page the device will not fill whole is reported, not committed"
+        );
+        assert_eq!(cache.slots[0].valid, 0, "valid stays at the empty boundary, not the 64-byte short count");
+        assert!(!cache.slots[0].present, "the slot is empty, so it cannot be served");
+        assert!(cache.find(3, 0).is_none(), "and it names no page a reader could match");
+    }
+
     /// Resizing a device-held file has to resize the device's copy, or the next
     /// restore undoes the call.
     #[test]
