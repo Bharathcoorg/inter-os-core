@@ -592,15 +592,22 @@ impl SignaturePolicy {
                 return Err(SignatureError::AlgorithmNotPermitted);
             }
         }
+        for algorithm in algorithm_list(self.required) {
+            if !envelope
+                .entries
+                .iter()
+                .any(|entry| entry.algorithm == algorithm)
+            {
+                return Err(SignatureError::MissingRequiredAlgorithm);
+            }
+        }
         let message = envelope.signed_message();
         for algorithm in algorithm_list(self.required) {
-            let Some(entry) = envelope
+            let entry = envelope
                 .entries
                 .iter()
                 .find(|entry| entry.algorithm == algorithm)
-            else {
-                return Err(SignatureError::MissingRequiredAlgorithm);
-            };
+                .ok_or(SignatureError::MissingRequiredAlgorithm)?;
             if !verifier.verify(algorithm, &entry.key_id, &message, &entry.signature) {
                 return Err(SignatureError::SignatureInvalid);
             }
@@ -783,6 +790,57 @@ mod tests {
         assert_eq!(error, SignatureError::SignatureInvalid);
     }
 
+    #[test]
+    fn a_bad_classical_signature_is_refused_even_when_the_post_quantum_one_is_good() {
+        let policy = SignaturePolicy::hybrid(
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        );
+        let mut envelope = envelope_with(&[
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        ]);
+        envelope.entries[0].signature[0] ^= 0xff;
+        assert_eq!(
+            policy.verify(&envelope, &envelope.payload_digest, &TestVerifier),
+            Err(SignatureError::SignatureInvalid)
+        );
+    }
+
+    #[test]
+    fn all_required_algorithms_are_present_before_any_signature_is_verified() {
+        struct CountingVerifier<'a>(&'a core::cell::Cell<usize>);
+
+        impl SignatureVerifier for CountingVerifier<'_> {
+            fn verify(
+                &self,
+                _algorithm: SignatureAlgorithm,
+                _key_id: &[u8; KEY_ID_LEN],
+                _message: &[u8],
+                _signature: &[u8],
+            ) -> bool {
+                self.0.set(self.0.get() + 1);
+                false
+            }
+        }
+
+        let policy = SignaturePolicy::hybrid(
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::MlDsa65,
+        );
+        let envelope = envelope_with(&[SignatureAlgorithm::Ed25519]);
+        let calls = core::cell::Cell::new(0);
+        assert_eq!(
+            policy.verify(
+                &envelope,
+                &envelope.payload_digest,
+                &CountingVerifier(&calls),
+            ),
+            Err(SignatureError::MissingRequiredAlgorithm)
+        );
+        assert_eq!(calls.get(), 0, "a partial envelope reached the verifier");
+    }
+
     /// The envelope's algorithm list is inside every signature, so an attacker
     /// who downgrades the list invalidates the signatures that were left.
     #[test]
@@ -797,12 +855,17 @@ mod tests {
         ]);
         // Claim the envelope is classical only, without re-signing it.
         envelope.entries.retain(|entry| entry.algorithm == SignatureAlgorithm::Ed25519);
-        let error = policy
-            .verify(&envelope, &envelope.payload_digest, &TestVerifier)
-            .expect_err("an edited algorithm list must not verify");
         assert_eq!(
-            error,
-            SignatureError::SignatureInvalid,
+            policy.verify(&envelope, &envelope.payload_digest, &TestVerifier),
+            Err(SignatureError::MissingRequiredAlgorithm)
+        );
+        assert_eq!(
+            SignaturePolicy::classical_only().verify(
+                &envelope,
+                &envelope.payload_digest,
+                &TestVerifier,
+            ),
+            Err(SignatureError::SignatureInvalid),
             "the classical signature no longer covers the edited algorithm list"
         );
     }

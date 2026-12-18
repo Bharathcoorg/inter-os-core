@@ -24,7 +24,7 @@
 //! or as a guarantee that the device resists a quantum attack.
 
 use crate::sha3::{Shake128, Shake256};
-use crate::zeroize::zeroize_bytes;
+use crate::zeroize::{zeroize_bytes, Zeroizing};
 
 const N: usize = 256;
 const Q: i32 = 8_380_417;
@@ -391,14 +391,18 @@ fn vector_scale(poly: &Vector, scalar: i32, length: usize) -> Vector {
 /// and every element of the secret vector is multiplied by that one
 /// polynomial. Multiplying slot by slot would leave every element but the
 /// first one zero.
-fn vector_mul_by_poly(poly: &Poly, vector: &Vector, length: usize) -> Vector {
+/// WHY the result is a `Zeroizing`: the vector holds the secret vector `s1`,
+/// `s2` or `t0` scaled by the challenge, and a copy of it that outlives the
+/// scope would stay in the stack frame after the signature is done. The
+/// wrapper wipes it on every way out of the scope, including the error path.
+fn vector_mul_by_poly(poly: &Poly, vector: &Vector, length: usize) -> Zeroizing<Vector> {
     let mut result = [[0i32; N]; 8];
     for index in 0..length {
         for coefficient in 0..N {
             result[index][coefficient] = mul_mod(poly[coefficient], vector[index][coefficient]);
         }
     }
-    result
+    Zeroizing::new(result)
 }
 
 fn vector_dot(left: &Vector, right: &Vector, length: usize) -> Poly {
@@ -449,6 +453,12 @@ impl Xof128 {
     }
 }
 
+impl Drop for Xof128 {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.block);
+    }
+}
+
 /// A SHAKE256 output stream that yields bytes on demand.
 struct Xof256 {
     squeezer: Shake256,
@@ -475,6 +485,12 @@ impl Xof256 {
         let byte = self.block[self.position];
         self.position += 1;
         byte
+    }
+}
+
+impl Drop for Xof256 {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.block);
     }
 }
 
@@ -520,13 +536,17 @@ fn matrix_row(rho: &[u8; 32], row: usize, params: &Params) -> Vector {
 }
 
 /// The product `A * v`.
-fn matrix_vector_mul(rho: &[u8; 32], vector: &Vector, params: &Params) -> Vector {
+///
+/// WHY the result is a `Zeroizing`: the vector is the secret one multiplied by
+/// the public matrix, and a copy of it that outlives the scope would stay in
+/// the stack frame after the signature is done.
+fn matrix_vector_mul(rho: &[u8; 32], vector: &Vector, params: &Params) -> Zeroizing<Vector> {
     let mut result = [[0i32; N]; 8];
     for row in 0..params.k {
         let polynomials = matrix_row(rho, row, params);
         result[row] = vector_dot(&polynomials, vector, params.l);
     }
-    result
+    Zeroizing::new(result)
 }
 
 /// Samples a polynomial with coefficients in `[-eta, eta]` (FIPS 204,
@@ -536,10 +556,10 @@ fn matrix_vector_mul(rho: &[u8; 32], vector: &Vector, params: &Params) -> Vector
 /// implementation takes the low nibble of a byte before the high one, and the
 /// published vectors depend on that order.
 fn sample_eta_poly(seed: &[u8; 64], eta: i32, nonce: u16) -> Poly {
-    let mut input = [0u8; 66];
+    let mut input = Zeroizing::new([0u8; 66]);
     input[..64].copy_from_slice(seed);
     input[64..66].copy_from_slice(&nonce.to_le_bytes());
-    let mut stream = Xof256::new(&input);
+    let mut stream = Xof256::new(input.as_slice());
     let mut poly = [0i32; N];
     let mut count = 0usize;
     while count < N {
@@ -570,12 +590,16 @@ fn sample_eta_poly(seed: &[u8; 64], eta: i32, nonce: u16) -> Poly {
 }
 
 /// Expands a vector of short polynomials (FIPS 204, Algorithm 33).
-fn expand_s(seed: &[u8; 64], eta: i32, count: usize, base: u16) -> Vector {
+///
+/// WHY the result is a `Zeroizing`: this vector IS the secret `s1` or `s2`, and
+/// it must never exist unwrapped, even for the moment between this function
+/// returning and the caller owning it.
+fn expand_s(seed: &[u8; 64], eta: i32, count: usize, base: u16) -> Zeroizing<Vector> {
     let mut vector = [[0i32; N]; 8];
     for index in 0..count {
         vector[index] = sample_eta_poly(seed, eta, base + index as u16);
     }
-    vector
+    Zeroizing::new(vector)
 }
 
 /// Samples the challenge polynomial with `tau` non-zero coefficients
@@ -608,28 +632,31 @@ fn sample_challenge(challenge: &[u8], tau: usize) -> Poly {
 /// Samples a polynomial with coefficients in `[-(gamma1 - 1), gamma1]`
 /// (FIPS 204, Algorithm 34).
 fn sample_gamma1_poly(seed: &[u8; 64], nonce: u16, params: &Params) -> Poly {
-    let mut input = [0u8; 66];
+    let mut input = Zeroizing::new([0u8; 66]);
     input[..64].copy_from_slice(seed);
     input[64..66].copy_from_slice(&nonce.to_le_bytes());
-    let mut stream = Xof256::new(&input);
+    let mut stream = Xof256::new(input.as_slice());
     let byte_len = N * params.z_bits / 8;
-    let mut bytes = [0u8; 640];
+    let mut bytes = Zeroizing::new([0u8; 640]);
     stream.squeezer.squeeze(&mut bytes[..byte_len]);
     unpack_signed_poly(&bytes[..byte_len], params.z_bits, params.gamma1)
 }
 
 /// The mask vector `y` (FIPS 204, Algorithm 35).
-fn expand_mask(seed: &[u8; 64], nonce_base: u16, params: &Params) -> Vector {
+///
+/// WHY the result is a `Zeroizing`: the mask is derived from the secret seed,
+/// and the vector the signer adds to the message is the mask itself.
+fn expand_mask(seed: &[u8; 64], nonce_base: u16, params: &Params) -> Zeroizing<Vector> {
     let mut vector = [[0i32; N]; 8];
     for index in 0..params.l {
         vector[index] = sample_gamma1_poly(seed, nonce_base + index as u16, params);
     }
-    vector
+    Zeroizing::new(vector)
 }
 
 /// Unpacks little-endian bit fields.
 fn unpack_bits(bytes: &[u8], bits: usize) -> [u32; N] {
-    let mut values = [0u32; N];
+    let mut values = Zeroizing::new([0u32; N]);
     for (index, value) in values.iter_mut().enumerate() {
         let base = index * bits;
         let mut result = 0u32;
@@ -641,7 +668,7 @@ fn unpack_bits(bytes: &[u8], bits: usize) -> [u32; N] {
         }
         *value = result;
     }
-    values
+    *values
 }
 
 /// Packs little-endian bit fields.
@@ -666,8 +693,12 @@ fn pack_unsigned_poly(poly: &Poly, bits: usize, output: &mut [u8]) {
 }
 
 fn pack_signed_poly(poly: &Poly, bits: usize, upper: i32, output: &mut [u8]) {
-    let values: [u32; N] = core::array::from_fn(|index| (upper - poly[index]) as u32);
-    pack_bits(&values, bits, output);
+    // The packed output is returned to the caller as the signature or secret
+    // key. This temporary representation has the same secrecy and is wiped.
+    let values = Zeroizing::new(core::array::from_fn::<_, N, _>(|index| {
+        (upper - poly[index]) as u32
+    }));
+    pack_bits(values.as_slice(), bits, output);
 }
 
 fn unpack_unsigned_poly(bytes: &[u8], bits: usize) -> Poly {
@@ -837,51 +868,68 @@ fn encode_secret_key(
     }
 }
 
-fn decode_secret_key(
-    encoded: &[u8],
-    params: &Params,
-) -> Result<([u8; 32], [u8; 32], [u8; 64], Vector, Vector, Vector), MlDsaError> {
+struct DecodedSecretKey {
+    rho: [u8; 32],
+    key: Zeroizing<[u8; 32]>,
+    tr: [u8; 64],
+    s1: Zeroizing<Vector>,
+    s2: Zeroizing<Vector>,
+    t0: Zeroizing<Vector>,
+}
+
+impl DecodedSecretKey {
+    fn new() -> Self {
+        DecodedSecretKey {
+            rho: [0u8; 32],
+            key: Zeroizing::new([0u8; 32]),
+            tr: [0u8; 64],
+            s1: Zeroizing::new([[0i32; N]; 8]),
+            s2: Zeroizing::new([[0i32; N]; 8]),
+            t0: Zeroizing::new([[0i32; N]; 8]),
+        }
+    }
+}
+
+fn decode_secret_key(encoded: &[u8], params: &Params) -> Result<DecodedSecretKey, MlDsaError> {
     if encoded.len() != params.secret_key_len {
         return Err(MlDsaError::InvalidSecretKey);
     }
-    let mut rho = [0u8; 32];
-    let mut key = [0u8; 32];
-    let mut tr = [0u8; 64];
-    rho.copy_from_slice(&encoded[..32]);
-    key.copy_from_slice(&encoded[32..64]);
-    tr.copy_from_slice(&encoded[64..128]);
+    // Construct the guards before copying any secret. A non-canonical s1/s2
+    // returns an error after partial decoding, and dropping this value wipes
+    // both the partially decoded polynomials and the key seed on that path.
+    let mut decoded = DecodedSecretKey::new();
+    decoded.rho.copy_from_slice(&encoded[..32]);
+    decoded.key.copy_from_slice(&encoded[32..64]);
+    decoded.tr.copy_from_slice(&encoded[64..128]);
     let secret_poly_len = N * params.eta_bits / 8;
     let mut offset = 128usize;
-    let mut s1 = [[0i32; N]; 8];
-    let mut s2 = [[0i32; N]; 8];
     for index in 0..params.l {
-        s1[index] = unpack_signed_poly(
+        decoded.s1[index] = unpack_signed_poly(
             &encoded[offset..offset + secret_poly_len],
             params.eta_bits,
             params.eta,
         );
-        if s1[index].iter().any(|value| value.abs() > params.eta) {
+        if decoded.s1[index].iter().any(|value| value.abs() > params.eta) {
             return Err(MlDsaError::InvalidSecretKey);
         }
         offset += secret_poly_len;
     }
     for index in 0..params.k {
-        s2[index] = unpack_signed_poly(
+        decoded.s2[index] = unpack_signed_poly(
             &encoded[offset..offset + secret_poly_len],
             params.eta_bits,
             params.eta,
         );
-        if s2[index].iter().any(|value| value.abs() > params.eta) {
+        if decoded.s2[index].iter().any(|value| value.abs() > params.eta) {
             return Err(MlDsaError::InvalidSecretKey);
         }
         offset += secret_poly_len;
     }
-    let mut t0 = [[0i32; N]; 8];
     for index in 0..params.k {
-        t0[index] = unpack_signed_poly(&encoded[offset..offset + 416], T0_BITS, T0_B);
+        decoded.t0[index] = unpack_signed_poly(&encoded[offset..offset + 416], T0_BITS, T0_B);
         offset += 416;
     }
-    Ok((rho, key, tr, s1, s2, t0))
+    Ok(decoded)
 }
 
 fn encode_w1(w1: &Vector, params: &Params, output: &mut [u8]) {
@@ -994,30 +1042,35 @@ fn keygen_internal(
     public_key: &mut [u8],
     secret_key: &mut [u8],
 ) {
-    let mut seed_input = [0u8; 34];
+    let mut seed_input = Zeroizing::new([0u8; 34]);
     seed_input[..32].copy_from_slice(seed);
     seed_input[32] = params.k as u8;
     seed_input[33] = params.l as u8;
-    let mut expanded = [0u8; 128];
-    Shake256::digest(&seed_input, &mut expanded);
+    let mut expanded = Zeroizing::new([0u8; 128]);
+    Shake256::digest(seed_input.as_slice(), expanded.as_mut_slice());
     let mut rho = [0u8; 32];
-    let mut rho_prime = [0u8; 64];
-    let mut key = [0u8; 32];
+    let mut rho_prime = Zeroizing::new([0u8; 64]);
+    let mut key = Zeroizing::new([0u8; 32]);
     rho.copy_from_slice(&expanded[..32]);
     rho_prime.copy_from_slice(&expanded[32..96]);
     key.copy_from_slice(&expanded[96..128]);
 
     let s1 = expand_s(&rho_prime, params.eta, params.l, 0);
-    let s2 = expand_s(&rho_prime, params.eta, params.k, params.l as u16);
+    let s2 = expand_s(
+        &rho_prime,
+        params.eta,
+        params.k,
+        params.l as u16,
+    );
 
-    let mut s1_hat = s1;
+    let mut s1_hat = Zeroizing::new(*s1);
     vector_ntt(&mut s1_hat, params.l);
     let mut t = matrix_vector_mul(&rho, &s1_hat, params);
     vector_inverse_ntt(&mut t, params.k);
-    let t = vector_add(&t, &s2, params.k);
+    let t = Zeroizing::new(vector_add(&t, &s2, params.k));
 
     let mut t1 = [[0i32; N]; 8];
-    let mut t0 = [[0i32; N]; 8];
+    let mut t0 = Zeroizing::new([[0i32; N]; 8]);
     for index in 0..params.k {
         for coefficient in 0..N {
             let (high, low) = power2round(t[index][coefficient]);
@@ -1049,7 +1102,14 @@ fn sign_internal(
     if context.len() > 255 {
         return Err(MlDsaError::ContextTooLong);
     }
-    let (rho, key, tr, s1, s2, t0) = decode_secret_key(secret_key, params)?;
+    let DecodedSecretKey {
+        rho,
+        key,
+        tr,
+        s1,
+        s2,
+        t0,
+    } = decode_secret_key(secret_key, params)?;
 
     let mut mu_hasher = Shake256::new();
     mu_hasher.update(&tr);
@@ -1057,19 +1117,19 @@ fn sign_internal(
     mu_hasher.update(&[context.len() as u8]);
     mu_hasher.update(context);
     mu_hasher.update(message);
-    let mut mu = [0u8; 64];
-    mu_hasher.finalize(&mut mu);
+    let mut mu = Zeroizing::new([0u8; 64]);
+    mu_hasher.finalize(mu.as_mut_slice());
 
     let mut rho_hasher = Shake256::new();
-    rho_hasher.update(&key);
+    rho_hasher.update(key.as_slice());
     rho_hasher.update(randomizer);
-    rho_hasher.update(&mu);
-    let mut rho_prime = [0u8; 64];
-    rho_hasher.finalize(&mut rho_prime);
+    rho_hasher.update(mu.as_slice());
+    let mut rho_prime = Zeroizing::new([0u8; 64]);
+    rho_hasher.finalize(rho_prime.as_mut_slice());
 
-    let mut s1_hat = s1;
-    let mut s2_hat = s2;
-    let mut t0_hat = t0;
+    let mut s1_hat = Zeroizing::new(*s1);
+    let mut s2_hat = Zeroizing::new(*s2);
+    let mut t0_hat = Zeroizing::new(*t0);
     vector_ntt(&mut s1_hat, params.l);
     vector_ntt(&mut s2_hat, params.k);
     vector_ntt(&mut t0_hat, params.k);
@@ -1083,26 +1143,26 @@ fn sign_internal(
         }
 
         let y = expand_mask(&rho_prime, nonce_base, params);
-        let mut y_hat = y;
+        let mut y_hat = Zeroizing::new(*y);
         vector_ntt(&mut y_hat, params.l);
         let mut w = matrix_vector_mul(&rho, &y_hat, params);
         vector_inverse_ntt(&mut w, params.k);
 
-        let mut w1 = [[0i32; N]; 8];
+        let mut w1 = Zeroizing::new([[0i32; N]; 8]);
         for index in 0..params.k {
             for coefficient in 0..N {
                 w1[index][coefficient] = high_bits(w[index][coefficient], params);
             }
         }
 
-        let mut w1_packed = [0u8; W1_PACKED_MAX_LEN];
+        let mut w1_packed = Zeroizing::new([0u8; W1_PACKED_MAX_LEN]);
         let w1_len = params.k * w1_poly_len(params);
         encode_w1(&w1, params, &mut w1_packed[..w1_len]);
 
         let mut challenge_hasher = Shake256::new();
-        challenge_hasher.update(&mu);
+        challenge_hasher.update(mu.as_slice());
         challenge_hasher.update(&w1_packed[..w1_len]);
-        let mut challenge = [0u8; CTILDE_MAX_LEN];
+        let mut challenge = Zeroizing::new([0u8; CTILDE_MAX_LEN]);
         challenge_hasher.finalize(&mut challenge[..params.ctilde_bytes]);
 
         let c = sample_challenge(&challenge[..params.ctilde_bytes], params.tau);
@@ -1111,7 +1171,7 @@ fn sign_internal(
 
         let mut cs1 = vector_mul_by_poly(&c_hat, &s1_hat, params.l);
         vector_inverse_ntt(&mut cs1, params.l);
-        let mut z = vector_add(&y, &cs1, params.l);
+        let mut z = Zeroizing::new(vector_add(&y, &cs1, params.l));
         // WHY centre before packing: the standard encodes `z` as `gamma1 - z` on the
         // centred representative, so a canonical residue would be packed as a
         // different value than the reference produces.
@@ -1126,8 +1186,8 @@ fn sign_internal(
 
         let mut cs2 = vector_mul_by_poly(&c_hat, &s2_hat, params.k);
         vector_inverse_ntt(&mut cs2, params.k);
-        let mut w_minus_cs2 = [[0i32; N]; 8];
-        let mut r0 = [[0i32; N]; 8];
+        let mut w_minus_cs2 = Zeroizing::new([[0i32; N]; 8]);
+        let mut r0 = Zeroizing::new([[0i32; N]; 8]);
         for index in 0..params.k {
             for coefficient in 0..N {
                 let difference = sub_mod(w[index][coefficient], cs2[index][coefficient]);
@@ -1543,5 +1603,29 @@ mod tests {
             ml_dsa_44_sign_deterministic(&secret_key, b"message", b"").expect("sign");
         signature.bytes[0] ^= 1;
         assert!(!ml_dsa_44_verify(&public_key, b"message", b"", &signature));
+    }
+
+    #[test]
+    fn secret_working_buffers_have_scoped_zeroization() {
+        // Reading a dropped stack frame to test wipes would be undefined
+        // behaviour. The guard's runtime behaviour is tested in zeroize.rs;
+        // this callsite contract ensures the secret-owning paths actually use
+        // it rather than merely having a correct helper that nobody calls.
+        let source = include_str!("mldsa.rs");
+        for required in [
+            concat!("let mut expanded = ", "Zeroizing::new"),
+            concat!("let mut rho_prime = ", "Zeroizing::new"),
+            concat!("fn expand_s(seed: &[u8; 64], eta: i32, count: usize, base: u16)", " -> Zeroizing<Vector>"),
+            concat!("fn expand_mask(seed: &[u8; 64], nonce_base: u16, params: &Params)", " -> Zeroizing<Vector>"),
+            concat!("fn matrix_vector_mul(rho: &[u8; 32], vector: &Vector, params: &Params)", " -> Zeroizing<Vector>"),
+            concat!("fn vector_mul_by_poly(poly: &Poly, vector: &Vector, length: usize)", " -> Zeroizing<Vector>"),
+            concat!("key: ", "Zeroizing<[u8; 32]>"),
+            concat!("let y = ", "expand_mask"),
+        ] {
+            assert!(
+                source.contains(required),
+                "missing scoped secret wipe: {required}"
+            );
+        }
     }
 }

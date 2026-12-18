@@ -28,7 +28,7 @@ use core::fmt;
 use core::hint::black_box;
 
 use crate::sha3::{Sha3_256, Shake128, Shake256};
-use crate::zeroize::{zeroize_bytes, zeroize_i16, zeroize_u64};
+use crate::zeroize::{zeroize_bytes, zeroize_i16, zeroize_u64, Zeroizing};
 
 /// Encapsulation key length in bytes for ML-KEM-768 (FIPS 203 Table 2).
 pub const ML_KEM_768_EK_LEN: usize = 1184;
@@ -641,7 +641,10 @@ fn kpke_keygen(
 ) -> Result<(), MlKemError> {
     // G(d || k) where k = 3 (FIPS 203 Algorithm 13, line 1).
     let mut rho = [0u8; 32];
-    let mut sigma = [0u8; 32];
+    // WHY sigma is scoped: it is the seed every matrix of the key is sampled
+    // from, so a copy of it that outlives the scope stays in the stack frame
+    // after the key is written.
+    let mut sigma = Zeroizing::new([0u8; 32]);
     hash_g_seed(d, &mut rho, &mut sigma);
 
     let mut t_i = [0i16; N];
@@ -685,7 +688,8 @@ fn kpke_keygen(
     }
     ek[POLYVEC_BYTES..ML_KEM_768_EK_LEN].copy_from_slice(&rho);
 
-    zeroize_bytes(&mut sigma);
+    // WHY sigma is not wiped here: the `Zeroizing` wrapper wipes it when the
+    // scope ends, on the error path as well as on this one.
     zeroize_i16(&mut tmp);
     zeroize_i16(&mut t_i);
     zeroize_i16(&mut s_j);
@@ -702,7 +706,10 @@ fn kpke_encrypt(
     let mut rho = [0u8; 32];
     rho.copy_from_slice(&ek[POLYVEC_BYTES..ML_KEM_768_EK_LEN]);
 
-    let mut r_hat = [[0i16; N]; K];
+    // WHY r_hat is scoped: it is the ephemeral secret of the encapsulation, and
+    // a copy of it that outlives the scope stays in the stack frame after the
+    // ciphertext is written.
+    let mut r_hat = Zeroizing::new([[0i16; N]; K]);
     let mut nonce = 0u8;
     for i in 0..K {
         sample_poly_cbd2(coins, nonce, &mut r_hat[i]);
@@ -914,22 +921,25 @@ pub fn ml_kem_768_decapsulate(
     let h_ek = &dk[POLYVEC_BYTES + ML_KEM_768_EK_LEN..POLYVEC_BYTES + ML_KEM_768_EK_LEN + 32];
     let z = &dk[POLYVEC_BYTES + ML_KEM_768_EK_LEN + 32..ML_KEM_768_DK_LEN];
 
-    let mut m_prime = [0u8; 32];
+    // WHY these three are scoped: they carry the recovered message and the
+    // shared secret this decapsulation produces. An explicit wipe on the
+    // success path does not cover the early return that a `?` anywhere in
+    // this function would take, and the whole point of the wrapper is that
+    // the wipe does not depend on remembering to write it.
+    let mut m_prime = Zeroizing::new([0u8; 32]);
     if let Err(e) = kpke_decrypt(dk_pke, ct, &mut m_prime) {
-        zeroize_bytes(&mut m_prime);
         return Err(e);
     }
 
     let mut g = Sha3_512::new();
-    g.update(&m_prime);
+    g.update(&m_prime[..]);
     g.update(h_ek);
-    let mut kr_prime = g.finalize();
+    let mut kr_prime = Zeroizing::new(g.finalize());
 
-    let mut k_prime = [0u8; 32];
-    let mut r_prime = [0u8; 32];
+    let mut k_prime = Zeroizing::new([0u8; 32]);
+    let mut r_prime = Zeroizing::new([0u8; 32]);
     k_prime.copy_from_slice(&kr_prime[0..32]);
     r_prime.copy_from_slice(&kr_prime[32..64]);
-    zeroize_bytes(&mut kr_prime);
 
     // Implicit rejection key: K_bar = J(z || ct) = SHAKE256(z || ct, 32).
     let mut j = Shake256::new();
@@ -941,11 +951,7 @@ pub fn ml_kem_768_decapsulate(
     let mut ct_prime = [0u8; ML_KEM_768_CT_LEN];
     let enc_res = kpke_encrypt(ek_pke, &m_prime, &r_prime, &mut ct_prime);
 
-    zeroize_bytes(&mut m_prime);
-    zeroize_bytes(&mut r_prime);
-
     if let Err(e) = enc_res {
-        zeroize_bytes(&mut k_prime);
         zeroize_bytes(&mut k_bar);
         zeroize_bytes(&mut ct_prime);
         return Err(e);
@@ -955,7 +961,6 @@ pub fn ml_kem_768_decapsulate(
     let mut ss = [0u8; ML_KEM_768_SS_LEN];
     ct_select_32(&mut ss, &k_prime, &k_bar, eq_mask);
 
-    zeroize_bytes(&mut k_prime);
     zeroize_bytes(&mut k_bar);
     zeroize_bytes(&mut ct_prime);
 
@@ -1719,6 +1724,25 @@ mod tests {
         for i in 0..secret_poly.len() {
             let v = unsafe { core::ptr::read_volatile(&secret_poly[i]) };
             assert_eq!(v, 0, "coeff {i} was not zeroized");
+        }
+    }
+
+    #[test]
+    fn secret_working_buffers_have_scoped_zeroization() {
+        // Success-only calls to zeroize_bytes/zeroize_i16 are bypassed by `?`.
+        // These callsites must instead own their secrets with a drop guard.
+        let source = include_str!("mlkem.rs");
+        for required in [
+            concat!("let mut sigma = ", "Zeroizing::new"),
+            concat!("let mut r_hat = ", "Zeroizing::new"),
+            concat!("let mut m_prime = ", "Zeroizing::new"),
+            concat!("let mut k_prime = ", "Zeroizing::new"),
+            concat!("let mut r_prime = ", "Zeroizing::new"),
+        ] {
+            assert!(
+                source.contains(required),
+                "missing scoped secret wipe: {required}"
+            );
         }
     }
 
