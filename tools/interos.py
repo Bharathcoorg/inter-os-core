@@ -2870,16 +2870,29 @@ def _models_run_verb(action, model_id, port):
 
 
 def _guest_serial_cursor(port):
-    """Returns how many console lines the device has already printed."""
-    lines, error = _guest_serial_lines(port, 0)
+    """Returns the console cursor the device has reached.
+
+    WHY the cursor is asked for on its own: the console of a long session can
+    hold tens of thousands of lines, and a reader that wanted only "where has
+    the console got to" would have paid for all of them. `limit=0` asks the
+    Studio for the cursor without the lines behind it.
+    """
+    _, cursor, error = _guest_serial_lines(port, 0, limit=0)
     if error:
         return None, error
-    return len(lines), None
+    return cursor, None
 
 
-def _guest_serial_lines(port, after):
-    """Reads the device's console output from the given line onwards."""
+def _guest_serial_lines(port, after, limit=None):
+    """Reads the device's console output from the given cursor onwards.
+
+    The cursor is absolute: it keeps meaning the same moment in the guest's
+    life even when the Studio's ring buffer drops its oldest lines, so a
+    reader that passes the cursor back cannot miss or repeat a line.
+    """
     url = f"http://127.0.0.1:{port}/api/serial?after={after}"
+    if limit is not None:
+        url = f"{url}&limit={limit}"
     try:
         with urllib.request.urlopen(url, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -2888,10 +2901,17 @@ def _guest_serial_lines(port, after):
             detail = json.loads(e.read().decode("utf-8"))
         except Exception:
             detail = {}
-        return None, detail.get("error") or f"The device refused the console read: {e}"
+        return None, after, detail.get("error") or f"The device refused the console read: {e}"
     except Exception as e:
-        return None, f"Failed to read the device's console: {e}"
-    return data.get("lines") or [], None
+        return None, after, f"Failed to read the device's console: {e}"
+    lines = data.get("lines") or []
+    # WHY the cursor and not the next index when nothing was asked for: a
+    # read with `limit=0` returns no lines, so its next index is where it
+    # started. The cursor is where the console has got to, and that is what a
+    # reader asking for the cursor alone wants.
+    if limit == 0:
+        return lines, int(data.get("cursor", after)), None
+    return lines, int(data.get("next_index", after)), None
 
 
 def _guest_console_command(port, command, expect=None, timeout=60.0):
@@ -2925,15 +2945,12 @@ def _guest_console_command(port, command, expect=None, timeout=60.0):
         return None, data.get("error") or "The device did not confirm the console write."
 
     deadline = time.time() + timeout
-    seen = 0
     collected = []
     while time.time() < deadline:
-        lines, error = _guest_serial_lines(port, cursor)
+        lines, next_cursor, error = _guest_serial_lines(port, cursor)
         if error:
             return None, error
-        while seen < len(lines):
-            line = lines[seen]
-            seen += 1
+        for line in lines:
             # WHY a refusal ends the wait: the device has said it will not do
             # this, and waiting for an answer to a request that was refused
             # would turn a refusal into a timeout.
@@ -2952,6 +2969,11 @@ def _guest_console_command(port, command, expect=None, timeout=60.0):
                 # read.
                 if MODEL_ANSWER_END_MARKER in line:
                     return collected, None
+        # WHY the cursor moves with the lines that were read: the console is
+        # absolute, so the cursor is the index after the last line this read
+        # carried. Keeping the old cursor would make every poll fetch the
+        # whole answer again.
+        cursor = max(cursor, next_cursor)
         time.sleep(0.25)
     if collected:
         return None, "The device began an answer but did not finish it before the wait ended."

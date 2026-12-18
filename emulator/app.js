@@ -2997,20 +2997,26 @@ document.addEventListener('DOMContentLoaded', () => {
   // =========================================================================
   // GUEST SERIAL STREAM (COM1)
   // The console header promises "Ring 0 Live Serial Log". This polls the
-  // server's /api/serial ring buffer (the real kernel UART output) and appends
-  // it; before this existed the panel showed only Studio-side events plus a
-  // fabricated boot greeting, while the actual serial log was never read by
-  // any frontend code. First fetch anchors the cursor and renders only the
-  // tail so a reload does not dump the whole boot log; afterwards only new
-  // lines are appended. A cursor ahead of `total` means QEMU was relaunched
-  // and the ring buffer restarted, so the cursor is re-anchored. Every line
-  // also feeds the boot-milestone detector, so the Studio Live console and the
-  // boot splash are views of the same real guest output.
+  // server's /api/serial (the real kernel UART output) and appends it; before
+  // this existed the panel showed only Studio-side events plus a fabricated
+  // boot greeting, while the actual serial log was never read by any frontend
+  // code. The Studio's cursor is absolute: it keeps naming the same moment
+  // in the guest's life even after the Studio's ring buffer drops its oldest
+  // lines, and the Studio serves the lines a reader fell behind from its
+  // session log. The first fetch asks only for the cursor and then reads the
+  // last MAX_BACKFILL_LINES lines, so a reload does not pull the whole boot
+  // log nor dump it on screen; afterwards only new lines are appended. A
+  // change in the Studio's boot cursor means the guest was relaunched, and
+  // the panel follows the new boot. Every line also feeds the boot-milestone
+  // detector, so the Studio Live console and the boot splash are views of the
+  // same real guest output.
   (function streamGuestSerial() {
     const terminal = document.getElementById('telemetry-terminal');
     if (!terminal) return;
     const MAX_BACKFILL_LINES = 150;
     let cursor = null;
+    let bootCursor = null;
+    let truncationNoticedAt = null;
     const appendSerial = (text, isLive = false) => {
       noteBootMilestone(text);
       if (isLive && (String(text).includes('[LAUNCHER] Device locked') || String(text).includes('[LAUNCHER] Device unlocked') || String(text).includes('[POWER] display_on='))) {
@@ -3026,23 +3032,71 @@ document.addEventListener('DOMContentLoaded', () => {
         terminal.scrollTop = terminal.scrollHeight;
       } catch (_) {}
     };
+    const appendStudioNotice = (text) => {
+      try {
+        const line = document.createElement('div');
+        line.className = 'console-line console-studio';
+        const time = new Date().toISOString().slice(11, 19);
+        line.innerHTML = `<span style="color:#71717A">[${time}]</span> <span style="color:#A1A1AA">[STUDIO]</span> <span>${escapeHtml(String(text))}</span>`;
+        terminal.appendChild(line);
+        while (terminal.children.length > 300) terminal.removeChild(terminal.firstChild);
+        terminal.scrollTop = terminal.scrollHeight;
+      } catch (_) {}
+    };
+    const readConsole = async (from) => {
+      const resp = await fetch(`/api/serial?after=${from}`);
+      if (!resp.ok) return null;
+      return await resp.json();
+    };
     const poll = async () => {
       try {
-        const resp = await fetch(`/api/serial?after=${cursor === null ? 0 : cursor}`);
-        if (!resp.ok) return;
-        const data = await resp.json();
-        const total = Number(data.total) || 0;
-        const lines = Array.isArray(data.lines) ? data.lines : [];
         if (cursor === null) {
-          const skip = Math.max(0, lines.length - MAX_BACKFILL_LINES);
-          for (let i = skip; i < lines.length; i++) appendSerial(lines[i], false);
-          cursor = total;
-        } else if (total < cursor) {
-          cursor = total;
-        } else {
-          for (const l of lines) appendSerial(l, true);
-          cursor = total;
+          // WHY the cursor is asked for on its own first: the console of a
+          // long session holds tens of thousands of lines, and the panel
+          // wants the last few of them, not all of them.
+          const head = await readConsole(0);
+          if (!head) return;
+          const end = Number(head.cursor) || 0;
+          const boot = Number(head.boot_cursor) || 0;
+          const tail = await readConsole(Math.max(0, end - MAX_BACKFILL_LINES));
+          if (!tail) return;
+          const lines = Array.isArray(tail.lines) ? tail.lines : [];
+          for (const l of lines) appendSerial(l, false);
+          cursor = Number.isFinite(Number(tail.next_index)) ? Number(tail.next_index) : end;
+          bootCursor = boot;
+          return;
         }
+        const data = await readConsole(cursor);
+        if (!data) return;
+        const total = Number(data.total) || 0;
+        const next = Number(data.next_index);
+        const boot = Number(data.boot_cursor) || 0;
+        const lines = Array.isArray(data.lines) ? data.lines : [];
+        if (data.truncated && truncationNoticedAt !== cursor) {
+          // The Studio says so when the console lines a reader asked for are
+          // no longer held anywhere. Saying it here is the difference between
+          // a gap the operator can see and a gap that looks like silence.
+          // WHY it is said once per gap: the poll runs every second, and a
+          // notice that repeats forever is noise, not information.
+          truncationNoticedAt = cursor;
+          appendStudioNotice('some console lines were dropped from the buffer and are no longer available.');
+        }
+        if (bootCursor !== null && boot !== bootCursor) {
+          // The guest was relaunched. The console now belongs to a new boot,
+          // and the old boot's lines describe a device that is not running, so
+          // the panel starts the new boot's console from its first line.
+          bootCursor = boot;
+          // WHY the cursor is the boot cursor itself: the Studio serves the
+          // console from the index it is given, so the first line of the new
+          // boot is the next line to read.
+          cursor = boot;
+          truncationNoticedAt = null;
+          try { terminal.innerHTML = ''; } catch (_) {}
+          appendStudioNotice('the guest was relaunched; the console now follows the new boot.');
+          return;
+        }
+        for (const l of lines) appendSerial(l, true);
+        cursor = Number.isFinite(next) ? next : total;
       } catch (_) {}
     };
     poll();

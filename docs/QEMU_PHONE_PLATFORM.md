@@ -130,7 +130,28 @@ The VNC display is a setting rather than a constant:
 
 ---
 
-## 8. Verification Terminology
+## 8. Console Cursor Contract
+
+`GET /api/serial` serves the guest's COM1 output. The cursor it publishes is an **absolute** index into the guest's console history, not a position inside the Studio's ring buffer, because the ring drops its oldest lines when it grows and a buffer-relative cursor then names a different line after every rotation.
+
+| Field | Meaning |
+| :--- | :--- |
+| `lines` | The console lines from the requested cursor onwards, in the order the guest printed them. |
+| `cursor` | The absolute index of the next line the guest has not printed yet — the end of the console. |
+| `next_index` | The absolute index of the next line **after the lines in this response**. |
+| `boot_cursor` | The absolute index where the boot that is running now began. |
+| `truncated` | The lines the reader asked for exist neither in the ring nor in the session log: the reader missed them and is told so. |
+| `source` | `LIVE_GUEST_UART`, `LAST_SESSION_UART` or `UNAVAILABLE` — where these lines came from. |
+
+The request is `?after=N` (the index of the first line to serve) and, optionally, `?limit=N` (how many lines to serve at most). A reader that passes `next_index` back gets exactly the lines it has not read: no line twice, and none missed. `?limit=0` asks for the cursor alone, which is how a reader asks "where has the console got to" without paying for the lines behind it.
+
+A reader that fell behind the ring is served the lines it missed from the session log the Studio wrote for that boot, in order. When those lines exist nowhere -- the ring dropped them and the session log was rewritten for a later boot -- the response says `truncated: true` rather than leaving the reader to believe it saw everything.
+
+The contract is pinned by `tests/test_studio_serial_cursor_contract.py`.
+
+---
+
+## 9. Verification Terminology
 
 In accordance with the [Platform Reality Contract](PLATFORM_REALITY_CONTRACT.md):
 - **Built**: Artifact was produced successfully by the build graph.

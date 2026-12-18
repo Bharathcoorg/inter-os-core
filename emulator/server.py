@@ -104,6 +104,16 @@ serial_lines = []
 # line is `serial_offset + its index in the buffer`, and the offset only ever
 # moves forward, so a cursor keeps meaning the same moment in the guest's life.
 serial_offset = 0
+# WHY the session's first line has an absolute index of its own: the ring
+# buffer in memory holds only the recent tail of the console, and the session
+# log file on disk holds the whole thing. A client that fell behind the ring
+# has to be able to read the lines the ring dropped, and it can only do that
+# when the file's lines and the ring's lines share one numbering.
+# `serial_log_session_start` is the absolute index of the first line the UART
+# reader wrote to the current session's log; `serial_log_line_count` is how
+# many lines it has written since.
+serial_log_session_start = 0
+serial_log_line_count = 0
 serial_socket_conn = None
 serial_socket_lock = threading.Lock()
 telemetry_lock = threading.Lock()
@@ -776,6 +786,71 @@ def serial_lines_since(cursor):
         if start >= len(serial_lines):
             return []
         return list(serial_lines[start:])
+
+
+def serial_slice_bounds(buffer_start, buffer_end, after, file_start, file_end):
+    """Where the console lines a client has not seen live.
+
+    Returns `(ring_from, file_from, file_to, truncated)`.
+
+    - `ring_from` is the absolute index of the first line to take from the
+      in-memory ring.
+    - `file_from`..`file_to` is the absolute range to take from the session
+      log file; the range is empty when `file_to <= file_from`.
+    - `truncated` says the client asked for lines that exist neither in the
+      ring nor in the session log, so it missed them and has to be told.
+
+    WHY the cursor is absolute: the ring drops its oldest lines when it grows,
+    and a cursor kept as a position inside the ring then points at a
+    different line -- a client could miss the very line it was waiting for,
+    or read a line twice. An absolute index keeps meaning the same moment in
+    the guest's life for the whole session.
+    """
+    if after >= buffer_start:
+        # The client is inside the ring's range: the ring alone answers it.
+        return max(after, buffer_start), 0, 0, False
+    # The client is behind the ring: the lines it missed are in the session
+    # log, up to the point where the ring takes over.
+    file_from = max(after, file_start)
+    file_to = min(buffer_start, file_end)
+    truncated = after < file_start or file_to < buffer_start
+    return buffer_start, file_from, file_to, truncated
+
+
+def session_log_range(log_path, first, last):
+    """The session log's own lines in `[first, last)`, by reader-line index.
+
+    WHY the header is skipped only when it is really a header: the Studio
+    writes a session header as the first line of the log, and that line was
+    never a guest line, so it takes no index in the console's numbering. A
+    log written by something else has no header, and dropping its first line
+    would shift every guest line by one -- so the header is recognised by its
+    text, not by its position.
+
+    WHY empty lines are kept: the index of a line in this file is the index
+    the console gave it, and a line that is dropped here would make every
+    later line answer to the wrong cursor.
+    """
+    if not log_path or last <= first or not os.path.exists(log_path):
+        return []
+    selected = []
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
+            header = handle.readline()
+            if not header.lstrip().startswith("=== QEMU ") or "Boot Session" not in header:
+                # Not a Studio session log: its first line is a guest line and
+                # has to keep its index.
+                handle.seek(0)
+            index = 0
+            for line in handle:
+                if index >= last:
+                    break
+                if index >= first:
+                    selected.append(line.strip())
+                index += 1
+    except OSError:
+        return []
+    return selected
 
 
 def check_launcher_ready():
@@ -1481,8 +1556,12 @@ def serial_stream_worker():
                             line, buf = buf.split('\n', 1)
                             clean = line.strip('\r').strip()
                             if clean:
-                                global serial_offset
+                                global serial_offset, serial_log_line_count, serial_log_session_start
                                 with telemetry_lock:
+                                    # The absolute index this line will carry.
+                                    # It is what ties the session log's lines to
+                                    # the console's numbering.
+                                    absolute = serial_offset + len(serial_lines)
                                     serial_lines.append(clean)
                                     if len(serial_lines) > 20000:
                                         dropped = len(serial_lines) - 10000
@@ -1494,6 +1573,21 @@ def serial_stream_worker():
                                     try:
                                         with open(current_serial_log_path, "a", encoding="utf-8", errors="replace") as f:
                                             f.write(clean + "\n")
+                                        # WHY the count is kept: the session log
+                                        # is the durable record of the console,
+                                        # and the ring buffer in memory holds
+                                        # only its recent tail. A client that
+                                        # fell behind the ring reads the lines it
+                                        # missed from this file, and it can only
+                                        # find them if the file's lines carry the
+                                        # same absolute indices the ring uses.
+                                        with telemetry_lock:
+                                            if serial_log_line_count == 0:
+                                                # The first line this session's
+                                                # log holds is what says where
+                                                # the log's lines begin.
+                                                serial_log_session_start = absolute
+                                            serial_log_line_count += 1
                                     except Exception:
                                         pass
                     except socket.timeout:
@@ -2917,6 +3011,7 @@ def launch_qemu_profile(profile_key="x86_64", ram_mb=None, smp=1):
     """
     global qemu_subproc, active_profile_key, current_serial_log_path, launcher_has_booted, last_reboot_cursor
     global serial_log_is_session, serial_offset, active_vnc_display, active_vnc_port
+    global serial_log_session_start, serial_log_line_count
     launcher_has_booted = False
     with telemetry_lock:
         # WHY an absolute index and not a buffer index: the console buffer is
@@ -3129,6 +3224,11 @@ def launch_qemu_profile(profile_key="x86_64", ram_mb=None, smp=1):
             # before the launch still points at "before this boot".
             serial_offset += len(serial_lines)
             serial_lines.clear()
+            # The session's log file was rewritten for this boot, so its first
+            # guest line is the first line after the Studio's own notes. That
+            # is the absolute index the file's lines are numbered from.
+            serial_log_session_start = serial_offset + len(display_note_lines)
+            serial_log_line_count = 0
         # The display substitution is part of this launch's story, so it is
         # written after the log buffer is reset for the new session.
         serial_lines.extend(display_note_lines)
@@ -4978,6 +5078,11 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
+            # WHY `after` is the index of the FIRST line to serve and not the
+            # index of the last line read: the response publishes
+            # `next_index` as the index of the next line the reader has not
+            # seen, so a reader that passes that cursor back gets exactly the
+            # lines it has not read -- no line twice, and none missed.
             after = 0
             if '?after=' in self.path:
                 try:
@@ -4985,24 +5090,70 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
                     after = int(after_str)
                 except (ValueError, IndexError):
                     after = 0
-
-            # Sync with the live QEMU serial log on disk if available. Only the
-            # log this server rewrote for the current boot session is read: the
-            # historical target/x86_boot.log from earlier sessions is longer
-            # than the in-memory ring, so merging it appended a stale tail as
-            # if it were live guest output and pushed the real lines (and their
-            # order) into the middle of the buffer.
-            boot_log = current_serial_log_path if serial_log_is_session else None
-            if boot_log and os.path.exists(boot_log):
+            if after < 0:
+                after = 0
+            limit = None
+            if 'limit=' in self.path:
                 try:
-                    with open(boot_log, "r", encoding="utf-8", errors="replace") as f:
-                        disk_lines = [l.strip() for l in f if l.strip()]
-                        if len(disk_lines) > len(serial_lines):
-                            serial_lines.extend(disk_lines[len(serial_lines):])
-                except Exception:
-                    pass
+                    limit_str = self.path.split('limit=')[1].split('&')[0]
+                    limit = max(0, int(limit_str))
+                except (ValueError, IndexError):
+                    limit = None
 
-            lines = serial_lines[after:] if after < len(serial_lines) else []
+            # The console is read under the lock and served from the snapshot:
+            # the reader thread appends to the ring while this request is being
+            # answered, and a half-read ring would give the client a cursor
+            # that points past lines it never received.
+            with telemetry_lock:
+                buffer_start = serial_offset
+                buffer_end = serial_offset + len(serial_lines)
+                buffered = list(serial_lines)
+                file_start = serial_log_session_start
+                file_count = serial_log_line_count
+                boot_cursor = last_reboot_cursor
+                session_log = current_serial_log_path if serial_log_is_session else None
+
+            # WHY the session log is read here and not merged into the ring:
+            # the ring holds only the recent tail of the console, and a merge
+            # that appended the file's older lines back into the ring put
+            # lines the client had already read in front of lines it had not.
+            # A client that fell behind the ring reads the lines it missed
+            # from the file, in the order they were printed.
+            ring_from, file_from, file_to, truncated = serial_slice_bounds(
+                buffer_start, buffer_end, after, file_start, file_start + file_count
+            )
+            lines = []
+            file_lines = []
+            ring_lines = []
+            if file_to > file_from:
+                file_lines = session_log_range(
+                    session_log, file_from - file_start, file_to - file_start
+                )
+            if ring_from < buffer_end:
+                ring_lines = buffered[ring_from - buffer_start:]
+            lines = file_lines + ring_lines
+            # WHY the cursor is computed from the absolute index of the last
+            # line served and not from the number of lines served: a client
+            # that fell behind the ring is given lines that do not start at
+            # `after + 1`, so a cursor of `after + len(lines)` would point
+            # into the gap the client has already been told about.
+            def _cursor_after(served):
+                if served <= 0:
+                    return after
+                if served <= len(file_lines):
+                    return file_from + served
+                return ring_from + (served - len(file_lines))
+
+            next_index = _cursor_after(len(lines))
+            # WHY a limit is honoured here and not by dropping lines: a client
+            # that asks for fewer lines gets the FIRST ones it has not seen and
+            # a cursor that points after them, so it can ask for the rest. A
+            # client that asks for the cursor alone (`limit=0`) gets no lines
+            # and no work done for them.
+            if limit is not None and len(lines) > limit:
+                lines = lines[:limit]
+                next_index = _cursor_after(len(lines))
+
             # The Studio says whether these lines are the live guest's output
             # or the tail of a session that has ended. The lines themselves are
             # real guest output either way, but calling them "live" for a
@@ -5011,15 +5162,30 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
             session_active = bool(serial_log_is_session and tracked_qemu_process_alive())
             if session_active:
                 source = 'LIVE_GUEST_UART'
-            elif serial_lines:
+            elif buffered:
                 source = 'LAST_SESSION_UART'
             else:
                 source = 'UNAVAILABLE'
             response = json.dumps({
                 'lines': lines,
-                'total': len(serial_lines),
-                'cursor': len(serial_lines),
-                'next_index': len(serial_lines),
+                # WHY these are absolute indices and not buffer positions: the
+                # ring drops its oldest lines when it grows, and a cursor kept
+                # as a buffer position then points at a different line. An
+                # absolute index keeps meaning the same moment in the guest's
+                # life, so a client that was reading the console keeps
+                # receiving the lines it has not seen.
+                'total': buffer_end,
+                'cursor': buffer_end,
+                'next_index': next_index,
+                # WHY the boot cursor is published: a client that wants to
+                # know whether the lines it is reading belong to the boot that
+                # is running now needs the moment that boot started.
+                'boot_cursor': boot_cursor,
+                # WHY the truncation flag: when the ring and the session log
+                # together cannot cover the lines a client asked for, that
+                # client missed lines, and it has to be told rather than left
+                # to believe it saw everything.
+                'truncated': truncated,
                 'source': source,
                 'session_active': session_active,
                 'qemu_running': tracked_qemu_process_alive(),
