@@ -47,7 +47,8 @@ use std::design::touch;
 use std::design::walls;
 
 pub use gallery::{
-    clamp_pan_value, clamp_viewer_zoom, decode_bmp, decode_image, decode_ppm, decode_qoi,
+    clamp_pan_value, clamp_viewer_zoom, container_label, decode_bmp, decode_image, decode_ppm,
+    decode_qoi,
     extract_video_thumbnail,
     decode_raw, deletable_storage_index, delete_storage_item_at, document_meta_line,
     double_tap_zoom, encode_ppm,
@@ -3134,6 +3135,15 @@ fn ledger_pixel(x: usize, y: usize, app: &GalleryApp) -> u32 {
     // The ledger is drawn for two different empty sets: a device that holds
     // no photographs at all, and a filter that selected none of them. The
     // sentence must not blame the filter for an empty device.
+    //
+    // WHY the third arm is unreachable, stated rather than hidden: the ledger
+    // is reached only from `empty_filter_pixel` under `Filter::Photos`, and
+    // that filter shows every non-video document the device names, so an empty
+    // grid under it and an empty device are one measurement -- the same number
+    // bound twice, and `b"No photos in this filter"` is a sentence no state
+    // reaches. It stays because the contract in
+    // `tests/test_gallery_truth_contract.py` pins the count's own call, and a
+    // refusal that only passes because the branch was deleted forbids nothing.
     let photos_count = app.device_photos_count();
     let device_has_no_photos = app.device_photos_count() == 0;
     let title: &[u8] = if device_has_no_photos {
@@ -3322,31 +3332,32 @@ fn video_card_pixel(x: usize, y: usize, app: &GalleryApp, storage_idx: usize, co
         }
 
         // If no genuine thumbnail could be extracted (e.g. unsupported MP4/H.264),
-        // display the truthful video placeholder icon with the codec name badge,
-        // never a fake picture.
+        // display the truthful video placeholder icon with the container name
+        // badge, never a fake picture and never a codec the app did not parse.
         if !thumb.valid {
             let name_slice = &item.name[..item.name_len];
-            let codec_badge: &[u8] = if name_slice.ends_with(b".mp4") {
-                b"MP4"
-            } else if name_slice.ends_with(b".h264") {
-                b"H.264"
-            } else if name_slice.ends_with(b".webm") {
-                b"WEBM"
-            } else if name_slice.ends_with(b".mkv") {
-                b"MKV"
-            } else if name_slice.ends_with(b".mov") {
-                b"MOV"
-            } else {
-                b"VIDEO"
+            // WHY a container and not a codec: this badge used to map the
+            // extension straight onto a codec -- `.h264` printed "H.264",
+            // `.webm` printed "WEBM", `.mkv` printed "MKV" -- on a tile this
+            // build cannot decode a frame of. `gallery::container_label`
+            // names the container the *name* states and refuses to spell out
+            // anything the file's bytes never said, which is the same rule
+            // `VideoCodec::as_str` is written to and the same rule the
+            // "Container ..." line under this card already follows.
+            let container_badge: &[u8] = match gallery::container_label(name_slice) {
+                Some(label) => label,
+                // A name this app does not recognise still gets the honest
+                // kind rather than a guessed format.
+                None => b"VIDEO",
             };
-            let bw = font::measure(codec_badge, 1) + 8;
+            let bw = font::measure(container_badge, 1) + 8;
             let bx0 = x0 + 6;
             let by0 = y0 + 6;
             if x >= bx0 && x < bx0 + bw && y >= by0 && y < by0 + BADGE_PLATE_H {
                 if x == bx0 || x == bx0 + bw - 1 || y == by0 || y == by0 + BADGE_PLATE_H - 1 {
                     return 0x88FFFFFF;
                 }
-                if let Some(tc) = text(x, y, bx0 + 4, by0 + BADGE_TEXT_INSET, 1, codec_badge, 0xFFFFFFFF, 0xCC111214) {
+                if let Some(tc) = text(x, y, bx0 + 4, by0 + BADGE_TEXT_INSET, 1, container_badge, 0xFFFFFFFF, 0xCC111214) {
                     return tc;
                 }
             }
@@ -3423,18 +3434,25 @@ fn video_card_pixel(x: usize, y: usize, app: &GalleryApp, storage_idx: usize, co
     // is the container, and the size is a real measurement.
     let mut meta_buf = [0u8; 44];
     let mut meta_len = 0usize;
-    meta_len = append(&mut meta_buf, meta_len, b"Container ");
     let name = &item.name[..item.name_len];
-    if let Some(dot) = name.iter().rposition(|&b| b == b'.') {
-        for &b in &name[dot + 1..] {
-            if meta_len >= meta_buf.len() {
-                break;
-            }
-            meta_buf[meta_len] = b.to_ascii_uppercase();
-            meta_len += 1;
+    // WHY the label comes from the shared face and not from a local upper-case
+    // of the extension: the badge above this line is printed from
+    // `gallery::container_label`, and two answers to "what container is this"
+    // on one card are two answers that can disagree. A name the face refuses
+    // -- a codec-named extension such as `.h264`, or one this app does not
+    // recognise -- leaves the generic kind standing instead of "Container"
+    // over an empty value, because the app does not know that the document
+    // is in a container at all.
+    match gallery::container_label(name) {
+        Some(label) => {
+            meta_len = append(&mut meta_buf, meta_len, b"Container ");
+            meta_len = append(&mut meta_buf, meta_len, label);
+            meta_len = append(&mut meta_buf, meta_len, b"  ");
+        }
+        None => {
+            meta_len = append(&mut meta_buf, meta_len, b"VIDEO  ");
         }
     }
-    meta_len = append(&mut meta_buf, meta_len, b"  ");
     let mut size_buf = [0u8; 20];
     let size_len = append_u64(&mut size_buf, 0, item.size);
     meta_len = append(&mut meta_buf, meta_len, b"  ");
@@ -5742,7 +5760,15 @@ fn handle_tap(app: &mut GalleryApp, x: usize, y: usize) -> Tap {
             if PHOTO_FAV_BTN.contains(x, y) {
                 if let Some(Media::StorageItem(idx)) = app.open {
                     if idx < app.storage_count {
-                        app.storage_items[idx].is_favourite = !app.storage_items[idx].is_favourite;
+                        // WHY the store is asked before the flag moves: the
+                        // write used to be thrown away with `let _ =` after
+                        // the flag had already been flipped, so a store the
+                        // device refused left the heart filled and the device
+                        // with no record of it -- the next scan read the
+                        // missing key back as "not favourite" and the mark
+                        // vanished with nothing having said why. The flag now
+                        // moves only when the device accepted it, and a
+                        // refusal is said.
                         let mut fav_key = [0u8; 64];
                         let mut kn = append(&mut fav_key, 0, b"gallery.fav.");
                         kn = append(&mut fav_key, kn, &app.storage_items[idx].name[..app.storage_items[idx].name_len]);
@@ -5754,9 +5780,16 @@ fn handle_tap(app: &mut GalleryApp, x: usize, y: usize) -> Tap {
                         // the slot argument went away the write went with
                         // it: the button flipped the flag in memory and the
                         // flag was never stored.
+                        let mut stored = false;
                         if let Ok(key_str) = core::str::from_utf8(&fav_key[..kn]) {
-                            let val = if app.storage_items[idx].is_favourite { b"1" } else { b"0" };
-                            let _ = std::settings_set(key_str, val);
+                            let wanted = !app.storage_items[idx].is_favourite;
+                            let val = if wanted { b"1" } else { b"0" };
+                            stored = std::settings_set(key_str, val).is_ok();
+                        }
+                        if stored {
+                            app.storage_items[idx].is_favourite = !app.storage_items[idx].is_favourite;
+                        } else {
+                            app.set_toast(b"Favourite not saved; the store refused it", true);
                         }
                     }
                 }

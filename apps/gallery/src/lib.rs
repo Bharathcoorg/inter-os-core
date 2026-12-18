@@ -1246,6 +1246,55 @@ impl VideoCodec {
     }
 }
 
+/// The container a document's own name states, or `None` for a name that does
+/// not state one.
+///
+/// WHY this is a container and never a codec: see [`VideoCodec::as_str`]. A
+/// file extension names a *container*, not a codec. An `.mp4` may carry H.264,
+/// HEVC or AV1; a `.webm` may carry VP8, VP9 or AV1; a `.mkv` may carry
+/// anything at all. The old video card drew a badge that mapped the
+/// extension straight onto a codec -- `.h264` printed "H.264", `.webm`
+/// printed "WEBM", `.mkv` printed "MKV" -- over a tile this build cannot
+/// decode a frame of, while the subtitle underneath the same tile already
+/// said "Container MP4". Two answers to one question on one card, and only
+/// one of them was honest.
+///
+/// WHY A CODEX-NAMED EXTENSION IS REFUSED RATHER THAN RENAMED: the video
+/// suffixes this app recognises are `.mp4`, `.webm`, `.mkv`, `.avi`, `.mov`,
+/// `.mjpeg`, `.mjpg` and `.h264`. The last three name a codec or an
+/// elementary stream, not a container: a `.h264` file is an H.264 bitstream
+/// and a `.mjpeg` file is a Motion JPEG bitstream, so there is no container
+/// to name. Printing "H264" for one would be the old false claim with the
+/// punctuation removed, and the extension itself is not printed either,
+/// because the bytes were never parsed and the name is all there is. The
+/// caller falls back to the generic kind, which claims nothing.
+///
+/// WHY THE TABLE IS UPPER-CASED AND SPELLED OUT: the badge and the subtitle
+/// under the same card both read this one function, so the two answers to
+/// "what container is this" cannot drift apart.
+pub fn container_label(name: &[u8]) -> Option<&'static [u8]> {
+    let dot = name.iter().rposition(|&b| b == b'.')?;
+    let ext = &name[dot + 1..];
+    if ext.is_empty() {
+        return None;
+    }
+    // ONLY REAL CONTAINERS. An entry here is a name a file's extension
+    // states about the container that holds it, and nothing else.
+    const LABELS: [(&[u8], &[u8]); 5] = [
+        (b"mp4", b"MP4"),
+        (b"mov", b"MOV"),
+        (b"mkv", b"MKV"),
+        (b"webm", b"WEBM"),
+        (b"avi", b"AVI"),
+    ];
+    for (suffix, label) in LABELS {
+        if ext.len() == suffix.len() && ext.eq_ignore_ascii_case(suffix) {
+            return Some(label);
+        }
+    }
+    None
+}
+
 /// Modern media gallery tabs
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GalleryTab {
@@ -2585,6 +2634,66 @@ mod tests {
 
         let thumb_h264 = extract_video_thumbnail(b"   g", b"video.h264", &mut scratch);
         assert!(thumb_h264.is_none());
+    }
+
+    #[test]
+    fn a_container_label_names_the_container_and_never_a_codec() {
+        // WHY: the video card used to map the extension straight onto a codec
+        // -- `.h264` printed "H.264", `.webm` printed "WEBM", `.mkv` printed
+        // "MKV" -- on a tile this build cannot decode a frame of. Nothing
+        // parsed the file, so none of those words was a measurement. The
+        // shared face names the container the name states and refuses
+        // everything else.
+        assert_eq!(container_label(b"movie.mp4"), Some(b"MP4".as_slice()));
+        assert_eq!(container_label(b"clip.MKV"), Some(b"MKV".as_slice()));
+        assert_eq!(container_label(b"clip.mkv"), Some(b"MKV".as_slice()));
+        assert_eq!(container_label(b"clip.webm"), Some(b"WEBM".as_slice()));
+        assert_eq!(container_label(b"clip.MOV"), Some(b"MOV".as_slice()));
+        assert_eq!(container_label(b"clip.avi"), Some(b"AVI".as_slice()));
+        // An extension with no dot is not a format claim at all.
+        assert_eq!(container_label(b"movie"), None);
+        assert_eq!(container_label(b"movie."), None);
+        // A name this app does not recognise is refused rather than guessed,
+        // and no answer the face gives spells out a codec.
+        assert_eq!(container_label(b"clip.xyz"), None);
+        // WHY A CODEX-NAMED EXTENSION IS REFUSED: `.h264`, `.h265`, `.hevc`,
+        // `.mjpeg` and `.mjpg` name a codec or an elementary stream, not a
+        // container. A file named `.h264` holds an H.264 bitstream; there is
+        // no container to name, so the honest answer is that there is none.
+        // Printing "H264" for it would be the old false claim with the
+        // punctuation taken off.
+        for codec_named in [
+            &b"raw.h264"[..],
+            &b"raw.h265"[..],
+            &b"raw.hevc"[..],
+            &b"raw.mjpeg"[..],
+            &b"raw.mjpg"[..],
+            &b"raw.ppm"[..],
+        ] {
+            assert_eq!(
+                container_label(codec_named),
+                None,
+                "{codec_named:?} names a codec, not a container"
+            );
+        }
+        for name in [
+            &b"clip.mp4"[..],
+            &b"clip.mkv"[..],
+            &b"clip.webm"[..],
+            &b"clip.mov"[..],
+            &b"clip.avi"[..],
+        ] {
+            let label = container_label(name).expect("the name states a container");
+            let text = core::str::from_utf8(label).expect("a label is text");
+            for forbidden in [
+                "H.264", "H264", "VP9", "AV1", "HEVC", "MJPEG", "1080p", "60 FPS",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "the badge for {name:?} claims {forbidden}"
+                );
+            }
+        }
     }
 
     #[test]

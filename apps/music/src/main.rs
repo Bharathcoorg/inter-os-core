@@ -1102,8 +1102,22 @@ impl MusicApp {
         } else {
             // Report the store's real refusal (capacity or write refusal), never
             // a track that did not persist.
-            std::log(self.store.last_reason()).ok();
-            Dirty::None
+            //
+            // WHY the line is painted and not only logged: the editor closed
+            // into nothing, and a person who typed a title and a length and
+            // pressed SAVE had no way to tell a store that was full from a
+            // store the device refused. Both are the store's own words now.
+            let mut msg = [0u8; FEEDBACK_CAP];
+            let prefix = b"Not stored: ";
+            let mut at = prefix.len();
+            msg[..at].copy_from_slice(prefix);
+            let reason = self.store.last_reason();
+            let n = reason.len().min(FEEDBACK_CAP - at);
+            msg[at..at + n].copy_from_slice(&reason.as_bytes()[..n]);
+            at += n;
+            self.set_feedback(&msg[..at]);
+            std::log(reason).ok();
+            Dirty::All
         }
     }
 
@@ -3286,7 +3300,8 @@ fn handle_tap(app: &mut MusicApp, px: u32, py: u32) -> Tap<'static> {
 
     // The control that publishes the library into the device's document index.
     if PUBLISH_BTN.contains(x, y) {
-        match library::publish_library(&app.store) {
+        let outcome = library::publish_library(&app.store);
+        match outcome {
             PublishOutcome::Published(n) => {
                 std::log("[MUSIC APP] Published the library into the device's document index; the file manager and the launcher can find it now.",
                 )
@@ -3305,7 +3320,16 @@ fn handle_tap(app: &mut MusicApp, px: u32, py: u32) -> Tap<'static> {
                 .ok();
             }
         }
-        app.clear_feedback();
+        // WHY the answer is put on the screen: the platform said one of three
+        // different things, and the old handler logged all three and then
+        // cleared the feedback line on its way out. A person who pressed
+        // PUBLISH saw the idle caption again whether the documents were
+        // written or the write was refused -- and a refused write is the one
+        // case where the ringtone control below would store a path to a
+        // document the device does not hold.
+        let mut msg = [0u8; FEEDBACK_CAP];
+        let n = music::publish_feedback(outcome, &mut msg);
+        app.set_feedback(&msg[..n]);
         let _ = std::audio_haptic_click();
         return Tap::Redraw(Dirty::All);
     }
@@ -3626,7 +3650,16 @@ fn handle_appmcp_request(music: &mut MusicApp, raw: &[u8], sender: u64, msg_type
                 }
             };
             let resp = if ok {
-                std::appmcp::AppMcpResponse::success(req.tool_id, req.token).with_payload(b"state:playing")
+                // WHY the platform's own word and not a literal: `start_selected`
+                // answers that the kernel accepted the stream, which the app's
+                // own comment on it says is not the same as the card playing
+                // the samples. The screen resolves `surface_state()` for its
+                // label, the notification shade reads the same answer through
+                // `publish_now_playing`, and a tool caller that was told
+                // "playing" while both of those said "ended" was being told a
+                // third, better-sounding story.
+                std::appmcp::AppMcpResponse::success(req.tool_id, req.token)
+                    .with_payload(music::tool_state_payload(music.surface_state()))
             } else {
                 std::appmcp::AppMcpResponse::error(std::appmcp::APPMCP_STATUS_INTERNAL_ERROR, req.tool_id, req.token)
             };
@@ -3647,7 +3680,13 @@ fn handle_appmcp_request(music: &mut MusicApp, raw: &[u8], sender: u64, msg_type
                 false
             };
             let resp = if ok {
-                std::appmcp::AppMcpResponse::success(req.tool_id, req.token).with_payload(b"state:paused")
+                // WHY the platform's own word here too: the pause stops this
+                // app handing samples over, and the device keeps what it
+                // already holds, so "paused" is the answer the transport state
+                // gives rather than a fact about the card. Both tools answer
+                // with the same face the screen and the shade read.
+                std::appmcp::AppMcpResponse::success(req.tool_id, req.token)
+                    .with_payload(music::tool_state_payload(music.surface_state()))
             } else {
                 std::appmcp::AppMcpResponse::error(std::appmcp::APPMCP_STATUS_UNAVAILABLE, req.tool_id, req.token)
             };

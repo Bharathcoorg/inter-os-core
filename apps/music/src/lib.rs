@@ -18,7 +18,7 @@ pub mod playback;
 /// Bounded zero-heap extraction of ID3v2 APIC and FLAC PICTURE album art.
 pub mod art;
 
-use library::ImportOutcome;
+use library::{ImportOutcome, PublishOutcome};
 
 // -----------------------------------------------------------------------------
 // The person's text size, and the geometry that follows it
@@ -715,6 +715,28 @@ pub const fn surface_state_name(state: SurfaceState) -> &'static [u8] {
     }
 }
 
+/// The word a tool caller is handed about the transport.
+///
+/// WHY this is the same face as the screen and the shade: three surfaces read
+/// one answer. The now-playing label reads [`surface_label`], the settings
+/// keys the launcher's shade reads carry [`surface_state_name`], and the
+/// AppMCP play/pause tools answer with this. A fourth spelling of the state
+/// here is how one of the three ends up saying "playing" while the device is
+/// silent, and the caller has no way to tell which of them was the guess.
+pub const fn tool_state_payload(state: SurfaceState) -> &'static [u8] {
+    surface_state_name(state)
+}
+
+/// Whether a transport state's own word claims the device is playing.
+///
+/// WHY this predicate exists: the play tool used to answer `state:playing`
+/// whenever the kernel accepted the stream, which the app's own start path
+/// says is not the same as the card running it. Naming the single state whose
+/// word is "playing" is what lets a test refuse the other five.
+pub const fn state_word_claims_playing(state: SurfaceState) -> bool {
+    matches!(state, SurfaceState::Playing)
+}
+
 /// Sets the given audio track or document path as the system-wide ringtone.
 ///
 /// Writes both `audio.ringtone` and `telephony.ringtone` for seamless
@@ -958,6 +980,52 @@ pub fn import_feedback(outcome: ImportOutcome, out: &mut [u8]) -> usize {
         }
         ImportOutcome::NoneFound => {
             push_bytes(out, &mut at, b"No new audio files in shared storage");
+        }
+    }
+    at
+}
+
+/// What the publish control did, in words the feedback line may show.
+///
+/// WHY this exists: publishing the library used to report only in the serial
+/// log, and the feedback line was then cleared on the way out of the tap
+/// handler. A person who pressed PUBLISH therefore saw the idle caption again
+/// whether the documents had been written, the index had refused the refresh,
+/// or the write itself had been refused -- and the last of those is the one
+/// case where the ringtone path, which reads those documents back, would name
+/// a file that is not on the device. The platform's own answer goes on the
+/// screen now, in the same words the log carries.
+pub fn publish_feedback(outcome: PublishOutcome, out: &mut [u8]) -> usize {
+    let mut at = 0usize;
+    match outcome {
+        PublishOutcome::Published(n) => {
+            push_bytes(out, &mut at, b"Published ");
+            push_decimal(out, &mut at, n as u32);
+            push_bytes(
+                out,
+                &mut at,
+                if n == 1 {
+                    b" document to the device index"
+                } else {
+                    b" documents to the device index"
+                },
+            );
+        }
+        PublishOutcome::IndexRefused(n) => {
+            push_bytes(out, &mut at, b"Wrote ");
+            push_decimal(out, &mut at, n as u32);
+            push_bytes(
+                out,
+                &mut at,
+                if n == 1 {
+                    b" document; index refresh refused"
+                } else {
+                    b" documents; index refresh refused"
+                },
+            );
+        }
+        PublishOutcome::WriteRefused => {
+            push_bytes(out, &mut at, b"Nothing published; the store refused the write");
         }
     }
     at
@@ -1915,6 +1983,67 @@ mod tests {
         for (outcome, expected) in cases {
             let mut out = [0u8; FEEDBACK_MAX];
             let n = import_feedback(outcome, &mut out);
+            assert!(n <= FEEDBACK_MAX);
+            assert_eq!(&out[..n], expected, "outcome {outcome:?}");
+            assert!(!out[..n].iter().any(|&b| b == b'\n'));
+        }
+    }
+
+    #[test]
+    fn only_a_running_card_gets_the_word_playing() {
+        // WHY: the play tool used to answer `state:playing` on the strength of
+        // the kernel accepting the stream, which is not the card running it.
+        // The screen, the shade and the tool must share one answer, and the
+        // answer that says "playing" may only come from a card that is.
+        for state in [
+            SurfaceState::Stopped,
+            SurfaceState::Paused,
+            SurfaceState::Playing,
+            SurfaceState::Ended,
+            SurfaceState::Unavailable,
+            SurfaceState::NotRunning,
+        ] {
+            let payload = tool_state_payload(state);
+            let claims_playing = payload == b"playing";
+            assert_eq!(
+                claims_playing,
+                state_word_claims_playing(state),
+                "the word for {state:?} is {payload:?}"
+            );
+        }
+        assert_eq!(tool_state_payload(SurfaceState::Ended), b"ended");
+        assert_eq!(
+            tool_state_payload(SurfaceState::Unavailable),
+            b"unavailable"
+        );
+    }
+
+    #[test]
+    fn a_publish_line_names_what_the_platform_actually_did() {
+        // WHY: the publish control used to log the outcome and clear the
+        // feedback line, so a refused write and a refused index refresh were
+        // both invisible on the screen the person is looking at.
+        use crate::library::PublishOutcome;
+
+        let cases: [(PublishOutcome, &[u8]); 5] = [
+            (PublishOutcome::Published(1), b"Published 1 document to the device index"),
+            (PublishOutcome::Published(3), b"Published 3 documents to the device index"),
+            (
+                PublishOutcome::IndexRefused(2),
+                b"Wrote 2 documents; index refresh refused",
+            ),
+            (
+                PublishOutcome::IndexRefused(1),
+                b"Wrote 1 document; index refresh refused",
+            ),
+            (
+                PublishOutcome::WriteRefused,
+                b"Nothing published; the store refused the write",
+            ),
+        ];
+        for (outcome, expected) in cases {
+            let mut out = [0u8; FEEDBACK_MAX];
+            let n = publish_feedback(outcome, &mut out);
             assert!(n <= FEEDBACK_MAX);
             assert_eq!(&out[..n], expected, "outcome {outcome:?}");
             assert!(!out[..n].iter().any(|&b| b == b'\n'));
