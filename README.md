@@ -81,7 +81,7 @@ Every figure below is produced by a command in this repository, against the cano
 | Metric | Measured here | Produced by |
 | :--- | :--- | :--- |
 | **Full OS boot disk** (18 apps + daemons, without model weights) | **17.47 MiB** — `target/inter-os-bios.img`, 18,318,336 bytes, after `python tools/interos.py build demo`. The size is the build profile's, not the OS's: `dev.ps1 build` writes its own image to the same path and the image is then 57.47 MiB (60,261,376 bytes), both figures measured on this tree. `python tests/run_all_contracts.py` ends on that debug image, because `test_repeated_builds_succeed_consecutively` runs `dev.ps1 build`, so the tool reports whichever profile last wrote the file | `python tools/interos.py build demo`, then `python tools/bench_interos.py` |
-| **Native applications** | **17** `#![no_std]` / `#![no_main]` crates, 6,469.0 KiB of their own source | `python tools/bench_interos.py`: a crate is counted when its `apps/*/Cargo.toml` exists, and the byte total is the sum of that crate's `apps/*/src/**/*.rs` only |
+| **Native applications** | **18** `#![no_std]` / `#![no_main]` crates, 8,264.7 KiB of their own source | `python tools/bench_interos.py`: a crate is counted when its `apps/*/Cargo.toml` exists, and the byte total is the sum of that crate's `apps/*/src/**/*.rs` only |
 | **Kernel heap** | **64 MiB** static pool (`kernel/src/allocator.rs`, `HEAP_SIZE`). Occupancy is read from the guest's own `[DIAG_STATE]` serial telemetry, and the tool prints `UNAVAILABLE` rather than a remembered figure when no log is passed | `python tools/bench_interos.py --log <serial log>` |
 | **Cold boot latency** | Timed from QEMU process start to first scanout under TCG software emulation. It moves with host load, so it is measured per run rather than quoted here | `python tools/bench_boot.py` |
 | **Interactive render allocations** | **0 bytes** in the event loops — the apps are `#![no_std]` with no allocator, so per-frame paths hold stack and static buffers only. `python tools/bench_heap.py` separately reads the *kernel* allocator's own used/free bookkeeping from a live guest at boot checkpoints | app source contracts (`tests/test_*_truth_contract.py`), `python tools/bench_heap.py` |
@@ -171,7 +171,7 @@ InterOS Core implements a strict **Capability-Based Microkernel** architecture w
                    Launcher Shell
        ┌─────────────────┼─────────────────┐
     Lock Screen     Home Surface      App Drawer
-    Quick Controls  Activity Space    15 First-Party Apps (17 Native Crates)
+    Quick Controls  Activity Space    15 First-Party Apps (18 Native Crates)
                          │
                  Applications (.rapp)
 ```
