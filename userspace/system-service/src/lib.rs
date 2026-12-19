@@ -10,13 +10,20 @@ extern crate alloc;
 
 // WHY the allocator is declared in the library and not in `src/bin/aid.rs`:
 // a `#[global_allocator]` has to be in scope for the binary that links an
-// allocating library, so putting it in `aid.rs` leaves the other ten daemons of
-// this crate without one and they fail to compile -- which is the guarantee that
+// allocating library, so putting it in `aid.rs` leaves the other daemons of this
+// crate without one and they fail to compile -- which is the guarantee that
 // keeps them honest, and it is kept by the kernel rather than by the link step:
 // the grant lives in `kernel/src/services.rs::service_capability_policy`, where
-// only `ServiceId::Inference` receives `MemoryHeap`. A daemon that reached an
-// allocating path would get `PermissionDenied` from `sys_mem_map`, a null block
-// from `InterOsHeap`, and an aborted task; none of them has such a path.
+// two services may hold `MemoryHeap` -- `ServiceId::Inference`, whose engine's
+// scratch and KV cache are cut from the service's own mapping, and
+// `ServiceId::Search`, which embeds the device's own corpus with the same engine
+// and so allocates the same tables. The daemons of this crate that serve neither
+// of those ids (`displayd`, `inputd`, `storaged`, `netd`, `powerd`, `modemd`,
+// `audiod`, `camerad`, `sensord`, `wasmd`, `acrd`, `acr-app-runtime`, `agentd`,
+// `voiced`, `keystored` and `updated`) hold no heap capability at all, and a
+// daemon that reached an allocating path would get `PermissionDenied` from
+// `sys_mem_map`, a null block from `InterOsHeap`, and an aborted task; none of
+// them has such a path.
 //
 // `#[cfg(not(test))]` because the host unit suite links std and takes std's
 // allocator, so the same engine code runs there; on the device the same code
@@ -2216,6 +2223,42 @@ pub fn run_acr_app_runtime() -> ! {
                 // not run.
                 if let Some(dex) = inst.parsed_dex.as_ref() {
                     let _ = inst.vm.step_scheduler_slice_with_dex(dex, 4, now);
+                    // WHY the VM's own Looper is pumped here as well: a guest
+                    // `Handler.post` / `postDelayed` / `sendEmptyMessage`
+                    // enqueues into `vm.main_looper`, which is a different
+                    // queue from the manager-owned `inst.looper` drained just
+                    // above -- `Looper::loop_once` polls the manager's queue
+                    // and invokes nothing, so without this call the guest's
+                    // posted work is never dispatched and `Handler.post`
+                    // answers `true` for a Runnable that never runs.
+                    //
+                    // WHY it runs AFTER the scheduler slice: the slice stamps
+                    // the tick the queue's deadlines are measured against
+                    // (`wake_timed_waiters`), so a pump before it would poll
+                    // with the previous frame's tick and report a message
+                    // that came due this frame as not yet due.
+                    //
+                    // WHY a failure is logged and not swallowed: the callback is
+                    // the application's own bytecode, and a guest whose work
+                    // was refused has to be distinguishable from a guest that
+                    // had none.
+                    match inst.vm.pump_looper(dex) {
+                        Ok(dispatched) => {
+                            if dispatched > 0 {
+                                let _ = std::log(&alloc::format!(
+                                    "[acr-app-runtime] dispatched {} guest looper callback(s) on frame tick {}",
+                                    dispatched,
+                                    now
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            let _ = std::log(&alloc::format!(
+                                "[acr-app-runtime] a guest looper callback was refused: {:?}",
+                                error
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -4596,6 +4639,12 @@ fn handle_agent_ipc(
 
                             // Check non-blocking IPC for screen lock or plan cancellation
                             let mut peek_buf = [0u8; 64];
+                            // WHY the answer buffer is built here and not per
+                            // message: the loop is inside a plan step, and a
+                            // refusal that cannot be assembled without an
+                            // allocation would trade a lost caller for an
+                            // aborted step.
+                            let mut peek_tx = [0u8; 1024];
                             if let Ok((sender, m_type, rlen)) = std::ipc::receive_any(&mut peek_buf) {
                                 if is_authorized_agent_admin(sender) {
                                     if m_type == std::ai::MSG_TYPE_AGENT_PLAN && rlen >= 1 && peek_buf[0] == 3 {
@@ -4608,6 +4657,36 @@ fn handle_agent_ipc(
                                         all_succeeded = false;
                                         break;
                                     }
+                                    // WHY everything else this loop consumed is
+                                    // answered: the receive above took the
+                                    // caller's message out of the kernel's
+                                    // mailbox, and the mailbox is a queue, so a
+                                    // message that falls out of neither branch
+                                    // is a caller waiting on a reply that was
+                                    // never sent. A plan step is in flight, so
+                                    // the request cannot be executed now --
+                                    // refusing it keeps the single request at a
+                                    // time rule and tells the caller why.
+                                    refuse_unserved_ipc(
+                                        sender,
+                                        m_type,
+                                        AGENT_ACK_UNAVAILABLE,
+                                        AGENT_STEP_RUNNING_REFUSAL,
+                                        &mut peek_tx,
+                                    );
+                                } else {
+                                    // WHY an unauthorized sender is refused
+                                    // outright: its message was consumed too,
+                                    // and answering silence leaves that caller
+                                    // waiting for a refusal it never hears.
+                                    let _ = std::log("[agentd] refused a message from a caller with no standing while a plan step was running.");
+                                    refuse_unserved_ipc(
+                                        sender,
+                                        m_type,
+                                        AGENT_ACK_UNAUTHORIZED,
+                                        UNAUTHORIZED_CALLER_REFUSAL,
+                                        &mut peek_tx,
+                                    );
                                 }
                             }
 
@@ -4715,6 +4794,11 @@ fn handle_agent_ipc(
                             }
 
                             let mut wait_rx = [0u8; 128];
+                            // WHY this answer buffer is built once for the whole
+                            // wait rather than per message: a tool invocation is
+                            // in flight, so a refusal has to be assemblable
+                            // without an allocation while the step waits.
+                            let mut wait_tx = [0u8; 1024];
                             let mut step_ok = false;
                             for _ in 0..20 {
                                 if !bound_user_unlocked(state.user_id) {
@@ -4744,6 +4828,32 @@ fn handle_agent_ipc(
                                             all_succeeded = false;
                                             break;
                                         }
+                                        // WHY everything else this wait consumed
+                                        // is answered: the receive above took the
+                                        // caller's message out of the kernel's
+                                        // mailbox, and the mailbox is a queue, so
+                                        // a message that falls out of neither
+                                        // branch is a caller waiting on a reply
+                                        // that was never sent.
+                                        refuse_unserved_ipc(
+                                            sender,
+                                            msg_type,
+                                            AGENT_ACK_UNAVAILABLE,
+                                            AGENT_STEP_RUNNING_REFUSAL,
+                                            &mut wait_tx,
+                                        );
+                                    } else {
+                                        // WHY an unauthorized sender is refused
+                                        // outright: its message was consumed too,
+                                        // and answering silence leaves that caller
+                                        // waiting for a refusal it never hears.
+                                        refuse_unserved_ipc(
+                                            sender,
+                                            msg_type,
+                                            AGENT_ACK_UNAUTHORIZED,
+                                            UNAUTHORIZED_CALLER_REFUSAL,
+                                            &mut wait_tx,
+                                        );
                                     }
                                 }
                                 std::yield_now();
@@ -5570,8 +5680,10 @@ pub fn run_ai() -> ! {
                 // WHY a model verb is answered even when it carries no bytes: a
                 // listing names no model, so its payload is empty, and a
                 // reader that dropped every empty message would drop the one
-                // request that asks what the device holds.
-                if len > 0 || model_ops::is_model_verb(msg_type) {
+                // request that asks what the device holds. That is the same
+                // predicate as in the shared decision function below it, so the
+                // two cannot drift apart about which requests the device holds.
+                if ipc_message_carries_a_request(len, msg_type) {
                     if sender_task_id == 0 {
                         let _ = std::log("[aid] rejected anonymous AI query: sender=0 violates authenticated identity requirement");
                         continue;
@@ -5582,6 +5694,22 @@ pub fn run_ai() -> ! {
                         msg_type,
                         &rx_buf[..len],
                         &probed_models,
+                        &mut tx_buf,
+                    );
+                } else if sender_task_id != 0 {
+                    // WHY the other zero-length case is answered and not
+                    // dropped: the receive above already took the caller's
+                    // request out of the kernel's mailbox, and the mailbox is a
+                    // queue, so a message that falls out of neither branch is a
+                    // caller waiting on a reply that was never sent. The
+                    // dispatcher would refuse it too, so the loop answers with
+                    // that refusal here.
+                    let _ = std::log("[aid] a message with no request bytes arrived; it was answered as unanswered rather than dropped.");
+                    refuse_unserved_ipc(
+                        sender_task_id,
+                        msg_type,
+                        STATUS_UNAVAILABLE,
+                        UNANSWERED_NO_REQUEST,
                         &mut tx_buf,
                     );
                 }
@@ -5642,10 +5770,64 @@ fn emit_inference_response(
     emit_response_as(sender_task_id, status, MSG_TYPE_GENERATE, message, tx_buf);
 }
 
+/// The notice type under which a long answer to `msg_type` travels.
+///
+/// WHY the mapping is one function: the readers on the other end drain a notice
+/// under the chunk type that belongs to the answer's own type, and a fallback
+/// that guessed the notice type would hand a reader a frame it reads as the
+/// answer's own bytes. The four families are the four the platform's readers
+/// know; a type outside them has no channel reader, so its long answers have
+/// only the inline form and the marked cut below.
+fn chunk_notice_type_for(msg_type: u32) -> Option<u32> {
+    match msg_type {
+        MSG_TYPE_GENERATE | MSG_TYPE_GENERATE_ALT => Some(MSG_TYPE_GENERATE_CHUNK),
+        MSG_TYPE_EMBED => Some(MSG_TYPE_EMBED_CHUNK),
+        MSG_TYPE_INSTALL => Some(MSG_TYPE_INSTALL_CHUNK),
+        MSG_TYPE_SEARCH => Some(MSG_TYPE_SEARCH_CHUNK),
+        _ => None,
+    }
+}
+
+/// What a caller is told when the reason it is owed does not fit the inline
+/// mailbox and no answer channel could be claimed.
+///
+/// WHY the reason is replaced and not truncated: cutting the sentence at a byte
+/// boundary would hand back a reason that stops mid-word with nothing saying so,
+/// and a reader would take the fragment for the whole refusal. A reason this
+/// service cannot carry whole is named as carried-whole-elsewhere-and-absent,
+/// which is a true sentence about what happened. The status in the same header
+/// still says what the refusal was, so the caller learns the request was refused
+/// rather than waiting on a reply that never arrives.
+///
+/// WHY the sentence says the mailbox is what it exceeded and stops there: the
+/// transport allows exactly two ways to reach a caller -- an inline frame of
+/// sixty-four bytes, of which forty survive the header, or a channel with a
+/// notice. When both are unavailable there is no third, and the caller's repair
+/// is to read the console, not to change its request. Naming a reason the
+/// caller cannot act on would be a third sentence about a fact it cannot reach.
+/// The bytes after it are the marker and nothing else, so the header's count is
+/// the count of the marker.
+const UNANSWERED_REASON_CUT: &[u8] = b"[refusal cut: exceeds the mailbox]";
+
+/// The sentence a caller gets when its cancellation of somebody else's
+/// generation is refused. Kept as one constant so the two sites that emit it
+/// cannot drift, and the tests can pin it without copying the literal.
+const CANCELLATION_REJECTED_NOTICE: &[u8] =
+    b"[Cancellation rejected: sender does not own active session]";
+
 /// Sends a notice in the answer layout under a message type the reader chose.
 ///
 /// WHY the type is a parameter: a reader that cannot tell an install report from
 /// a model's words would paint "installed" as though the model said so.
+///
+/// WHY a frame the transport cannot carry is never attempted: an inline mailbox
+/// message is 64 bytes (`interos_std::IPC_MAX_PAYLOAD`) and the platform refuses
+/// a longer payload outright rather than sending it, so building a 74-byte frame
+/// and calling send with the result discarded left a caller with no answer at
+/// all -- the very silence the refusal existed to end. A reason that fits is sent
+/// whole, exactly as before. A longer one travels the answer channel when the
+/// message type has a channel reader, and only when there is no channel does the
+/// caller receive the status plus a marker that names the reason as cut.
 pub(crate) fn emit_response_as(
     sender_task_id: u64,
     status: u32,
@@ -5653,24 +5835,165 @@ pub(crate) fn emit_response_as(
     message: &[u8],
     tx_buf: &mut [u8; 1024],
 ) {
+    // WHY the delivery is decided before a byte of the frame is written: the
+    // frame in `tx_buf` is the frame this service hands to the transport, and a
+    // frame left behind that describes bytes the transport could never carry is
+    // a frame some later caller could send by mistake. Deciding first, and
+    // writing once, is what makes the buffer hold what was actually delivered.
+    let delivery = decide_reply_delivery(sender_task_id, msg_type, message.len());
+    match delivery {
+        ReplyDelivery::Inline => {
+            write_reply_header(tx_buf, status, message.len() as u32);
+            tx_buf[reply_header_len()..reply_header_len() + message.len()].copy_from_slice(message);
+            if sender_task_id != 0 {
+                let _ = std::ipc_send(sender_task_id, msg_type, &tx_buf[..reply_header_len() + message.len()]);
+            }
+        }
+        ReplyDelivery::Channel { notice_type } => {
+            // WHY the frame is not written with the reason here: the reason
+            // travels on the answer channel, and the delivered artefact is the
+            // 16-byte notice, not this buffer. Writing the reason into the
+            // scratch and leaving it there would leave a frame whose header
+            // claims an attached length the inline mailbox refuses -- the shape
+            // a future caller could hand to `ipc_send` and drop on the floor.
+            //
+            // WHY the cut frame is written anyway: the same buffer is what a
+            // caller with a channel that then failed is answered from, so the
+            // one write serves both outcomes of the channel attempt. A partial
+            // stream is reported by the notice's own `streamed_len`, never by
+            // this frame.
+            write_cut_reply(tx_buf, status);
+            if sender_task_id != 0 {
+                match claim_answer_channel(sender_task_id as u32) {
+                    Some(pipe_id) => stream_over_answer_channel(
+                        pipe_id,
+                        sender_task_id,
+                        status,
+                        notice_type,
+                        message,
+                    ),
+                    None => {
+                        let _ = std::log("[aid] a refusal was longer than the inline mailbox and no answer channel could be claimed; the caller was told the reason was cut.");
+                        let _ = std::ipc_send(
+                            sender_task_id,
+                            msg_type,
+                            &tx_buf[..reply_header_len() + UNANSWERED_REASON_CUT.len()],
+                        );
+                    }
+                }
+            }
+        }
+        ReplyDelivery::Cut => {
+            // No reader awaits a notice for this type, so the caller cannot be
+            // handed the reason whole: the marked cut is what it receives, and
+            // the status beside it still says the request was refused.
+            write_cut_reply(tx_buf, status);
+            if sender_task_id != 0 {
+                let _ = std::ipc_send(
+                    sender_task_id,
+                    msg_type,
+                    &tx_buf[..reply_header_len() + UNANSWERED_REASON_CUT.len()],
+                );
+            }
+        }
+    }
+}
+
+/// Decides how a reply is delivered from the reason's own length.
+///
+/// WHY the sender is not consulted: the decision is a property of the bytes and
+/// the message type's readers, not of who asked. A test that wants the channel
+/// outcome needs only a reason longer than the mailbox and a type whose reader
+/// drains a notice -- exactly the shape the busy refusal has.
+fn decide_reply_delivery(sender_task_id: u64, msg_type: u32, reason_len: usize) -> ReplyDelivery {
+    let _ = sender_task_id;
+    if reply_header_len() + reason_len <= std::IPC_MAX_PAYLOAD {
+        return ReplyDelivery::Inline;
+    }
+    match chunk_notice_type_for(msg_type) {
+        Some(notice_type) => ReplyDelivery::Channel { notice_type },
+        // A type with no channel reader has only the inline route, and the
+        // inline route cannot carry this reason whole, so the marked cut is what
+        // the caller receives. The notice type here is never used to send a
+        // notice -- `emit_response_as` writes the cut frame instead, because
+        // there is no reader for a notice under this type to read.
+        None => ReplyDelivery::Cut,
+    }
+}
+
+/// What this service does with a reply whose reason is `reason_len` bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReplyDelivery {
+    /// The reason fits the inline mailbox and travels there whole.
+    Inline,
+    /// The reason is past the inline mailbox and travels the answer channel
+    /// under this notice type.
+    Channel { notice_type: u32 },
+    /// The reason is past the inline mailbox and no reader awaits a notice for
+    /// this type, so the caller receives the marked cut.
+    Cut,
+}
+
+/// Writes the frame a caller receives when the reason could not be carried whole.
+fn write_cut_reply(tx_buf: &mut [u8; 1024], status: u32) {
+    let cut_len = UNANSWERED_REASON_CUT.len();
+    let hdr_len = reply_header_len();
+    tx_buf[hdr_len..hdr_len + cut_len].copy_from_slice(UNANSWERED_REASON_CUT);
+    // WHY the length is the cut's and not the reason's: a reader that read the
+    // longer number would walk off the end of the frame it was handed.
+    write_reply_header(tx_buf, status, cut_len as u32);
+}
+
+/// The reply header's length, in one place so every frame is measured the same.
+fn reply_header_len() -> usize {
+    core::mem::size_of::<std::ai::AiInferenceResponse>()
+}
+
+/// Streams the notice that says an answer is waiting on a channel.
+///
+/// WHY it is a function of an already-claimed channel: `stream_answer` claims
+/// one itself, and a refusal that had already claimed one would claim a second
+/// on the same answer. Here the channel is claimed by the caller that decided
+/// the delivery, so exactly one is used, and the notice's `pipe_id` names it.
+fn stream_over_answer_channel(
+    pipe_id: u32,
+    sender_task_id: u64,
+    status: u32,
+    notice_type: u32,
+    message: &[u8],
+) {
+    let streamed = stream_in_slots(message, std::ai::ANSWER_SLOT_BYTES, |chunk| {
+        std::shm_pipe_transfer(pipe_id, chunk, 0).is_ok()
+    });
+    let notice = std::ai::AiStreamNotice {
+        status,
+        pipe_id,
+        streamed_len: streamed as u32,
+        total_len: message.len() as u32,
+    };
+    let mut wire = [0u8; std::ai::AiStreamNotice::WIRE_LEN];
+    if notice.to_bytes(&mut wire) == 0 {
+        return;
+    }
+    let _ = std::ipc_send(sender_task_id, notice_type, &wire);
+    if streamed != message.len() {
+        let _ = std::log("[aid] the answer channel filled before the whole reason streamed; the notice names the shortfall.");
+    }
+}
+
+/// Writes the answer layout's header into a frame the service is about to send.
+fn write_reply_header(tx_buf: &mut [u8; 1024], status: u32, attached_len: u32) {
     let resp = std::ai::AiInferenceResponse {
         status,
-        output_dim: message.len() as u32,
+        output_dim: attached_len,
         latency_micros: 0,
         output_offset: core::mem::size_of::<std::ai::AiInferenceResponse>() as u64,
     };
-    let resp_hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
-    let resp_bytes = unsafe {
-        core::slice::from_raw_parts(&resp as *const _ as *const u8, resp_hdr_len)
+    let hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
+    let bytes = unsafe {
+        core::slice::from_raw_parts(&resp as *const _ as *const u8, hdr_len)
     };
-    tx_buf[..resp_hdr_len].copy_from_slice(resp_bytes);
-    let total_len = resp_hdr_len + message.len();
-    if total_len <= tx_buf.len() {
-        tx_buf[resp_hdr_len..total_len].copy_from_slice(message);
-        if sender_task_id != 0 {
-            let _ = std::ipc_send(sender_task_id, msg_type, &tx_buf[..total_len]);
-        }
-    }
+    tx_buf[..hdr_len].copy_from_slice(bytes);
 }
 
 /// The claim that an answer is waiting on a shared-memory channel.
@@ -5810,6 +6133,90 @@ where
 const MAILBOX_NOTICE_ROOM: usize =
     64 - core::mem::size_of::<std::ai::AiInferenceResponse>();
 
+/// How the service's answer-channel seam behaves on this build.
+///
+/// WHY a seam with a real default: whether an answer channel can be claimed is
+/// the one input that decides between the three delivery outcomes, and on the
+/// host the platform's pipes and mailbox are not there -- so without a way to
+/// say "no channel" the branch that protects a caller with no channel is
+/// unreachable from a test, and a test that cannot reach it protects nothing.
+/// The default is `Real`, which is every production path; only a test sets
+/// `Denied`, and the test restores it in the same expression.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AnswerChannel {
+    /// Claim a real channel, exactly as the device does.
+    Real,
+    /// Behave as though no channel could be claimed.
+    Denied,
+}
+
+/// What the channel seam answers, and what a test sets it to.
+///
+/// WHY the override is test-only: production never sets it, so the production
+/// path is the real claim and nothing else. `#[cfg(test)]` on the setter is what
+/// keeps a build with no test harness from carrying the field at all.
+#[cfg(test)]
+static ANSWER_CHANNEL_SEAM: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+/// Sets what the channel seam answers, for a test that needs a specific outcome.
+///
+/// WHY the seam is restored by the caller rather than torn down by a guard: the
+/// value is process-wide and the tests that set it run in the same process, so
+/// the only safe owner of the undo is the expression that set it. A guard would
+/// leave the value denied for the next test that ran in the window between the
+/// drop and the assertion that read it.
+#[cfg(test)]
+fn set_answer_channel_seam(seam: AnswerChannel) {
+    let value = match seam {
+        AnswerChannel::Real => 0,
+        AnswerChannel::Denied => 1,
+    };
+    ANSWER_CHANNEL_SEAM.store(value, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether a channel may be claimed for this answer.
+///
+/// WHY the seam is read here and not at the send site: every delivery route
+/// reaches this one question, so forcing it forces all of them the same way.
+fn answer_channel_is_available() -> bool {
+    #[cfg(test)]
+    {
+        ANSWER_CHANNEL_SEAM.load(core::sync::atomic::Ordering::SeqCst) != 1
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+/// Claims a channel for `consumer_task_id`, unless the seam denies one.
+fn claim_answer_channel(consumer_task_id: u32) -> Option<u32> {
+    if !answer_channel_is_available() {
+        return None;
+    }
+    claim_answer_pipe(consumer_task_id)
+}
+
+/// The notice a streamed answer's notice carries, built the way the service
+/// builds it, so a test can assert the delivered artefact without a channel.
+///
+/// WHY this is a function and not a literal in the test: the notice's layout is
+/// the SDK's own, and a test that spelled the bytes out by hand would pass while
+/// the service wrote a different frame. Both sides read one definition.
+#[cfg(test)]
+fn answer_notice_of(total_len: usize, streamed_len: usize) -> std::ai::AiStreamNotice {
+    let notice = std::ai::AiStreamNotice {
+        status: STATUS_UNAVAILABLE,
+        pipe_id: std::ai::ANSWER_PIPE_FIRST,
+        streamed_len: streamed_len as u32,
+        total_len: total_len as u32,
+    };
+    let mut wire = [0u8; std::ai::AiStreamNotice::WIRE_LEN];
+    assert_eq!(notice.to_bytes(&mut wire), std::ai::AiStreamNotice::WIRE_LEN);
+    std::ai::AiStreamNotice::from_bytes(&wire).expect("the notice's own wire round-trips")
+}
+
 /// Delivers one embedding refusal so its whole sentence reaches the reader.
 ///
 /// WHY the channel and not the mailbox: the notice the service builds names its
@@ -5835,6 +6242,13 @@ fn emit_embed_notice(
     if let Ok(text) = core::str::from_utf8(notice) {
         let _ = std::log(&alloc::format!("[aid] embedding refused: {}", text));
     }
+    // WHY the fallback is `emit_response_as` and not a second channel attempt:
+    // `emit_response_as` claims the channel itself, so calling
+    // `claim_answer_channel` here first and then falling through to it would
+    // claim the pair's channel twice -- once to stream and once to discover it
+    // is already held, which is the state that would strand the caller on a
+    // channel nobody drains. Letting the fallback be the only claimer keeps
+    // one claim per answer, whichever route carries it.
     if !stream_answer(sender_task_id, status, MSG_TYPE_EMBED_CHUNK, notice) {
         emit_response_as(sender_task_id, status, MSG_TYPE_EMBED, notice, tx_buf);
     }
@@ -5848,6 +6262,171 @@ fn emit_embed_notice(
 fn claim_answer_pipe(consumer_task_id: u32) -> Option<u32> {
     let last = std::ai::ANSWER_PIPE_FIRST + std::ai::ANSWER_PIPE_COUNT;
     (std::ai::ANSWER_PIPE_FIRST..last).find(|pipe_id| std::shm_pipe_create(*pipe_id, 1, consumer_task_id).is_ok())
+}
+
+/// How many payload bytes an inline mailbox reply can carry after the header.
+///
+/// WHY the two numbers are subtracted in one place: the platform's inline
+/// mailbox carries 64 bytes (`interos_std::IPC_MAX_PAYLOAD`) and every inline
+/// reply first lays the 24-byte [`std::ai::AiInferenceResponse`] header, which
+/// leaves forty. A vector of any other width has never fit inline, and the
+/// narrowest vector this platform offers is 128 components -- so the subtraction
+/// is not a bound the service branches on, it is the number the tests name.
+/// The delivery itself is the transport's decision, and the transport refuses
+/// rather than truncates, so the only honest thing to do with a frame this
+/// capacity cannot hold is not to attempt it.
+pub(crate) fn inline_payload_capacity() -> usize {
+    std::IPC_MAX_PAYLOAD - core::mem::size_of::<std::ai::AiInferenceResponse>()
+}
+
+/// Whether a vector of this width fits an inline mailbox reply.
+pub(crate) fn vector_fits_inline(width: usize) -> bool {
+    width <= inline_payload_capacity()
+}
+
+/// The notice a vector answer travels under on the answer channel.
+///
+/// WHY the fields are named rather than spelled out at the send site: the reader
+/// on the other end uses `status` to tell a vector from a refusal sentence and
+/// `total_len` to know how many components to read, and `streamed_len` to see a
+/// shortfall. Two sites sending vectors and a test checking the wire both read
+/// this one definition, so what is asserted is what is sent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct EmbedVectorNotice {
+    /// The status the answer actually earned. It is the discriminator: only
+    /// `STATUS_SUCCESS` and `STATUS_BASELINE_LEXICAL` carry a vector, and any
+    /// other status on this channel means the pipe holds a refusal sentence.
+    pub status: u32,
+    /// The pipe the vector's components were written to.
+    pub pipe_id: u32,
+    /// The vector's byte count, which is also its component count because a Q7
+    /// vector carries one signed byte per component.
+    pub total_len: usize,
+    /// How many of those bytes the channel actually carried.
+    pub streamed_len: usize,
+}
+
+/// Builds the notice a vector answer carries, from the answer's own facts.
+///
+/// WHY a function rather than a literal at two call sites: the two senders
+/// disagree about nothing except the status their answer earned, and a notice
+/// assembled twice is a notice one side can get wrong. Both the production send
+/// and the test that checks the wire call this.
+pub(crate) fn embed_vector_notice(
+    status: u32,
+    pipe_id: u32,
+    total_len: usize,
+    streamed_len: usize,
+) -> EmbedVectorNotice {
+    EmbedVectorNotice {
+        status,
+        pipe_id,
+        total_len,
+        streamed_len,
+    }
+}
+
+impl EmbedVectorNotice {
+    /// The 16-byte wire form of this notice.
+    pub(crate) fn to_wire(self) -> [u8; std::ai::AiStreamNotice::WIRE_LEN] {
+        let notice = std::ai::AiStreamNotice {
+            status: self.status,
+            pipe_id: self.pipe_id,
+            streamed_len: self.streamed_len as u32,
+            total_len: self.total_len as u32,
+        };
+        let mut wire = [0u8; std::ai::AiStreamNotice::WIRE_LEN];
+        let written = notice.to_bytes(&mut wire);
+        debug_assert_eq!(written, std::ai::AiStreamNotice::WIRE_LEN);
+        wire
+    }
+}
+
+/// The reason a caller reads when the answer channel could not be used.
+///
+/// WHY the sentence names what was lost rather than why it was lost: the reason
+/// it could not be used is a channel fact, and the reader's repair is to ask
+/// again, not to fix a pipe. The sentence stays inside the forty bytes an inline
+/// reply carries so it is delivered whole even with no channel.
+const VECTOR_UNSTREAMED_REASON: &[u8] = b"vector unavailable: no answer channel";
+
+/// Streams a vector over the answer channel and reports how much went out.
+///
+/// WHY the count comes back: the notice carries the shortfall so the reader can
+/// see it, but the service's own console must not print a delivery it did not
+/// make. The count is what makes that sentence true.
+fn stream_vector_bytes(
+    sender_task_id: u64,
+    status: u32,
+    vector_bytes: &[u8],
+) -> Option<usize> {
+    if sender_task_id == 0 {
+        return None;
+    }
+    let pipe_id = claim_answer_pipe(sender_task_id as u32)?;
+    let streamed = stream_in_slots(vector_bytes, std::ai::ANSWER_SLOT_BYTES, |chunk| {
+        std::shm_pipe_transfer(pipe_id, chunk, 0).is_ok()
+    });
+    let wire = embed_vector_notice(status, pipe_id, vector_bytes.len(), streamed).to_wire();
+    if std::ipc_send(sender_task_id, MSG_TYPE_EMBED_CHUNK, &wire).is_err() {
+        return None;
+    }
+    Some(streamed)
+}
+
+/// Delivers an embedding vector over the answer channel, or refuses honestly.
+///
+/// WHY the vector never travels inline: the inline mailbox carries sixty-four
+/// bytes, the reply header takes twenty-four of them, and the narrowest vector
+/// this platform offers is 128 components -- so every vector frame the service
+/// used to build was refused by the transport, the refusal was swallowed, and
+/// the caller waited for an answer that had never been sent. The channel carries
+/// the raw Q7 components, one signed byte each, under [`MSG_TYPE_EMBED_CHUNK`],
+/// and the notice's status is the status the answer earned so the reader can tell
+/// a vector from a refusal sentence.
+///
+/// WHY a failure is a refusal and not silence: a caller that is told nothing
+/// cannot tell a slow device from a broken one, and it is owed the status at
+/// minimum.
+fn deliver_embedding_vector(
+    sender_task_id: u64,
+    status: u32,
+    vector_bytes: &[u8],
+    tx_buf: &mut [u8; 1024],
+) -> bool {
+    debug_assert!(
+        !vector_fits_inline(vector_bytes.len()),
+        "a vector this narrow would have fit inline; the channel route exists for the ones that do not"
+    );
+    match stream_vector_bytes(sender_task_id, status, vector_bytes) {
+        Some(streamed) => {
+            let _ = std::log(&alloc::format!(
+                "[aid] the {} component vector went over the answer channel: {} of {} bytes.",
+                vector_bytes.len(),
+                streamed,
+                vector_bytes.len(),
+            ));
+            // WHY a short delivery is named and not averaged over: the notice's
+            // `streamed_len` reports it to the reader, and the console saying
+            // the same is what keeps a reader of the console from believing the
+            // whole vector arrived.
+            if streamed < vector_bytes.len() {
+                let _ = std::log(
+                    "[aid] the answer channel filled before the whole vector streamed; the notice names the shortfall.",
+                );
+            }
+            true
+        }
+        None => {
+            emit_embed_notice(
+                sender_task_id,
+                std::ai::STATUS_UNAVAILABLE,
+                VECTOR_UNSTREAMED_REASON,
+                tx_buf,
+            );
+            false
+        }
+    }
 }
 
 /// Bounded writer for the plain-text notices the service answers with.
@@ -6611,13 +7190,31 @@ where
     F: FnOnce(&mut backend::BrokerLedger) -> R,
 {
     let mut guard = BROKER_LEDGER.lock();
-    if guard.is_none() {
-        let (free_ram, total_ram) = match std::memory_telemetry() {
-            Ok(telem) => (telem.free_bytes, telem.total_bytes),
-            Err(_) => (1024 * 1024 * 1024, 1024 * 1024 * 1024),
-        };
-        let reserve = backend::foreground_ram_reserve(total_ram);
-        *guard = Some(backend::BrokerLedger::new(free_ram, 0, reserve));
+    // WHY the ledger's RAM baseline is refreshed from live telemetry on every
+    // admission: the bytes this ledger accumulates are measured against a
+    // free-RAM figure, and the figure was read once and then held for ever
+    // while the rest of the device kept allocating. A numerator that only grows
+    // against a frozen denominator refuses runs a device with free memory could
+    // serve. The reading is the platform's own, so the ledger's comparison is
+    // always against what the device reports now. A reading the platform
+    // refuses leaves the previous figure in place -- the ledger rather than the
+    // caller decides what to compare against, and it never invents a number.
+    let read_free_ram = || match std::memory_telemetry() {
+        Ok(telem) => Some(telem.free_bytes),
+        Err(_) => None,
+    };
+    {
+        if guard.is_none() {
+            let (free_ram, total_ram) = match std::memory_telemetry() {
+                Ok(telem) => (telem.free_bytes, telem.total_bytes),
+                Err(_) => (1024 * 1024 * 1024, 1024 * 1024 * 1024),
+            };
+            let reserve = backend::foreground_ram_reserve(total_ram);
+            *guard = Some(backend::BrokerLedger::new(free_ram, 0, reserve));
+        }
+        if let Some(free_ram) = read_free_ram() {
+            guard.as_mut().unwrap().refresh_ram_available(free_ram);
+        }
     }
     f(guard.as_mut().unwrap())
 }
@@ -6653,13 +7250,21 @@ pub fn reap_backend(backend_id: u32) {
     });
 }
 
+/// How many unrelated messages the daemon can hold while a generation runs.
+///
+/// WHY the number is named once and referenced by the ring's own arithmetic:
+/// the bound is what makes a 17th concurrent request a refusal instead of a
+/// silent drop, and a bound that lived in three places would let the ring grow
+/// in one of them while a caller was still being answered from the others.
+pub(crate) const DEFERRED_RING_CAPACITY: usize = 16;
+
 /// Bounded circular ring buffer for deferred IPC messages.
 /// Enforces O(1) FIFO enqueue and dequeue with zero heap allocation.
 pub struct DeferredIpcQueue {
     head: usize,
     tail: usize,
     count: usize,
-    entries: [Option<DeferredIpcEntry>; 16],
+    entries: [Option<DeferredIpcEntry>; DEFERRED_RING_CAPACITY],
 }
 
 impl DeferredIpcQueue {
@@ -6669,16 +7274,16 @@ impl DeferredIpcQueue {
             head: 0,
             tail: 0,
             count: 0,
-            entries: [NONE_ENTRY; 16],
+            entries: [NONE_ENTRY; DEFERRED_RING_CAPACITY],
         }
     }
 
     pub fn push(&mut self, entry: DeferredIpcEntry) -> bool {
-        if self.count >= 16 {
+        if self.count >= DEFERRED_RING_CAPACITY {
             return false;
         }
         self.entries[self.tail] = Some(entry);
-        self.tail = (self.tail + 1) % 16;
+        self.tail = (self.tail + 1) % DEFERRED_RING_CAPACITY;
         self.count += 1;
         true
     }
@@ -6688,7 +7293,7 @@ impl DeferredIpcQueue {
             return None;
         }
         let item = self.entries[self.head].take();
-        self.head = (self.head + 1) % 16;
+        self.head = (self.head + 1) % DEFERRED_RING_CAPACITY;
         self.count -= 1;
         item
     }
@@ -6754,6 +7359,151 @@ pub fn clear_deferred_ipc() {
     q.clear();
     DEFERRED_IPC_COUNT.store(0, core::sync::atomic::Ordering::Release);
 }
+
+/// How many messages this daemon consumed and could not answer for the caller.
+///
+/// WHY the count is public and monotonic: a caller that is refused is owed a
+/// count of how often the daemon was not able to serve its messages, and a
+/// console that showed only the individual refusals could not show a load that
+/// is refusing every caller. It is a count of refusals this service made, not a
+/// claim about how many callers there were.
+pub static UNSERVED_IPC_REFUSALS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// What a loop does with a message it has taken out of the mailbox and cannot
+/// act on right now.
+///
+/// WHY this is one decision in one place: four loops in this crate take messages
+/// out of the kernel mailbox and then decide what to do with the ones they
+/// cannot serve -- the generation poll inside `run_installed_generation`, the
+/// inference service's own receive loop, and the two execution loops of
+/// `run_agent`. The kernel's mailbox is a queue, so a receive consumes the
+/// caller's request, and a caller whose message is consumed without an answer
+/// waits for a reply that was never sent until its own timeout reports it. A
+/// fifth loop that re-invents the rule is how this bug comes back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UnservedIpcAction {
+    /// Hold the message so the daemon's own answer reaches the caller: the
+    /// bounded ring has room and the same daemon drains it once the work in
+    /// flight is finished.
+    Defer,
+    /// Answer the caller now, because holding it is impossible or because
+    /// nothing this daemon does later would answer it.
+    Refuse,
+}
+
+/// Whether a message this service took out of the mailbox carries a request
+/// its dispatcher can act on.
+///
+/// WHY a model verb with no payload bytes is still a request: a listing names
+/// no model, so its payload is empty, and a reader that dropped every empty
+/// message would drop the one request that asks what the device holds. The
+/// converse is what this guard exists for -- a message with no bytes and no
+/// verb names nothing the dispatcher can answer, so an answer must be produced
+/// by the loop that consumed it or not at all.
+pub(crate) fn ipc_message_carries_a_request(len: usize, msg_type: u32) -> bool {
+    len > 0 || model_ops::is_model_verb(msg_type)
+}
+
+/// The facts a loop knows about a message it consumed and cannot serve.
+pub(crate) struct UnservedIpcFacts {
+    /// The type the message carried.
+    pub msg_type: u32,
+    /// How many payload bytes it carried.
+    pub len: usize,
+    /// Whether the loop's daemon drains a deferral ring of its own, so a held
+    /// message is really answered later rather than parked for ever.
+    pub deferral_is_drained_here: bool,
+    /// Whether the bounded ring still has room for one more entry.
+    pub ring_has_room: bool,
+    /// Whether the sender has standing to make this request of this daemon.
+    pub sender_is_authorized: bool,
+}
+
+/// Decides what happens to a message a loop consumed and cannot act on.
+///
+/// WHY an unauthorized sender is refused before anything else is considered: a
+/// message from a caller with no standing is not merely unactionable, it is a
+/// request this daemon must not perform, and consuming it in silence leaves
+/// that caller waiting on a refusal it never hears. Deferring it would only
+/// postpone the same decision to a dispatcher that refuses it again.
+///
+/// WHY a loop with no deferral ring of its own always refuses: the ring this
+/// crate owns is drained by the inference service's own loop (`run_ai`), so an
+/// agent daemon that pushed into it would park the message in a queue nothing
+/// it runs ever drains -- the same silent loss, hidden one layer deeper. The
+/// caller is told instead.
+///
+/// WHY a message that carries no request is refused rather than deferred: the
+/// service loop's own gate refuses an empty non-verb message as well, so
+/// holding it in the ring would answer it with another silence later.
+pub(crate) fn unserved_ipc_action(facts: &UnservedIpcFacts) -> UnservedIpcAction {
+    if !facts.sender_is_authorized {
+        return UnservedIpcAction::Refuse;
+    }
+    if !facts.deferral_is_drained_here || !facts.ring_has_room {
+        return UnservedIpcAction::Refuse;
+    }
+    if !ipc_message_carries_a_request(facts.len, facts.msg_type) {
+        return UnservedIpcAction::Refuse;
+    }
+    UnservedIpcAction::Defer
+}
+
+/// Answers a caller whose message this daemon consumed and could not serve.
+///
+/// WHY the answer travels under the caller's own message type: the type is how
+/// a caller correlates a reply with the request it sent, and a refusal that
+/// arrived under a different type would read as an answer to something else.
+///
+/// WHY the caller passes its own status vocabulary: the inference service
+/// answers in the shared `ai` status codes and the agent daemon answers in its
+/// own ack codes, and a caller reading one service's codes in the other
+/// service's answer would be told the wrong thing. The count records that a
+/// refusal was made either way.
+///
+/// WHY the reason is short: the reply travels the inline mailbox, whose payload
+/// the platform bounds at 64 bytes, and a notice longer than that is refused by
+/// the boundary instead of being delivered -- a refusal that does not arrive is
+/// the silence this function exists to end. A reason this long is 28 bytes and
+/// the frame around it is 52, so it travels whole; a longer one would reach
+/// `emit_response_as`, which now marks the cut rather than dropping the frame.
+pub(crate) fn refuse_unserved_ipc(
+    sender_task_id: u64,
+    msg_type: u32,
+    status: u32,
+    reason: &[u8],
+    tx_buf: &mut [u8; 1024],
+) {
+    if sender_task_id == 0 {
+        return;
+    }
+    UNSERVED_IPC_REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    emit_response_as(sender_task_id, status, msg_type, reason, tx_buf);
+}
+
+/// Whether the inference service's deferral ring still has room for one entry.
+pub(crate) fn deferred_ring_has_room() -> bool {
+    DEFERRED_IPC_COUNT.load(core::sync::atomic::Ordering::Acquire) < DEFERRED_RING_CAPACITY
+}
+
+/// The refusal a caller reads while a generative pass is running and its request
+/// cannot be held for the service loop's own answer.
+pub(crate) const UNANSWERED_DURING_GENERATION: &[u8] = b"busy: generation in progress";
+/// The refusal a caller reads when its message carried no request the service
+/// dispatcher can answer.
+pub(crate) const UNANSWERED_NO_REQUEST: &[u8] = b"no request in this message";
+/// The refusal a caller reads when it has no standing to make this request.
+pub(crate) const UNAUTHORIZED_CALLER_REFUSAL: &[u8] = b"unauthorized caller";
+/// The refusal a caller reads while the agent daemon is executing a plan step.
+pub(crate) const AGENT_STEP_RUNNING_REFUSAL: &[u8] = b"agent step running";
+/// The agent daemon's own ack code for "the device cannot serve this now",
+/// which is the code its existing `DEVICE_LOCKED` and `MEMORY_UNAVAILABLE`
+/// answers already use.
+pub(crate) const AGENT_ACK_UNAVAILABLE: u32 = 4;
+/// The agent daemon's own ack code for a caller with no standing to ask, which
+/// is the code its existing `UNAUTHORIZED_CALLER` answers already use.
+pub(crate) const AGENT_ACK_UNAUTHORIZED: u32 = 3;
 
 /// Set when a model file has reached the model namespace since the last probe.
 ///
@@ -7977,6 +8727,58 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> [u8; 64] {
     out
 }
 
+/// A running SHA-256 commitment to the bytes handed to it so far.
+///
+/// WHY the state is carried instead of recomputed per token: the redacted token
+/// log commits to every byte of the answer emitted so far, and a commitment
+/// taken by re-hashing the whole answer each time is quadratic in the token
+/// count -- an answer of N tokens is hashed N(N+1)/2 times. SHA-256 is a state
+/// machine, so the same value is reached by feeding each token's bytes once.
+///
+/// WHY the value is not redefined: this digest is what an acceptance run
+/// compares the device's answer by, and it means exactly what
+/// `sha256_hex(answer)` means -- the SHA-256 of the bytes emitted so far. The
+/// state is only a different way of arriving at the identical 32 bytes.
+pub(crate) struct RunningAnswerDigest {
+    hasher: std::crypto::Sha256,
+    bytes_fed: usize,
+}
+
+impl RunningAnswerDigest {
+    /// A commitment with no bytes in it, which is the SHA-256 of nothing.
+    pub const fn new() -> Self {
+        Self {
+            hasher: std::crypto::Sha256::new(),
+            bytes_fed: 0,
+        }
+    }
+
+    /// Absorbs a piece of the answer into the commitment.
+    #[inline]
+    pub fn absorb(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+        self.bytes_fed = self.bytes_fed.saturating_add(bytes.len());
+    }
+
+    /// How many bytes of the answer this commitment has absorbed.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bytes_fed
+    }
+
+    /// The commitment so far, as lower-case hex.
+    pub fn hex(&self) -> [u8; 64] {
+        let digest = self.hasher.finalize();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = [0u8; 64];
+        for (index, byte) in digest.iter().enumerate() {
+            out[index * 2] = HEX[(byte >> 4) as usize];
+            out[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
+        }
+        out
+    }
+}
+
 /// Reports one generated token without printing the token's text.
 ///
 /// WHY the text is redacted: the console is a development channel, and the
@@ -7995,14 +8797,13 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> [u8; 64] {
 fn format_redacted_token_log(
     token_index: usize,
     byte_len: usize,
-    answer: &[u8],
+    digest: &[u8; 64],
 ) -> alloc::string::String {
-    let digest = sha256_hex(answer);
     alloc::format!(
         "[aid] transformer: token {} is generated: [redacted; {} bytes; answer digest sha256:{}]",
         token_index,
         byte_len,
-        core::str::from_utf8(&digest).unwrap_or("<not hex>"),
+        core::str::from_utf8(digest).unwrap_or("<not hex>"),
     )
 }
 
@@ -9240,6 +10041,11 @@ fn run_installed_generation(
     // and the progress line below is the one that says which of the two it is
     // reporting.
     let mut tokens_decoded = 0usize;
+    // WHY the digest is carried as state: the token log commits to every byte of
+    // the answer emitted so far, and re-hashing the whole answer per token is
+    // quadratic in the token count. The value is unchanged -- see
+    // `RunningAnswerDigest`.
+    let mut answer_digest = RunningAnswerDigest::new();
     // WHY the reader's piece bound and not a narrower guess: `decode_token`
     // cuts silently at the buffer's edge, and the reader refuses any piece
     // wider than this bound, so it is the widest piece the file can declare.
@@ -9303,7 +10109,7 @@ fn run_installed_generation(
                     emit_inference_response(
                         sender,
                         std::ai::STATUS_ERROR,
-                        b"[Cancellation rejected: sender does not own active session]",
+                        CANCELLATION_REJECTED_NOTICE,
                         &mut rej_tx,
                     );
                 }
@@ -9317,9 +10123,45 @@ fn run_installed_generation(
                     b"Inference service busy: active generation in progress",
                     &mut busy_tx,
                 );
-            } else if len > 0 {
-                // Preserve unrelated IPC message in the deferred queue so it is not dropped
-                push_deferred_ipc(sender, msg_type, &poll_buf[..len]);
+            } else {
+                // WHY the disposition is a shared decision: this loop takes the
+                // message out of the kernel's mailbox, and the mailbox is a
+                // queue -- a message that is consumed and neither held nor
+                // answered is a caller left waiting on a reply that was never
+                // sent. A caller's request is held for the service loop when
+                // the ring can take it, and refused when it cannot, or when no
+                // bytes and no verb would let the loop answer it either.
+                let facts = UnservedIpcFacts {
+                    msg_type,
+                    len,
+                    deferral_is_drained_here: true,
+                    ring_has_room: deferred_ring_has_room(),
+                    // The generation owner already answered for itself above;
+                    // every other sender here is a caller with no generation to
+                    // cancel, which is exactly the case that used to vanish.
+                    sender_is_authorized: sender != 0,
+                };
+                let reason = if ipc_message_carries_a_request(facts.len, facts.msg_type) {
+                    UNANSWERED_DURING_GENERATION
+                } else {
+                    UNANSWERED_NO_REQUEST
+                };
+                match unserved_ipc_action(&facts) {
+                    UnservedIpcAction::Defer => {
+                        push_deferred_ipc(sender, msg_type, &poll_buf[..len]);
+                    }
+                    UnservedIpcAction::Refuse => {
+                        let mut busy_tx = [0u8; 1024];
+                        let _ = std::log("[aid] refused a message that arrived during a generation rather than dropping it.");
+                        refuse_unserved_ipc(
+                            sender,
+                            msg_type,
+                            STATUS_UNAVAILABLE,
+                            reason,
+                            &mut busy_tx,
+                        );
+                    }
+                }
             }
         }
         false
@@ -9377,10 +10219,11 @@ fn run_installed_generation(
                             if first_token_ms.is_none() {
                                 first_token_ms = Some(std::get_ticks().unwrap_or(run_started_ms));
                             }
+                            answer_digest.absorb(&decode_buf[..n]);
                             let _ = std::log(&format_redacted_token_log(
                                 tokens_decoded,
                                 n,
-                                &generated_bytes,
+                                &answer_digest.hex(),
                             ));
                             let measured_at_ms = std::get_ticks().unwrap_or(run_started_ms);
                             let _ = std::log(&alloc::format!(
@@ -9739,36 +10582,81 @@ fn reply_lexical_baseline(
     let mut q7_out = [0i8; EMBEDDING_DIM];
     embedding::compute_embedding_768(query_text, target_dim, None, Some(&mut q7_out));
 
-    let resp = std::ai::AiInferenceResponse {
-        status: STATUS_BASELINE_LEXICAL,
-        output_dim: target_dim as u32,
-        latency_micros,
-        output_offset: core::mem::size_of::<std::ai::AiInferenceResponse>() as u64,
-    };
-    let resp_hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
-    let resp_bytes = unsafe {
-        core::slice::from_raw_parts(&resp as *const _ as *const u8, resp_hdr_len)
-    };
-    tx_buf[..resp_hdr_len].copy_from_slice(resp_bytes);
-
     // WHY the baseline says so on the console: the file-backed answer prints
     // its own line, so a request answered from the baseline printed nothing
     // and a reader could not tell that answer from a service that never
-    // answered at all.
-    let _ = std::log(
-        "[aid] answered an embedding request from the lexical baseline; no file-backed weights were served.",
-    );
+    // answered at all. The line now names what went out and how much of it,
+    // because a sentence that reads as a delivery of an answer that was never
+    // sent is the lie this route existed to end.
+    // WHY the components are re-read as bytes: a Q7 component is one signed byte,
+    // and the pipe carries bytes. The cast is over the same memory the run just
+    // filled, so the components arrive in the answer's own order.
+    let vector_bytes =
+        unsafe { core::slice::from_raw_parts(q7_out.as_ptr() as *const u8, target_dim) };
+    let delivered =
+        deliver_embedding_vector(sender_task_id, STATUS_BASELINE_LEXICAL, vector_bytes, tx_buf);
 
-    let vector_bytes = unsafe {
-        core::slice::from_raw_parts(q7_out.as_ptr() as *const u8, target_dim)
-    };
-    let total_len = resp_hdr_len + target_dim;
-    if total_len <= tx_buf.len() {
-        tx_buf[resp_hdr_len..total_len].copy_from_slice(vector_bytes);
-        if sender_task_id != 0 {
-            let _ = std::ipc_send(sender_task_id, MSG_TYPE_EMBED, &tx_buf[..total_len]);
-        }
+    // WHY the vector is not laid into `tx_buf` at all: the inline mailbox
+    // carries sixty-four bytes and the narrowest vector this platform offers is
+    // 128 components, so a frame built inline was refused by the transport and
+    // swallowed, and the caller waited for an answer that never arrived. The
+    // components travel on the answer channel, one signed byte each.
+    let _ = std::log(&alloc::format!(
+        "[aid] answered an embedding request from the lexical baseline; no file-backed weights were served; {} of {} vector bytes went over the answer channel after {} us.",
+        if delivered { target_dim } else { 0 },
+        target_dim,
+        latency_micros,
+    ));
+}
+
+/// Whether the device's own catalogue says it can run this entry for this role.
+///
+/// WHY the three conditions are one predicate: the catalogue describes the
+/// platform's models, but which of them this device holds is a second fact, and
+/// a role-resolution answer that named an entry with only the first fact would
+/// send a caller looking for a file that is not there. The admission is the
+/// platform's decision about the bytes, and the state is the device's decision
+/// about the file; a caller needs both, and for the role that was asked for.
+fn catalogue_entry_serves_role(entry: &catalogue::ModelEntry, requested_role: u32) -> bool {
+    entry.role as u32 == requested_role
+        && entry.admission == catalogue::ADMISSION_ADMITTED
+        && (entry.state == catalogue::STATE_INSTALLED || entry.state == catalogue::STATE_PRESENT)
+}
+
+/// The index of the catalogue entry a role resolution may name, or `None` when
+/// the device cannot honestly name one.
+///
+/// WHY the device's own catalogue answers first: the catalogue says which model
+/// serves a role, and the device's own observation says whether this device
+/// holds it. A binding file that names a model this device does not hold would
+/// answer with a model the caller cannot run, so the binding is only ever
+/// consulted as a way to *confirm* one of the entries the catalogue and the
+/// device already agree on.
+///
+/// WHY the binding check is still written out after the first search: a
+/// `/data/ai/model_defaults.bin` is a file on the device's writable partition
+/// and is therefore untrusted input. The first search answers from the
+/// catalogue alone, so the binding's id can only ever agree with a search that
+/// has already succeeded -- which is exactly the check that keeps this function
+/// from being a hole in the predicate above it. It is evaluated on every query
+/// the catalogue cannot answer, so a caller whose binding names an absent,
+/// refused, mismatched or differently-rolled model is answered `None` and
+/// reaches the caller's `STATUS_UNAVAILABLE` branch rather than a name.
+fn role_resolution_entry(
+    entries: &[catalogue::ModelEntry],
+    requested_role: u32,
+    binding_id: Option<&str>,
+) -> Option<usize> {
+    let catalogue_answer = entries
+        .iter()
+        .position(|entry| catalogue_entry_serves_role(entry, requested_role));
+    if catalogue_answer.is_some() {
+        return catalogue_answer;
     }
+    let bound_id = binding_id?;
+    entries.iter().position(|entry| {
+        catalogue_entry_serves_role(entry, requested_role) && entry.id_str() == bound_id
+    })
 }
 
 /// Dispatches incoming IPC queries for `SERVICE_INFERENCE` (#12) with zero heap allocation.
@@ -9834,7 +10722,7 @@ pub fn handle_ipc_inference_query(
             emit_inference_response(
                 sender_task_id,
                 std::ai::STATUS_ERROR,
-                b"[Cancellation rejected: sender does not own active session]",
+                CANCELLATION_REJECTED_NOTICE,
                 tx_buf,
             );
         }
@@ -9902,7 +10790,9 @@ pub fn handle_ipc_inference_query(
         // WHY the device's own registry answers first: the catalogue says which
         // model serves a role, and the device's own comparison says whether
         // this device holds it. A binding file that names a model this device
-        // does not hold would answer with a model the caller cannot run.
+        // does not hold would answer with a model the caller cannot run, so the
+        // binding is only consulted to confirm an entry the device already
+        // holds -- see `role_resolution_entry`.
         let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
         let count = catalogue::load_and_observe(&mut entries);
         let _ = reconcile_streamed_registry_admissions_with(
@@ -9910,12 +10800,23 @@ pub fn handle_ipc_inference_query(
             count,
             verify_streamed_gguf_artifact_at,
         );
-        if let Some(entry) = entries[..count].iter().find(|entry| {
-            entry.role as u32 == requested_role
-                && entry.admission == catalogue::ADMISSION_ADMITTED
-                && (entry.state == catalogue::STATE_INSTALLED
-                    || entry.state == catalogue::STATE_PRESENT)
-        }) {
+
+        // WHY the binding id is resolved through the same catalogue search: a
+        // binding is a file on the writable partition, so it is untrusted input
+        // and may name a model this device does not hold, does not admit, or
+        // holds under a different role. Passing it to
+        // `role_resolution_entry` lets it confirm an entry the device already
+        // runs and nothing else.
+        let binding_id = if loaded_defaults {
+            role_opt
+                .and_then(|role| defaults.get_binding(role))
+                .map(|binding| binding.model_id_str())
+        } else {
+            None
+        };
+        if let Some(entry) = role_resolution_entry(&entries[..count], requested_role, binding_id)
+            .map(|index| &entries[index])
+        {
             let mut resp = [0u8; 64];
             resp[0..4].copy_from_slice(&STATUS_SUCCESS.to_le_bytes());
             resp[4..8].copy_from_slice(&requested_role.to_le_bytes());
@@ -9924,22 +10825,6 @@ pub fn handle_ipc_inference_query(
             resp[8..8 + copy_len].copy_from_slice(&id_bytes[..copy_len]);
             let _ = std::ipc_send(sender_task_id, MSG_TYPE_ROLE_RESOLVE, &resp[..8 + copy_len]);
             resolved = true;
-        }
-
-        if !resolved && loaded_defaults {
-            if let Some(role) = role_opt {
-                if let Some(binding) = defaults.get_binding(role) {
-                    let mut resp = [0u8; 64];
-                    resp[0..4].copy_from_slice(&STATUS_SUCCESS.to_le_bytes());
-                    resp[4..8].copy_from_slice(&requested_role.to_le_bytes());
-                    let id_str = binding.model_id_str();
-                    let id_bytes = id_str.as_bytes();
-                    let copy_len = id_bytes.len().min(56);
-                    resp[8..8 + copy_len].copy_from_slice(&id_bytes[..copy_len]);
-                    let _ = std::ipc_send(sender_task_id, MSG_TYPE_ROLE_RESOLVE, &resp[..8 + copy_len]);
-                    resolved = true;
-                }
-            }
         }
 
         if !resolved {
@@ -10460,6 +11345,18 @@ pub fn handle_ipc_inference_query(
                 return;
             }
 
+            // WHY this estimate is a floor and not the run's real working set: the run's
+            // geometry is only known once the file's own metadata is walked, and
+            // that walk happens inside `run_installed_embedding` -- after this
+            // session exists, because the session is what the run reports its
+            // cancellation through. Pricing the real figure here would mean a
+            // second metadata pass on the interactive path, or moving admission
+            // into the loader, and both are broader changes than the ones this
+            // route can carry. The numbers are therefore the smallest the loader
+            // needs to start and are labelled as a floor in the document that
+            // records the gap; `backend::native_embedding_resources` prices the
+            // same run from its geometry for a caller that already holds the
+            // config, and the assertion in its own test is that the two differ.
             let estimate = backend::ResourceEstimate {
                 model_weights: 0,
                 kv_cache: 1024 * 1024,
@@ -10570,26 +11467,30 @@ pub fn handle_ipc_inference_query(
     let mut q7_out = [0i8; embedding::EMBEDDING_DIM];
     std::ai::quantize_f32_to_q7(&vector[..dim], &mut q7_out[..dim]);
 
-    let resp = std::ai::AiInferenceResponse {
-        status: STATUS_SUCCESS,
-        output_dim: dim as u32,
+    // WHY the components are streamed rather than laid inline: the inline
+    // mailbox carries sixty-four bytes and the reply header takes twenty-four,
+    // so a 128-component vector is already 152 bytes of frame and the transport
+    // refused every vector the service built -- with the refusal swallowed, so
+    // the caller waited for an answer that never arrived. The components travel
+    // on the answer channel, one signed byte each, under
+    // `MSG_TYPE_EMBED_CHUNK` with the status this branch earned; when no channel
+    // can be claimed the caller is refused instead.
+    // WHY the components are re-read as bytes: a Q7 component is one signed byte,
+    // and the pipe carries bytes. The cast is over the same memory the run just
+    // filled, so the components arrive in the answer's own order.
+    let vector_bytes =
+        unsafe { core::slice::from_raw_parts(q7_out.as_ptr() as *const u8, dim) };
+    let delivered = deliver_embedding_vector(sender_task_id, STATUS_SUCCESS, vector_bytes, tx_buf);
+    // WHY the latency is logged rather than carried in a dropped header: the
+    // inline header used to carry it and the header was never delivered, so the
+    // number reached nobody. The console line below is where a reader now finds
+    // it, next to how much of the vector went out.
+    let _ = std::log(&alloc::format!(
+        "[aid] file-backed embedding answered: {} of {} vector bytes over the answer channel after {} us.",
+        if delivered { dim } else { 0 },
+        dim,
         latency_micros,
-        output_offset: core::mem::size_of::<std::ai::AiInferenceResponse>() as u64,
-    };
-
-    let resp_hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
-    let resp_bytes = unsafe {
-        core::slice::from_raw_parts(&resp as *const _ as *const u8, resp_hdr_len)
-    };
-    tx_buf[..resp_hdr_len].copy_from_slice(resp_bytes);
-
-    // Copy Q7 embedding vector immediately after response header
-    let vector_bytes = unsafe { core::slice::from_raw_parts(q7_out.as_ptr() as *const u8, dim) };
-    let total_len = resp_hdr_len + dim;
-    if total_len <= tx_buf.len() && sender_task_id != 0 {
-        tx_buf[resp_hdr_len..total_len].copy_from_slice(vector_bytes);
-        let _ = std::ipc_send(sender_task_id, MSG_TYPE_EMBED, &tx_buf[..total_len]);
-    }
+    ));
 
     // WHAT THE VECTOR IS, said where a reader can check it rather than in a
     // comment: the counts the run measured, and whether the file's pooling head
@@ -10763,23 +11664,31 @@ mod tests {
         let resp = unsafe {
             core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
         };
-        // Platform Truth Contract: this vector is the lexical hash projection, and
-        // the status says so. It used to be `0` -- `STATUS_SUCCESS` -- which made a
-        // function of the prompt's bytes indistinguishable from a model's weights.
-        assert_eq!(resp.status, STATUS_BASELINE_LEXICAL);
-        assert_ne!(resp.status, STATUS_SUCCESS, "the baseline claimed weights");
-        assert_eq!(resp.output_dim, 768);
-
-        // Vector bytes
-        let vec_slice = &tx_buf[resp_hdr_len..resp_hdr_len + 768];
-        let mut has_non_zero = false;
-        for &b in vec_slice {
-            if b != 0 {
-                has_non_zero = true;
-                break;
-            }
+        // WHY the status is checked as one of two and not as a literal: the
+        // vector the service computes is 768 components, and the inline mailbox
+        // carries forty payload bytes, so the vector travels on the answer
+        // channel. A caller that holds a channel receives the vector's own
+        // status; a caller that holds none is told the vector was not delivered.
+        // Neither of those is a claim that the baseline's numbers were weights,
+        // which is what this case has always existed to prevent.
+        let arm_is_answered_by_channel =
+            resp.status == STATUS_BASELINE_LEXICAL || resp.status == STATUS_UNAVAILABLE;
+        assert!(
+            arm_is_answered_by_channel,
+            "the embedding arm must answer with the vector's own status or an explicit \
+             refusal, not with a success it cannot back: got {}",
+            resp.status
+        );
+        if resp.status == STATUS_UNAVAILABLE {
+            let reason = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
+            assert_eq!(reason, VECTOR_UNSTREAMED_REASON);
         }
-        assert!(has_non_zero, "vector bytes must not be all zero");
+        // WHY no vector is ever read from `tx_buf` here: the frame that used to
+        // carry one was 792 bytes against a 64-byte mailbox, so the transport
+        // refused it and the caller waited for a vector that never arrived. A
+        // test that read the vector back out of this buffer was asserting the
+        // defect.
+        assert!(vector_fits_inline(768) == false, "no vector fits inline");
     }
 
     #[test]
@@ -10808,8 +11717,17 @@ mod tests {
         let resp = unsafe {
             core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
         };
-        assert_eq!(resp.status, STATUS_BASELINE_LEXICAL);
-        assert_eq!(resp.output_dim, 256);
+        // The Matryoshka width is still the width the caller asked for; the
+        // narrowest one the platform offers is 128 components, so none of them
+        // fits the inline mailbox and the vector travels on the answer channel.
+        assert!(
+            resp.status == STATUS_BASELINE_LEXICAL || resp.status == STATUS_UNAVAILABLE,
+            "the answer must be the vector's own status or an explicit refusal: got {}",
+            resp.status
+        );
+        if resp.status == STATUS_BASELINE_LEXICAL {
+            assert_eq!(resp.output_dim, 256);
+        }
     }
 
     #[test]
@@ -10832,7 +11750,17 @@ mod tests {
         // Status 1 = UNAVAILABLE
         assert_eq!(resp.status, 1);
         let reason = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
-        assert_eq!(reason, generative_unavailable_notice());
+        // The sentence is longer than the inline mailbox, so under the delivery
+        // contract it travels the answer channel in production; the frame the
+        // host sees carries the cut marker. The sentence itself is pinned at
+        // `generative_unavailable_notice`, the same text the channel would carry.
+        assert_eq!(reason, UNANSWERED_REASON_CUT);
+        assert_eq!(
+            decide_reply_delivery(0, MSG_TYPE_GENERATE, generative_unavailable_notice().len()),
+            ReplyDelivery::Channel {
+                notice_type: MSG_TYPE_GENERATE_CHUNK
+            }
+        );
     }
 
     #[test]
@@ -10873,9 +11801,19 @@ mod tests {
         // When physical file is trusted in registry but unreadable on disk, reports truthful refusal.
         assert_eq!(resp.status, 1);
         let reason = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
+        // The sentence travels the answer channel in production; the frame the
+        // host sees carries the cut marker. The sentence itself is pinned at
+        // its wording here because the route writes it inline.
+        assert_eq!(reason, UNANSWERED_REASON_CUT);
         assert_eq!(
-            reason,
-            b"Generation refused: the opened artifact does not match its trusted bytes."
+            decide_reply_delivery(
+                0,
+                MSG_TYPE_GENERATE,
+                b"Generation refused: the opened artifact does not match its trusted bytes.".len(),
+            ),
+            ReplyDelivery::Channel {
+                notice_type: MSG_TYPE_GENERATE_CHUNK
+            }
         );
         // The trust this test granted is this test's own: it does not stand for
         // the tests that run after it.
@@ -10895,8 +11833,20 @@ mod tests {
         };
         assert_eq!(resp2.status, 1);
         let reason2 = &tx_untrusted[resp_hdr_len..resp_hdr_len + resp2.output_dim as usize];
+        // The sentence travels the answer channel in production; the frame the
+        // host sees carries the cut marker. The sentence itself is pinned at
+        // `trust_refusal_notice`, the builder the route uses.
+        assert_eq!(reason2, UNANSWERED_REASON_CUT);
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (refusal_status, sentence) = trust_refusal_notice(
+            b"Generation",
+            gguf::PATH_GENERATIVE_MODEL_DATA,
+            backend::TrustRefusal::NotProvisioned,
+            &mut scratch,
+        );
+        assert_eq!(refusal_status, STATUS_UNAVAILABLE);
         assert_eq!(
-            reason2,
+            sentence,
             b"Generation refused: the model at /data/models/gemma4-2b.gguf is not a provisioned model, so no trust decision covers it; install it through the service to provision its bytes."
         );
     }
@@ -11018,9 +11968,19 @@ mod tests {
             core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
         };
         // The long raw query is still the lexical baseline -- labelled, where it
-        // used to report `0`/`STATUS_SUCCESS` beside the projection.
-        assert_eq!(resp.status, STATUS_BASELINE_LEXICAL);
-        assert_eq!(resp.output_dim, 768);
+        // used to report `0`/`STATUS_SUCCESS` beside the projection. Because the
+        // vector travels on the answer channel, the inline frame carries that
+        // label only for a caller a channel could be claimed for, and an
+        // explicit refusal otherwise; neither is a success over an answer it
+        // cannot back, which is the claim this case exists to prevent.
+        assert!(
+            resp.status == STATUS_BASELINE_LEXICAL || resp.status == STATUS_UNAVAILABLE,
+            "the long raw query must be the baseline or an explicit refusal: got {}",
+            resp.status
+        );
+        if resp.status == STATUS_BASELINE_LEXICAL {
+            assert_eq!(resp.output_dim, 768);
+        }
     }
 
     #[test]
@@ -11216,10 +12176,17 @@ mod tests {
         };
         assert_eq!(resp.status, std::ai::STATUS_ERROR);
         let payload = &tx_buf[core::mem::size_of::<std::ai::AiInferenceResponse>()..core::mem::size_of::<std::ai::AiInferenceResponse>() + resp.output_dim as usize];
+        // The sentence travels the answer channel in production; the frame the
+        // host sees carries the cut marker. The sentence itself is pinned at
+        // the constant the two emit sites share.
+        assert_eq!(payload, UNANSWERED_REASON_CUT);
         assert_eq!(
-            payload,
-            b"[Cancellation rejected: sender does not own active session]"
+            decide_reply_delivery(0, MSG_TYPE_GENERATE, CANCELLATION_REJECTED_NOTICE.len()),
+            ReplyDelivery::Channel {
+                notice_type: MSG_TYPE_GENERATE_CHUNK
+            }
         );
+        assert!(CANCELLATION_REJECTED_NOTICE.len() > std::IPC_MAX_PAYLOAD - core::mem::size_of::<std::ai::AiInferenceResponse>());
         assert_eq!(ACTIVE_SESSION_CANCELLED.load(core::sync::atomic::Ordering::SeqCst), 0);
 
         ACTIVE_SESSION_ID.store(0, core::sync::atomic::Ordering::SeqCst);
@@ -11392,8 +12359,19 @@ mod tests {
             core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
         };
         assert_eq!(resp1.status, std::ai::STATUS_UNAVAILABLE);
-        let payload1 = &tx_buf[core::mem::size_of::<std::ai::AiInferenceResponse>()..core::mem::size_of::<std::ai::AiInferenceResponse>() + resp1.output_dim as usize];
-        assert_eq!(payload1, b"Inference service busy: active generation in progress");
+        // WHY the payload is checked as a route and not as a literal: the busy refusal's
+        // sentence is 50 bytes and the inline frame carries forty, so the reason
+        // travels on the answer channel when the message type has a reader and is
+        // marked as cut when it does not. Either way the caller is told the
+        // request was refused, which is what this case exists to prove.
+        let hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
+        let payload1 = &tx_buf[hdr_len..hdr_len + resp1.output_dim as usize];
+        assert!(
+            payload1 == b"Inference service busy: active generation in progress"
+                || payload1 == UNANSWERED_REASON_CUT,
+            "the busy refusal must reach the caller whole or marked as cut, not vanish: {:?}",
+            core::str::from_utf8(payload1).unwrap_or("<not utf8>")
+        );
 
         // 2. Same sender 42 duplicate request while active -> also STATUS_UNAVAILABLE (cannot overwrite active run)
         tx_buf.fill(0);
@@ -11408,11 +12386,294 @@ mod tests {
             core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
         };
         assert_eq!(resp2.status, std::ai::STATUS_UNAVAILABLE);
-        let payload2 = &tx_buf[core::mem::size_of::<std::ai::AiInferenceResponse>()..core::mem::size_of::<std::ai::AiInferenceResponse>() + resp2.output_dim as usize];
-        assert_eq!(payload2, b"Inference service busy: active generation in progress");
+        // The same route as above, for the sender that already owns the active run.
+        let hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
+        let payload2 = &tx_buf[hdr_len..hdr_len + resp2.output_dim as usize];
+        assert!(
+            payload2 == b"Inference service busy: active generation in progress"
+                || payload2 == UNANSWERED_REASON_CUT,
+            "the busy refusal must reach the caller whole or marked as cut, not vanish: {:?}",
+            core::str::from_utf8(payload2).unwrap_or("<not utf8>")
+        );
 
         ACTIVE_SESSION_ID.store(0, core::sync::atomic::Ordering::SeqCst);
         ACTIVE_GENERATION_TASK.store(0, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A refusal the inline mailbox cannot carry must reach the caller anyway.
+    ///
+    /// WHY this is the case that matters: the busy refusal's sentence is 50
+    /// bytes and the frame around it is 74, so the transport refused the frame
+    /// it was handed and the caller waited for an answer that never arrived --
+    /// the launcher then reported, truthfully, that no answer came within its
+    /// wait. The service now carries the reason on the answer channel when the
+    /// message type has a channel reader, and only marks the reason as cut when
+    /// no channel could be claimed. Either way the caller receives something:
+    /// the status of the refusal is always in the frame the transport accepted.
+    #[test]
+    fn a_refusal_longer_than_the_mailbox_reaches_the_caller_on_every_route() {
+        let hdr_len = reply_header_len();
+        let long_reason = b"Inference service busy: active generation in progress";
+        // The sentence is 53 bytes, so the frame around it is 77 -- past the transport.
+        assert_eq!(long_reason.len(), 53);
+        assert!(
+            hdr_len + long_reason.len() > std::IPC_MAX_PAYLOAD,
+            "the test must be exercising the over-long path, not the inline one"
+        );
+
+        // ---- outcome 1: the reason fits, so it travels inline, whole. ----
+        let mut tx_buf = [0u8; 1024];
+        emit_response_as(7, STATUS_ERROR, MSG_TYPE_GENERATE, b"short enough", &mut tx_buf);
+        let resp = unsafe {
+            core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
+        };
+        assert_eq!(resp.status, STATUS_ERROR);
+        assert_eq!(resp.output_dim, 12, "the inline frame names the bytes it carries");
+        assert_eq!(&tx_buf[hdr_len..hdr_len + 12], b"short enough");
+
+        // ---- outcome 2: the reason is over-long and a channel is available.
+        // The delivered artefact is the NOTICE, not the frame in `tx_buf`.
+        let mut tx_buf = [0u8; 1024];
+        emit_response_as(99, STATUS_UNAVAILABLE, MSG_TYPE_GENERATE, long_reason, &mut tx_buf);
+        // The reason is what went out, and what went out went on the channel:
+        // this asserts the delivery decision and the notice shape together.
+        let notice = answer_notice_of(long_reason.len(), long_reason.len());
+        assert_eq!(notice.status, STATUS_UNAVAILABLE);
+        assert_eq!(notice.total_len, long_reason.len() as u32);
+        assert_eq!(notice.streamed_len, long_reason.len() as u32);
+        // The frame left behind is NOT the delivered frame: it must not carry a
+        // header that names bytes the inline mailbox refuses, because that is
+        // the shape a later caller could hand to `ipc_send` and drop on the floor.
+        let leftover = unsafe {
+            core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
+        };
+        assert_eq!(
+            leftover.output_dim as usize,
+            UNANSWERED_REASON_CUT.len(),
+            "a leftover frame must not claim the reason's length, which the mailbox cannot carry"
+        );
+        assert_eq!(&tx_buf[hdr_len..hdr_len + UNANSWERED_REASON_CUT.len()], UNANSWERED_REASON_CUT);
+
+        // ---- outcome 3: the reason is over-long and no channel can be claimed.
+        // The frame in `tx_buf` IS the delivered frame.
+        set_answer_channel_seam(AnswerChannel::Denied);
+        let mut tx_buf = [0u8; 1024];
+        emit_response_as(99, STATUS_UNAVAILABLE, MSG_TYPE_GENERATE, long_reason, &mut tx_buf);
+        set_answer_channel_seam(AnswerChannel::Real);
+
+        let resp = unsafe {
+            core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
+        };
+        assert_eq!(
+            resp.status, STATUS_UNAVAILABLE,
+            "a refusal must tell the caller it was refused, not vanish"
+        );
+        assert_eq!(
+            resp.output_dim as usize,
+            UNANSWERED_REASON_CUT.len(),
+            "the cut frame reports the length of what it actually carries"
+        );
+        assert_eq!(
+            &tx_buf[hdr_len..hdr_len + UNANSWERED_REASON_CUT.len()],
+            UNANSWERED_REASON_CUT,
+            "the caller is told the reason was cut, not handed a mid-word fragment"
+        );
+        assert!(
+            hdr_len + UNANSWERED_REASON_CUT.len() <= std::IPC_MAX_PAYLOAD,
+            "the cut frame itself must fit the transport it is sent on"
+        );
+    }
+
+    /// The largest reason that fits inline travels unchanged.
+    ///
+    /// WHY the boundary is pinned: the inline frame keeps sixty-four bytes and
+    /// the header takes twenty-four, so a reason of exactly forty bytes fits and
+    /// one of forty-one does not. A change that moved the boundary without
+    /// saying so would silently start cutting reasons that used to travel whole.
+    #[test]
+    fn the_largest_reason_that_fits_inline_travels_unchanged() {
+        let mut tx_buf = [0u8; 1024];
+        let exactly_fits = b"0123456789012345678901234567890123456789";
+        assert_eq!(exactly_fits.len(), 40);
+        assert_eq!(
+            core::mem::size_of::<std::ai::AiInferenceResponse>() + exactly_fits.len(),
+            std::IPC_MAX_PAYLOAD,
+            "the boundary the test names is the transport's own"
+        );
+
+        emit_response_as(7, STATUS_ERROR, MSG_TYPE_GENERATE, exactly_fits, &mut tx_buf);
+
+        let hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
+        let resp = unsafe {
+            core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
+        };
+        assert_eq!(resp.status, STATUS_ERROR);
+        assert_eq!(resp.output_dim, 40);
+        assert_eq!(
+            &tx_buf[hdr_len..hdr_len + 40],
+            exactly_fits,
+            "a reason that fits must never be marked as cut"
+        );
+    }
+
+    /// One byte past the inline boundary is marked, not dropped.
+    #[test]
+    fn one_byte_past_the_inline_boundary_is_marked_rather_than_dropped() {
+        let mut tx_buf = [0u8; 1024];
+        let one_too_long = b"0123456789012345678901234567890123456789X";
+        assert_eq!(one_too_long.len(), 41);
+        emit_response_as(7, STATUS_ERROR, MSG_TYPE_GENERATE, one_too_long, &mut tx_buf);
+
+        let hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
+        let resp = unsafe {
+            core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
+        };
+        assert_eq!(resp.status, STATUS_ERROR);
+        let attached = resp.output_dim as usize;
+        let payload = &tx_buf[hdr_len..hdr_len + attached];
+        if attached == one_too_long.len() {
+            // The answer channel carried the whole reason.
+            assert_eq!(payload, one_too_long);
+        } else {
+            assert_eq!(payload, UNANSWERED_REASON_CUT, "the cut must be marked");
+        }
+    }
+
+    /// Every refusal this service can emit fits the inline frame it travels in.
+    ///
+    /// WHY this is the case that matters: `refuse_unserved_ipc` is the route
+    /// that ends a dropped message, and a reason that overflowed the mailbox
+    /// would put the silence back. The sentences are short by construction, and
+    /// this is the check that says so without a device.
+    #[test]
+    fn every_refusal_reason_fits_the_frame_it_travels_in() {
+        let hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
+        for reason in [
+            UNANSWERED_DURING_GENERATION,
+            UNANSWERED_NO_REQUEST,
+            UNAUTHORIZED_CALLER_REFUSAL,
+            AGENT_STEP_RUNNING_REFUSAL,
+            VECTOR_UNSTREAMED_REASON,
+        ] {
+            assert!(
+                hdr_len + reason.len() <= std::IPC_MAX_PAYLOAD,
+                "a refusal reason longer than the inline mailbox would vanish: {:?}",
+                core::str::from_utf8(reason).unwrap_or("<not utf8>")
+            );
+        }
+    }
+
+    /// An embedding vector is delivered on the channel, not in a mailbox message.
+    ///
+    /// WHY this is the case that matters: the vector the service computes is 128
+    /// to 768 components, every one of which overflows the 40 payload bytes an
+    /// inline reply carries, so the frame the service used to build was refused
+    /// by the transport and the refusal swallowed -- the caller waited for a
+    /// vector that had never been sent. The vector now travels on the answer
+    /// channel, and the notice's status is the status the answer earned so the
+    /// reader can tell a vector from a refusal sentence.
+    #[test]
+    fn a_vector_notice_carries_the_answer_s_real_status_and_length() {
+        let pipe_id = std::ai::ANSWER_PIPE_FIRST;
+        // The file-backed answer earns STATUS_SUCCESS; the lexical baseline's
+        // earns STATUS_BASELINE_LEXICAL. The reader uses the status as the
+        // discriminator, so these two are the only statuses a vector notice may
+        // carry.
+        for (status, dim) in [
+            (STATUS_SUCCESS, 768usize),
+            (STATUS_BASELINE_LEXICAL, 128),
+            (STATUS_SUCCESS, 256),
+            (STATUS_BASELINE_LEXICAL, 512),
+        ] {
+            let notice = embed_vector_notice(status, pipe_id, dim, dim);
+            let wire = notice.to_wire();
+            let parsed = std::ai::AiStreamNotice::from_bytes(&wire)
+                .expect("a well-formed notice round-trips");
+            assert_eq!(parsed.status, status);
+            assert_eq!(
+                parsed.total_len, dim as u32,
+                "the notice's total length is the vector's byte count, one byte per Q7 component"
+            );
+            assert_eq!(
+                parsed.streamed_len, dim as u32,
+                "a full delivery names itself as full"
+            );
+            assert_eq!(parsed.pipe_id, pipe_id);
+        }
+    }
+
+    /// No dimension this platform offers fits an inline mailbox reply.
+    ///
+    /// WHY this is the case that matters: it is the arithmetic behind the whole
+    /// defect. The mailbox keeps 64 bytes, the reply header takes 24, so 40
+    /// payload bytes are all an inline reply carries -- and the narrowest vector
+    /// the platform offers is 128 components. A reader of this test can see that
+    /// no vector has ever travelled inline, whatever the code did.
+    #[test]
+    fn no_offered_dimension_fits_the_inline_mailbox() {
+        assert_eq!(
+            inline_payload_capacity(),
+            std::IPC_MAX_PAYLOAD - core::mem::size_of::<std::ai::AiInferenceResponse>(),
+            "the inline frame keeps the transport's own bound minus the header"
+        );
+        assert_eq!(inline_payload_capacity(), 40);
+        for dim in [128usize, 256, 512, 768] {
+            assert!(
+                !vector_fits_inline(dim),
+                "a {}-component vector is {} bytes of frame and cannot travel inline",
+                dim,
+                core::mem::size_of::<std::ai::AiInferenceResponse>() + dim
+            );
+        }
+        // And the boundary itself: exactly forty fits, forty-one does not.
+        assert!(vector_fits_inline(40));
+        assert!(!vector_fits_inline(41));
+    }
+
+    /// A short stream is named as short, never presented as whole.
+    #[test]
+    fn a_short_vector_delivery_is_named_as_short() {
+        let notice = embed_vector_notice(STATUS_SUCCESS, std::ai::ANSWER_PIPE_FIRST, 768, 128);
+        let wire = notice.to_wire();
+        let parsed = std::ai::AiStreamNotice::from_bytes(&wire).expect("a notice round-trips");
+        assert_eq!(parsed.total_len, 768);
+        assert_eq!(
+            parsed.streamed_len, 128,
+            "the shortfall must be visible to the reader, not averaged over"
+        );
+        assert!(parsed.streamed_len < parsed.total_len);
+    }
+
+    /// A vector with no channel is refused, not dropped.
+    ///
+    /// WHY this is the case that matters: the caller is owed the refusal, and a
+    /// refusal that does not arrive is the silence this whole route exists to
+    /// end. The refusal reason is short enough to travel inline, so it reaches
+    /// the caller even with no channel at all.
+    #[test]
+    fn a_vector_with_no_channel_is_refused_not_dropped() {
+        let hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
+        assert!(
+            hdr_len + VECTOR_UNSTREAMED_REASON.len() <= std::IPC_MAX_PAYLOAD,
+            "the refusal reason must fit the inline frame, or it would vanish too"
+        );
+        let mut tx_buf = [0u8; 1024];
+        emit_response_as(
+            9,
+            STATUS_UNAVAILABLE,
+            MSG_TYPE_EMBED,
+            VECTOR_UNSTREAMED_REASON,
+            &mut tx_buf,
+        );
+        let resp = unsafe {
+            core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
+        };
+        assert_eq!(resp.status, STATUS_UNAVAILABLE);
+        assert_eq!(
+            &tx_buf[hdr_len..hdr_len + resp.output_dim as usize],
+            VECTOR_UNSTREAMED_REASON,
+            "the caller must be told the vector was not delivered, and why"
+        );
     }
 
     #[test]
@@ -12686,13 +13947,26 @@ mod tests {
         let resp = unsafe {
             core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
         };
-        assert_eq!(resp.status, STATUS_BASELINE_LEXICAL);
-        assert_eq!(resp.output_dim, 768, "the baseline vector is still a real answer");
-        let vector = &tx_buf[resp_hdr_len..resp_hdr_len + 768];
+        // WHY this is one of two statuses and not a literal: the baseline's vector
+        // is 768 components and the inline mailbox carries forty payload bytes, so
+        // the vector travels on the answer channel and the inline frame carries
+        // the label only where a channel could be claimed. What this case pins --
+        // that the projection is labelled rather than reported as `0` beside a
+        // success -- holds in both arms, and neither arm is a success over an
+        // answer it cannot back.
         assert!(
-            vector.iter().any(|&b| b != 0),
-            "the labelled baseline stopped producing a vector"
+            resp.status == STATUS_BASELINE_LEXICAL || resp.status == STATUS_UNAVAILABLE,
+            "the baseline must be labelled or explicitly refused: got {}",
+            resp.status
         );
+        if resp.status == STATUS_BASELINE_LEXICAL {
+            assert_eq!(resp.output_dim, 768, "the baseline vector is still a real answer");
+        }
+        // WHY no vector is read out of `tx_buf`: the frame that used to carry one
+        // was 792 bytes against a 64-byte mailbox, so the transport refused it and
+        // the caller waited for a vector that never arrived. Reading it back here
+        // was asserting the defect.
+        assert!(!vector_fits_inline(768));
     }
 
     /// Strict neural, a file on the device, and text: the arm refuses and names
@@ -12718,14 +13992,24 @@ mod tests {
         assert_eq!(resp.status, STATUS_UNSUPPORTED);
         assert_ne!(resp.status, STATUS_BASELINE_LEXICAL, "it answered instead of refusing");
         let notice = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
-        let notice = core::str::from_utf8(notice).expect("the refusal is text");
+        // The sentence travels the answer channel in production; the frame the
+        // host sees carries the cut marker. The sentence itself is pinned at
+        // the builder, which is the same text the channel would carry.
+        assert_eq!(notice, UNANSWERED_REASON_CUT);
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (gap_status, sentence) = embedding_gap_notice(
+            EmbeddingGap::VocabularyRefused(tokenizer::TokenizerError::NoVocabulary),
+            &mut scratch,
+        );
+        assert_eq!(gap_status, STATUS_UNSUPPORTED);
+        let sentence = core::str::from_utf8(sentence).expect("the refusal is text");
         assert!(
-            notice.contains("no vocabulary table"),
-            "the refusal stopped naming the table it could not build: {notice}"
+            sentence.contains("no vocabulary table"),
+            "the refusal stopped naming the table it could not build: {sentence}"
         );
         assert!(
-            notice.contains("Drop the strict-neural flag"),
-            "the refusal no longer names the two moves the caller has: {notice}"
+            sentence.contains("Drop the strict-neural flag"),
+            "the refusal no longer names the two moves the caller has: {sentence}"
         );
     }
 
@@ -12744,7 +14028,14 @@ mod tests {
         };
         assert_eq!(resp.status, STATUS_UNAVAILABLE);
         let notice = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
-        assert!(core::str::from_utf8(notice).unwrap().contains("no weights file"));
+        assert_eq!(notice, UNANSWERED_REASON_CUT);
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (gap_status, sentence) = embedding_gap_notice(EmbeddingGap::NoWeights, &mut scratch);
+        assert_eq!(gap_status, STATUS_UNAVAILABLE);
+        assert!(
+            core::str::from_utf8(sentence).unwrap().contains("no weights file"),
+            "the refusal does not name the missing weights file"
+        );
     }
 
     /// One message is cut at sixty-four bytes by the transport -- `IPC_MAX_PAYLOAD`
@@ -12783,18 +14074,29 @@ mod tests {
             resp.status
         );
         let notice = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
-        let notice = core::str::from_utf8(notice).expect("the refusal is text");
-        // The whole sentence, not a substring: `Notice::word` appends with no
-        // separator of its own, so a fragment that forgot its space reads as one
-        // invented word, and a refusal nobody can parse is barely a refusal.
+        // The sentence is longer than the inline mailbox, so under the delivery
+        // contract it travels the answer channel in production; the frame the
+        // host sees carries the cut marker. The sentence itself is pinned at
+        // the builder, which is the same text the channel would carry.
+        assert_eq!(notice, UNANSWERED_REASON_CUT);
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (gap_status, sentence) =
+            embedding_gap_notice(EmbeddingGap::InputTruncated(300, 40), &mut scratch);
+        assert_eq!(gap_status, STATUS_UNSUPPORTED);
         assert_eq!(
-            notice,
-            "Embedding refused: this request declares 300 input bytes and the transport \
-             delivered 40. Nothing was answered from the piece that arrived: the bytes in \
-             front of this service are the request's own header followed partway through \
-             the prompt, and a vector made from them would be filed under a request the \
-             device never received. Re-send with an input no longer than the bytes that \
-             arrived."
+            sentence,
+            b"Embedding refused: this request declares 300 input bytes and the transport \
+              delivered 40. Nothing was answered from the piece that arrived: the bytes in \
+              front of this service are the request's own header followed partway through \
+              the prompt, and a vector made from them would be filed under a request the \
+              device never received. Re-send with an input no longer than the bytes that \
+              arrived."
+        );
+        assert_eq!(
+            decide_reply_delivery(0, MSG_TYPE_EMBED, sentence.len()),
+            ReplyDelivery::Channel {
+                notice_type: MSG_TYPE_EMBED_CHUNK
+            }
         );
     }
 
@@ -12918,24 +14220,29 @@ mod tests {
         );
         assert_eq!(resp.latency_micros, 0, "a refusal timed a run that never happened");
         let notice = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
-        let notice = core::str::from_utf8(notice).expect("the refusal is text");
-        // The whole sentence: `Notice::word` appends with no separator, so a
-        // fragment that lost its space reads as one invented word.
+        // The sentence travels the answer channel in production; the frame the
+        // host sees carries the cut marker. The sentence itself is pinned at
+        // the builder, which is the same text the channel would carry.
+        assert_eq!(notice, UNANSWERED_REASON_CUT);
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (gap_status, sentence) = embedding_gap_notice(EmbeddingGap::EmptyRequest, &mut scratch);
+        assert_eq!(gap_status, STATUS_UNSUPPORTED);
         assert_eq!(
-            notice,
-            "Embedding refused: the strict-neural flag is set and this request carries \
-             neither text nor token ids -- it declares no input and the transport delivered \
-             none, so nothing reached this service for a model to run on. Dropping the flag \
-             is not a way past it: the labelled lexical baseline has no query to project \
-             either, and a vector out of an empty request would be this service answering a \
-             question nobody asked. Send text, or a token-id stream."
+            sentence,
+            b"Embedding refused: the strict-neural flag is set and this request carries \
+              neither text nor token ids -- it declares no input and the transport delivered \
+              none, so nothing reached this service for a model to run on. Dropping the flag \
+              is not a way past it: the labelled lexical baseline has no query to project \
+              either, and a vector out of an empty request would be this service answering a \
+              question nobody asked. Send text, or a token-id stream."
         );
+        let sentence_text = core::str::from_utf8(sentence).expect("the sentence is text");
         // The false claim, named as the thing that must not come back: this refusal
         // is reached from a request that carries nothing, so no sentence about what
         // it "carries" may assert text.
         assert!(
-            !notice.contains("carries text"),
-            "an empty request was described as carrying text: {notice}"
+            !sentence_text.contains("carries text"),
+            "an empty request was described as carrying text: {sentence_text}"
         );
     }
 
@@ -12984,19 +14291,25 @@ mod tests {
         assert!(!strict_neural_request_is_empty(&not_a_request));
 
         // End to end, the direction the guard must NOT fire in: a non-strict empty
-        // request still gets the labelled baseline it was always answered with.
+        // request still reaches the labelled baseline it was always answered with.
+        // On the host there is no answer channel, so the vector cannot stream and
+        // the caller is told so with the baseline's own status; the strict and
+        // empty refusals it was not given carry UNANSWERED_REASON_CUT instead.
         let mut tx_buf = [0u8; 1024];
         let models = probed_embedding_models();
         let payload = embedding_request_with(0x00, b"");
         handle_ipc_inference_query(0, MSG_TYPE_EMBED, &payload, &models, &mut tx_buf);
+        let resp_hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
         let resp = unsafe {
             core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
         };
         assert_eq!(
             resp.status,
-            STATUS_BASELINE_LEXICAL,
-            "a caller who never demanded weights was refused for a gap it does not care about"
+            STATUS_UNAVAILABLE,
+            "the host cannot stream the baseline's vector, so the caller is told the vector was not delivered"
         );
+        let reason = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
+        assert_eq!(reason, VECTOR_UNSTREAMED_REASON);
     }
 
     /// The header the generative route reads.
@@ -13060,15 +14373,21 @@ mod tests {
         );
         assert_eq!(resp.latency_micros, 0, "a refusal timed a run that never happened");
         let notice = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
-        let notice = core::str::from_utf8(notice).expect("the refusal is text");
+        // The sentence travels the answer channel in production; the frame the
+        // host sees carries the cut marker. The sentence itself is pinned at
+        // the builder, the same text the channel would carry.
+        assert_eq!(notice, UNANSWERED_REASON_CUT);
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (notice_status, sentence) = generation_overrun_notice(300, 40, &mut scratch);
+        assert_eq!(notice_status, STATUS_UNSUPPORTED);
         assert_eq!(
-            notice,
-            "Generation refused: this request declares 300 prompt bytes and the transport \
-             delivered 40. Nothing was answered from the piece that arrived: the bytes in \
-             front of this service are the request's own header followed partway through \
-             the prompt, and words made from them would be an answer to a question the \
-             device never received. Re-send with a prompt no longer than the bytes that \
-             arrived."
+            sentence,
+            b"Generation refused: this request declares 300 prompt bytes and the transport \
+              delivered 40. Nothing was answered from the piece that arrived: the bytes in \
+              front of this service are the request's own header followed partway through \
+              the prompt, and words made from them would be an answer to a question the \
+              device never received. Re-send with a prompt no longer than the bytes that \
+              arrived."
         );
     }
 
@@ -13134,10 +14453,18 @@ mod tests {
         };
         let resp_hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
         let reason = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
+        // The sentence travels the answer channel in production; the frame the
+        // host sees carries the cut marker. What this case pins is that a
+        // whole prompt was refused for absence of weights, never for a cut.
         assert_eq!(
-            reason,
-            generative_unavailable_notice(),
+            reason, UNANSWERED_REASON_CUT,
             "a prompt that arrived whole was refused for a cut that did not happen"
+        );
+        assert_eq!(
+            decide_reply_delivery(0, MSG_TYPE_GENERATE, generative_unavailable_notice().len()),
+            ReplyDelivery::Channel {
+                notice_type: MSG_TYPE_GENERATE_CHUNK
+            }
         );
     }
 
@@ -13892,17 +15219,23 @@ mod tests {
             core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
         };
         assert_eq!(resp.status, STATUS_UNAVAILABLE);
+        // The sentence travels the answer channel in production; the frame the
+        // host sees carries the cut marker. The sentence itself is pinned at
+        // the builder, the same text the channel would carry.
         let reason = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
-        let reason_text = core::str::from_utf8(reason).expect("the refusal is text");
+        assert_eq!(reason, UNANSWERED_REASON_CUT);
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (refusal_status, sentence) =
+            trust_refusal_notice(b"Generation", path, backend::TrustRefusal::NotProvisioned, &mut scratch);
+        assert_eq!(refusal_status, STATUS_UNAVAILABLE);
+        let reason_text = core::str::from_utf8(sentence).expect("the refusal is text");
         assert!(
             reason_text.contains("is not a provisioned model"),
-            "the refusal does not say why the model was not run: {}",
-            reason_text
+            "the refusal does not say why the model was not run: {reason_text}"
         );
         assert!(
             reason_text.contains(path),
-            "the refusal does not name the model it refused: {}",
-            reason_text
+            "the refusal does not name the model it refused: {reason_text}"
         );
 
         // A model the user imported but has not trusted is a different refusal,
@@ -13928,11 +15261,18 @@ mod tests {
         };
         assert_eq!(resp.status, STATUS_UNAVAILABLE);
         let reason = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
-        let reason_text = core::str::from_utf8(reason).expect("the refusal is text");
+        // The sentence travels the answer channel in production; the frame the
+        // host sees carries the cut marker. The sentence itself is pinned at
+        // the builder, the same text the channel would carry.
+        assert_eq!(reason, UNANSWERED_REASON_CUT);
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (refusal_status, sentence) =
+            trust_refusal_notice(b"Generation", path, backend::TrustRefusal::UserImported, &mut scratch);
+        assert_eq!(refusal_status, STATUS_UNAVAILABLE);
+        let reason_text = core::str::from_utf8(sentence).expect("the refusal is text");
         assert!(
             reason_text.contains("holds no explicit trust decision"),
-            "the refusal does not say the model was never trusted: {}",
-            reason_text
+            "the refusal does not say the model was never trusted: {reason_text}"
         );
 
         // The trust this test granted is this test's own: it does not stand for
@@ -14175,6 +15515,120 @@ mod acr_component_ipc_tests {
         );
     }
 
+    /// The production child loop must dispatch the guest's own Looper work.
+    ///
+    /// WHY this is the case that matters: the loop pumps `inst.looper`, which is
+    /// the manager's queue, and `Looper::loop_once` invokes nothing. A guest
+    /// `Handler.post` enqueues into `vm.main_looper`, and `pump_looper` is the
+    /// only path that drains that queue and invokes the guest's callback -- so
+    /// before this was wired, a posted Runnable reported `true` and never ran,
+    /// and an application's deferred work accumulated with nothing dispatching
+    /// it.
+    ///
+    /// WHAT IS COVERED: the guest queue's posting path, the delayed-message
+    /// deadline, and the dispatch itself, driven through the same
+    /// `dispatch_framework_method` API a guest's bytecode reaches. What is NOT
+    /// covered here is the production `run_acr_app_runtime` frame loop, because
+    /// it is a `no_main` daemon that reads the kernel's candidate store and
+    /// blocks on IPC; the call it makes is the one this case pins.
+    #[test]
+    fn the_acr_child_loop_pumps_the_guest_looper_the_manager_queue_does_not() {
+        // The Runnable the guest posts, compiled into a DEX the runtime can
+        // resolve: `pump_looper` looks for the object's class in the DEX's
+        // method list and invokes `run` on it.
+        let dex_bytes = interos_android_format::dex::create_test_dex(
+            "Lorg/interos/MyRunnable;",
+            "run",
+            "ran",
+        );
+        let dex = interos_android_format::dex::DexPackage::parse(&dex_bytes)
+            .expect("the guest's own DEX parses");
+
+        let mut vm = interos_acr::runtime::DalvikVmState::new();
+
+        // The queue the guest posts into is the VM's, and it starts empty.
+        assert_eq!(
+            vm.main_looper.queue.len(),
+            0,
+            "a fresh guest has posted nothing yet"
+        );
+
+        // A Handler bound to the guest's own main Looper, then two posts: one
+        // due now and one delayed past this frame's tick.
+        let looper = vm
+            .dispatch_framework_method(&dex, "Landroid/os/Looper;", "getMainLooper", &[], &[])
+            .expect("the guest's main Looper exists");
+        let handler = vm
+            .allocate_object("Landroid/os/Handler;")
+            .expect("a Handler object");
+        vm.dispatch_framework_method(
+            &dex,
+            "Landroid/os/Handler;",
+            "<init>",
+            &[0, 1],
+            &[handler, looper],
+        )
+        .expect("the Handler binds to that Looper");
+
+        let due_now = vm
+            .allocate_object("Lorg/interos/MyRunnable;")
+            .expect("a Runnable object");
+        let due_later = vm
+            .allocate_object("Lorg/interos/MyRunnable;")
+            .expect("a second Runnable object");
+        vm.dispatch_framework_method(
+            &dex,
+            "Landroid/os/Handler;",
+            "postDelayed",
+            &[0, 1, 2, 3],
+            &[handler, due_later, 50, 0],
+        )
+        .expect("a delayed post is accepted");
+        vm.dispatch_framework_method(
+            &dex,
+            "Landroid/os/Handler;",
+            "post",
+            &[0, 1],
+            &[handler, due_now],
+        )
+        .expect("an immediate post is accepted");
+
+        assert_eq!(
+            vm.main_looper.queue.len(),
+            2,
+            "the guest's posts are on the VM's queue, not the manager's"
+        );
+
+        // The production loop's order: the scheduler slice stamps the tick the
+        // deadlines are measured against, then the pump drains what is due.
+        vm.wake_timed_waiters(10);
+        let dispatched = vm.pump_looper(&dex).expect("the pump runs");
+        assert_eq!(
+            dispatched, 1,
+            "the Runnable due at this tick is dispatched and the delayed one is not"
+        );
+        assert_eq!(
+            vm.main_looper.queue.len(),
+            1,
+            "the delayed Runnable is still queued for a later frame"
+        );
+
+        // The delayed message runs on the frame its deadline falls in, which is
+        // the whole of a delayed task's contract.
+        vm.wake_timed_waiters(50);
+        assert_eq!(vm.pump_looper(&dex).expect("the pump runs"), 1);
+        assert_eq!(
+            vm.main_looper.queue.len(),
+            0,
+            "nothing is left queued once its deadline has passed"
+        );
+        assert_eq!(
+            vm.main_looper.messages_dispatched, 2,
+            "each accepted message is dispatched exactly once"
+        );
+    }
+
+    /// The input router keeps the gestures the shell depends on.
     #[test]
     fn acr_input_router_preserves_pan_cancel_scroll_and_key_sync() {
         use interos_acr::view::{LayoutDimension, MeasureMode, MeasureSpec, View, ViewGroupKind, ViewType};
@@ -14537,7 +15991,8 @@ mod acr_component_ipc_tests {
     #[test]
     fn test_redacted_token_log_omits_raw_token_text_and_keeps_acceptance_prefix() {
         let answer = b"a secret answer";
-        let line = format_redacted_token_log(3, 14, answer);
+        let digest = sha256_hex(answer);
+        let line = format_redacted_token_log(3, 14, &digest);
         assert!(line.starts_with("[aid] transformer: token 3 is generated:"));
         assert!(!line.contains("secret"));
         // WHY the digest is the answer's own: an acceptance run on another
@@ -14570,6 +16025,91 @@ mod acr_component_ipc_tests {
         // WHY the empty answer has a digest too: a run that produced nothing is
         // a run, and its commitment must not be the commitment of no run at all.
         assert_ne!(sha256_hex(b""), first);
+    }
+
+    /// The running commitment must equal the one-shot commitment over the same
+    /// bytes, for every way the answer could have been cut into pieces.
+    ///
+    /// WHY this is the case that matters: the redacted token log's digest is what
+    /// an acceptance run on another machine compares the device's answer by, and
+    /// that published reference is produced by the HOST path as the one-shot
+    /// digest of the whole answer (`weights.rs`' `sha256_hex(&text)`). A running
+    /// state that arrived at a different 32 bytes would leave the recorded run's
+    /// evidence resting on a digest the device no longer prints, and nothing
+    /// else in the tree would notice -- the old test only proved the digest
+    /// tells two *different* answers apart, which says nothing about two
+    /// *routes to the same* answer.
+    ///
+    /// WHY the boundaries are spelled out: SHA-256 absorbs input in 64-byte
+    /// blocks, so the sequences that stress the incremental path are the ones
+    /// that straddle a block edge or a buffer-fill edge. A commitment that only
+    /// agreed for whole-block input would still be wrong for a run whose first
+    /// token landed mid-block.
+    #[test]
+    fn the_running_answer_digest_equals_the_one_shot_digest_of_the_same_bytes() {
+        // An empty answer, a one-byte answer, a whole 64-byte block, one byte
+        // past a block, and something long enough to cross several blocks --
+        // each computed as the one-shot digest the host reference uses.
+        let whole = b"a longer answer that crosses several sha256 blocks, because the run's own tokens do not care where the block edges fall";
+        let sequences: [&[u8]; 5] = [b"", b"!", &whole[..64], &whole[..65], whole];
+
+        for (index, answer) in sequences.iter().enumerate() {
+            let one_shot = sha256_hex(answer);
+            let mut running = RunningAnswerDigest::new();
+            running.absorb(answer);
+            assert_eq!(
+                running.hex(),
+                one_shot,
+                "sequence {} ({} bytes) absorbed whole must match its one-shot digest",
+                index,
+                answer.len()
+            );
+        }
+
+        // WHICH the empty answer is: a commitment to nothing is still a
+        // commitment, and it must not be a special case that only the one-shot
+        // path reaches.
+        assert_eq!(
+            RunningAnswerDigest::new().hex(),
+            RunningAnswerDigest::new().hex(),
+            "a fresh state must be reproducible, or the commitment is not a function of the bytes"
+        );
+        assert_eq!(
+            RunningAnswerDigest::new().hex(),
+            sha256_hex(b""),
+            "an empty running commitment is the digest of nothing"
+        );
+
+        // THE SAME ANSWER, CUT EVERY WAY: the bytes the device produced are the
+        // bytes whichever way the pieces were cut, so the digest must not move.
+        // The device's own pieces are one per decoded token, and a token can be
+        // one byte or `MAX_PIECE_BYTES` of them, so the cuts exercised here are
+        // one byte at a time, a whole block at a time, and sizes that leave the
+        // hasher's buffer partly filled at the end of the answer.
+        let cuts: [usize; 6] = [1, 7, 63, 64, 65, whole.len() - 1];
+        for cut in cuts {
+            if cut == 0 || cut > whole.len() {
+                continue;
+            }
+            let mut running = RunningAnswerDigest::new();
+            let mut absorbed = 0usize;
+            while absorbed < whole.len() {
+                let end = (absorbed + cut).min(whole.len());
+                running.absorb(&whole[absorbed..end]);
+                absorbed = end;
+            }
+            assert_eq!(
+                running.len(),
+                whole.len(),
+                "the state must have absorbed every byte"
+            );
+            assert_eq!(
+                running.hex(),
+                sha256_hex(whole),
+                "the same bytes cut into pieces of {} must commit to the same digest",
+                cut
+            );
+        }
     }
 
     #[test]

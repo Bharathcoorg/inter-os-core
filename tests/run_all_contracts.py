@@ -190,7 +190,7 @@ PINNED_FRAMEWORK_COLLECTED_CASES = {
     "tests/test_image_format_truth_contract.py": 4,
     "tests/test_inference_engine_graph_contract.py": 21,
     "tests/test_inference_decode_read_efficiency_contract.py": 1,
-    "tests/test_inference_service_truth_contract.py": 84,
+    "tests/test_inference_service_truth_contract.py": 90,
     "tests/test_input_contract.py": 9,
     "tests/test_input_coordinate_contract.py": 26,
     "tests/test_input_double_tap_contract.py": 5,

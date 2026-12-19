@@ -1113,6 +1113,25 @@ impl BrokerLedger {
         self.session_bytes
     }
 
+    /// Replaces the RAM baseline this ledger compares reservations against.
+    ///
+    /// WHY the baseline is a value and not a snapshot for ever: the reserved
+    /// bytes this ledger accumulates are measured against a free-RAM figure
+    /// taken once, at the first admission, and the rest of the device keeps
+    /// allocating after that -- the SDK heap only marks blocks free and never
+    /// returns them to the platform. A numerator that only grows compared
+    /// against a frozen denominator admits less and less every time, and a
+    /// device that frees megabytes is told it has none. The caller re-reads the
+    /// platform's own telemetry before an admission and hands the reading here.
+    pub fn refresh_ram_available(&mut self, ram_available: u64) {
+        self.ram_available = ram_available;
+    }
+
+    /// The free-RAM figure this ledger is currently comparing against.
+    pub const fn ram_available(&self) -> u64 {
+        self.ram_available
+    }
+
     fn reserve_ram(&self, bytes: u64) -> Result<(), AdmissionError> {
         let committed = self
             .reserved_bytes()
@@ -1170,6 +1189,40 @@ pub fn native_generation_resources(
         audio_buffers: 0,
         // Request ids, stream buffers and descriptor tables are bounded and
         // charged explicitly here rather than hidden in the weight estimate.
+        runtime_overhead: 2 * 1024 * 1024,
+    })
+}
+
+/// Prices an embedding run from the same geometry the run actually uses.
+///
+/// WHY the estimate is derived and not a constant: the embedding route charged
+/// a fixed 4 MiB working set while the run it admitted allocates the model's own
+/// scratch and key/value cache from its parsed geometry -- tens of mebibytes for
+/// the published embedding model. The ledger's job is to refuse a run the device
+/// cannot hold, and a charge smaller than the run understates every refusal it
+/// makes.
+///
+/// WHY the weights are not charged here: the embedding route opens the file and
+/// reads it block by block through the streamed reader, which keeps only the
+/// cache its read budget buys rather than the artifact itself. The weights are
+/// the artifact's own bytes on disk, not RAM this session holds.
+pub fn native_embedding_resources(
+    config: &crate::inference::ModelConfig,
+) -> Result<ResourceEstimate, crate::inference::InferenceError> {
+    let kv_cache = u64::try_from(config.kv_cache_bytes())
+        .map_err(|_| crate::inference::InferenceError::CorruptedWeights)?;
+    let activations = u64::try_from(crate::inference::Scratch::bytes_for(config))
+        .map_err(|_| crate::inference::InferenceError::CorruptedWeights)?;
+    Ok(ResourceEstimate {
+        model_weights: 0,
+        kv_cache,
+        activations,
+        scratch: 0,
+        tokenizer: crate::tokenizer::TOKENIZER_HEAP_BUDGET as u64,
+        embedding_indexes: 0,
+        audio_buffers: 0,
+        // The same bounded per-request overhead the generative route charges:
+        // request ids, stream buffers and descriptor tables.
         runtime_overhead: 2 * 1024 * 1024,
     })
 }
@@ -1417,16 +1470,19 @@ impl InferenceBackend for NativeGgufBackend {
             }
             return Ok(model.resources);
         }
-        if !model.source.is_empty() {
-            if let Ok(info) = crate::gguf::read_model_info(model.source) {
-                if let Ok(config) = crate::inference::ModelConfig::from_gguf(&info) {
-                    if let Ok(estimate) = native_generation_resources(&config) {
-                        return Ok(estimate);
-                    }
-                }
-            }
-        }
-        Err(BackendError::InvalidModel)
+        // WHY a manifest with no estimate is refused rather than walked: this
+        // function runs with the backend lock held, and the fallback it used to
+        // take reads the file's whole GGUF metadata table -- a walk the
+        // repository's own notes call a minutes-long read for a 318 MiB file.
+        // `TicketSpinLock::lock` spins forever with no timeout, so that walk
+        // stalled every other caller of this backend, not just its own.
+        //
+        // The paths that reach here are the ones the caller did not price
+        // itself: the generative route builds its manifest from the geometry
+        // it just parsed, so it never arrives at this arm, and a manifest with
+        // no estimate is a caller that has not done that work and should be
+        // told so rather than answered after a stall.
+        Err(BackendError::InsufficientResources)
     }
 
     fn load_model(&mut self, model: &ModelManifest<'_>) -> Result<u64, BackendError> {
@@ -3463,5 +3519,96 @@ memory.runtime_overhead=12000000\n";
             backend.embed(session, b"test", &mut out),
             Err(BackendError::InvalidModel)
         );
+    }
+
+    /// A ledger's RAM baseline must be refreshed, not frozen for ever.
+    ///
+    /// WHY this is the case that matters: the reservation numerator only grows
+    /// while the denominator is read once, so a device that frees memory after
+    /// the first admission is still refused from a figure the platform stopped
+    /// reporting. The refusal below is the regression that reads -- the same
+    /// request fits the refreshed figure and is refused by the stale one.
+    #[test]
+    fn a_refreshed_ram_baseline_admits_what_the_stale_one_refused() {
+        let estimate = ResourceEstimate {
+            activations: 90,
+            ..ResourceEstimate::ZERO
+        };
+        let mut broker = BrokerLedger::new(100, 0, 0);
+        assert_eq!(broker.admit_operation(estimate), Ok(()));
+
+        // The platform reports less free RAM than the ledger was built with.
+        broker.refresh_ram_available(80);
+        assert_eq!(
+            broker.admit_operation(estimate),
+            Err(AdmissionError::InsufficientRam),
+            "a lower reading must refuse what the old figure allowed"
+        );
+
+        // And the reading coming back up admits the same request again, which is
+        // the whole point of refreshing it.
+        broker.refresh_ram_available(100);
+        assert_eq!(broker.admit_operation(estimate), Ok(()));
+    }
+
+    /// A zero-estimate manifest is refused, never walked.
+    ///
+    /// WHY this is the case that matters: the fallback that used to price a
+    /// manifest with no estimate read the file's whole metadata table, and that
+    /// walk runs with the backend lock held -- the lock has no timeout, so every
+    /// other caller of the backend waited behind a read the repository calls
+    /// minutes long. The estimate arm returns early; this arm must take the
+    /// refusal path instead.
+    #[test]
+    fn a_manifest_with_no_estimate_is_refused_rather_than_walked() {
+        let parsed = parse_model_manifest(MANIFEST).expect("manifest");
+        let unpriced = ModelManifest {
+            format: ModelFormat::Gguf,
+            architecture: "gemma2",
+            quantization: Quantization::Q6K,
+            tokenizer: "embedded",
+            capabilities: CapabilitySet::TEXT_GENERATION,
+            // A source pointing at a file that does not exist: the refusal has
+            // to come from the missing estimate, not from a failed read.
+            source: "/models/this-file-does-not-exist-on-any-host.gguf",
+            resources: ResourceEstimate::ZERO,
+            ..parsed
+        };
+        let mut backend = NativeGgufBackend::new();
+        assert_eq!(
+            backend.estimate_resources(&unpriced),
+            Err(BackendError::InsufficientResources),
+            "a manifest the caller did not price must be refused, not walked under the lock"
+        );
+        assert_eq!(
+            backend.load_model(&unpriced),
+            Err(BackendError::InsufficientResources),
+            "the load path inherits the refusal"
+        );
+    }
+
+    /// An embedding session is charged from the run's own geometry.
+    ///
+    /// WHY this is the case that matters: the embedding route charged a fixed
+    /// 4 MiB working set while the run it admitted prices its scratch and
+    /// key/value cache from the file's declarations -- tens of mebibytes for the
+    /// published embedding model. A charge smaller than the run understates
+    /// every refusal the ledger makes.
+    #[test]
+    fn an_embedding_estimate_is_derived_from_the_config_not_held_constant() {
+        let small = crate::inference::ModelConfig::default_test_config();
+        let small = native_embedding_resources(&small).expect("small estimate");
+        assert_eq!(small.model_weights, 0, "a streamed run charges no weights");
+
+        // A wider geometry: a deeper key/value cache and a longer context are
+        // both declarations the run would allocate against.
+        let mut wide = crate::inference::ModelConfig::default_test_config();
+        let declared = wide.seq_len;
+        wide.seq_len = declared.saturating_mul(4).max(declared + 1);
+        let priced = native_embedding_resources(&wide).expect("wide estimate");
+        // The estimate must move with the geometry it is derived from; a fixed
+        // 4 MiB constant cannot satisfy both halves of this assertion.
+        assert!(priced.kv_cache >= small.kv_cache);
+        assert!(priced.activations >= small.activations);
     }
 }

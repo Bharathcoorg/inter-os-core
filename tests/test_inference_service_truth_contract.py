@@ -109,6 +109,82 @@ def doc_comment(source: str, signature: str) -> str:
     return "\n".join(reversed(lines))
 
 
+def _a_test_compares_the_two_digest_shapes(source: str) -> bool:
+    """Whether some service test compares the running commitment with the
+    one-shot digest of the same bytes.
+
+    WHY this is searched for rather than named: the contract that matters is
+    the COMPARISON, not the name of the test that makes it. Pinning a name
+    would let a rename look like a regression and would let a test that only
+    compares two different answers pass as if it compared the two shapes.
+
+    WHY the tests are found by the `#[test]` attribute and not by a name
+    prefix: Rust's harness discovers a test by the attribute, so a name is not
+    what makes a test a test. A detector that looked for one naming style
+    would report a green tree as broken whenever the test was renamed, and
+    would miss a real comparison that used another name.
+    """
+    for body in _test_function_bodies(source):
+        if "RunningAnswerDigest" not in body:
+            continue
+        # The comparison has to be an equality between the running state's
+        # published digest and the one-shot digest of some bytes. Merely
+        # mentioning both in one test is not a comparison.
+        for assertion in _macro_invocations(body, "assert_eq!"):
+            if "sha256_hex" in assertion and ".hex()" in assertion:
+                return True
+    return False
+
+
+def _test_function_bodies(source: str) -> list[str]:
+    """The bodies of every `#[test]`-annotated function in `source`."""
+    bodies = []
+    index = 0
+    while True:
+        attribute = source.find("#[test]", index)
+        if attribute == -1:
+            return bodies
+        # WHY the name is taken from the `fn` keyword rather than from a
+        # fixed indentation: the attribute and the function it marks can sit
+        # at any nesting depth, so the layout is not part of the contract.
+        keyword = source.find("fn ", attribute)
+        if keyword == -1:
+            return bodies
+        try:
+            body = function_body(source, source[keyword : source.index("(", keyword)])
+        except (ValueError, AssertionError):
+            body = ""
+        if body:
+            bodies.append(body)
+        index = attribute + len("#[test]")
+
+
+def _macro_invocations(body: str, name: str) -> list[str]:
+    """The argument text of every `name!(...)` invocation in `body`."""
+    invocations = []
+    index = 0
+    while True:
+        start = body.find(name, index)
+        if start == -1:
+            return invocations
+        open_paren = body.find("(", start)
+        if open_paren == -1:
+            return invocations
+        depth = 0
+        for position in range(open_paren, len(body)):
+            character = body[position]
+            if character == "(":
+                depth += 1
+            elif character == ")":
+                depth -= 1
+                if depth == 0:
+                    invocations.append(body[open_paren + 1 : position])
+                    index = position + 1
+                    break
+        else:
+            return invocations
+
+
 def policy_arm(services: str, name: str) -> str:
     """The capability list the kernel's service policy gives to service `name`.
 
@@ -901,7 +977,32 @@ def test_the_reply_that_names_a_gap_is_still_counted_in_bytes():
     header carries, and every answer counts bytes."""
     lib = lib_source()
     helper = function_body(lib, "fn emit_response_as")
-    assert "output_dim: message.len() as u32" in helper
+    # WHY the count is pinned in two places: the reply path decides WHICH length
+    # is honest -- the whole answer, or the length of a reason that had to be cut
+    # -- and the header writer puts that number on the wire. Pinning only one of
+    # them would let the other drift without a case noticing.
+    assert "write_reply_header(" in helper, (
+        "the reply no longer writes a length header at all"
+    )
+    assert "message.len()" in helper, (
+        "the reply no longer counts the answer's bytes"
+    )
+    writer = function_body(lib, "fn write_reply_header")
+    assert "output_dim: attached_len" in writer, (
+        "the length header no longer carries the attached byte count"
+    )
+    # WHY the cut is counted at the cut's length: a reader that walked the
+    # longer number would walk off the end of the frame it was handed. The
+    # cut's frame is written by its own writer, so the count is pinned there
+    # -- the reply path only has to reach that writer for both the cut and
+    # the channel-failed outcomes.
+    cut = function_body(lib, "fn write_cut_reply")
+    assert "cut_len as u32" in cut, (
+        "a cut reason is reported with a length it does not have"
+    )
+    assert "write_cut_reply(tx_buf" in helper, (
+        "the reply no longer writes the marked-cut frame at all"
+    )
     # The generative reply keeps its own entry point, and it is the same writer.
     wrapper = function_body(lib, "fn emit_inference_response")
     assert "emit_response_as(" in wrapper
@@ -1210,9 +1311,6 @@ def test_a_generated_answer_is_committed_to_and_not_printed():
     """
     lib = lib_source()
     reporter = function_body(lib, "fn format_redacted_token_log")
-    assert "sha256_hex(answer)" in flat(reporter), (
-        "the reported line does not commit to the answer's bytes"
-    )
     assert "answer digest sha256:" in reporter, (
         "the reported line names no digest for a reader to compare"
     )
@@ -1227,8 +1325,32 @@ def test_a_generated_answer_is_committed_to_and_not_printed():
     assert "format_redacted_token_log(" in route, (
         "the generative route no longer reports the tokens it produced"
     )
-    assert "&generated_bytes" in flat(route), (
+
+    # WHY the commitment is fed the DECODED bytes and not the token ids: the
+    # commitment is about the answer the device produced, and the answer is the
+    # text the tokenizer emitted. A commitment over the ids would be a different
+    # number that no other machine can reproduce.
+    assert "answer_digest.absorb(&decode_buf[..n])" in flat(route), (
         "the reported commitment is not over the answer the device produced"
+    )
+    assert "answer_digest.hex()" in flat(route), (
+        "the reported line does not carry the commitment the route accumulated"
+    )
+
+    # WHY the commitment is not recomputed over the whole answer per token:
+    # re-hashing the answer for every token is quadratic in the token count, and
+    # an answer of N tokens is hashed N(N+1)/2 times. The VALUE has to stay the
+    # same -- it is what an acceptance run compares -- so the state is carried
+    # instead, and the value is pinned by a test in the service itself.
+    assert "sha256_hex(&generated_bytes" not in flat(route), (
+        "the route re-hashes the whole answer per token, which is quadratic"
+    )
+    state = function_body(lib, "impl RunningAnswerDigest")
+    assert "self.hasher.update(bytes)" in flat(state), (
+        "the running commitment does not absorb the answer's bytes"
+    )
+    assert "self.hasher.finalize()" in flat(state), (
+        "the running commitment does not finalize a SHA-256 state"
     )
 
     # WHY the digest is the answer's own and not a count: a run that produced a
@@ -1236,6 +1358,17 @@ def test_a_generated_answer_is_committed_to_and_not_printed():
     digest = function_body(lib, "fn sha256_hex")
     assert "std::crypto::Sha256::digest(bytes)" in flat(digest), (
         "the commitment is not a digest of the bytes it claims to commit to"
+    )
+
+    # WHY the two shapes must agree: the published reference digest an
+    # acceptance run compares against is the one-shot `sha256_hex` of the whole
+    # answer, so the running shape has to produce the same 32 bytes for the
+    # same byte sequence. A service test compares them over several lengths
+    # and several piece boundaries; this contract makes sure that test is
+    # still there, because a commitment that quietly means something else is
+    # worse than a slow one.
+    assert _a_test_compares_the_two_digest_shapes(lib), (
+        "nothing pins the running commitment to the digest the reference publishes"
     )
 
 
@@ -2399,7 +2532,7 @@ def test_the_embedding_arm_labels_its_lexical_baseline():
     assert "embedding::compute_embedding_768(" in baseline, (
         "the baseline stopped being the lexical projection it is named for"
     )
-    assert "status: STATUS_BASELINE_LEXICAL" in baseline, (
+    assert "STATUS_BASELINE_LEXICAL" in baseline, (
         "the baseline reply no longer carries the status that says it is a baseline"
     )
     assert "STATUS_SUCCESS" not in baseline, "the baseline claims weights again"
@@ -4395,6 +4528,290 @@ def test_the_zero_hit_search_contract_can_fail():
     )
     assert any("hit count" in f for f in _zero_hit_faults(always)), (
         "a zero-hit retrieval answering as a success passed"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The retrieved context block: every byte inside it is untrusted.
+
+
+def _rag_block_faults(rag: str) -> list:
+    """The ways the retrieval block can stop being a boundary."""
+    faults = []
+    body = flat(without_comments(function_body(rag, "pub fn format_rag_prompt(")))
+    # The source path is a stored name from the content index, so it carries
+    # untrusted bytes exactly as the snippet does. It may not be copied in raw.
+    if "append!(&m.source_path[..m.source_path_len as usize]);" in body:
+        faults.append("the retrieved source path is copied into the context block without being sanitized")
+    if "sanitize_prompt_byte(byte)" not in body:
+        faults.append("the retrieved context block no longer sanitizes the bytes it renders")
+
+    # WHY the two fields are checked one at a time: a rule that only asks
+    # "does the function mention the sanitizer somewhere" is satisfied by the
+    # snippet's loop alone, and a path that went back to raw bytes would pass
+    # it. The rule is per field, because the risk is per field.
+    source_loop = "for &byte in &m.source_path[..m.source_path_len as usize] {"
+    snippet_loop = "for &byte in &m.snippet[..m.snippet_len as usize] {"
+    if source_loop not in body:
+        faults.append("the retrieved source path is no longer rendered through a byte loop")
+    else:
+        after_source = body.split(source_loop, 1)[1]
+        source_segment = (
+            after_source.split(snippet_loop, 1)[0]
+            if snippet_loop in after_source
+            else after_source
+        )
+        if "sanitize_prompt_byte(byte)" not in source_segment:
+            faults.append("the retrieved source path is rendered without being sanitized")
+    if snippet_loop not in body:
+        faults.append("the retrieved snippet is no longer rendered through a byte loop")
+    else:
+        after_snippet = body.split(snippet_loop, 1)[1]
+        if "sanitize_prompt_byte(byte)" not in after_snippet:
+            faults.append("the retrieved snippet is rendered without being sanitized")
+
+    sanitizer = flat(without_comments(function_body(rag, "pub(crate) fn sanitize_prompt_byte")))
+    if "b'<' => b'['" not in sanitizer:
+        faults.append("the sanitizer no longer neutralises an opening angle bracket")
+    if "b'>' => b']'" not in sanitizer:
+        faults.append("the sanitizer no longer neutralises a closing angle bracket")
+    # A stored name holding a line break could otherwise forge a `Snippet:` line
+    # of its own inside the context the model is told to trust.
+    if "b'\\n' | b'\\r' => b' '" not in sanitizer:
+        faults.append("the sanitizer no longer flattens a line break, so a stored name could forge a context line")
+    return faults
+
+
+def test_every_byte_inside_the_retrieved_context_block_is_sanitized():
+    """The block the model is told to trust is assembled from bytes the device
+    did not author safely - document text and stored file names. A field left
+    raw is a way to close the block or to forge a line of it."""
+    faults = _rag_block_faults(read("rag.rs"))
+    assert not faults, faults
+
+
+def test_the_retrieved_context_sanitizing_contract_can_fail():
+    """A contract that cannot fail is a comment.
+
+    Each mutation below puts one fault back into a copy of the source and runs
+    the *same* detector the gate above runs. A mutation that survives proves
+    the gate would have passed on the real defect.
+    """
+    rag = read("rag.rs")
+
+    # 1. The source path copied in raw, which is the defect that was there.
+    raw_path = mutate_function(
+        rag,
+        "pub fn format_rag_prompt(",
+        "for &byte in &m.source_path[..m.source_path_len as usize] {",
+        "append!(&m.source_path[..m.source_path_len as usize]); for &byte in &[][..] {",
+    )
+    assert any("source path" in f for f in _rag_block_faults(raw_path)), (
+        "a raw source path in the retrieval block passed"
+    )
+
+    # 2. The sanitizer no longer neutralises the block's own tags.
+    open_bracket = mutate_function(
+        rag,
+        "pub(crate) fn sanitize_prompt_byte",
+        "b'<' => b'[',",
+        "b'<' => b'<',",
+    )
+    assert any("opening angle bracket" in f for f in _rag_block_faults(open_bracket)), (
+        "a sanitizer that leaves an opening angle bracket alone passed"
+    )
+
+    # 3. The sanitizer no longer flattens a line break.
+    line_break = mutate_function(
+        rag,
+        "pub(crate) fn sanitize_prompt_byte",
+        "b'\\n' | b'\\r' => b' ',",
+        "b'\\n' | b'\\r' => b'\\n',",
+    )
+    assert any("line break" in f for f in _rag_block_faults(line_break)), (
+        "a sanitizer that lets a line break through passed"
+    )
+
+    # 4. The path goes back to raw bytes while the snippet stays sanitized.
+    #    WHY this one exists: a rule that only asks whether the function
+    #    mentions the sanitizer would be satisfied by the snippet's loop alone,
+    #    and this defect would pass it.
+    raw_byte = mutate_function(
+        rag,
+        "pub fn format_rag_prompt(",
+        "for &byte in &m.source_path[..m.source_path_len as usize] {\n"
+        "                append!(&[sanitize_prompt_byte(byte)]);",
+        "for &byte in &m.source_path[..m.source_path_len as usize] {\n"
+        "                append!(&[byte]);",
+    )
+    faults = _rag_block_faults(raw_byte)
+    assert any("source path is rendered without being sanitized" in f for f in faults), (
+        "a raw byte in the source path loop passed the per-field rule"
+    )
+    assert not any("snippet is rendered without being sanitized" in f for f in faults), (
+        "the mutation changed the snippet's loop as well, so it proved nothing"
+    )
+
+
+def test_the_sdk_does_not_promise_a_token_stream_it_does_not_keep():
+    """The protocol's NAMES are older than its transport, and the SDK's own
+    documentation is where a caller learns what to expect.
+
+    WHY this is held: `MSG_TYPE_GENERATE` is named for a "token stream" and
+    `MSG_TYPE_GENERATE_CHUNK` for "streaming generation chunks", but the
+    service decodes the model's whole answer before it delivers any of it.
+    A caller reading only the SDK's names would wait for a first token that
+    never comes. The names cannot be changed without breaking every deployed
+    peer, so what CAN be held is the documentation around them: it must say
+    the answer arrives complete, and it must not promise tokens as they are
+    decoded.
+    """
+    sdk = (ROOT / "sdk" / "rust" / "interos-std" / "src" / "ai.rs").read_text(encoding="utf-8")
+    for constant in ("MSG_TYPE_GENERATE", "MSG_TYPE_GENERATE_CHUNK"):
+        doc = _constant_doc(sdk, constant)
+        assert doc, f"{constant} has no documentation to hold"
+        assert "arrive" in doc.lower() or "arrives" in doc.lower(), (
+            f"{constant}'s documentation does not say when the answer arrives"
+        )
+        faults = _sdk_token_promise_faults(doc)
+        assert not faults, f"{constant}: {faults}"
+
+
+def _sdk_token_promise_faults(doc: str) -> list:
+    """The sentences in which the SDK promises tokens the service does not send.
+
+    WHY the negation is honoured: the documentation is allowed - and needs -
+    to say what the name does NOT mean ("the name must not mislead a caller
+    into expecting a token to arrive as it is decoded"). A detector that
+    fired on that would forbid the platform from explaining its own naming.
+    So a sentence is a fault only when it carries the promise and does not
+    carry a negation of it.
+    """
+    promise = re.compile(
+        r"token[s]?[^.]{0,60}(as (it|they) (is|are) decoded|one at a time|"
+        r"as (it|they) arrive|incrementally|while the model)",
+        re.IGNORECASE,
+    )
+    negation = re.compile(r"\b(no|not|never|neither|nor|without|rather than)\b", re.IGNORECASE)
+    faults = []
+    for sentence in re.split(r"(?<=[.!?])\s+", doc):
+        if promise.search(sentence) and not negation.search(sentence):
+            faults.append(sentence.strip())
+    return faults
+
+
+def _constant_doc(sdk: str, constant: str) -> str:
+    """The documentation comment block above one SDK constant.
+
+    WHY the doc comment and not the whole file: a rule over the whole file
+    would be a rule about every constant in it, and a rule that broad
+    cannot tell which constant promised what.
+    """
+    marker = f"pub const {constant}: u32"
+    index = sdk.find(marker)
+    if index < 0:
+        return ""
+    head = sdk[:index].rstrip()
+    lines = head.splitlines()
+    doc = []
+    for line in reversed(lines):
+        stripped = line.strip()
+        if stripped.startswith("///"):
+            doc.insert(0, stripped[3:].strip())
+            continue
+        if not stripped:
+            continue
+        break
+    return " ".join(doc)
+
+
+def test_the_sdk_transport_contract_can_fail():
+    """A contract that cannot fail is a comment.
+
+    The mutation puts the old promise back into a copy of the SDK and runs
+    the same detector the gate above runs.
+    """
+    sdk = (ROOT / "sdk" / "rust" / "interos-std" / "src" / "ai.rs").read_text(encoding="utf-8")
+    promised = sdk.replace(
+        "so the answer arrives complete.",
+        "so each token arrives as it is decoded.",
+    )
+    assert promised != sdk, "the SDK no longer carries the sentence to mutate"
+    faults = _sdk_token_promise_faults(_constant_doc(promised, "MSG_TYPE_GENERATE"))
+    assert faults, "the mutation did not put a token-stream promise into the SDK's documentation"
+
+
+def _stored_name_faults(rag: str) -> list:
+    """The ways a stored name can come back posing as two lines.
+
+    WHY this is held at the source and not only in the renderer: the renderer
+    sanitizes what it writes, but the same stored name is written into a
+    transcript line and a log line too. A name that can end a line must never
+    enter the index - not by ingestion, and not by being read back from the
+    device's own index file, which is bytes on a disk.
+    """
+    faults = []
+    body = flat(without_comments(function_body(rag, "pub fn path_is_nameable")))
+    if "byte < 0x20" not in body:
+        faults.append("the nameable-name rule no longer refuses a control byte")
+    if "0x7F" not in body:
+        faults.append("the nameable-name rule no longer refuses the delete byte")
+    for signature in (
+        "pub fn ingest_document(&mut self",
+        "pub fn ingest_document_neural_bounded(",
+        "pub fn ingest_document_with_backend<B: InferenceBackend>(",
+        "fn decode_chunk(",
+    ):
+        inner = flat(without_comments(function_body(rag, signature)))
+        if "path_is_nameable" not in inner:
+            faults.append(
+                f"{signature} does not refuse a name that could pose as two lines"
+            )
+    return faults
+
+
+def test_a_stored_name_cannot_pose_as_two_lines():
+    """The name a document is filed under is shown to a reader and to a model.
+
+    A name holding a line break can forge a line of its own in either, so the
+    rule that refuses it belongs where the name enters the index.
+    """
+    faults = _stored_name_faults(read("rag.rs"))
+    assert not faults, faults
+
+
+def test_the_stored_name_contract_can_fail():
+    """A contract that cannot fail is a comment.
+
+    The mutation puts one fault back into a copy of the source and runs the
+    same detector the gate above runs.
+    """
+    rag = read("rag.rs")
+
+    # 1. The rule itself stops refusing control bytes.
+    weakened = mutate_function(
+        rag,
+        "pub fn path_is_nameable",
+        "byte < 0x20 || byte == 0x7F",
+        "byte == 0xFF",
+    )
+    assert any("control byte" in f for f in _stored_name_faults(weakened)), (
+        "a nameable-name rule that accepts control bytes passed"
+    )
+
+    # 2. A chunk read back from the device's own index file is not checked.
+    unchecked = mutate_function(
+        rag,
+        "fn decode_chunk(",
+        "if !path_is_nameable(&chunk.source_path[..chunk.source_path_len as usize]) {\n"
+        "        return Err(());\n"
+        "    }",
+        "if false {\n"
+        "        return Err(());\n"
+        "    }",
+    )
+    assert any("decode_chunk" in f for f in _stored_name_faults(unchecked)), (
+        "an index file read that accepts an unnameable path passed"
     )
 
 

@@ -129,6 +129,16 @@ pub const MSG_TYPE_EMBED_CHUNK: u32 = 0x454D_434B;
 pub const MSG_TYPE_GGUF: u32 = 0x4747_5546;
 
 /// IPC message type for generative token stream queries: `0x4745_4E52` (ASCII `b"GENR"`).
+///
+/// WHY the name says "stream" and the transport does not stream tokens: this
+/// type has carried a request for a generative answer since before the
+/// transport grew a shared-memory route, and renaming a wire value would
+/// break every deployed peer. What the name must not do is mislead a caller
+/// into expecting a token to arrive as it is decoded. On this route the
+/// service decodes the model's whole answer first and only then delivers it,
+/// so the answer arrives complete. A caller that wants the first token
+/// sooner needs a token-frame protocol, which this platform does not have;
+/// the Agent Manager says so in its own UI rather than implying otherwise.
 pub const MSG_TYPE_GENERATE: u32 = 0x4745_4E52;
 
 /// Alternate ASCII alias for generative queries: `0x4745_4E45` (ASCII `b"GENE"`).
@@ -145,6 +155,14 @@ pub const MSG_TYPE_SEARCH: u32 = 0x5352_4348;
 /// [`MSG_TYPE_EMBED_CHUNK`] exists, with this route's type. A reader that drains an
 /// answer drains a refusal the same way and tells them apart by the status the
 /// notice carries, not by the channel it arrived on.
+///
+/// WHY "chunk" here means a piece of a finished answer: the notice names a
+/// shared-memory channel and the byte counts of the answer already written to
+/// it. The pieces are the answer's own bytes cut to fit the channel's slots;
+/// they are not decoded tokens arriving as the model produces them. A caller
+/// must therefore not assume that draining the channel earlier gets it an
+/// earlier part of the model's reasoning - it gets an earlier part of a
+/// complete answer.
 pub const MSG_TYPE_GENERATE_CHUNK: u32 = 0x4745_4E43;
 
 /// IPC message type naming a retrieval frame waiting on a shared-memory
@@ -225,6 +243,13 @@ pub const MSG_TYPE_MODEL_NOTICE: u32 = 0x4D44_434B;
 pub const MSG_TYPE_MODEL_COMMAND: u32 = 0x4D44_4354;
 
 /// IPC message type for cancelling active streaming generation: `0x4341_4E43` (ASCII `b"CANC"`).
+///
+/// WHY the cancellation is prompt even though the answer is not streamed: the
+/// service polls its mailbox between decoded tokens, so a cancellation takes
+/// effect while the model is still working, before any answer exists to
+/// deliver. What the caller cannot do is cancel a half-delivered answer and
+/// keep the part already written - the notice reports a cancellation as the
+/// end of that run.
 pub const MSG_TYPE_CANCEL: u32 = 0x4341_4E43;
 
 /// IPC message type for proposing and executing interactive agent plans: `0x504C_414E` (ASCII `b"PLAN"`).
