@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
 """
-Build, verify and strip all 28 Ring-3 userspace and app binaries across
+Build, verify and strip all 36 Ring-3 userspace and app binaries across
 supported CPU target architectures (x86_64, aarch64, riscv64).
 
 Entry base: 0x00400000 (fixed static relocation)
@@ -233,17 +233,17 @@ def build_for_arch(arch: str):
     # 1. Primordial init
     build_binary("init", "init", triple, out_dir, strip_tool, machine)
 
-    # 2. System services (10 services)
+    # 2. System services (17 services)
     for svc in SERVICES:
         build_binary("interos-system-service", svc, triple, out_dir, strip_tool, machine)
 
-    # 3. UI apps (17 apps)
+    # 3. UI apps (18 apps)
     for app in APPS:
         build_binary(app, app, triple, out_dir, strip_tool, machine)
 
     # 4. Generate manifest
     generate_manifest(arch, info)
-    print(f"[SUCCESS] All 28 Ring-3 binaries built, stripped, and verified for {arch}.\n")
+    print(f"[SUCCESS] All {1 + len(SERVICES) + len(APPS)} Ring-3 binaries built, stripped, and verified for {arch}.\n")
 
 
 def main():

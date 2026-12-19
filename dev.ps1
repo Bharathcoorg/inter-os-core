@@ -59,7 +59,7 @@ function Invoke-Build {
     # with "ELF must be ET_EXEC". tools/build_userspace.ps1 passes -no-pie and
     # asserts ET_EXEC after every binary.
     #
-    # WHY it is conditional: rebuilding unconditionally rewrites all 26 binaries
+    # WHY it is conditional: rebuilding unconditionally rewrites all 36 binaries
     # on every run, which changes the kernel's embedded inputs and forces a full
     # kernel recompile. That defeats the no-op rebuild property a second
     # consecutive build is supposed to have. The guard below skips the rebuild
@@ -79,13 +79,14 @@ function Invoke-Build {
         "dialer", "vault", "camera", "calculator", "browser",
         "messages", "calendar", "music", "file_manager", "gallery",
         "notes", "agent_manager", "agent_store", "video_player", "webview_demo",
-        "aid", "searchd", "agentd", "acrd", "acr-app-runtime"
+        "aid", "searchd", "agentd", "acrd", "acr-app-runtime",
+        "keystored", "updated", "voiced"
     )
 
     $needsUserspaceBuild = $false
     $badImages = @()
     # Resolved once, not per image: the walk touches every source file and the
-    # answer is the same for all 32 images.
+    # answer is the same for all 36 images.
     $newestSourceUtc = Get-NewestUserspaceSourceUtc -Root $rootDir
     foreach ($image in $embeddedImages) {
         $imagePath = Join-Path $embeddedDir $image

@@ -91,7 +91,7 @@ LOCK = "Lock surface rendered."
 LAUNCH_ACK = "[PROCESS] Guest application launched id="
 
 # The screen is 720x1440 BGRA in the compositor and 3 bytes per pixel in the
-# screendump, so one dump is a few MiB and fifteen of them are compared in
+# screendump, so one dump is a few MiB and sixteen of them are compared in
 # memory. That is why the comparison counts a stride over the file rather than
 # building a list of differing offsets.
 SAMPLE_STRIDE = 16
@@ -140,7 +140,7 @@ def read_ppm(path):
 def differing_fraction(a, b):
     """(sampled fraction, compared pairs) for two framebuffers.
 
-    A stride keeps fifteen 3 MiB dumps from costing fifteen 3 MiB scans, and a
+    A stride keeps sixteen 3 MiB dumps from costing sixteen 3 MiB scans, and a
     stride over a framebuffer cannot miss a surface that covers any part of it:
     an application's canvas is far wider than the stride.
     """
@@ -240,7 +240,7 @@ def main():
         "-device", "piix3-ide,id=ide",
         "-drive", f"file={kernel_img},format=raw,if=none,id=bootd,snapshot=on",
         "-device", "ide-hd,bus=ide.0,unit=0,drive=bootd,bootindex=1",
-        # WHY the snapshot: the run launches fifteen applications against the
+        # WHY the snapshot: the run launches sixteen applications against the
         # shared master data disk, and an application that writes during the run
         # used to leave its marks on the image every device starts from.
         "-drive", f"file={data_disk},format=raw,if=none,id=datad,snapshot=on",
