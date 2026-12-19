@@ -10235,9 +10235,14 @@ fn run_installed_generation(
                 || msg_type == MSG_TYPE_GENERATE_ALT
             {
                 let mut busy_tx = [0u8; 1024];
-                emit_inference_response(
+                // WHY the refusal travels under the request's own type: a
+                // caller correlates a reply with the request it sent by the
+                // reply's type, and a GENERATE_ALT request refused under
+                // GENERATE's type reads as an answer to a different request.
+                emit_response_as(
                     sender,
                     std::ai::STATUS_UNAVAILABLE,
+                    msg_type,
                     b"Inference service busy: active generation in progress",
                     &mut busy_tx,
                 );
@@ -11005,9 +11010,14 @@ pub fn handle_ipc_inference_query(
         let new_session_id = NEXT_GENERATION_SESSION_ID.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
         if ACTIVE_SESSION_ID.compare_exchange(0, new_session_id, core::sync::atomic::Ordering::SeqCst, core::sync::atomic::Ordering::SeqCst).is_err() {
             let _ = std::log("[aid] a generative request arrived while a generation was still running; it was refused as busy.");
-            emit_inference_response(
+            // WHY the refusal travels under the request's own type: a
+            // caller correlates a reply with the request it sent by the
+            // reply's type, and a GENERATE_ALT request refused under
+            // GENERATE's type reads as an answer to a different request.
+            emit_response_as(
                 sender_task_id,
                 std::ai::STATUS_UNAVAILABLE,
+                msg_type,
                 b"Inference service busy: active generation in progress",
                 tx_buf,
             );
