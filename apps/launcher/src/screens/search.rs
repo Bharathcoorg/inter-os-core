@@ -135,6 +135,24 @@ struct Plan {
     cached_query: [u8; 32],
     cached_result_count: usize,
     cached_index_len: usize,
+    /// The plan and answer state the cards were built from.
+    ///
+    /// WHY the card state is in the fingerprint too: a banded repaint never passes
+    /// through `(0, 0)`, so a plan built for "awaiting consent" would keep being
+    /// drawn after the service answered -- the approve tap re-inks the card's band,
+    /// and without these figures the card would hold the old sentence under the new
+    /// state. The refusal's length travels with the flag so two refusals that share
+    /// a status code are still told apart by their words; the one pair on the
+    /// service's code table that shares both a code and a length
+    /// (PLAN_GENERATION_EXHAUSTED and GRANT_REGISTRATION_FAILED, status 8, 25
+    /// bytes) sits on different plan statuses -- a proposal that failed and an
+    /// approval that failed -- so the fingerprint separates them.
+    cached_planned_status: u32,
+    cached_planned_refusal: bool,
+    cached_planned_refusal_len: usize,
+    cached_ai_waiting: bool,
+    cached_ai_answer_len: usize,
+    cached_ai_answer_unavailable: bool,
 }
 
 /// The frame's plan, built once per frame.
@@ -164,6 +182,12 @@ fn plan(x: usize, y: usize, state: &LauncherState) -> &'static Plan {
                     || p.cached_query != state.search_query
                     || p.cached_result_count != state.search_results.count
                     || p.cached_index_len != state.search_index.len()
+                    || p.cached_planned_status != state.planned_status
+                    || p.cached_planned_refusal != state.planned_refusal
+                    || p.cached_planned_refusal_len != state.planned_refusal_len
+                    || p.cached_ai_waiting != state.ai_waiting
+                    || p.cached_ai_answer_len != state.ai_answer_len
+                    || p.cached_ai_answer_unavailable != state.ai_answer_unavailable
             }
         }
     };
@@ -264,6 +288,12 @@ fn build(state: &LauncherState) -> Plan {
         cached_query: state.search_query,
         cached_result_count: state.search_results.count,
         cached_index_len: state.search_index.len(),
+        cached_planned_status: state.planned_status,
+        cached_planned_refusal: state.planned_refusal,
+        cached_planned_refusal_len: state.planned_refusal_len,
+        cached_ai_waiting: state.ai_waiting,
+        cached_ai_answer_len: state.ai_answer_len,
+        cached_ai_answer_unavailable: state.ai_answer_unavailable,
     };
 
     // The query field's text: the needle, or the hint that says what the field is
@@ -472,12 +502,23 @@ fn build(state: &LauncherState) -> Plan {
     if state.command_mode == launcher::search::CommandMode::Ask && state.search_query_len > 0 {
         plan.ai_active = true;
         plan.ai_card = launcher::layout::SEARCH_AI_CARD;
-        let hdr = if state.ai_answer_unavailable {
-            b"AI Status: Model Weights Unavailable".as_slice()
+        // WHY the waiting state is drawn and not left blank: the question was
+        // asked and the platform has not answered it yet; the card says so
+        // instead of standing empty over a request that is in flight.
+        let waiting = state.ai_waiting;
+        // WHY the header does not name the weights: the platform's refusal says
+        // why it could not answer -- busy, unavailable, or the weights
+        // declaration -- and a header that claimed "Model Weights Unavailable"
+        // for every one of them claimed a reason the platform did not give. The
+        // body carries the platform's own words; the header only says there is
+        // no answer.
+        let no_answer = !waiting && state.ai_answer_unavailable;
+        let hdr = if no_answer {
+            b"AI Status: No answer".as_slice()
         } else {
             b"AI Answer".as_slice()
         };
-        let hdr_ink = if state.ai_answer_unavailable {
+        let hdr_ink = if no_answer {
             theme.error
         } else {
             theme.on_surface
@@ -489,11 +530,20 @@ fn build(state: &LauncherState) -> Plan {
             hdr,
             hdr_ink,
         );
+        // WHY the body is the waiting sentence while a request is outstanding:
+        // the platform's answer arrives when the device's model pass finishes,
+        // and a blank card over an in-flight request read as a card the
+        // platform had nothing to say about.
+        let body: &[u8] = if waiting {
+            b"Waiting for the platform's answer..."
+        } else {
+            &state.ai_answer_text[..state.ai_answer_len]
+        };
         plan.ai_body = Label::at(
             launcher::layout::SEARCH_AI_CARD.x + space::MD,
             launcher::layout::SEARCH_AI_CARD.y + space::SM + 24,
             type_scale::BODY,
-            &state.ai_answer_text[..state.ai_answer_len],
+            body,
             theme.on_surface_variant,
         );
     } else if state.command_mode == launcher::search::CommandMode::Do && state.search_query_len > 0 {
@@ -506,18 +556,59 @@ fn build(state: &LauncherState) -> Plan {
             b"AppMCP Action Proposal",
             theme.on_surface,
         );
-        let body_text: &[u8] = match state.planned_status {
-            1 => b"Awaiting user consent to execute tool action",
-            3 => b"Action completed successfully",
-            4 => b"Action cancelled by user",
-            _ => b"Proposing tool action for execution",
+        // WHY every plan status is mapped by name: the byte is
+        // `interos_std::companion::PlanStatus` -- Proposed 0, AwaitingConsent 1,
+        // Running 2, Completed 3, Failed 4, Cancelled 5 -- and the old mapping
+        // read 4 (Failed) as "cancelled by user" and let 5 (Cancelled) fall
+        // through to "proposing". A failure must never read as a cancellation.
+        // WHY the refusal is kept apart from the plan status: a refusal is the
+        // platform saying no before a plan ever existed -- reading a refusal's
+        // status code as a plan status is how an unauthorised caller (3) used to
+        // paint as "Action completed successfully".
+        let mut refusal_buf = [0u8; 64];
+        let body_text: &[u8] = if state.planned_refusal {
+            // WHY the reason is the platform's own words: the surface says the
+            // platform refused, and the reason is the service's own text from
+            // the reply payload, not a sentence invented here.
+            if state.planned_refusal_len > 0 {
+                let prefix = b"The platform refused: ";
+                refusal_buf[..prefix.len()].copy_from_slice(prefix);
+                let room = refusal_buf.len().saturating_sub(prefix.len());
+                let take = state.planned_refusal_len.min(room);
+                refusal_buf[prefix.len()..prefix.len() + take]
+                    .copy_from_slice(&state.planned_refusal_reason[..take]);
+                &refusal_buf[..prefix.len() + take]
+            } else {
+                let text = b"The platform refused this action.";
+                refusal_buf[..text.len()].copy_from_slice(text);
+                &refusal_buf[..text.len()]
+            }
+        } else {
+            match state.planned_status {
+                0 => b"Proposing tool action for execution",
+                1 => b"Awaiting user consent to execute tool action",
+                2 => b"Running the approved tool action",
+                3 => b"Action completed successfully",
+                4 => b"Action failed",
+                5 => b"Action cancelled by the user",
+                _ => b"The agent service reported an unreadable plan status",
+            }
+        };
+        // WHY the refusal inks in the error ink: the surface already inks the
+        // error ink for "the platform refused or could not do this" -- the
+        // per-source verdicts and the Ask card's no-answer header -- and a
+        // refusal is that fact on this card. No new colour meaning.
+        let body_ink = if state.planned_refusal {
+            theme.error
+        } else {
+            theme.on_surface_variant
         };
         plan.do_body = Label::at(
             launcher::layout::SEARCH_DO_CARD.x + space::MD,
             launcher::layout::SEARCH_DO_CARD.y + space::SM + 24,
             type_scale::BODY,
             body_text,
-            theme.on_surface_variant,
+            body_ink,
         );
         plan.do_approve_btn = launcher::layout::SEARCH_DO_APPROVE_BTN;
         plan.do_approve_label = Label::at(

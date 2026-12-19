@@ -2687,3 +2687,477 @@ fn test_command_space_parse_action_query() {
     assert!(parse_action_query(b"terminal").is_none());
     assert!(parse_action_query(b"what is interos?").is_none());
 }
+
+// ---------------------------------------------------------------------------
+// The agent plan wire path: the reply is a header, then a payload
+// ---------------------------------------------------------------------------
+
+/// Writes a reply exactly as the service writes it: a 24-byte
+/// `AiInferenceResponse` header, then the payload. Returns the length written.
+///
+/// WHY the test builds the reply with the SDK's own `repr(C)` layout: the defect
+/// this guards was the launcher reading the header's bytes as the payload, and a
+/// hand-typed byte string would only prove the parse agrees with itself. The
+/// bytes here are the ones `emit_agent_ack` puts on the wire.
+fn framed_reply(status: u32, payload: &[u8], buf: &mut [u8]) -> usize {
+    use interos_std::ai::AiInferenceResponse;
+    let hdr = AiInferenceResponse {
+        status,
+        output_dim: payload.len() as u32,
+        latency_micros: 0,
+        output_offset: core::mem::size_of::<AiInferenceResponse>() as u64,
+    };
+    let hdr_len = core::mem::size_of::<AiInferenceResponse>();
+    let hdr_bytes = unsafe {
+        core::slice::from_raw_parts(&hdr as *const _ as *const u8, hdr_len)
+    };
+    buf[..hdr_len].copy_from_slice(hdr_bytes);
+    buf[hdr_len..hdr_len + payload.len()].copy_from_slice(payload);
+    hdr_len + payload.len()
+}
+
+#[test]
+fn a_proposal_reply_is_read_as_header_then_payload() {
+    use crate::search::{parse_agent_plan_reply, AgentPlanReply};
+    use interos_std::ai::STATUS_SUCCESS;
+    use interos_std::companion::PlanStatus;
+
+    // Built exactly as the service builds a PROPOSE reply: a SUCCESS header,
+    // then the 17-byte payload -- the plan's status byte, the plan id, and the
+    // generation.
+    let plan_id: u64 = 0x0102_0304_0506_0708;
+    let generation: u64 = 0x1112_1314_1516_1718;
+    let mut payload = [0u8; 17];
+    payload[0] = PlanStatus::AwaitingConsent as u8;
+    payload[1..9].copy_from_slice(&plan_id.to_le_bytes());
+    payload[9..17].copy_from_slice(&generation.to_le_bytes());
+    let mut reply = [0u8; 64];
+    let len = framed_reply(STATUS_SUCCESS, &payload, &mut reply);
+
+    match parse_agent_plan_reply(&reply[..len]) {
+        AgentPlanReply::Plan {
+            status,
+            plan_id: pid,
+            generation: gen,
+        } => {
+            assert_eq!(
+                status,
+                PlanStatus::AwaitingConsent as u8,
+                "a successful proposal must read back as AwaitingConsent, never \
+                 as the header's status 0"
+            );
+            assert_eq!(pid, Some(plan_id), "the plan id must be the service's own");
+            assert_eq!(
+                gen, Some(generation),
+                "the generation must be the service's own, so the approve \
+                 request carries the bytes the service will match"
+            );
+        }
+        other => panic!("a successful proposal must parse as a plan, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_approval_reply_names_the_plan_status_and_no_identifiers() {
+    use crate::search::{parse_agent_plan_reply, AgentPlanReply};
+    use interos_std::ai::STATUS_SUCCESS;
+    use interos_std::companion::PlanStatus;
+
+    // Built exactly as the service builds an APPROVE reply: a SUCCESS header
+    // and a one-byte payload -- the plan's status byte.
+    let mut reply = [0u8; 64];
+    let len = framed_reply(STATUS_SUCCESS, &[PlanStatus::Completed as u8], &mut reply);
+
+    match parse_agent_plan_reply(&reply[..len]) {
+        AgentPlanReply::Plan {
+            status,
+            plan_id,
+            generation,
+        } => {
+            assert_eq!(status, PlanStatus::Completed as u8);
+            assert_eq!(plan_id, None, "an approval reply carries no plan id");
+            assert_eq!(generation, None, "an approval reply carries no generation");
+        }
+        other => panic!("an approval reply must parse as a plan, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_refusal_reply_is_a_refusal_and_never_a_plan_status() {
+    use crate::search::{parse_agent_plan_reply, AgentPlanReply};
+
+    // Built exactly as the service builds a refusal: the header's status
+    // carries the refusal code (3 = UNAUTHORIZED_CALLER), and the payload
+    // after the 24-byte header is the platform's reason text.
+    let reason = b"UNAUTHORIZED_CALLER";
+    let mut reply = [0u8; 64];
+    let len = framed_reply(3, reason, &mut reply);
+
+    match parse_agent_plan_reply(&reply[..len]) {
+        AgentPlanReply::Refused {
+            status,
+            reason_len,
+            reason: text,
+        } => {
+            assert_eq!(status, 3, "the refusal code travels in the header");
+            assert_eq!(&text[..reason_len], reason, "the reason is the platform's own text");
+        }
+        other => panic!("an unauthorised caller must read as a refusal, got {other:?}"),
+    }
+
+    // WHY this assertion is spelled out: the old parse read the header's
+    // status as a plan status, so this very reply -- code 3 -- painted as plan
+    // status 3, "Action completed successfully". A refusal must never parse as
+    // a completed plan, whatever code it carries.
+    let parsed = parse_agent_plan_reply(&reply[..len]);
+    assert!(
+        !matches!(parsed, AgentPlanReply::Plan { status: 3, .. }),
+        "a refusal must never parse as a completed plan"
+    );
+}
+
+#[test]
+fn a_reply_shorter_than_the_header_is_refused_rather_than_read_past() {
+    use crate::search::{parse_agent_plan_reply, AgentPlanReply};
+    use interos_std::ai::STATUS_SUCCESS;
+
+    let hdr_len = core::mem::size_of::<interos_std::ai::AiInferenceResponse>();
+    assert_eq!(hdr_len, 24, "the header the launcher pins is the SDK's 24 bytes");
+
+    // One byte short of the header: there is no plan status in it to report.
+    let short = [0u8; 23];
+    assert_eq!(parse_agent_plan_reply(&short), AgentPlanReply::Truncated);
+    assert_eq!(parse_agent_plan_reply(&[]), AgentPlanReply::Truncated);
+
+    // A header that arrived whole, but a SUCCESS that names no plan status at
+    // all: as unreadable as a header that did not arrive.
+    let mut reply = [0u8; 64];
+    let len = framed_reply(STATUS_SUCCESS, &[], &mut reply);
+    assert_eq!(len, hdr_len);
+    assert_eq!(
+        parse_agent_plan_reply(&reply[..len]),
+        AgentPlanReply::Truncated
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The generation wire path: the platform's reason, or the platform's answer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_streamed_refusal_yields_the_platforms_reason_not_the_weights_sentence() {
+    use crate::search::{parse_streamed_generate, GenerateOutcome};
+    use interos_std::ai::{AiStreamNotice, STATUS_UNAVAILABLE};
+
+    // Built exactly as the service streams a refusal: a 16-byte notice under
+    // MSG_TYPE_GENERATE_CHUNK whose status is the refusal code, naming the
+    // channel the reason was streamed over.
+    let reason = b"Inference service unavailable";
+    let notice = AiStreamNotice {
+        status: STATUS_UNAVAILABLE,
+        pipe_id: interos_std::ai::ANSWER_PIPE_FIRST,
+        streamed_len: reason.len() as u32,
+        total_len: reason.len() as u32,
+    };
+    let mut wire = [0u8; 16];
+    assert_eq!(notice.to_bytes(&mut wire), AiStreamNotice::WIRE_LEN);
+    let parsed = AiStreamNotice::from_bytes(&wire).expect("a well-formed notice");
+
+    // The bytes drained from the notice's pipe -- the platform's own words.
+    let mut out = [0u8; 64];
+    match parse_streamed_generate(parsed.status, reason, &mut out) {
+        GenerateOutcome::Refused { status, reason_len } => {
+            assert_eq!(status, STATUS_UNAVAILABLE);
+            assert_eq!(&out[..reason_len], reason);
+            // WHY the negative assertion is spelled out: the old code replaced
+            // every refusal with this one invented sentence, on a device whose
+            // weights were present and working. The yielded reason is the
+            // platform's text, and it is not that sentence.
+            const GENERIC: &[u8] =
+                b"On-device generative stream unavailable: no local model weights loaded.";
+            assert_ne!(
+                &out[..reason_len],
+                GENERIC,
+                "the platform's reason must not be replaced with the invented sentence"
+            );
+        }
+        other => panic!("a refusal must read as a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_inline_busy_refusal_yields_its_reason() {
+    use crate::search::{parse_inline_generate, GenerateOutcome};
+    use interos_std::ai::STATUS_UNAVAILABLE;
+
+    // Built exactly as the service's inline refusal is built: a 24-byte header
+    // whose status is the refusal code, then the reason text at offset 24. The
+    // buffer is wider than the mailbox on purpose: this is the shape the parse
+    // must handle, and the mailbox's sixty-four bytes are a transport fact the
+    // parse must not depend on.
+    let reason = b"Inference service busy: active generation in progress";
+    let mut reply = [0u8; 128];
+    let len = framed_reply(STATUS_UNAVAILABLE, reason, &mut reply);
+
+    let mut out = [0u8; 192];
+    match parse_inline_generate(&reply[..len], &mut out) {
+        GenerateOutcome::Refused { status, reason_len } => {
+            assert_eq!(status, STATUS_UNAVAILABLE);
+            assert_eq!(&out[..reason_len], reason, "the reason is the platform's own text");
+        }
+        other => panic!("a busy refusal must read as a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_generation_request_goes_out_only_once_and_only_after_quiet() {
+    use crate::search::ask_generation_due;
+
+    const QUIET: u64 = 1500;
+    let typed_at = 10_000u64;
+
+    // No query: nothing to ask.
+    assert!(!ask_generation_due(0, true, false, typed_at + QUIET, typed_at, QUIET));
+
+    // The person is still typing: the request waits for the typing to settle
+    // rather than spending a model pass on a prefix of the question.
+    assert!(!ask_generation_due(5, false, false, typed_at + QUIET, typed_at, QUIET));
+
+    // A request is outstanding: a second keystroke produces no second request,
+    // however long the quiet period runs.
+    assert!(!ask_generation_due(5, true, true, typed_at + 60_000, typed_at, QUIET));
+
+    // The quiet period has not elapsed: no request yet.
+    assert!(!ask_generation_due(5, true, false, typed_at + QUIET - 1, typed_at, QUIET));
+
+    // Settled, quiet, and nothing outstanding: the request goes out.
+    assert!(ask_generation_due(5, true, false, typed_at + QUIET, typed_at, QUIET));
+}
+
+// ---------------------------------------------------------------------------
+// The retrieval target: the service that owns the corpus, or nothing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_search_request_never_goes_to_the_inference_service() {
+    use crate::search::search_request_target;
+
+    // When the registry says the search service cannot answer, the launcher
+    // must not send a search request to the inference service: aid refuses
+    // every search by policy, and the send spends the caller's search
+    // authority at the kernel gate. No target means no request.
+    assert_eq!(search_request_target(false), None);
+
+    // When it can answer, the request goes to the service that owns the
+    // corpus -- and to no other.
+    assert_eq!(
+        search_request_target(true),
+        Some(interos_std::ai::SERVICE_SEARCH_TASK_ID)
+    );
+}
+
+#[test]
+fn the_surface_can_say_the_retrieval_service_is_unavailable() {
+    use crate::search::{retrieval_refusal_reason, RETRIEVAL_SERVICE_DOWN};
+
+    // The verdict the surface gives when the registry says the search service
+    // is not there to answer: it says so, in words that name what happens to
+    // the ranking, instead of staying silently lexical.
+    let mut index = sample_index();
+    index.set_ai_state(SourceState::Unavailable(RETRIEVAL_SERVICE_DOWN));
+    let results = index.search(b"messages", &ExactMatch);
+    assert_eq!(
+        results.ai,
+        CategoryStatus::Unavailable(RETRIEVAL_SERVICE_DOWN),
+        "the surface's data must carry the retrieval verdict to the paint"
+    );
+    assert_ne!(
+        results.ai,
+        CategoryStatus::NoMatch,
+        "an unavailable retrieval service must not read as nothing matched"
+    );
+
+    // A refusal from the service that does own search is surfaced by the
+    // service's own status code, in the platform's words.
+    assert_eq!(
+        retrieval_refusal_reason(interos_std::ai::STATUS_UNAVAILABLE),
+        "the search service reported unavailable"
+    );
+    assert_eq!(
+        retrieval_refusal_reason(interos_std::ai::STATUS_ERROR),
+        "the search service refused the query"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The room a question or query has: the channel's own capacity, and what the
+// shell says about the part that does not fit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_generation_question_capacity_is_the_transport_s_own() {
+    use crate::search::{frame_generate_request, GENERATE_QUESTION_MAX};
+
+    // The capacity is the mailbox's room minus the request header's -- derived
+    // from the transport, so a change to either side of the pair moves it with
+    // them instead of leaving a hand-typed number behind.
+    assert_eq!(
+        GENERATE_QUESTION_MAX,
+        interos_std::IPC_MAX_PAYLOAD - core::mem::size_of::<interos_std::ai::AiInferenceRequest>()
+    );
+
+    // A question of exactly the capacity is the last one that fits, and it is
+    // framed whole.
+    let whole = [b'q'; GENERATE_QUESTION_MAX];
+    let mut buf = [0u8; interos_std::IPC_MAX_PAYLOAD];
+    let len = frame_generate_request(&whole, &mut buf)
+        .expect("a question of exactly the capacity must fit the channel");
+    assert_eq!(
+        len,
+        GENERATE_QUESTION_MAX + core::mem::size_of::<interos_std::ai::AiInferenceRequest>()
+    );
+
+    // One byte past the capacity does not fit, and the refusal is the frame's
+    // own: nothing is written for a question that did not go.
+    let mut untouched = [0xA5u8; interos_std::IPC_MAX_PAYLOAD];
+    assert!(
+        frame_generate_request(&[b'q'; GENERATE_QUESTION_MAX + 1], &mut untouched).is_none()
+    );
+    assert!(
+        untouched.iter().all(|&b| b == 0xA5),
+        "a refused question must not be framed"
+    );
+}
+
+#[test]
+fn a_question_longer_than_the_channel_is_refused_not_cut() {
+    use crate::search::{
+        frame_generate_request, send_generation_request, GenerateSend, GENERATE_QUESTION_MAX,
+    };
+
+    // WHY this is the defect the tests pin: the channel used to take the first
+    // forty bytes of any longer question and say nothing -- the person was
+    // never told their question was cut, the model answered a question they did
+    // not ask, and the shell recorded that it had asked the whole one. The send
+    // now refuses the question that does not fit: nothing goes out, no model
+    // pass is spent on it, and the caller is told the question did not go.
+    let long = [b'q'; GENERATE_QUESTION_MAX + 1];
+    assert_eq!(send_generation_request(&long), GenerateSend::TooLong);
+
+    // And the framing itself refuses rather than cuts.
+    let mut buf = [0u8; interos_std::IPC_MAX_PAYLOAD];
+    assert!(frame_generate_request(&long, &mut buf).is_none());
+}
+
+#[test]
+fn a_question_that_fits_is_framed_whole() {
+    use crate::search::frame_generate_request;
+    use interos_std::ai::{AiInferenceRequest, MODEL_ROLE_GENERATIVE_TEXT};
+
+    // A question that fits is framed whole: the header's own `input_len` names
+    // the whole length and every byte of the person's question is in the frame.
+    // This is the property that makes the shell's record honest -- the question
+    // recorded as asked is the question the frame carries, and the frame
+    // carries all of it.
+    let question = b"what is the weather in paris";
+    let mut buf = [0u8; interos_std::IPC_MAX_PAYLOAD];
+    let len = frame_generate_request(question, &mut buf)
+        .expect("a question of twenty-eight bytes fits the channel");
+    let req = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const AiInferenceRequest) };
+    assert_eq!(req.input_len, question.len() as u32);
+    assert_eq!(req.model_id, MODEL_ROLE_GENERATIVE_TEXT);
+    assert_eq!(
+        &buf[core::mem::size_of::<AiInferenceRequest>()..len],
+        question
+    );
+}
+
+#[test]
+fn the_ask_refusals_name_the_true_capacity() {
+    use crate::search::{
+        last_number_in, GENERATE_QUESTION_MAX, GENERATE_QUESTION_TOO_LONG,
+        GENERATE_REQUEST_NOT_TAKEN,
+    };
+
+    // WHY the words are pinned: the Ask card tells the person the platform's
+    // request channel carries at most N bytes of a question, and N must be the
+    // capacity the transport implies -- a sentence whose number drifted from
+    // the channel would be the platform lying about its own room.
+    assert_eq!(
+        last_number_in(GENERATE_QUESTION_TOO_LONG),
+        Some(GENERATE_QUESTION_MAX)
+    );
+    assert!(GENERATE_QUESTION_TOO_LONG.starts_with("The question did not go"));
+
+    // A transport that took nothing is said as such, and is not dressed up as
+    // the capacity sentence.
+    assert_ne!(GENERATE_REQUEST_NOT_TAKEN, GENERATE_QUESTION_TOO_LONG);
+    assert!(GENERATE_REQUEST_NOT_TAKEN.starts_with("The question did not go"));
+}
+
+#[test]
+fn the_search_query_capacity_is_the_transport_s_own() {
+    use crate::search::{
+        frame_search_request, send_service_search_request, SearchRequestOutcome, SEARCH_QUERY_MAX,
+    };
+    use interos_std::ai::AiSearchRequest;
+
+    assert_eq!(
+        SEARCH_QUERY_MAX,
+        interos_std::IPC_MAX_PAYLOAD - core::mem::size_of::<AiSearchRequest>()
+    );
+
+    // A query of exactly the capacity is not cut: the header names the whole
+    // length.
+    let whole = [b'k'; SEARCH_QUERY_MAX];
+    let mut buf = [0u8; interos_std::IPC_MAX_PAYLOAD];
+    let len = frame_search_request(&whole, &mut buf);
+    assert_eq!(len, SEARCH_QUERY_MAX + core::mem::size_of::<AiSearchRequest>());
+    let req = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const AiSearchRequest) };
+    assert_eq!(req.query_len, SEARCH_QUERY_MAX as u32);
+
+    // WHY the send is called here and not with a query that fits: a query the
+    // frame cannot carry is refused before the transport is touched, so the
+    // refusal is the query's own fact -- the query did not go, and the caller
+    // says so rather than searching for the first N bytes of what the person
+    // typed.
+    assert_eq!(
+        send_service_search_request(&[b'k'; SEARCH_QUERY_MAX + 1]),
+        SearchRequestOutcome::TooLong
+    );
+}
+
+#[test]
+fn the_retrieval_verdicts_keep_a_query_that_did_not_go_apart_from_nothing_matched() {
+    use crate::search::{
+        last_number_in, RETRIEVAL_QUERY_TOO_LONG, RETRIEVAL_SEND_FAILED, SEARCH_QUERY_MAX,
+    };
+
+    // The verdict sentence names the capacity the transport implies.
+    assert_eq!(
+        last_number_in(RETRIEVAL_QUERY_TOO_LONG),
+        Some(SEARCH_QUERY_MAX)
+    );
+
+    // WHY these verdicts must not read as "nothing matched": a query that
+    // never reached the service is a different fact from a query the service
+    // answered with nothing, and the surface's data must carry the refusal to
+    // the paint -- the same shape the service-down verdict takes.
+    let mut index = sample_index();
+    index.set_ai_state(SourceState::Unavailable(RETRIEVAL_QUERY_TOO_LONG));
+    let results = index.search(b"messages", &ExactMatch);
+    assert_eq!(
+        results.ai,
+        CategoryStatus::Unavailable(RETRIEVAL_QUERY_TOO_LONG)
+    );
+    assert_ne!(results.ai, CategoryStatus::NoMatch);
+
+    let mut index = sample_index();
+    index.set_ai_state(SourceState::Unavailable(RETRIEVAL_SEND_FAILED));
+    let results = index.search(b"messages", &ExactMatch);
+    assert_eq!(
+        results.ai,
+        CategoryStatus::Unavailable(RETRIEVAL_SEND_FAILED)
+    );
+    assert_ne!(results.ai, CategoryStatus::NoMatch);
+}

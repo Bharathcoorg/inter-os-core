@@ -689,13 +689,51 @@ pub struct LauncherState {
     pub search_query_len: usize,
     pub command_mode: launcher::search::CommandMode,
     pub command_mode_explicit: bool,
-    pub ai_answer_text: [u8; 192],
+    pub ai_answer_text: [u8; launcher::search::GENERATE_ANSWER_MAX],
     pub ai_answer_len: usize,
     pub ai_answer_unavailable: bool,
+    /// A generation request is outstanding and the platform has not answered it.
+    ///
+    /// WHY the shell says it is waiting: the question was asked and the device's
+    /// model pass is running; a card that stood blank over an in-flight request
+    /// read as a card the platform had nothing to say about.
+    pub ai_waiting: bool,
+    /// The query the outstanding generation request was asked for.
+    pub ai_asked_query: [u8; 32],
+    pub ai_asked_query_len: usize,
+    /// The tick the outstanding generation request went out at, for the wait bound.
+    pub ai_ask_sent_tick: u64,
+    /// The query the person has typed for Ask, and the tick it last changed at.
+    ///
+    /// WHY the Ask path carries its own typed-query tracker: the retrieval path
+    /// above has one of its own, and the two run on different wakes -- a request
+    /// for one must not read the other's settle time as its own.
+    pub ai_ask_typed_query: [u8; 32],
+    pub ai_ask_typed_query_len: usize,
+    pub ai_ask_typed_tick: u64,
+    /// The query the answer in hand answered.
+    ///
+    /// WHY the answer travels with the question: a generation answer carries no
+    /// identity of its own, and an answer to one question read as the answer to
+    /// another is how a shell attributes the model's words to the wrong words.
+    pub ai_answer_query: [u8; 32],
+    pub ai_answer_query_len: usize,
     pub planned_tool_id: u32,
     pub planned_args: [u8; 64],
     pub planned_args_len: usize,
     pub planned_status: u32,
+    /// The agent service refused the plan: the platform said no before a plan
+    /// ever existed.
+    ///
+    /// WHY the refusal is kept apart from the plan status: a refusal travels in
+    /// the reply header's status, not in the plan's status byte, and reading one
+    /// as the other is how an unauthorised caller used to paint as "Action
+    /// completed successfully". The reason text is the service's own, from the
+    /// reply payload.
+    pub planned_refusal: bool,
+    pub planned_refusal_status: u32,
+    pub planned_refusal_reason: [u8; launcher::search::PLAN_REFUSAL_REASON_MAX],
+    pub planned_refusal_len: usize,
     /// The one index the search runs against.
     ///
     /// WHY the index is in the state and not rebuilt per keystroke: the index
@@ -721,6 +759,27 @@ pub struct LauncherState {
     pub ai_pending_query: [u8; 32],
     pub ai_pending_query_len: usize,
     pub ai_pending: bool,
+    /// The registry says the search service is not there to answer.
+    ///
+    /// WHY this is kept as state and not re-checked per frame: the verdict the
+    /// surface gives has to survive the wake that set it, and the check that
+    /// sets it costs a registry read -- the send decision makes that read once,
+    /// when a request would otherwise go out.
+    pub ai_search_down: bool,
+    /// The search service answered this query with a refusal.
+    pub ai_search_refused: bool,
+    /// The service's own status code for that refusal.
+    pub ai_search_refused_status: u32,
+    /// The query is longer than the search request frame can carry.
+    ///
+    /// WHY this is kept as state: the verdict the surface gives has to survive
+    /// the wake that set it, and "the query did not go" is a different fact
+    /// from "the service answered with nothing" -- a surface that conflated
+    /// them would show hits for a query's first bytes as if the search had run
+    /// on the whole query the person typed.
+    pub ai_search_too_long: bool,
+    /// The transport refused the search request: it did not go.
+    pub ai_search_send_failed: bool,
     /// The query the person has typed, and the tick it last changed at.
     ///
     /// WHY the shell remembers the typed query: a request costs one model pass
@@ -850,13 +909,26 @@ impl LauncherState {
             search_query_len: 0,
             command_mode: launcher::search::CommandMode::Find,
             command_mode_explicit: false,
-            ai_answer_text: [0u8; 192],
+            ai_answer_text: [0u8; launcher::search::GENERATE_ANSWER_MAX],
             ai_answer_len: 0,
             ai_answer_unavailable: false,
+            ai_waiting: false,
+            ai_asked_query: [0u8; 32],
+            ai_asked_query_len: 0,
+            ai_ask_sent_tick: 0,
+            ai_ask_typed_query: [0u8; 32],
+            ai_ask_typed_query_len: 0,
+            ai_ask_typed_tick: 0,
+            ai_answer_query: [0u8; 32],
+            ai_answer_query_len: 0,
             planned_tool_id: 0,
             planned_args: [0u8; 64],
             planned_args_len: 0,
             planned_status: 0,
+            planned_refusal: false,
+            planned_refusal_status: 0,
+            planned_refusal_reason: [0u8; launcher::search::PLAN_REFUSAL_REASON_MAX],
+            planned_refusal_len: 0,
             search_index: launcher::search::Index::new(),
             search_results: launcher::search::Results::new(),
             ai_frame: [0u8; launcher::search::SEARCH_FRAME_MAX],
@@ -866,6 +938,11 @@ impl LauncherState {
             ai_pending_query: [0u8; 32],
             ai_pending_query_len: 0,
             ai_pending: false,
+            ai_search_down: false,
+            ai_search_refused: false,
+            ai_search_refused_status: 0,
+            ai_search_too_long: false,
+            ai_search_send_failed: false,
             ai_typed_query: [0u8; 32],
             ai_typed_query_len: 0,
             ai_typed_tick: 0,
@@ -2100,6 +2177,38 @@ fn rank_search_results(state: &mut LauncherState) {
     } else {
         search_ranker(ai_status)
     };
+    // WHY the retrieval verdict can override the probe's: the probe answers
+    // "is the embedding service there", and the retrieval flags answer "could
+    // the corpus actually be asked" -- a search service that is not answering,
+    // or that refused this query, leaves the ranking on names, and a surface
+    // that said only "embedding service online" over a ranking that never ran
+    // would be claiming a retrieval the platform did not give. WHY it sits
+    // after the ranking step: the retrieval step above is what sets the flags,
+    // and the verdict has to describe the state this ranking ran in.
+    if state.ai_search_refused {
+        state.search_index.set_ai_state(launcher::search::SourceState::Unavailable(
+            launcher::search::retrieval_refusal_reason(state.ai_search_refused_status),
+        ));
+    } else if state.ai_search_down {
+        state.search_index.set_ai_state(launcher::search::SourceState::Unavailable(
+            launcher::search::RETRIEVAL_SERVICE_DOWN,
+        ));
+    } else if state.ai_search_too_long {
+        // WHY the query that did not go gets the source's verdict: the AI
+        // source is the service the query would have gone to, and a query the
+        // frame could not carry never went -- the line says so, instead of
+        // staying silently lexical or reading as "nothing matched".
+        state.search_index.set_ai_state(launcher::search::SourceState::Unavailable(
+            launcher::search::RETRIEVAL_QUERY_TOO_LONG,
+        ));
+    } else if state.ai_search_send_failed {
+        // WHY a refused send gets the same shape of verdict: the request never
+        // reached the service, which is a fact about the request, not about
+        // the corpus -- and it is not "nothing matched".
+        state.search_index.set_ai_state(launcher::search::SourceState::Unavailable(
+            launcher::search::RETRIEVAL_SEND_FAILED,
+        ));
+    }
     // WHY the frame is consulted after the retrieval step and not through the
     // probe's availability: the frame in hand is the service's own answer for
     // this question, and the device's own model pass takes longer than the
@@ -2126,34 +2235,57 @@ fn rank_search_results(state: &mut LauncherState) {
 
     // Command Space dispatch for Ask and Do modes
     if state.command_mode == launcher::search::CommandMode::Ask && !query.is_empty() {
-        let mut gen_buf = [0u8; 192];
-        match launcher::search::query_service_generate(query, &mut gen_buf) {
-            Ok(n) => {
-                state.ai_answer_len = n.min(state.ai_answer_text.len());
-                state.ai_answer_text[..state.ai_answer_len].copy_from_slice(&gen_buf[..state.ai_answer_len]);
-                state.ai_answer_unavailable = false;
-            }
-            Err((_, reason)) => {
-                let r_bytes = reason.as_bytes();
-                state.ai_answer_len = r_bytes.len().min(state.ai_answer_text.len());
-                state.ai_answer_text[..state.ai_answer_len].copy_from_slice(&r_bytes[..state.ai_answer_len]);
-                state.ai_answer_unavailable = true;
-            }
-        }
+        // WHY the question is asked for and the answer collected across wakes,
+        // and not waited for here: this runs on every keystroke, and a real
+        // generation takes far longer than the shell's poll window. The old
+        // code sent a fresh request per keystroke, waited fifty ticks once, and
+        // answered every outcome -- including "the answer has not arrived yet"
+        // -- with the same invented sentence about weights. The request goes
+        // out at most one at a time, after the typing settles, and the answer
+        // is collected when it lands.
+        update_ask_generation(state);
     } else if state.command_mode == launcher::search::CommandMode::Do && !query.is_empty() {
         if let Some((tool_id, args)) = launcher::search::parse_action_query(query) {
             state.planned_tool_id = tool_id;
             state.planned_args_len = args.len().min(state.planned_args.len());
             state.planned_args[..state.planned_args_len].copy_from_slice(&args[..state.planned_args_len]);
             if let Ok(st) = launcher::search::query_agent_propose_plan(tool_id, args) {
-                state.planned_status = st;
+                match st {
+                    launcher::search::AgentPlanReply::Plan { status, .. } => {
+                        state.planned_refusal = false;
+                        state.planned_status = status as u32;
+                    }
+                    launcher::search::AgentPlanReply::Refused { status, reason, reason_len } => {
+                        // WHY the refusal is kept apart from the plan status: the
+                        // service said no before a plan ever existed, and the
+                        // refusal code rides in the reply header -- reading it
+                        // as a plan status is how an unauthorised caller (3)
+                        // used to paint as "Action completed successfully". The
+                        // plan status underneath is Failed: the proposal failed,
+                        // and the consent gate stays closed on it.
+                        state.planned_refusal = true;
+                        state.planned_refusal_status = status;
+                        state.planned_refusal_len =
+                            reason_len.min(state.planned_refusal_reason.len());
+                        state.planned_refusal_reason[..state.planned_refusal_len]
+                            .copy_from_slice(&reason[..state.planned_refusal_len]);
+                        state.planned_status = 4;
+                    }
+                    launcher::search::AgentPlanReply::Truncated => {
+                        state.planned_refusal = false;
+                        // Failed: the agent service's reply carried no readable plan status
+                        state.planned_status = 4;
+                    }
+                }
             } else {
+                state.planned_refusal = false;
                 state.planned_status = 4; // Failed: agent unavailable or unauthenticated
             }
         } else {
             state.planned_tool_id = 0;
             state.planned_args_len = 0;
             state.planned_status = 0;
+            state.planned_refusal = false;
         }
     } else {
         state.ai_answer_len = 0;
@@ -2161,6 +2293,7 @@ fn rank_search_results(state: &mut LauncherState) {
         state.planned_tool_id = 0;
         state.planned_args_len = 0;
         state.planned_status = 0;
+        state.planned_refusal = false;
     }
 }
 
@@ -2196,34 +2329,60 @@ fn poll_semantic_retrieval(state: &mut LauncherState) -> bool {
         return false;
     }
     let mut frame = [0u8; launcher::search::SEARCH_FRAME_MAX];
-    let Some(len) = launcher::search::collect_service_search_frame(&mut frame) else {
-        return false;
-    };
-    state.ai_frame[..len].copy_from_slice(&frame[..len]);
-    state.ai_frame_len = len;
-    state.ai_frame_query[..state.ai_pending_query_len]
-        .copy_from_slice(&state.ai_pending_query[..state.ai_pending_query_len]);
-    state.ai_frame_query_len = state.ai_pending_query_len;
-    state.ai_pending = false;
-    // The shell's own account of what the retrieval brought back.
-    //
-    // WHY this line and not a count in the paint: the rows the retrieval
-    // re-ranks are the platform's own entries, and the number of hits the
-    // service found is a fact about the service's answer. It is printed so
-    // that a reader of the device's transcript can see the answer arrive.
-    {
-        use core::fmt::Write;
-        let mut line = LineBuf::<160>::new();
-        let hits = launcher::search::frame_hit_count(&state.ai_frame[..len]);
-        let query_len = state.ai_frame_query_len.min(32);
-        let _ = writeln!(
-            line,
-            "[LAUNCHER] retrieval: {hits} hits for the query '{}'.",
-            core::str::from_utf8(&state.ai_frame_query[..query_len]).unwrap_or("")
-        );
-        std::log(line.as_str()).ok();
+    match launcher::search::collect_service_search_frame(&mut frame) {
+        Some(launcher::search::RetrievalAnswer::Frame(len)) => {
+            state.ai_frame[..len].copy_from_slice(&frame[..len]);
+            state.ai_frame_len = len;
+            state.ai_frame_query[..state.ai_pending_query_len]
+                .copy_from_slice(&state.ai_pending_query[..state.ai_pending_query_len]);
+            state.ai_frame_query_len = state.ai_pending_query_len;
+            state.ai_pending = false;
+            // The service answered this query with hits: any earlier refusal of
+            // it is history, not the current verdict.
+            state.ai_search_refused = false;
+            state.ai_search_refused_status = 0;
+            // The shell's own account of what the retrieval brought back.
+            //
+            // WHY this line and not a count in the paint: the rows the retrieval
+            // re-ranks are the platform's own entries, and the number of hits the
+            // service found is a fact about the service's answer. It is printed so
+            // that a reader of the device's transcript can see the answer arrive.
+            {
+                use core::fmt::Write;
+                let mut line = LineBuf::<160>::new();
+                let hits = launcher::search::frame_hit_count(&state.ai_frame[..len]);
+                let query_len = state.ai_frame_query_len.min(32);
+                let _ = writeln!(
+                    line,
+                    "[LAUNCHER] retrieval: {hits} hits for the query '{}'.",
+                    core::str::from_utf8(&state.ai_frame_query[..query_len]).unwrap_or("")
+                );
+                std::log(line.as_str()).ok();
+            }
+            true
+        }
+        Some(launcher::search::RetrievalAnswer::Refused(status)) => {
+            // WHY a refusal lands as an answer of its own: the platform did
+            // answer -- it said no -- and a shell that dropped that silence
+            // would stay lexical with no line saying the retrieval service
+            // could not answer. The verdict the surface gives carries the
+            // service's own status code, in the platform's words.
+            state.ai_pending = false;
+            state.ai_search_refused = true;
+            state.ai_search_refused_status = status;
+            {
+                use core::fmt::Write;
+                let mut line = LineBuf::<128>::new();
+                let _ = write!(
+                    line,
+                    "[LAUNCHER] retrieval: the search service refused the query (status {status})."
+                );
+                std::log(line.as_str()).ok();
+            }
+            true
+        }
+        None => false,
     }
-    true
 }
 
 /// Keeps the shell's one outstanding retrieval in step with the query, and
@@ -2236,7 +2395,7 @@ fn poll_semantic_retrieval(state: &mut LauncherState) -> bool {
 /// path until the answer lands, and the answer is used only for the question it
 /// was asked.
 fn update_semantic_retrieval(state: &mut LauncherState) -> bool {
-    let landed = poll_semantic_retrieval(state);
+    let mut landed = poll_semantic_retrieval(state);
 
     let query_len = state.search_query_len.min(32);
     let mut query = [0u8; 32];
@@ -2275,10 +2434,297 @@ fn update_semantic_retrieval(state: &mut LauncherState) -> bool {
         return landed;
     }
 
-    if launcher::search::send_service_search_request(&query[..query_len]) {
-        state.ai_pending_query[..query_len].copy_from_slice(&query[..query_len]);
-        state.ai_pending_query_len = query_len;
-        state.ai_pending = true;
+    match launcher::search::send_service_search_request(&query[..query_len]) {
+        launcher::search::SearchRequestOutcome::Sent => {
+            state.ai_pending_query[..query_len].copy_from_slice(&query[..query_len]);
+            state.ai_pending_query_len = query_len;
+            state.ai_pending = true;
+            // A new attempt is in flight: the earlier verdict -- whatever the
+            // service last said -- is history until this attempt answers.
+            state.ai_search_down = false;
+            state.ai_search_refused = false;
+            state.ai_search_refused_status = 0;
+            state.ai_search_too_long = false;
+            state.ai_search_send_failed = false;
+        }
+        launcher::search::SearchRequestOutcome::ServiceDown => {
+            // WHY the verdict change reports as a landing: the surface has to
+            // say the retrieval service is unavailable rather than staying
+            // silently lexical, and the repaint is what puts that line up.
+            // WHY the earlier verdicts are cleared with it: one verdict
+            // describes the attempt this query just made, and a stale verdict
+            // from another query would name a fact the platform did not give.
+            if !state.ai_search_down {
+                state.ai_search_down = true;
+                state.ai_search_refused = false;
+                state.ai_search_refused_status = 0;
+                state.ai_search_too_long = false;
+                state.ai_search_send_failed = false;
+                landed = true;
+            }
+        }
+        launcher::search::SearchRequestOutcome::TooLong => {
+            // WHY a query that did not go reports as a landing of its own: the
+            // surface has to say the query was longer than the request frame
+            // carries, rather than showing hits for its first bytes as if the
+            // search had run on the whole query the person typed.
+            if !state.ai_search_too_long {
+                state.ai_search_too_long = true;
+                state.ai_search_down = false;
+                state.ai_search_refused = false;
+                state.ai_search_refused_status = 0;
+                state.ai_search_send_failed = false;
+                landed = true;
+            }
+        }
+        launcher::search::SearchRequestOutcome::SendFailed => {
+            // WHY a refused send is said and not dropped: the request never
+            // reached the service, and a surface that stayed silently lexical
+            // would read as a search that ran and found nothing -- two
+            // different facts, and the person is owed the difference.
+            if !state.ai_search_send_failed {
+                state.ai_search_send_failed = true;
+                state.ai_search_down = false;
+                state.ai_search_refused = false;
+                state.ai_search_refused_status = 0;
+                state.ai_search_too_long = false;
+                landed = true;
+            }
+        }
+    }
+
+    landed
+}
+
+/// The quiet period between the last keystroke and a generation request, in
+/// kernel ticks (1 ms each).
+///
+/// WHY a quiet period for Ask as well as for retrieval: a generation is one
+/// model pass on the device -- the most expensive thing the shell asks for --
+/// and a shell that asked on every keystroke would spend a pass on every
+/// prefix of the question. The Ask path keeps its own typed-query tracker
+/// because the retrieval path's tracker runs on different wakes.
+const AI_ANSWER_QUIET_TICKS: u64 = 1500;
+
+/// The wait bound on a generation answer, in kernel ticks (1 ms each).
+///
+/// WHY a bound at all: the platform's answer arrives when the device's model
+/// pass finishes, and a shell with no bound would hold "waiting" forever after
+/// a request whose answer never comes. WHY it is longer than the probe's
+/// staleness bound: a generation reads the whole model file and decodes tokens,
+/// and declaring it dead on a probe-sized bound would report "no answer" while
+/// the answer was coming. A timeout says timeout -- the platform sent no answer
+/// within the wait -- and never claims the weights are missing unless the
+/// platform said the weights are missing.
+const AI_ANSWER_TIMEOUT_TICKS: u64 = 60_000;
+
+/// Whether the answer in hand answers the query in hand.
+///
+/// WHY the question is asked of the held answer and not of the service: a
+/// generation answer carries no identity of its own, and an answer to one
+/// question read as the answer to another is how a shell attributes the
+/// model's words to the wrong words.
+fn answer_answers_query(state: &LauncherState, query: &[u8]) -> bool {
+    state.ai_answer_query_len == query.len()
+        && state.ai_answer_query[..state.ai_answer_query_len] == *query
+        && (state.ai_answer_len > 0 || state.ai_answer_unavailable)
+}
+
+/// Collects the platform's answer to the outstanding generation request, if it
+/// has landed, and says whether the surface has to be repainted.
+///
+/// WHY the answer is collected and not waited for: a real generation takes far
+/// longer than the shell's poll window, and a shell that blocked on it would
+/// stop answering taps for the length of a model pass. The request went out;
+/// this is asked on every wake, and the answer is used only for the question
+/// it was asked.
+///
+/// WHY the platform's own reason is kept: the service answers a refusal with
+/// the sentence that says why, and the old code replaced every one of them
+/// with "no local model weights loaded" -- on a device whose weights were
+/// present and working. A timeout is reported as a timeout, and an unreadable
+/// reply as an unreadable reply; none of the three is the weights sentence
+/// unless the platform sent it.
+fn poll_ask_answer(state: &mut LauncherState) -> bool {
+    if !state.ai_waiting {
+        return false;
+    }
+    let mut answer = [0u8; launcher::search::GENERATE_ANSWER_MAX];
+    if let Some(outcome) = launcher::search::collect_generate_answer(&mut answer) {
+        // The answer travels with the question it was asked.
+        state.ai_answer_query[..state.ai_asked_query_len]
+            .copy_from_slice(&state.ai_asked_query[..state.ai_asked_query_len]);
+        state.ai_answer_query_len = state.ai_asked_query_len;
+        state.ai_waiting = false;
+        match outcome {
+            launcher::search::GenerateOutcome::Answered { len } => {
+                state.ai_answer_len = len.min(state.ai_answer_text.len());
+                state.ai_answer_text[..state.ai_answer_len]
+                    .copy_from_slice(&answer[..state.ai_answer_len]);
+                state.ai_answer_unavailable = false;
+            }
+            launcher::search::GenerateOutcome::Refused { reason_len, .. } => {
+                state.ai_answer_unavailable = true;
+                if reason_len == 0 {
+                    // WHY a sentence of the shell's own here: the platform
+                    // refused and named no reason, and "no reason" has to be
+                    // said as such rather than dressed as a reason.
+                    let text = b"The platform refused the request and gave no reason.";
+                    state.ai_answer_len = text.len().min(state.ai_answer_text.len());
+                    state.ai_answer_text[..state.ai_answer_len]
+                        .copy_from_slice(&text[..state.ai_answer_len]);
+                } else {
+                    let take = reason_len.min(state.ai_answer_text.len());
+                    state.ai_answer_len = take;
+                    state.ai_answer_text[..take].copy_from_slice(&answer[..take]);
+                }
+            }
+            launcher::search::GenerateOutcome::Unreadable => {
+                state.ai_answer_unavailable = true;
+                let text = b"The platform's reply was not a form the shell can read.";
+                state.ai_answer_len = text.len().min(state.ai_answer_text.len());
+                state.ai_answer_text[..state.ai_answer_len].copy_from_slice(&text[..state.ai_answer_len]);
+            }
+        }
+        {
+            use core::fmt::Write;
+            let mut line = LineBuf::<128>::new();
+            let query_len = state.ai_answer_query_len.min(32);
+            let _ = write!(
+                line,
+                "[LAUNCHER] ask: the platform answered for the query '{}'.",
+                core::str::from_utf8(&state.ai_answer_query[..query_len]).unwrap_or("")
+            );
+            std::log(line.as_str()).ok();
+        }
+        return true;
+    }
+    // WHY a timeout is reported as a timeout: the platform sent no answer
+    // within the wait, which is a fact about the wait, not about the weights.
+    let now = current_ticks();
+    if now.saturating_sub(state.ai_ask_sent_tick) >= AI_ANSWER_TIMEOUT_TICKS {
+        state.ai_answer_query[..state.ai_asked_query_len]
+            .copy_from_slice(&state.ai_asked_query[..state.ai_asked_query_len]);
+        state.ai_answer_query_len = state.ai_asked_query_len;
+        state.ai_waiting = false;
+        state.ai_answer_unavailable = true;
+        let text = b"The platform sent no answer within the wait.";
+        state.ai_answer_len = text.len().min(state.ai_answer_text.len());
+        state.ai_answer_text[..state.ai_answer_len].copy_from_slice(&text[..state.ai_answer_len]);
+        std::log("[LAUNCHER] ask: the platform sent no answer within the wait.").ok();
+        return true;
+    }
+    false
+}
+
+/// Keeps the shell's one outstanding generation request in step with the query,
+/// and says whether the surface has to be repainted.
+///
+/// WHY the request goes out and the answer is collected later: the device's
+/// model pass takes far longer than the shell's poll window, and a shell that
+/// blocked on it would stop answering taps for the length of it. The request
+/// waits for the typing to settle, one is outstanding at a time, and the
+/// answer is collected across wakes by [`poll_ask_answer`].
+fn update_ask_generation(state: &mut LauncherState) -> bool {
+    // WHY the poll runs before the mode gate: a late answer to a question asked
+    // before the mode changed is still the platform's answer, and it is stored
+    // for the question it was asked -- it is only the asking that Ask mode owns.
+    let landed = poll_ask_answer(state);
+
+    if state.command_mode != launcher::search::CommandMode::Ask {
+        return landed;
+    }
+
+    let query_len = state.search_query_len.min(32);
+    let mut query = [0u8; 32];
+    query[..query_len].copy_from_slice(&state.search_query[..query_len]);
+
+    if query_len == 0 {
+        return landed;
+    }
+
+    // A query the person is still typing: the request waits for the typing to
+    // settle rather than spending a model pass on a prefix of the question.
+    let typed_settled = state.ai_ask_typed_query_len == query_len
+        && state.ai_ask_typed_query[..query_len] == query[..query_len];
+    if !typed_settled {
+        state.ai_ask_typed_query[..query_len].copy_from_slice(&query[..query_len]);
+        state.ai_ask_typed_query_len = query_len;
+        state.ai_ask_typed_tick = current_ticks();
+        return landed;
+    }
+
+    // The answer in hand already answers this question: asking again would
+    // spend a model pass on a question the platform has already answered.
+    if answer_answers_query(state, &query[..query_len]) {
+        return landed;
+    }
+
+    let now = current_ticks();
+    // WHY the decision is the library's pure function: the rule -- settled
+    // typing, quiet period elapsed, one request at a time -- is the contract,
+    // and a host test pins it without a device. `typed_settled` is true here
+    // because the branch above returns while it is not.
+    if launcher::search::ask_generation_due(
+        query_len,
+        typed_settled,
+        state.ai_waiting,
+        now,
+        state.ai_ask_typed_tick,
+        AI_ANSWER_QUIET_TICKS,
+    ) {
+        match launcher::search::send_generation_request(&query[..query_len]) {
+            launcher::search::GenerateSend::Sent => {
+                // WHY the record is the whole question: the question fit the
+                // channel, so the frame carries all of it -- the library's
+                // framing refuses a question that does not fit -- and the
+                // bytes recorded as asked are exactly the bytes the platform
+                // took. The answer, when it lands, is compared against this
+                // same text.
+                state.ai_asked_query[..query_len].copy_from_slice(&query[..query_len]);
+                state.ai_asked_query_len = query_len;
+                state.ai_ask_sent_tick = now;
+                state.ai_waiting = true;
+                // WHY the send reports as a landing: the waiting sentence is what the
+                // surface must say from the moment the request is in flight, and the
+                // repaint is what puts it up. Without this the card would stand blank
+                // over a request the shell had already sent, until the answer landed.
+                return true;
+            }
+            refused => {
+                // WHY the refusal is on the card: the question did not go, and
+                // a card that stood blank over an unasked question would read
+                // as a question the platform had been asked and was still
+                // deciding. Neither refusal enters the waiting state nor
+                // records an asked query, because nothing was asked and
+                // nothing is in flight.
+                let text: &[u8] = match refused {
+                    launcher::search::GenerateSend::TooLong => {
+                        launcher::search::GENERATE_QUESTION_TOO_LONG.as_bytes()
+                    }
+                    _ => launcher::search::GENERATE_REQUEST_NOT_TAKEN.as_bytes(),
+                };
+                state.ai_answer_len = text.len().min(state.ai_answer_text.len());
+                state.ai_answer_text[..state.ai_answer_len]
+                    .copy_from_slice(&text[..state.ai_answer_len]);
+                state.ai_answer_unavailable = true;
+                // WHY the question is stamped as the one the held words are
+                // about: the refusal is this question's verdict, and the next
+                // wake must not re-announce it every tick -- the same reason a
+                // landed refusal is stamped in `poll_ask_answer`.
+                state.ai_answer_query[..query_len].copy_from_slice(&query[..query_len]);
+                state.ai_answer_query_len = query_len;
+                {
+                    use core::fmt::Write;
+                    let mut line = LineBuf::<128>::new();
+                    let _ = write!(line, "[LAUNCHER] ask: the question did not go ({refused:?}).");
+                    std::log(line.as_str()).ok();
+                }
+                // WHY the refusal reports as a landing: the sentence is what
+                // the surface must say, and the repaint is what puts it up.
+                return true;
+            }
+        }
     }
 
     landed
@@ -3892,6 +4338,7 @@ pub extern "C" fn _start() -> ! {
         let now_ticks = current_ticks_opt();
         let search_busy = state.current_view == ViewMode::Search
             && (state.ai_pending
+                || state.ai_waiting
                 || (state.search_query_len > 0
                     && !frame_answers_query(&state, &state.search_query[..state.search_query_len])));
         let poll_timeout = pacer.next_poll_timeout_ticks(
@@ -5882,8 +6329,38 @@ pub extern "C" fn _start() -> ! {
                                 if state.command_mode == launcher::search::CommandMode::Do && state.planned_status == 1 {
                                     if launcher::layout::SEARCH_DO_APPROVE_BTN.contains(x, y) {
                                         if let Ok(st) = launcher::search::query_agent_approve_plan() {
-                                            state.planned_status = st;
+                                            match st {
+                                                launcher::search::AgentPlanReply::Plan { status, .. } => {
+                                                    state.planned_refusal = false;
+                                                    state.planned_status = status as u32;
+                                                }
+                                                launcher::search::AgentPlanReply::Refused { status, reason, reason_len } => {
+                                                    // WHY the refusal keeps the plan's
+                                                    // status underneath: the service
+                                                    // refused before consuming the plan
+                                                    // -- the device was locked, say --
+                                                    // so the plan is still awaiting
+                                                    // consent and the person can retry
+                                                    // once the reason passes. The stored
+                                                    // identifiers are kept for exactly
+                                                    // that retry, and the service
+                                                    // re-validates them on every
+                                                    // attempt, so a retry is checked,
+                                                    // not trusted.
+                                                    state.planned_refusal = true;
+                                                    state.planned_refusal_status = status;
+                                                    state.planned_refusal_len =
+                                                        reason_len.min(state.planned_refusal_reason.len());
+                                                    state.planned_refusal_reason[..state.planned_refusal_len]
+                                                        .copy_from_slice(&reason[..state.planned_refusal_len]);
+                                                }
+                                                launcher::search::AgentPlanReply::Truncated => {
+                                                    state.planned_refusal = false;
+                                                    state.planned_status = 4; // Failed: no execution result from agentd
+                                                }
+                                            }
                                         } else {
+                                            state.planned_refusal = false;
                                             state.planned_status = 4; // Failed: no execution result from agentd
                                         }
                                         present_dirty(surface, &state, Dirty::SearchMode);
@@ -5899,7 +6376,13 @@ pub extern "C" fn _start() -> ! {
                                         break;
                                     } else if launcher::layout::SEARCH_DO_CANCEL_BTN.contains(x, y) {
                                         let _ = launcher::search::query_agent_cancel_plan();
-                                        state.planned_status = 4;
+                                        state.planned_refusal = false;
+                                        // WHY 5 and not 4: the byte is `PlanStatus`, and
+                                        // a person who pressed Cancel cancelled the plan
+                                        // -- 4 is Failed, and a cancellation that reads
+                                        // as a failure is the same lie in the other
+                                        // direction.
+                                        state.planned_status = 5;
                                         present_dirty(surface, &state, Dirty::SearchMode);
                                         let mut drain = std::InputEvent {
                                             kind: 0,
@@ -6655,21 +7138,27 @@ pub extern "C" fn _start() -> ! {
                     refresh_notifications(&mut state);
                     refresh_open_shade(surface, &mut state);
                 }
-                // The retrieval answer, when it lands, re-ranks the search.
+                // The retrieval answer and the generation answer, when they
+                // land, re-rank and re-ink the search.
                 //
                 // WHY this is on the tick and not only on a keystroke: the
-                // service's answer arrives after the person stopped typing, and
-                // a shell that only asked on a keystroke would leave the answer
-                // on the floor -- the results would keep the lexical ordering
-                // for as long as the field was open.
+                // services' answers arrive after the person stopped typing, and
+                // a shell that only asked on a keystroke would leave the answers
+                // on the floor -- the results would keep the lexical ordering,
+                // and the Ask card would keep standing blank, for as long as the
+                // field was open.
                 //
-                // WHY the tick also asks: the request waits for the typing to
+                // WHY the tick also asks: the requests wait for the typing to
                 // settle, and a person who stops typing does not press a key.
                 // The shell asks on the beat after the quiet period, not on the
                 // keystroke that ended the question.
-                if state.current_view == ViewMode::Search && update_semantic_retrieval(&mut state) {
-                    rank_search_results(&mut state);
-                    present_dirty(surface, &state, Dirty::SearchQuery);
+                if state.current_view == ViewMode::Search {
+                    let retrieval_landed = update_semantic_retrieval(&mut state);
+                    let answer_landed = update_ask_generation(&mut state);
+                    if retrieval_landed || answer_landed {
+                        rank_search_results(&mut state);
+                        present_dirty(surface, &state, Dirty::SearchQuery);
+                    }
                 }
                 if fast_due {
                     if let Ok(volume) = std::audio_query_volume() {

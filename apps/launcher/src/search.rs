@@ -469,6 +469,23 @@ pub const SEARCH_FRAME_MAX: usize =
 /// projection so a service score and a lexical score share one scale.
 const SEARCH_TARGET_DIM: u32 = 128;
 
+/// The most bytes of a person's query one framed search request can carry.
+///
+/// WHY it is derived and not typed: the mailbox carries `IPC_MAX_PAYLOAD`
+/// bytes and the framed request spends `size_of::<AiSearchRequest>()` of them
+/// on its header, so the room left for the query is whatever the header
+/// leaves. A hand-written capacity would drift from the transport it claims
+/// to describe the moment either side changed; this one moves with them.
+///
+/// WHY the sender must know it: the frame's header honestly declares a cut
+/// query's length, so the protocol never lies about a cut query -- but the
+/// person would still be shown hits for the first N bytes of what they typed,
+/// with nothing anywhere saying so. `send_service_search_request` refuses a
+/// query longer than this, and the caller says so on the surface, rather than
+/// searching for a query the person did not fully type.
+pub const SEARCH_QUERY_MAX: usize =
+    interos_std::IPC_MAX_PAYLOAD - core::mem::size_of::<interos_std::ai::AiSearchRequest>();
+
 /// Frames a real `AiSearchRequest` -- the four-field header the service parses,
 /// then the query bytes -- into `out`, returning the length written.
 ///
@@ -658,25 +675,251 @@ pub fn service_can_answer(service_id: u8) -> bool {
     false
 }
 
+/// One message taken out of the task's mailbox.
+pub struct MailboxMessage {
+    /// The kernel-stamped sender task id.
+    pub sender: u64,
+    /// The message type the sender used.
+    pub msg_type: u32,
+    /// How many payload bytes arrived.
+    pub len: usize,
+    /// The payload bytes.
+    pub bytes: [u8; interos_std::IPC_MAX_PAYLOAD],
+}
+
+/// Throws away the mailbox messages this process has no live claim on.
+///
+/// WHAT is drained: the kernel's copies of input events (`MSG_INPUT_EVENT`) and
+/// the focus notices (`MSG_WINDOW_FOCUSED`) posted beside them -- this shell
+/// reads input through its own queue (`input_event_poll`), so those copies
+/// belong to no reader in this process, and left in the mailbox they fill it
+/// (the kernel's mailbox holds sixteen messages), after which a service reply
+/// arriving behind them is refused; and every message type named in `stale` --
+/// answers to requests this process has already finished with, which a
+/// pre-send drain removes so a late answer to an earlier request cannot be read
+/// as the answer to the next one.
+///
+/// WHY this mirrors the Agent Manager's `discard_stale_answers`: one approach
+/// to the same mailbox, not a second one. WHY bounded: a full mailbox costs one
+/// pass, not an unbounded loop. WHY the loop stops at a message it does not
+/// drain: the rest of the queue belongs to readers that may still want it.
+fn discard_stale_answers(stale: &[u32]) {
+    const DRAIN_PASS: usize = 16; // the kernel mailbox's own capacity
+    let mut rx = [0u8; interos_std::IPC_MAX_PAYLOAD];
+    for _ in 0..DRAIN_PASS {
+        match interos_std::ipc::receive_any(&mut rx) {
+            Err(_) => break,
+            Ok((_, msg_type, _)) => {
+                if msg_type == interos_std::ipc::MSG_INPUT_EVENT
+                    || msg_type == interos_std::ipc::MSG_WINDOW_FOCUSED
+                    || stale.contains(&msg_type)
+                {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Takes the next mailbox message `claims` owns, without waiting for one.
+///
+/// WHY the noise is drained and the rest is left: the kernel copies every input
+/// event it routes to the focused task into that task's mailbox, and posts a
+/// focus notice beside it. The copies belong to no reader in this process (the
+/// shell reads input through its own queue), so they are drained here -- the
+/// same approach the Agent Manager's `discard_stale_answers` takes -- and a
+/// service reply is never refused behind them.
+///
+/// WHY a message this reader does not own stops the take: the mailbox is FIFO
+/// and the platform offers no peek, so a message that is neither noise nor this
+/// reader's own has already left the mailbox by the time it can be judged --
+/// taking it out is spending it. Stopping here costs at most one such message
+/// per take and never the queue behind it, and the pre-send drains remove the
+/// stale answers that would otherwise be the common foreign message.
+pub fn take_mailbox_message(claims: impl Fn(u64, u32) -> bool) -> Option<MailboxMessage> {
+    let mut rx = [0u8; interos_std::IPC_MAX_PAYLOAD];
+    loop {
+        let (sender, msg_type, len) = interos_std::ipc::receive_any(&mut rx).ok()?;
+        if msg_type == interos_std::ipc::MSG_INPUT_EVENT
+            || msg_type == interos_std::ipc::MSG_WINDOW_FOCUSED
+        {
+            continue;
+        }
+        if claims(sender, msg_type) {
+            return Some(MailboxMessage {
+                sender,
+                msg_type,
+                len: len.min(rx.len()),
+                bytes: rx,
+            });
+        }
+        return None;
+    }
+}
+
+/// Whether a mailbox message is the agent service's plan reply this process is
+/// waiting for.
+fn agent_plan_claims(sender: u64, msg_type: u32) -> bool {
+    interos_std::service_peer_matches(interos_std::ai::SERVICE_AGENT, sender)
+        && msg_type == interos_std::ai::MSG_TYPE_AGENT_PLAN
+}
+
+/// The task a retrieval request may be sent to, or `None` when no service may
+/// answer it.
+///
+/// WHY the inference service is not a fallback: the comment this replaced said
+/// the two services "answer with the same frame", and that contract does not
+/// exist. The inference service refuses every `MSG_TYPE_SEARCH` with
+/// `STATUS_UNAVAILABLE` by an explicit policy decision ("Search owns user-bound
+/// index custody and caller authorization. The inference service must never
+/// open a plaintext index as a fallback."), so a request sent to it as a
+/// fallback is a request guaranteed to be refused -- and the send is not free:
+/// it spends the caller's `SearchService` and `ContentIndexRead` authority at
+/// the kernel gate. When the registry says the search service cannot answer,
+/// the honest answer is to send nothing and say so on the surface.
+///
+/// WHY this is a pure function: the target choice is the decision a host test
+/// can pin without a device or a running service.
+pub fn search_request_target(search_can_answer: bool) -> Option<u64> {
+    if search_can_answer {
+        Some(interos_std::ai::SERVICE_SEARCH_TASK_ID)
+    } else {
+        None
+    }
+}
+
+/// What sending one retrieval request did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchRequestOutcome {
+    /// The request reached the service that owns the corpus.
+    Sent,
+    /// The query is longer than the search request frame can carry. Nothing
+    /// was sent: the frame would have carried a cut query, and the person
+    /// would have been shown hits for a query they did not fully type, with
+    /// nothing saying so. The caller tells the person the query did not go.
+    TooLong,
+    /// The registry says the search service is not there to answer. No request
+    /// was sent, because the inference service refuses search by policy and a
+    /// refused request still spends the caller's search authority.
+    ServiceDown,
+    /// The transport refused the request.
+    SendFailed,
+}
+
+/// The verdict the search surface gives when the registry says the search
+/// service is not there to answer: retrieval cannot run, and the ranking stays
+/// on names.
+///
+/// WHY it is published: the surface has to be able to say the retrieval service
+/// is unavailable rather than staying silently lexical, and a host test can pin
+/// the wording from the library.
+pub const RETRIEVAL_SERVICE_DOWN: &str =
+    "the search service is not answering; results stay lexical";
+
+/// The verdict the search surface gives when the query is longer than the
+/// request frame can carry: the query did not go, and the ranking stays on
+/// names.
+///
+/// WHY this is not "nothing matched": a query that never reached the service
+/// is a different fact from a query the service answered with nothing, and
+/// the surface must not conflate them. WHY the number is checked and not only
+/// typed: the words name a capacity, and a capacity that drifted from the
+/// transport would be the platform lying about its own room -- the gate below
+/// ties the sentence's number to [`SEARCH_QUERY_MAX`] at compile time, so a
+/// change to the mailbox or the header breaks the build instead of changing
+/// what the person is told.
+pub const RETRIEVAL_QUERY_TOO_LONG: &str =
+    "the query did not go: the search request carries at most 48 bytes";
+
+/// The verdict the search surface gives when the transport refused the
+/// request: the search request did not go, and the ranking stays on names.
+///
+/// WHY this is said and not dropped: a request that never reached the service
+/// and a request the service answered with nothing are different facts, and a
+/// surface that stayed silently lexical over a refused send would read as a
+/// search that ran and found nothing.
+pub const RETRIEVAL_SEND_FAILED: &str =
+    "the search request did not go; results stay lexical";
+
+const _: () = match last_number_in(RETRIEVAL_QUERY_TOO_LONG) {
+    Some(capacity) if capacity == SEARCH_QUERY_MAX => {}
+    _ => panic!("the retrieval refusal must name the capacity the transport implies"),
+};
+
+/// The platform's own reason for a search refusal, by the service's status code.
+///
+/// WHY the reason is mapped here and not carried from the wire: searchd's
+/// refusal carries the status code and no reason text -- the service logs its
+/// own reason and sends the code -- so the surface's honest sentence is chosen
+/// from the code the platform did send.
+pub fn retrieval_refusal_reason(status: u32) -> &'static str {
+    match status {
+        interos_std::ai::STATUS_UNAVAILABLE => "the search service reported unavailable",
+        _ => "the search service refused the query",
+    }
+}
+
 /// Sends one framed search request to the service that owns the corpus.
 ///
-/// WHY the search service first: it holds the documents and answers with the
-/// corpus it embedded. The inference service is the fallback, and the two
-/// answer with the same frame.
-pub fn send_service_search_request(query: &[u8]) -> bool {
-    let mut req_buf = [0u8; 64];
-    let req_len = frame_search_request(query, &mut req_buf);
-    if req_len == 0 {
-        return false;
+/// WHY the search service only: it holds the documents and answers with the
+/// corpus it embedded. The inference service is not a fallback -- it refuses
+/// every search by policy, and the refusal still spends the caller's search
+/// authority -- so when the registry says searchd cannot answer, no request is
+/// sent and the caller is told [`SearchRequestOutcome::ServiceDown`].
+pub fn send_service_search_request(query: &[u8]) -> SearchRequestOutcome {
+    // WHY the length is checked before the target: a query the frame cannot
+    // carry must not spend the caller's search authority on a guaranteed cut
+    // -- the refusal is about the query, and the caller says so on the surface
+    // rather than searching for the first N bytes of what the person typed.
+    if query.len() > SEARCH_QUERY_MAX {
+        return SearchRequestOutcome::TooLong;
     }
 
-    let target = if service_can_answer(interos_std::ai::SERVICE_SEARCH) {
-        interos_std::ai::SERVICE_SEARCH_TASK_ID
-    } else {
-        interos_std::ai::SERVICE_INFERENCE_TASK_ID
+    let Some(target) =
+        search_request_target(service_can_answer(interos_std::ai::SERVICE_SEARCH))
+    else {
+        return SearchRequestOutcome::ServiceDown;
     };
 
-    interos_std::ipc_send(target, interos_std::ai::MSG_TYPE_SEARCH, &req_buf[..req_len]).is_ok()
+    // WHY the buffer is the mailbox's own bound: the frame's room for the
+    // query is [`SEARCH_QUERY_MAX`], derived from this same constant, so the
+    // check above and the frame below can never disagree about the room.
+    let mut req_buf = [0u8; interos_std::IPC_MAX_PAYLOAD];
+    let req_len = frame_search_request(query, &mut req_buf);
+    if req_len == 0 {
+        return SearchRequestOutcome::SendFailed;
+    }
+
+    // WHY the queue is emptied first: the request waits for the typing to
+    // settle, and by the time it goes out a reply to an earlier finished
+    // request may still be in the mailbox; reading that as this request's
+    // answer would put one question's numbers on another question's rows.
+    discard_stale_answers(&[
+        interos_std::ai::MSG_TYPE_SEARCH,
+        interos_std::ai::MSG_TYPE_SEARCH_CHUNK,
+        interos_std::ai::MSG_TYPE_AGENT_PLAN,
+    ]);
+
+    if interos_std::ipc_send(target, interos_std::ai::MSG_TYPE_SEARCH, &req_buf[..req_len]).is_ok()
+    {
+        SearchRequestOutcome::Sent
+    } else {
+        SearchRequestOutcome::SendFailed
+    }
+}
+
+/// What the search service answered for one retrieval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetrievalAnswer {
+    /// A validated frame of ranked hits for the query.
+    Frame(usize),
+    /// The service refused the query; the status is the service's own code.
+    ///
+    /// WHY a refusal is an answer of its own: the platform did answer -- it said
+    /// no -- and a shell that dropped that silence would stay lexical with no
+    /// line saying the retrieval service could not answer.
+    Refused(u32),
 }
 
 /// Collects a retrieval frame that has arrived, without waiting for one.
@@ -686,19 +929,29 @@ pub fn send_service_search_request(query: &[u8]) -> bool {
 /// again. A shell that blocked on it would stop answering taps for the length
 /// of a model pass, so the request goes out, the shell keeps ranking with what
 /// it has, and the answer is collected when it lands.
-pub fn collect_service_search_frame(out_frame: &mut [u8; SEARCH_FRAME_MAX]) -> Option<usize> {
-    let mut rx_buf = [0u8; 64];
-    let (sender, msg_type, rx_len) = interos_std::ipc::receive_any(&mut rx_buf).ok()?;
-    if !interos_std::service_peer_matches(interos_std::ai::SERVICE_INFERENCE, sender)
-        && !interos_std::service_peer_matches(interos_std::ai::SERVICE_SEARCH, sender)
-    {
-        return None;
-    }
+///
+/// WHY the take goes through [`take_mailbox_message`]: the old read consumed
+/// whatever was first in the mailbox -- the kernel's copies of input events, a
+/// reply belonging to another request -- and spent it on a message that was not
+/// this reader's, so the answer this request was waiting for could sit behind a
+/// message the collector threw away.
+pub fn collect_service_search_frame(
+    out_frame: &mut [u8; SEARCH_FRAME_MAX],
+) -> Option<RetrievalAnswer> {
+    let msg = take_mailbox_message(|sender, msg_type| {
+        (interos_std::service_peer_matches(interos_std::ai::SERVICE_INFERENCE, sender)
+            || interos_std::service_peer_matches(interos_std::ai::SERVICE_SEARCH, sender))
+            && (msg_type == interos_std::ai::MSG_TYPE_SEARCH
+                || msg_type == interos_std::ai::MSG_TYPE_SEARCH_CHUNK)
+    })?;
 
-    let frame_len = if msg_type == interos_std::ai::MSG_TYPE_SEARCH_CHUNK {
-        let notice = interos_std::ai::AiStreamNotice::from_bytes(&rx_buf[..rx_len])?;
-        if notice.status != interos_std::ai::STATUS_SUCCESS {
+    if msg.msg_type == interos_std::ai::MSG_TYPE_SEARCH_CHUNK {
+        let Some(notice) = interos_std::ai::AiStreamNotice::from_bytes(&msg.bytes[..msg.len])
+        else {
             return None;
+        };
+        if notice.status != interos_std::ai::STATUS_SUCCESS {
+            return Some(RetrievalAnswer::Refused(notice.status));
         }
         let want = notice.streamed_len as usize;
         if notice.streamed_len != notice.total_len || want > out_frame.len()
@@ -715,17 +968,32 @@ pub fn collect_service_search_frame(out_frame: &mut [u8; SEARCH_FRAME_MAX]) -> O
             }
         }
         if collected != want { return None; }
-        collected
-    } else if msg_type == interos_std::ai::MSG_TYPE_SEARCH {
-        let take = rx_len.min(out_frame.len());
-        out_frame[..take].copy_from_slice(&rx_buf[..take]);
-        take
+        let frame_len = collected;
+        validate_search_frame(&out_frame[..frame_len], None)?;
+        Some(RetrievalAnswer::Frame(frame_len))
     } else {
-        return None;
-    };
-
-    validate_search_frame(&out_frame[..frame_len], None)?;
-    Some(frame_len)
+        // The inline form: the 24-byte `AiInferenceResponse` header, then the
+        // frame. A refusal's status travels in the header, so it is read before
+        // the frame is validated -- a refused query is an answer, not a
+        // malformed one.
+        let hdr_len = core::mem::size_of::<interos_std::ai::AiInferenceResponse>();
+        if msg.len < hdr_len {
+            return None;
+        }
+        let resp = unsafe {
+            core::ptr::read_unaligned(
+                msg.bytes.as_ptr() as *const interos_std::ai::AiInferenceResponse,
+            )
+        };
+        if resp.status != interos_std::ai::STATUS_SUCCESS {
+            return Some(RetrievalAnswer::Refused(resp.status));
+        }
+        let take = msg.len.min(out_frame.len());
+        out_frame[..take].copy_from_slice(&msg.bytes[..take]);
+        let frame_len = take;
+        validate_search_frame(&out_frame[..frame_len], None)?;
+        Some(RetrievalAnswer::Frame(frame_len))
+    }
 }
 
 /// Maps an action query into a tool ID and its argument slice for Do mode.
@@ -764,13 +1032,142 @@ pub fn parse_action_query(query: &[u8]) -> Option<(u32, &[u8])> {
     }
 }
 
-/// Queries the inference daemon (aid) for text generation in Ask mode.
-/// Fails closed and reports truthful unavailability if weights are missing.
-pub fn query_service_generate(prompt: &[u8], out_buf: &mut [u8]) -> Result<usize, (u32, &'static str)> {
-    if prompt.is_empty() {
-        return Ok(0);
+/// The most bytes one generation answer, or one refusal reason, the shell keeps.
+///
+/// WHY a bound at all: the mailbox carries sixty-four bytes and the answer pipe
+/// carries more, but the Ask card's body buffer is this size, and a reply that
+/// does not fit is cut to what fits rather than overflowing the state that
+/// paints it.
+pub const GENERATE_ANSWER_MAX: usize = 192;
+
+/// The most bytes of a person's question one generation request can carry.
+///
+/// WHY it is derived and not typed: the mailbox carries `IPC_MAX_PAYLOAD`
+/// bytes and the framed request spends `size_of::<AiInferenceRequest>()` of
+/// them on its header, so the room left for the question is whatever the
+/// header leaves. A hand-written capacity would drift from the transport it
+/// claims to describe the moment either side changed; this one moves with
+/// them.
+///
+/// WHY the launcher must know it at all: the question is what the person
+/// asked. A request that cut the question to the channel's room would have
+/// the model answer a question the person did not ask, while the shell
+/// recorded that it had asked the whole one -- so `send_generation_request`
+/// refuses a question longer than this rather than cutting it.
+pub const GENERATE_QUESTION_MAX: usize =
+    interos_std::IPC_MAX_PAYLOAD - core::mem::size_of::<interos_std::ai::AiInferenceRequest>();
+
+/// The words the Ask card carries when the question is longer than the
+/// platform's request channel can carry.
+///
+/// WHY the card must say this: the question did not go, and a blank card over
+/// an unasked question would read as a question the platform had been asked
+/// and was still deciding. WHY the number is checked and not only typed: the
+/// words name a capacity, and a capacity that drifted from the transport
+/// would be the platform lying about its own room -- the gate below ties the
+/// sentence's number to [`GENERATE_QUESTION_MAX`] at compile time, so a
+/// change to the mailbox or the header breaks the build instead of changing
+/// what the person is told.
+pub const GENERATE_QUESTION_TOO_LONG: &str =
+    "The question did not go: the platform's request channel carries at most 40 bytes.";
+
+/// The words the Ask card carries when the question fit but the platform did
+/// not take the request: the question did not go, and the channel was not the
+/// reason.
+pub const GENERATE_REQUEST_NOT_TAKEN: &str =
+    "The question did not go: the platform did not take the request.";
+
+/// The last number a sentence names, parsed as an unsigned decimal.
+///
+/// WHY this exists: the refusal words on the surface name the platform's
+/// capacity, and this parser is what lets a compile-time gate -- and a host
+/// test -- tie the number in the words to the capacity derived from the
+/// transport, so neither can drift from the other unnoticed.
+pub const fn last_number_in(sentence: &str) -> Option<usize> {
+    let bytes = sentence.as_bytes();
+    let len = bytes.len();
+    // SAFETY: every read below stays inside `[base, base + len)`: the loop
+    // indices are bounded by `at`, which never exceeds `len`, and a token is
+    // read only when `end < at`, i.e. when it holds at least one byte.
+    // WHY raw pointers and not slice indexing: indexing a slice goes through
+    // `core::ops::Index`, which is not stable as a const trait, and this
+    // parser must run inside a `const` gate.
+    let base = bytes.as_ptr();
+    let mut at = len;
+    while at > 0 {
+        let mut end = at;
+        while end > 0 && unsafe { *base.add(end - 1) } != b' ' {
+            end -= 1;
+        }
+        if end < at {
+            let mut value = 0usize;
+            let mut is_number = true;
+            let mut i = end;
+            while i < at {
+                let digit = unsafe { *base.add(i) };
+                if digit < b'0' || digit > b'9' {
+                    is_number = false;
+                    break;
+                }
+                value = value * 10 + (digit - b'0') as usize;
+                i += 1;
+            }
+            if is_number {
+                return Some(value);
+            }
+        }
+        at = end;
+        while at > 0 && unsafe { *base.add(at - 1) } == b' ' {
+            at -= 1;
+        }
     }
-    let target = interos_std::ai::SERVICE_INFERENCE_TASK_ID;
+    None
+}
+
+// WHY a `match` gate and not `assert!(... == Some(...))`: comparing an
+// `Option` in a const context goes through `PartialEq`, which is not stable
+// as a const trait; primitive integer comparison in the guard is.
+const _: () = match last_number_in(GENERATE_QUESTION_TOO_LONG) {
+    Some(capacity) if capacity == GENERATE_QUESTION_MAX => {}
+    _ => panic!("the ask refusal must name the capacity the transport implies"),
+};
+
+/// What sending one generation request did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerateSend {
+    /// The question fit the channel and the platform took the request.
+    Sent,
+    /// The question is longer than the request channel can carry. Nothing was
+    /// sent: the channel has no room, and the caller must tell the person the
+    /// limit rather than let the platform answer a cut question.
+    TooLong,
+    /// Nothing was sent, and the channel was not the reason: an empty question
+    /// has nothing to ask, and a refused transport took no request.
+    NotSent,
+}
+
+/// Frames one generation request -- the `AiInferenceRequest` header, then the
+/// whole question -- into `out`, returning the bytes written.
+///
+/// WHY this refuses and does not cut: the header declares `input_len` as the
+/// bytes the platform should read, and a frame cut to the channel's room would
+/// have the model answer a question the person did not ask while the shell
+/// recorded that it asked the whole one. A question the channel cannot carry
+/// is refused, and the caller says so; a question that fits is framed whole,
+/// and the frame's own `input_len` says the whole length.
+///
+/// WHY this is a pure function: the frame is the contract between the person's
+/// question and the platform's channel, and a host test can pin both
+/// directions -- refusal at the limit and wholeness below it -- without a
+/// device.
+pub fn frame_generate_request(prompt: &[u8], out: &mut [u8]) -> Option<usize> {
+    let req_size = core::mem::size_of::<interos_std::ai::AiInferenceRequest>();
+    if prompt.is_empty()
+        || prompt.len() > GENERATE_QUESTION_MAX
+        || out.len() < req_size + prompt.len()
+    {
+        return None;
+    }
     let req = interos_std::ai::AiInferenceRequest {
         model_id: interos_std::ai::MODEL_ROLE_GENERATIVE_TEXT, // Decoupled GenerativeText semantic role
         target_dim: 0,
@@ -778,67 +1175,320 @@ pub fn query_service_generate(prompt: &[u8], out_buf: &mut [u8]) -> Result<usize
         flags: 0,
         input_offset: 0,
     };
-    let mut payload = [0u8; 64];
-    let req_size = core::mem::size_of::<interos_std::ai::AiInferenceRequest>();
     let req_bytes = unsafe { core::slice::from_raw_parts(&req as *const _ as *const u8, req_size) };
-    payload[..req_size].copy_from_slice(req_bytes);
-    let copy_prompt = prompt.len().min(payload.len().saturating_sub(req_size));
-    payload[req_size..req_size + copy_prompt].copy_from_slice(&prompt[..copy_prompt]);
+    out[..req_size].copy_from_slice(req_bytes);
+    out[req_size..req_size + prompt.len()].copy_from_slice(prompt);
+    Some(req_size + prompt.len())
+}
 
-    if interos_std::ipc_send(target, interos_std::ai::MSG_TYPE_GENERATE, &payload[..req_size + copy_prompt]).is_err() {
-        return Err((interos_std::ai::STATUS_UNAVAILABLE, "Inference service unavailable"));
+/// Sends one generation request to the inference daemon (aid) for Ask mode.
+///
+/// WHY the request is sent and not waited on: a real generation takes far
+/// longer than the shell's poll window, and a shell that blocked on it would
+/// stop answering taps for the length of a model pass. The request goes out,
+/// the shell keeps running, and [`collect_generate_answer`] collects the answer
+/// when it lands -- at most one request is outstanding at a time, decided by
+/// [`ask_generation_due`] at the caller.
+///
+/// WHY the queue is emptied first: a generation that outlasted the shell's wait
+/// still answers eventually, and its notice would otherwise be read as the
+/// answer to this prompt. This is the Agent Manager's `discard_stale_answers`
+/// approach applied to the same mailbox. The framing refusal happens before
+/// the drain, so a refused send has no side effects at all.
+///
+/// WHY a question longer than the channel is refused and not cut: the cut
+/// question would be answered as a question nobody asked, and the caller would
+/// have said it asked the whole one. [`GenerateSend::TooLong`] tells the caller
+/// the question did not go, and the caller says so on the surface; no model
+/// pass is spent on a question that did not arrive.
+pub fn send_generation_request(prompt: &[u8]) -> GenerateSend {
+    if prompt.is_empty() {
+        return GenerateSend::NotSent;
     }
+    let target = interos_std::ai::SERVICE_INFERENCE_TASK_ID;
+    let mut payload = [0u8; interos_std::IPC_MAX_PAYLOAD];
+    let Some(frame_len) = frame_generate_request(prompt, &mut payload) else {
+        return GenerateSend::TooLong;
+    };
 
-    let _ = interos_std::event_poll(interos_std::EVENT_IPC_MSG | interos_std::EVENT_SHM_READABLE, 50);
+    discard_stale_answers(&[
+        interos_std::ai::MSG_TYPE_GENERATE,
+        interos_std::ai::MSG_TYPE_GENERATE_CHUNK,
+        interos_std::ai::MSG_TYPE_AGENT_PLAN,
+    ]);
 
-    let mut rx_buf = [0u8; 128];
-    if let Ok((sender, msg_type, len)) = interos_std::ipc::receive_any(&mut rx_buf) {
-        if !interos_std::service_peer_matches(interos_std::ai::SERVICE_INFERENCE, sender) {
-            return Err((interos_std::ai::STATUS_UNAVAILABLE, "Invalid response sender"));
-        }
-        if msg_type == interos_std::ai::MSG_TYPE_GENERATE_CHUNK {
-            if let Some(notice) = interos_std::ai::AiStreamNotice::from_bytes(&rx_buf[..len]) {
-                if notice.status != interos_std::ai::STATUS_SUCCESS {
-                    return Err((notice.status, "On-device generative stream unavailable: no local model weights loaded."));
-                }
-                let want = (notice.streamed_len as usize).min(out_buf.len());
-                let mut collected = 0;
-                while collected < want {
-                    let cap = (want - collected).min(interos_std::ai::ANSWER_SLOT_BYTES);
-                    match interos_std::shm_pipe_receive(notice.pipe_id, &mut out_buf[collected..collected + cap]) {
-                        Ok(r) if r > 0 => collected += r.min(cap),
-                        _ => break,
-                    }
-                }
-                return Ok(collected);
-            }
-        } else if msg_type == interos_std::ai::MSG_TYPE_GENERATE {
-            if len >= core::mem::size_of::<interos_std::ai::AiInferenceResponse>() {
-                let resp = unsafe { core::ptr::read_unaligned(rx_buf.as_ptr() as *const interos_std::ai::AiInferenceResponse) };
-                if resp.status != interos_std::ai::STATUS_SUCCESS {
-                    return Err((resp.status, "On-device generative stream unavailable: no local model weights loaded."));
-                }
-                let data = &rx_buf[core::mem::size_of::<interos_std::ai::AiInferenceResponse>()..len];
-                let take = data.len().min(out_buf.len());
-                out_buf[..take].copy_from_slice(&data[..take]);
-                return Ok(take);
-            }
+    if interos_std::ipc_send(target, interos_std::ai::MSG_TYPE_GENERATE, &payload[..frame_len]).is_ok() {
+        GenerateSend::Sent
+    } else {
+        GenerateSend::NotSent
+    }
+}
+
+/// What one generation reply said, parsed from the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerateOutcome {
+    /// The platform answered: `len` bytes of the answer are in the caller's buffer.
+    Answered { len: usize },
+    /// The platform refused: `status` is the reply's own code and `reason_len`
+    /// bytes of the platform's reason text are in the caller's buffer.
+    ///
+    /// WHY the reason is the platform's own text: the service answers a refusal
+    /// with the sentence that says why -- "Inference service busy: active
+    /// generation in progress", "Inference service unavailable", or the weights
+    /// declaration -- and a shell that replaced every one of them with a single
+    /// invented sentence reported a refusal the platform never gave.
+    Refused { status: u32, reason_len: usize },
+    /// The reply was too short for its shape, or was not a generation reply at
+    /// all. A short reply is refused rather than read past.
+    Unreadable,
+}
+
+/// Parses an inline `MSG_TYPE_GENERATE` reply: the 24-byte
+/// `AiInferenceResponse` header, then the answer -- or, on a refusal, the
+/// platform's reason text -- at offset 24.
+///
+/// WHY this is a pure function: the reply is a header-then-payload frame, and
+/// the launcher used to read the header's bytes as the payload and answer every
+/// failure with one invented sentence. The parse is the defect; the parse is
+/// what the tests pin.
+pub fn parse_inline_generate(reply: &[u8], out: &mut [u8]) -> GenerateOutcome {
+    let hdr_len = core::mem::size_of::<interos_std::ai::AiInferenceResponse>();
+    if reply.len() < hdr_len {
+        return GenerateOutcome::Unreadable;
+    }
+    let hdr = unsafe {
+        core::ptr::read_unaligned(reply.as_ptr() as *const interos_std::ai::AiInferenceResponse)
+    };
+    let data = &reply[hdr_len..];
+    let take = data.len().min(out.len());
+    out[..take].copy_from_slice(&data[..take]);
+    if hdr.status == interos_std::ai::STATUS_SUCCESS {
+        GenerateOutcome::Answered { len: take }
+    } else {
+        GenerateOutcome::Refused {
+            status: hdr.status,
+            reason_len: take,
         }
     }
-    Err((interos_std::ai::STATUS_UNAVAILABLE, "On-device generative stream unavailable: no local model weights loaded."))
+}
+
+/// Parses a streamed (`MSG_TYPE_GENERATE_CHUNK`) answer whose bytes were
+/// drained from the notice's pipe: `piped` are those bytes.
+///
+/// WHY the reason travels over the pipe and not in the notice: the notice is
+/// sixteen bytes and names the channel; the platform's own words -- answer or
+/// refusal reason -- travel over the channel the notice names. A refusal whose
+/// notice carried no reason bytes is reported as a refusal with no reason,
+/// never as a reason the shell invented.
+pub fn parse_streamed_generate(status: u32, piped: &[u8], out: &mut [u8]) -> GenerateOutcome {
+    let take = piped.len().min(out.len());
+    out[..take].copy_from_slice(&piped[..take]);
+    if status == interos_std::ai::STATUS_SUCCESS {
+        GenerateOutcome::Answered { len: take }
+    } else {
+        GenerateOutcome::Refused {
+            status,
+            reason_len: take,
+        }
+    }
+}
+
+/// Collects one generation answer or refusal that has arrived, without waiting
+/// for one.
+///
+/// WHY the answer is collected and not waited for: a real generation takes far
+/// longer than the shell's poll window, and a shell that blocked on it would
+/// stop answering taps for the length of a model pass. The old read polled once
+/// for fifty ticks and then took whatever was first in the mailbox -- which was
+/// usually nothing yet, or the kernel's copy of an input event -- and answered
+/// every such outcome with the same invented sentence about weights.
+pub fn collect_generate_answer(out: &mut [u8]) -> Option<GenerateOutcome> {
+    let msg = take_mailbox_message(|sender, msg_type| {
+        interos_std::service_peer_matches(interos_std::ai::SERVICE_INFERENCE, sender)
+            && (msg_type == interos_std::ai::MSG_TYPE_GENERATE
+                || msg_type == interos_std::ai::MSG_TYPE_GENERATE_CHUNK)
+    })?;
+
+    if msg.msg_type == interos_std::ai::MSG_TYPE_GENERATE_CHUNK {
+        let Some(notice) = interos_std::ai::AiStreamNotice::from_bytes(&msg.bytes[..msg.len])
+        else {
+            return Some(GenerateOutcome::Unreadable);
+        };
+        let mut piped = [0u8; GENERATE_ANSWER_MAX];
+        let want = (notice.streamed_len as usize).min(piped.len());
+        let mut collected = 0usize;
+        while collected < want {
+            let cap = (want - collected).min(interos_std::ai::ANSWER_SLOT_BYTES);
+            match interos_std::shm_pipe_receive(
+                notice.pipe_id,
+                &mut piped[collected..collected + cap],
+            ) {
+                Ok(r) if r > 0 => collected += r.min(cap),
+                _ => break,
+            }
+        }
+        Some(parse_streamed_generate(notice.status, &piped[..collected], out))
+    } else {
+        Some(parse_inline_generate(&msg.bytes[..msg.len], out))
+    }
+}
+
+/// Whether a generation request should go out now.
+///
+/// WHY this is a pure function of the facts and not of the state: the rule is
+/// the contract. A generation is one model pass on the device -- the most
+/// expensive thing the shell asks for -- so the request goes out only for a
+/// query the person has finished typing (`typed_settled`), only after the
+/// typing has been quiet for the quiet period, and never while an earlier
+/// request is still outstanding (`outstanding`). Splitting the rule from the
+/// state lets a host test pin it: a second keystroke while a request is
+/// outstanding produces no second request, and a request goes out only after
+/// the quiet period.
+pub fn ask_generation_due(
+    query_len: usize,
+    typed_settled: bool,
+    outstanding: bool,
+    now: u64,
+    typed_tick: u64,
+    quiet_ticks: u64,
+) -> bool {
+    query_len > 0
+        && typed_settled
+        && !outstanding
+        && now.saturating_sub(typed_tick) >= quiet_ticks
 }
 
 static mut CURRENT_PROPOSED_PLAN_ID: u64 = 0;
 static mut CURRENT_PROPOSED_PLAN_GEN: u64 = 0;
 
+/// What an agent plan reply said, parsed from the wire shape the service writes.
+///
+/// WHY this exists as a pure function: the service answers every plan request
+/// with a 24-byte `AiInferenceResponse` header followed by the payload -- the
+/// plan's status byte for APPROVE and CANCEL, and for PROPOSE the status byte
+/// plus the plan id and generation -- and the launcher used to read the header's
+/// own bytes as the payload. A successful proposal then read back as the header's
+/// status 0 ("Proposed", never "AwaitingConsent"), the stored plan id and
+/// generation were the header's dimensions and latency, and a refusal's status
+/// code read as a plan status: an unauthorised caller (3) painted as "Action
+/// completed successfully" and a locked device (4) as "Action cancelled by
+/// user". The parse is the defect; the parse is what the tests pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentPlanReply {
+    /// The header said SUCCESS and the payload names the plan's own status.
+    Plan {
+        /// The plan's status byte (`interos_std::companion::PlanStatus`).
+        status: u8,
+        /// The plan id, present in a PROPOSE reply.
+        plan_id: Option<u64>,
+        /// The plan generation, present in a PROPOSE reply.
+        generation: Option<u64>,
+    },
+    /// The header's status was not SUCCESS: the platform refused. The payload
+    /// after the header is the platform's reason text.
+    Refused {
+        /// The service's refusal code, carried in the header's status.
+        status: u32,
+        /// The platform's reason text, copied out of the reply payload.
+        reason: [u8; PLAN_REFUSAL_REASON_MAX],
+        /// How many bytes of the reason are meaningful; zero when the reply
+        /// carried none.
+        reason_len: usize,
+    },
+    /// The reply is too short for its shape: fewer bytes than the header alone,
+    /// or a SUCCESS that names no plan status at all.
+    Truncated,
+}
+
+/// The most bytes a refusal reason can carry on the wire.
+///
+/// WHY it is derived and not typed: the mailbox carries sixty-four bytes and the
+/// reply header takes twenty-four, so the payload -- the reason text -- can be
+/// at most forty bytes longer than nothing.
+pub const PLAN_REFUSAL_REASON_MAX: usize =
+    interos_std::IPC_MAX_PAYLOAD - core::mem::size_of::<interos_std::ai::AiInferenceResponse>();
+
+/// Parses one agent plan reply: the 24-byte header, then the payload.
+///
+/// The header's `status` is the service's own verdict: `STATUS_SUCCESS` means
+/// the payload is the plan's bytes; anything else is a refusal whose reason text
+/// follows the header. A reply shorter than the header is refused rather than
+/// read past -- there is no plan status in it to report.
+pub fn parse_agent_plan_reply(reply: &[u8]) -> AgentPlanReply {
+    let hdr_len = core::mem::size_of::<interos_std::ai::AiInferenceResponse>();
+    if reply.len() < hdr_len {
+        return AgentPlanReply::Truncated;
+    }
+    let hdr = unsafe {
+        core::ptr::read_unaligned(reply.as_ptr() as *const interos_std::ai::AiInferenceResponse)
+    };
+    let payload = &reply[hdr_len..];
+    if hdr.status != interos_std::ai::STATUS_SUCCESS {
+        let mut reason = [0u8; PLAN_REFUSAL_REASON_MAX];
+        let take = payload.len().min(reason.len());
+        reason[..take].copy_from_slice(&payload[..take]);
+        return AgentPlanReply::Refused {
+            status: hdr.status,
+            reason,
+            reason_len: take,
+        };
+    }
+    // SUCCESS: the payload is the plan's own bytes. A SUCCESS that names no plan
+    // status is as unreadable as a header that did not arrive: the shell reports
+    // neither.
+    let Some((&status_byte, rest)) = payload.split_first() else {
+        return AgentPlanReply::Truncated;
+    };
+    AgentPlanReply::Plan {
+        status: status_byte,
+        plan_id: if rest.len() >= 8 {
+            Some(u64::from_le_bytes(rest[..8].try_into().unwrap()))
+        } else {
+            None
+        },
+        generation: if rest.len() >= 16 {
+            Some(u64::from_le_bytes(rest[8..16].try_into().unwrap()))
+        } else {
+            None
+        },
+    }
+}
+
+/// Waits up to the plan reply's budget and takes it, or reports that no readable
+/// reply arrived.
+///
+/// WHY bounded rounds after the first wait: the wait ends when the mailbox
+/// first becomes non-empty, and the first message in is not always the agent's
+/// reply -- the kernel copies every input event it routes to this task into the
+/// same mailbox, and [`take_mailbox_message`] drains those. A round that drains
+/// noise and finds the mailbox empty gets a few more ticks, so waking on the
+/// wrong message does not spend the whole wait.
+fn take_agent_plan_reply() -> Option<MailboxMessage> {
+    let _ = interos_std::event_poll(interos_std::EVENT_IPC_MSG, 50);
+    let mut msg = take_mailbox_message(agent_plan_claims);
+    for _ in 0..3 {
+        if msg.is_some() {
+            break;
+        }
+        let _ = interos_std::event_poll(interos_std::EVENT_IPC_MSG, 10);
+        msg = take_mailbox_message(agent_plan_claims);
+    }
+    msg
+}
+
 /// Queries the agent daemon (agentd) with Opcode 1 to propose an execution plan.
-pub fn query_agent_propose_plan(tool_id: u32, args: &[u8]) -> Result<u32, ()> {
+///
+/// WHY the reply is parsed as header-then-payload: see [`parse_agent_plan_reply`].
+/// The plan id and generation are stored exactly as the service sent them, so
+/// the approve request carries the bytes the service will match.
+pub fn query_agent_propose_plan(tool_id: u32, args: &[u8]) -> Result<AgentPlanReply, ()> {
     let mut req = [0u8; 64];
     req[0] = 1; // Opcode 1: PROPOSE
     req[1..5].copy_from_slice(&tool_id.to_le_bytes());
     let copy_args = args.len().min(req.len() - 5);
     req[5..5 + copy_args].copy_from_slice(&args[..copy_args]);
 
+    discard_stale_answers(&[interos_std::ai::MSG_TYPE_AGENT_PLAN]);
     if interos_std::ipc_send(
         interos_std::ai::SERVICE_AGENT_TASK_ID,
         interos_std::ai::MSG_TYPE_AGENT_PLAN,
@@ -847,37 +1497,39 @@ pub fn query_agent_propose_plan(tool_id: u32, args: &[u8]) -> Result<u32, ()> {
         return Err(());
     }
 
-    let _ = interos_std::event_poll(interos_std::EVENT_IPC_MSG, 50);
-
-    let mut rx_buf = [0u8; 64];
-    if let Ok((sender, msg_type, len)) = interos_std::ipc::receive_any(&mut rx_buf) {
-        if !interos_std::service_peer_matches(interos_std::ai::SERVICE_AGENT, sender) {
-            return Err(());
-        }
-        if msg_type == interos_std::ai::MSG_TYPE_AGENT_PLAN && len >= 1 {
-            if len >= 9 {
-                let pid = u64::from_le_bytes([
-                    rx_buf[1], rx_buf[2], rx_buf[3], rx_buf[4],
-                    rx_buf[5], rx_buf[6], rx_buf[7], rx_buf[8],
-                ]);
-                unsafe { CURRENT_PROPOSED_PLAN_ID = pid; }
-            }
-            if len >= 17 {
-                let pgen = u64::from_le_bytes([
-                    rx_buf[9], rx_buf[10], rx_buf[11], rx_buf[12],
-                    rx_buf[13], rx_buf[14], rx_buf[15], rx_buf[16],
-                ]);
-                unsafe { CURRENT_PROPOSED_PLAN_GEN = pgen; }
-            }
-            return Ok(rx_buf[0] as u32);
+    let Some(msg) = take_agent_plan_reply() else {
+        // Fail closed: timeout, invalid sender, missing response produces explicit error
+        return Err(());
+    };
+    let reply = parse_agent_plan_reply(&msg.bytes[..msg.len]);
+    if let AgentPlanReply::Plan {
+        plan_id: Some(pid),
+        generation: Some(gen),
+        ..
+    } = reply
+    {
+        unsafe {
+            CURRENT_PROPOSED_PLAN_ID = pid;
+            CURRENT_PROPOSED_PLAN_GEN = gen;
         }
     }
-    // Fail closed: timeout, invalid sender, missing response produces explicit error
-    Err(())
+    match reply {
+        AgentPlanReply::Plan { .. } | AgentPlanReply::Refused { .. } => Ok(reply),
+        AgentPlanReply::Truncated => Err(()),
+    }
 }
 
 /// Dispatches Opcode 2 (APPROVE) to agentd to execute the consented tool action.
-pub fn query_agent_approve_plan() -> Result<u32, ()> {
+///
+/// WHY the stored identifiers are cleared when the service answered with a plan
+/// status or with nothing readable: the plan is consumed by the answer --
+/// executed, or terminally refused -- and a late second approve must not name a
+/// plan the service has moved past. WHEN they are kept: a refusal leaves the
+/// plan where it was (the service refused before consuming it, e.g. the device
+/// was locked), so the person can retry the same consent once the reason
+/// passes -- the service re-validates the plan id and generation on every
+/// attempt, so a retry is checked, not trusted.
+pub fn query_agent_approve_plan() -> Result<AgentPlanReply, ()> {
     let pid = unsafe { CURRENT_PROPOSED_PLAN_ID };
     let pgen = unsafe { CURRENT_PROPOSED_PLAN_GEN };
     if pid == 0 {
@@ -887,6 +1539,7 @@ pub fn query_agent_approve_plan() -> Result<u32, ()> {
     req[0] = 2; // Opcode 2: APPROVE
     req[1..9].copy_from_slice(&pid.to_le_bytes());
     req[9..17].copy_from_slice(&pgen.to_le_bytes());
+    discard_stale_answers(&[interos_std::ai::MSG_TYPE_AGENT_PLAN]);
     if interos_std::ipc_send(
         interos_std::ai::SERVICE_AGENT_TASK_ID,
         interos_std::ai::MSG_TYPE_AGENT_PLAN,
@@ -894,25 +1547,35 @@ pub fn query_agent_approve_plan() -> Result<u32, ()> {
     ).is_err() {
         return Err(());
     }
-    let _ = interos_std::event_poll(interos_std::EVENT_IPC_MSG, 50);
-    let mut rx_buf = [0u8; 64];
-    if let Ok((sender, msg_type, len)) = interos_std::ipc::receive_any(&mut rx_buf) {
-        if interos_std::service_peer_matches(interos_std::ai::SERVICE_AGENT, sender)
-            && msg_type == interos_std::ai::MSG_TYPE_AGENT_PLAN
-            && len >= 1
-        {
+    let Some(msg) = take_agent_plan_reply() else {
+        // Fail closed: timeout, invalid sender, missing response produces explicit error
+        return Err(());
+    };
+    let reply = parse_agent_plan_reply(&msg.bytes[..msg.len]);
+    match reply {
+        AgentPlanReply::Plan { .. } | AgentPlanReply::Truncated => {
             unsafe {
                 CURRENT_PROPOSED_PLAN_ID = 0;
                 CURRENT_PROPOSED_PLAN_GEN = 0;
             }
-            return Ok(rx_buf[0] as u32);
         }
+        AgentPlanReply::Refused { .. } => {}
     }
-    // Fail closed: timeout, invalid sender, missing response produces explicit error
-    Err(())
+    match reply {
+        AgentPlanReply::Plan { .. } | AgentPlanReply::Refused { .. } => Ok(reply),
+        AgentPlanReply::Truncated => Err(()),
+    }
 }
 
 /// Dispatches Opcode 3 (CANCEL) to agentd to abort the proposed plan.
+///
+/// WHY the reply is taken even though its content is not branched on: the
+/// service answers every plan request, and a reply this process does not take
+/// out of the mailbox sits in front of the next reader's answer -- the Ask
+/// collector and the retrieval collector would each stop on it. The content is
+/// not branched on because the cancel is this process's own act: the surface
+/// says the person cancelled the plan, whatever the service's ack says about a
+/// plan that may no longer have existed.
 pub fn query_agent_cancel_plan() -> Result<(), ()> {
     let pid = unsafe { CURRENT_PROPOSED_PLAN_ID };
     let pgen = unsafe { CURRENT_PROPOSED_PLAN_GEN };
@@ -924,11 +1587,14 @@ pub fn query_agent_cancel_plan() -> Result<(), ()> {
         CURRENT_PROPOSED_PLAN_ID = 0;
         CURRENT_PROPOSED_PLAN_GEN = 0;
     }
+    discard_stale_answers(&[interos_std::ai::MSG_TYPE_AGENT_PLAN]);
     let _ = interos_std::ipc_send(
         interos_std::ai::SERVICE_AGENT_TASK_ID,
         interos_std::ai::MSG_TYPE_AGENT_PLAN,
         &req,
     );
+    let _ = interos_std::event_poll(interos_std::EVENT_IPC_MSG, 50);
+    let _ = take_mailbox_message(agent_plan_claims);
     Ok(())
 }
 
