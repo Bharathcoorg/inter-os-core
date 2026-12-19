@@ -119,6 +119,7 @@ application. Each was checked against the source named beside it.
 | App | Manifest | Declared | Capabilities exercised | Used but undeclared | Used but not declarable |
 | --- | --- | --- | --- | --- | --- |
 | `agent_manager` | yes | 17 | 16 | 0 | none |
+| `agent_store` | yes | 5 | 4 | 0 | none |
 | `browser` | yes | 14 | 13 | 0 | `crypto.entropy` |
 | `calculator` | yes | 9 | 9 | 0 | none |
 | `calendar` | yes | 11 | 12 | 0 | `crypto.entropy` |
@@ -177,6 +178,38 @@ does not mint them to that application.
 **Exercised but not declarable**: none
 
 **`no_std` / `no_main`**: yes (`apps/agent_manager/src/lib.rs`, `apps/agent_manager/src/main.rs`)
+
+## `agent_store`
+
+**Declared** (`apps/agent_store/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_SURFACE_CREATE`
+
+**Exercised at runtime**:
+
+| SDK entry point | Capability checked by the kernel | Evidence |
+| --- | --- | --- |
+| `surface_write` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:77` |
+| `log` | `serial.output` | `apps/agent_store/src/main.rs:84` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:97` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:110` |
+| `event_poll` | `event.poll` | `apps/agent_store/src/main.rs:114` |
+| `input_event_poll` | `event.poll` | `apps/agent_store/src/main.rs:125` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:147` |
+
+The app's one other read -- the package registry (`package_registry`,
+`apps/agent_store/src/lib.rs:721`) -- checks no capability in the kernel
+today (`sys_package_registry` takes no cap slot and authorises nothing), so
+it is not an exercised row here, as it is not for the other callers of that
+syscall. `CAP_FILESYSTEM_READ` is declared because the SDK documents the
+registry read as requiring it and the kernel mints it to the app; the
+declaration is visible below rather than implied.
+
+**Declared but not exercised**: `CAP_FILESYSTEM_READ`
+
+**Exercised but not declared**: none
+
+**Exercised but not declarable**: none
+
+**`no_std` / `no_main`**: yes (`apps/agent_store/src/lib.rs`, `apps/agent_store/src/main.rs`)
 
 ## `browser`
 
@@ -696,6 +729,7 @@ not less -- and they are listed so that the claim is visible rather than
 implied.
 
 - **`agent_manager`** declares `CAP_CONTENT_INDEX` and never exercises it.
+- **`agent_store`** declares `CAP_FILESYSTEM_READ` and never exercises it: the package-registry syscall checks no capability in the kernel, and the declaration holds the authority the SDK documents for that read.
 - **`browser`** declares `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT` and never exercises it.
 - **`gallery`** declares `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT` and never exercises it.
 - **`music`** declares `CAP_CONTENT_INDEX` and never exercises it.
@@ -711,7 +745,7 @@ call it yet.
 
 ### Applications with no manifest
 
-None. All 17 applications declare a `manifest.json`, and
+None. All 18 applications declare a `manifest.json`, and
 `tests/test_app_capability_declaration_contract.py` fails if one of them
 loses it.
 

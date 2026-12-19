@@ -166,6 +166,11 @@
       "manifest": "apps/agent_manager/Cargo.toml"
     },
     {
+      "name": "agent_store",
+      "kind": "application",
+      "manifest": "apps/agent_store/Cargo.toml"
+    },
+    {
       "name": "notes",
       "kind": "application",
       "manifest": "apps/notes/Cargo.toml"

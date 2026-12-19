@@ -1,0 +1,19 @@
+{
+  "id": "org.interos.agent_store",
+  "name": "Agent Store",
+  "version": "1.0.0",
+  "category": "system",
+  "description": "Native Agent Store (first slice). Lists the packages the platform registry reports as installed. Discover, Create and Activity have no on-device backend yet and say so on screen.",
+  "icon": "AST",
+  "entrypoint": {
+    "backend": "bin/agent_store.elf"
+  },
+  "permissions": [
+    "CAP_LOGGING",
+    "CAP_FRAMEBUFFER",
+    "CAP_EVENT_POLL",
+    "CAP_FILESYSTEM_READ",
+    "CAP_SURFACE_CREATE"
+  ],
+  "min_sdk_version": "0.1.0"
+}

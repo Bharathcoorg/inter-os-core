@@ -19,6 +19,7 @@ members = [
     "apps/gallery",
     "apps/notes",
     "apps/agent_manager",
+    "apps/agent_store",
     "apps/video_player",
     "apps/webview_demo",
     "crates/interos-android-format",

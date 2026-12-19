@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
+
+//! The InterOS Agent Store: a native portrait phone app (first slice).
+//!
+//! WHAT THIS FILE IS: the shell and only the shell. It opens the
+//! surface, runs the input/event loop, hands each wake to the
+//! presentation layer in `agent_store`, and flips what that layer
+//! painted. Every decision -- which destination is showing, what the
+//! registry said, which rows fit, what an unavailable destination
+//! honestly says -- lives in `lib.rs`, where a host test can reach it.
+//! The shape mirrors `apps/agent_manager`: a `#![no_std]`/`#![no_main]`
+//! binary over a testable library, per-pixel work kept in chunks the
+//! surface service accepts.
+//!
+//! WHAT THIS SLICE DOES NOT DO: it installs nothing, removes nothing,
+//! and packages nothing. The Library lists the active packages the
+//! platform registry reports; Discover, Create, and Activity have no
+//! on-device backend in this slice and say so on screen (see
+//! `agent_store::unavailable_sentence`). There is no install authority
+//! in the manifest for exactly that reason.
+
+#![no_std]
+#![no_main]
+
+use core::panic::PanicInfo;
+
+use interos_std as std;
+
+use agent_store::{Destination, StoreApp};
+
+/// The reference viewport width, from the platform's design system.
+const W: usize = interos_std::design::viewport::LOGICAL_WIDTH;
+/// The reference viewport height, from the platform's design system.
+const H: usize = interos_std::design::viewport::LOGICAL_HEIGHT;
+/// How many pixels one surface write carries.
+const CHUNK: usize = 4096;
+
+/// The home indicator's answering box, from the platform's design system.
+///
+/// WHY the platform's box and not one of this app's own: the house geometry
+/// (`sdk/rust/interos-std/src/design`, `home_band`) owns the bottom edge that
+/// answers "go home", and every app that leaves on a tap -- Agent Manager,
+/// the video player, the gallery -- answers that one box. This app's
+/// navigation bar reaches the same rows, so the box is answered ahead of the
+/// bar's slots: the mark a person presses is the mark that answers.
+const HOME_HIT: interos_std::design::primitives::Rect =
+    interos_std::design::home_band::HIT;
+
+/// The frame the presentation layer paints into, one whole screen.
+///
+/// WHY a static and not a stack array: a 720x1440 ARGB frame is four
+/// mebibytes, which no app stack here holds. The full-frame static is
+/// not a new invention -- `apps/video_player` keeps its decoded frame
+/// in the same shape (`CANVAS_PIXELS`, `AVI_RGBA_BUF`). The buffer is
+/// written by `agent_store::StoreApp::render` through the design
+/// system's `Surface`, then handed to the display service in chunks.
+static mut FRAME_PIXELS: [u32; W * H] = [0; W * H];
+
+/// Paints one frame from the app state and writes it to the surface.
+///
+/// The presentation layer paints into `FRAME_PIXELS` behind a
+/// `design::draw_target::Surface`; the writes then go out in `CHUNK`
+/// spans, the largest span the surface path is built around. Nothing
+/// is allocated: the frame is a static the caller already owns.
+fn repaint(surface: u32, app: &StoreApp) {
+    let pixels = unsafe { &mut *core::ptr::addr_of_mut!(FRAME_PIXELS) };
+    {
+        let Ok(mut draw) = std::design::draw_target::Surface::new(pixels, W, H) else {
+            return;
+        };
+        app.render(&mut draw);
+    }
+    let mut offset = 0usize;
+    while offset < W * H {
+        let count = (W * H - offset).min(CHUNK);
+        let _ = std::surface_write(surface, offset, &pixels[offset..offset + count]);
+        offset += count;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    std::log("[AGENT_STORE (Ring 3)] Agent Store online.").ok();
+
+    let mut app = StoreApp::new();
+    // The one query this slice makes, taken before the first frame so
+    // the Library never paints a list it has not asked for. A refusal
+    // is kept as a refusal by `refresh_packages` and shown as such.
+    let listed = app.refresh_packages();
+    if listed {
+        std::log("[AGENT_STORE] Package registry listed.").ok();
+    } else {
+        std::log("[AGENT_STORE] Package registry unavailable; Library will say so.").ok();
+    }
+
+    let surface = match std::surface_create(W as u32, H as u32, 200) {
+        Ok(surface) => surface,
+        Err(_) => {
+            // WHY it refuses rather than running headless: a store
+            // with no surface has nobody to show a list to, and a
+            // silent exit would look like a clean start.
+            std::log("[AGENT_STORE] Display surface unavailable; refusing headless execution.")
+                .ok();
+            std::exit_with_code(1);
+        }
+    };
+
+    repaint(surface, &app);
+    let _ = std::surface_flip();
+    std::log("[AGENT_STORE] Frame presented to scanout.").ok();
+
+    loop {
+        let _ = std::event_poll(std::EVENT_TOUCH_INPUT | std::EVENT_IPC_MSG, 100);
+
+        let mut input = std::InputEvent {
+            kind: 0,
+            x: 0,
+            y: 0,
+            dx: 0,
+            dy: 0,
+            scale_milli: 1000,
+        };
+        let mut dirty = false;
+        while std::input_event_poll(&mut input).is_ok() {
+            if input.key_event().is_some() {
+                // WHY keys are passed over: this slice has no text
+                // field and no keyboard surface, so a key press is
+                // the platform's, not this app's to swallow.
+                continue;
+            }
+            if input.kind == 4 || input.kind == 6 || input.kind == 7 || input.kind == 8
+                || input.kind == 10
+            {
+                // The same gesture kinds Agent Manager answers: a
+                // drag that lands on the Library body scrolls it;
+                // anything else in this family is the platform's
+                // navigation gesture, and the app leaves.
+                if (input.kind == 4 || input.kind == 10)
+                    && app.handle_body_drag(input.x, input.y, input.dy)
+                {
+                    dirty = true;
+                    continue;
+                }
+                std::log("[AGENT_STORE] Navigation gesture recognized. Returning to the launcher.")
+                    .ok();
+                let _ = std::surface_destroy(surface);
+                std::exit_with_code(0);
+            }
+            if std::input_event_is_tap(input.kind) {
+                // WHY the home box is answered ahead of the bar: the
+                // platform's mark stands in this box on every screen
+                // (`home_band`), and the app that owns the bottom rows
+                // still answers the mark -- Agent Manager answers it
+                // ahead of its own bands, and so does this app ahead of
+                // its navigation slots. The bar keeps every column the
+                // box does not take.
+                if HOME_HIT.contains(input.x as usize, input.y as usize) {
+                    std::log("[AGENT_STORE] Home indicator tapped. Returning to the launcher.")
+                        .ok();
+                    let _ = std::surface_destroy(surface);
+                    std::exit_with_code(0);
+                }
+                if app.handle_tap(input.x, input.y) {
+                    // WHY a line per destination and not one interpolated
+                    // line: `std::log` takes a `&str` and the shell allocates
+                    // nothing, so the four names are four fixed strings the
+                    // presentation layer already owns as `title`. The line is
+                    // the acceptance matrix's touch marker for this app.
+                    match app.destination() {
+                        Destination::Discover => {
+                            std::log("[AGENT_STORE] Tab switched to Discover.").ok();
+                        }
+                        Destination::Library => {
+                            std::log("[AGENT_STORE] Tab switched to Library.").ok();
+                        }
+                        Destination::Create => {
+                            std::log("[AGENT_STORE] Tab switched to Create.").ok();
+                        }
+                        Destination::Activity => {
+                            std::log("[AGENT_STORE] Tab switched to Activity.").ok();
+                        }
+                    }
+                    dirty = true;
+                }
+            }
+        }
+
+        if dirty {
+            repaint(surface, &app);
+            let _ = std::surface_flip();
+            std::log("[AGENT_STORE] Frame presented to scanout.").ok();
+        }
+        std::yield_now();
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    let mut msg = [0u8; 128];
+    let mut n = 0;
+    for &b in b"[PANIC] Agent Store: " {
+        msg[n] = b;
+        n += 1;
+    }
+    if let Some(loc) = info.location() {
+        let f = loc.file().as_bytes();
+        let flen = f.len().min(40);
+        if n + flen + 1 < msg.len() {
+            msg[n..n + flen].copy_from_slice(&f[..flen]);
+            n += flen;
+            msg[n] = b':';
+            n += 1;
+            n += agent_store::format_u32(loc.line(), &mut msg[n..]);
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&msg[..n]) {
+        std::log(s).ok();
+    } else {
+        std::log("[PANIC] Agent Store app error!").ok();
+    }
+    std::exit_with_code(1);
+}

@@ -10106,6 +10106,7 @@ pub fn dev_launch_app(app_id: &str) -> Result<crate::task::TaskId, SyscallResult
         "org.interos.gallery" | "gallery" | "photos" | "app_gallery" => crate::task::user::spawn_app_gallery(parent),
         "org.interos.notes" | "notes" | "app_notes" => crate::task::user::spawn_app_notes(parent),
         "org.interos.agentmanager" | "agentmanager" | "agent_manager" | "app_agent_manager" => crate::task::user::spawn_app_agent_manager(parent),
+        "org.interos.agent_store" | "agent_store" | "app_agent_store" => crate::task::user::spawn_app_agent_store(parent),
         "org.interos.video_player" | "video_player" | "video" | "app_video_player" => crate::task::user::spawn_app_video_player(parent),
         "org.interos.webview_demo" | "webview_demo" | "webview" | "app_webview_demo" => crate::task::user::spawn_app_webview_demo(parent),
         "org.interos.compositor" | "compositor" | "org.interos.launcher" | "launcher" => {
@@ -10246,6 +10247,7 @@ fn first_party_process_name(app_id: &str) -> Option<&'static str> {
         "org.interos.gallery" | "gallery" | "photos" | "app_gallery" => "app_gallery",
         "org.interos.notes" | "notes" | "app_notes" => "app_notes",
         "org.interos.agentmanager" | "agentmanager" | "agent_manager" | "app_agent_manager" => "app_agent_manager",
+        "org.interos.agent_store" | "agent_store" | "app_agent_store" => "app_agent_store",
         "org.interos.video_player" | "video_player" | "video" | "app_video_player" => "app_video_player",
         "org.interos.webview_demo" | "webview_demo" | "webview" | "app_webview_demo" => "app_webview_demo",
         _ => return None,
@@ -10486,6 +10488,11 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
         | "agent_manager"
         | "app_agent_manager" => {
             crate::task::user::spawn_app_agent_manager(parent_id)
+        }
+        "org.interos.agent_store"
+        | "agent_store"
+        | "app_agent_store" => {
+            crate::task::user::spawn_app_agent_store(parent_id)
         }
         "org.interos.video_player"
         | "video_player"

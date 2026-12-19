@@ -70,6 +70,7 @@ APPS = [
     ("file_manager", "[FILE_MANAGER] Files UI presented to scanout buffer."),
     ("gallery", "[GALLERY] Gallery UI presented to scanout buffer."),
     ("agent_manager", "[AGENT_MGR] Frame presented to scanout."),
+    ("agent_store", "[AGENT_STORE] Frame presented to scanout."),
     ("notes", "[NOTES] Initial frame presented via hardware scanout."),
     ("video_player", "[VIDEO PLAYER] Video canvas presented to scanout buffer."),
     ("webview_demo", "[WEBVIEW DEMO] Initial frame presented to hardware scanout."),

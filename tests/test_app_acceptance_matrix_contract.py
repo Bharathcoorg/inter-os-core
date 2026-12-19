@@ -4,7 +4,7 @@
 
 """Pins the acceptance matrix every application under `apps/` has to meet.
 
-WHAT THIS FILE IS FOR: the platform ships seventeen applications, and every
+WHAT THIS FILE IS FOR: the platform ships eighteen applications, and every
 one of them has to answer four questions before the platform may claim it
 works. Does it draw a frame and say so? Does it answer a touch and say so?
 Does it keep what it should across a restart? Does it name the capability it
@@ -63,6 +63,7 @@ MATRIX_PATH = ROOT / "docs" / "APP_ACCEPTANCE_MATRIX.md"
 # renamed, and neither failure is a fact anybody is told.
 EXPECTED_APPS = (
     "agent_manager",
+    "agent_store",
     "browser",
     "calculator",
     "calendar",

@@ -2703,6 +2703,62 @@ pub fn spawn_app_agent_manager(id_security: TaskId) -> TaskId {
     id
 }
 
+/// Trampoline for the Agent Store app (Ring 3)
+pub extern "C" fn app_agent_store_trampoline() -> ! {
+    user_process_entry()
+}
+
+/// Spawns the Agent Store: a native list of what the device already holds.
+///
+/// WHY these four capabilities and no others: the app's whole job is to list
+/// the active packages the platform registry reports and draw them. It reads
+/// the registry (`FileSystemRead`), draws a surface (`FrameBufferDirect`),
+/// answers touch and navigation (`EventPoll`), and logs (`SerialOutput`). It
+/// installs nothing, sends no IPC, touches no hardware port, writes no file,
+/// and runs no model -- so it holds no authority over the device beyond
+/// reading the registry and drawing. A store that could install would be a
+/// different app with a different, consent-gated grant.
+pub fn spawn_app_agent_store(id_security: TaskId) -> TaskId {
+    let mut caps = CapabilityTable::new(8);
+    caps.insert(Capability {
+        id: CapabilityId(2950),
+        cap_type: CapabilityType::SerialOutput,
+        rights: Rights::WRITE,
+        object_id: 0,
+    }).ok();
+    caps.insert(Capability {
+        id: CapabilityId(2951),
+        cap_type: CapabilityType::FrameBufferDirect,
+        rights: Rights::WRITE,
+        object_id: 1,
+    }).ok();
+    caps.insert(Capability {
+        id: CapabilityId(2952),
+        cap_type: CapabilityType::EventPoll,
+        rights: Rights::READ.union(Rights::INVOKE),
+        object_id: 0,
+    }).ok();
+    caps.insert(Capability {
+        id: CapabilityId(2953),
+        cap_type: CapabilityType::FileSystemRead,
+        rights: Rights::READ,
+        object_id: 0,
+    }).ok();
+
+    let id = spawn_user_process_with_parent(
+        "app_agent_store",
+        APP_AGENT_STORE_ELF,
+        caps,
+        6,
+        id_security,
+    ).expect("Failed to spawn the agent store");
+    serial_println!(
+        "[OK] Spawned app_agent_store (Ring 3 User Mode, Isolated CR3, ID: {:?})",
+        id
+    );
+    id
+}
+
 /// Trampoline for Sovereign Video Player App (Ring 3)
 pub extern "C" fn app_video_player_trampoline() -> ! {
     user_process_entry()

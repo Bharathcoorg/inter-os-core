@@ -49,8 +49,8 @@ SERVICES = [
 APPS = [
     "compositor", "launcher", "settings", "dialer", "vault",
     "camera", "calculator", "browser", "messages", "calendar",
-    "music", "file_manager", "gallery", "agent_manager", "notes",
-    "video_player", "webview_demo"
+    "music", "file_manager", "gallery", "agent_manager", "agent_store",
+    "notes", "video_player", "webview_demo"
 ]
 
 STATIC_FLAGS = [

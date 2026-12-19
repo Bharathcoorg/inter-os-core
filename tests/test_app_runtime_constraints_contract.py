@@ -8,7 +8,7 @@ WHAT THIS FILE IS FOR: the platform's applications run in Ring 3 on a kernel
 that gives them a bounded stack and no heap. That is not a preference: an app
 that allocates has nowhere to allocate from, and the failure it produces is a
 silent corruption rather than a refusal. The repository's own rules say all
-seventeen applications stay `#![no_std]` and `#![no_main]` with zero heap
+eighteen applications stay `#![no_std]` and `#![no_main]` with zero heap
 allocation in interactive rendering and event loops, and until now that rule
 was a sentence in a document rather than something a reader could run.
 
@@ -19,7 +19,7 @@ cannot fail is a comment.
 
 WHAT IS CHECKED, and what each check is for:
 
-  1. The platform has exactly the applications it claims -- seventeen of
+  1. The platform has exactly the applications it claims -- eighteen of
      them, named. An app added or removed on the quiet changes the surface
      the platform advertises and the evidence the rest of the repository
      gathers about it.
@@ -54,6 +54,7 @@ APPS = ROOT / "apps"
 # platform's own claim about what runs on the device.
 EXPECTED_APPS = (
     "agent_manager",
+    "agent_store",
     "browser",
     "calculator",
     "calendar",

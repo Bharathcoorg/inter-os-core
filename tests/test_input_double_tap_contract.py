@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # answers presses, so every one of them has to answer the second press too.
 INPUT_APPS = (
     "agent_manager",
+    "agent_store",
     "browser",
     "calculator",
     "calendar",

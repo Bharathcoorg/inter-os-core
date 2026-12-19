@@ -436,9 +436,13 @@ RUNG_AWARE_APPS = {
 }
 
 # The applications that lay words on the panel and still lay them out at the rung
-# the machine was built at. All 15 text-rendering applications now read and publish
-# the user's preferred text scale rung.
-RUNG_BLIND_APPS: set[str] = set()
+# the machine was built at. The 15 applications named above read and publish the
+# user's preferred text scale rung; the 16th, the Agent Store's first slice, has
+# not climbed the ladder yet -- its rows, wrap and navigation labels are authored
+# pixels, and its screen does not read the size the person chose. Moving its name
+# out of this list means publishing the rung AND re-deriving its geometry through
+# the ladder's user faces, as the notes and gallery screens did for their cards.
+RUNG_BLIND_APPS: set[str] = {"agent_store"}
 
 # The stems of the calls that put a run of text on the panel -- `test_text`, its
 # anti-aliased arm, the outline face's `place_run`, the kit's centred labels and

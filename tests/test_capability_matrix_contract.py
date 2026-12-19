@@ -64,8 +64,8 @@ def test_the_matrix_covers_every_application_and_no_other():
         f"  documented: {documented}\n"
         f"  present:    {present}"
     )
-    assert len(documented) == 17, (
-        f"the matrix must cover all 17 applications, it covers {len(documented)}"
+    assert len(documented) == 18, (
+        f"the matrix must cover all 18 applications, it covers {len(documented)}"
     )
 
 

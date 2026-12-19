@@ -207,7 +207,7 @@ def run_app_lifecycle(reader, monitor_sock, operation_num, app_name, app_id, tap
     print(f"\n[LIFECYCLE TEST] === Operation {operation_num}: Testing {app_name} ({app_id}) ===")
     # WHY the drawer and not the home screen: the dock tiles and the Today card are
     # the only home surfaces that answer a tap, so they reach six packages. The
-    # drawer reaches all fourteen, and a launch from it still leaves the shell as the
+    # drawer reaches all fifteen, and a launch from it still leaves the shell as the
     # parent - which is what the reap line this helper ends on requires. Each call
     # starts from Home, because the caller waits for the home surface to come back.
     print(f"[LIFECYCLE TEST] Opening the App Drawer, then tapping {app_name} at {tap_coords}...")
@@ -364,10 +364,10 @@ def run_app_lifecycle_by_bridge(reader, monitor_sock, operation_num, app_name, a
     """Launches an application through the host bridge and follows it to its exit.
 
     WHY this path and not the drawer: the drawer's catalogue excludes the
-    launcher itself, the compositor and the webview demo, so fourteen of the
-    seventeen applications have a drawer tile and the webview demo has none.
+    launcher itself, the compositor and the webview demo, so fifteen of the
+    eighteen applications have a drawer tile and the webview demo has none.
     The bridge starts the same binary the launcher would, and it gives these
-    three journeys one launch path that does not depend on the drawer's tile
+    journeys one launch path that does not depend on the drawer's tile
     geometry. The bridge's child is not the launcher's child, so the journey
     ends on the application's own exit marker rather than the launcher's reap
     line.
@@ -1307,14 +1307,15 @@ def main():
         assert search_returned, "Failed to return to Home from the search"
         print("[LIFECYCLE TEST] [OK] Returned to Home from the search.")
 
-        # The three applications whose journeys go through the host bridge.
+        # The four applications whose journeys go through the host bridge.
         #
         # WHY they are launched through the bridge: the webview demo is not in
         # the drawer's catalogue at all -- the launcher excludes it, itself and
-        # the compositor -- while Agent Manager and Video Player do have drawer
-        # tiles. The bridge starts the same binary the launcher would and gives
-        # all three journeys one launch path, and the journey still ends on the
-        # application's own exit marker rather than the launcher's reap line.
+        # the compositor -- while Agent Manager, Video Player and the Agent
+        # Store do have drawer tiles. The bridge starts the same binary the
+        # launcher would and gives all four journeys one launch path, and the
+        # journey still ends on the application's own exit marker rather than
+        # the launcher's reap line.
         run_app_lifecycle_by_bridge(
             reader=reader,
             monitor_sock=monitor_sock,
@@ -1356,6 +1357,28 @@ def main():
             present_marker="Initial frame presented to hardware scanout.",
             exit_marker="Home gesture pressed. Exiting to launcher.",
             dump_prefix="test_webview_demo",
+        )
+
+        # WHY the Agent Store tap is at (200, 1408) and not the slot centre:
+        # the app's navigation bar reaches the bottom 64 rows, and the
+        # platform's home indicator box (design::home_band::HIT, columns
+        # 240..480 of those rows) is answered ahead of the bar's slots, as
+        # the house geometry has every app that leaves on a tap do. The
+        # Library slot keeps columns 180..360, so the tap lands in the part
+        # of the slot the home box does not take, and the app's own tab
+        # marker is the proof the bar answered it.
+        run_app_lifecycle_by_bridge(
+            reader=reader,
+            monitor_sock=monitor_sock,
+            operation_num=18,
+            app_name="Agent Store",
+            app_id="org.interos.agent_store",
+            present_marker="[AGENT_STORE] Frame presented to scanout.",
+            exit_marker="[AGENT_STORE] Home indicator tapped. Returning to the launcher.",
+            dump_prefix="test_agent_store",
+            in_app_interactions=[
+                ("Switch to the Library tab", "tap", (200, 1408), "[AGENT_STORE] Tab switched to Library.", "library_tab"),
+            ],
         )
 
         ppm_final = os.path.abspath(r"target\test_launcher_final.ppm").replace("\\", "/")

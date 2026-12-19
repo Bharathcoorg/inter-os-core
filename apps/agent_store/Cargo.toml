@@ -1,0 +1,23 @@
+[package]
+license = "AGPL-3.0-only"
+name = "agent_store"
+version = "0.1.0"
+edition = "2021"
+description = "Native InterOS Agent Store"
+
+[dependencies]
+interos-std = { path = "../../sdk/rust/interos-std" }
+
+[lib]
+name = "agent_store"
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[[bin]]
+name = "agent_store"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lints.cargo]
+non_kebab_case_bins = "allow"

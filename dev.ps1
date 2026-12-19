@@ -78,7 +78,7 @@ function Invoke-Build {
         "audiod", "camerad", "sensord", "compositor", "launcher", "settings",
         "dialer", "vault", "camera", "calculator", "browser",
         "messages", "calendar", "music", "file_manager", "gallery",
-        "notes", "agent_manager", "video_player", "webview_demo",
+        "notes", "agent_manager", "agent_store", "video_player", "webview_demo",
         "aid", "searchd", "agentd", "acrd", "acr-app-runtime"
     )
 

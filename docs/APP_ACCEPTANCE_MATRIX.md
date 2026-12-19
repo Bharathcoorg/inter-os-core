@@ -1,6 +1,6 @@
 # Application acceptance matrix
 
-This is the platform's claim about each of the seventeen applications under
+This is the platform's claim about each of the eighteen applications under
 `apps/`, and the claim is enforced rather than asserted. Every row names the
 exact string an application writes when it has drawn a frame, the exact string
 it writes when it answers a touch, what it keeps across a restart, and the
@@ -38,6 +38,7 @@ it rather than restating it.
 | Application | Package id | Present marker | Touch / navigation marker | Persistence | Truthful unavailable state | Guest journey |
 | --- | --- | --- | --- | --- | --- | --- |
 | `agent_manager` | `org.interos.agentmanager` | `[AGENT_MGR] Frame presented to scanout.` | `[AGENT_MGR] Tab switched to Access.` | `prefs.bin`, `chat_consent.bin`, `data/transcript.bin` in the app sandbox; the transcript only when chat consent was granted | `This device has no inference service: the platform's registry names none.` | `tests/test_interactive_lifecycle.py` operation 15, launched through the host bridge |
+| `agent_store` | `org.interos.agent_store` | `[AGENT_STORE] Frame presented to scanout.` | `[AGENT_STORE] Tab switched to Library.` | `none` -- the store reads the platform's package registry read-only and calls no store, writes no file and no setting; the rows it lists live only for as long as the task runs | `[AGENT_STORE] Package registry unavailable; Library will say so.` | `tests/test_interactive_lifecycle.py` operation 18, launched through the host bridge |
 | `browser` | `org.interos.browser` | `[BROWSER APP] Browser canvas presented to scanout buffer.` | `[BROWSER APP] Address field focused for keyboard input.` | `cookies.bin`, `webstorage.bin`, `history.bin` in the app sandbox, and `browser.bookmarks.v2` in the shared settings store | `[BROWSER APP] Network transport unavailable; no connection could be initiated.` | `tests/test_interactive_lifecycle.py` operation 8, launched from the drawer |
 | `calculator` | `org.interos.calculator` | `[CALCULATOR] Initial frame presented to hardware scanout.` | `[CALCULATOR] Keypad digit pressed.` | `none` -- the tape and the history live in memory for as long as the task runs, and nothing is written to the device | `[CALCULATOR] Display surface unavailable; refusing headless execution.` | `tests/test_interactive_lifecycle.py` operation 2, launched from the drawer |
 | `calendar` | `org.interos.calendar` | `[CALENDAR APP] Calendar canvas presented to scanout buffer.` | `[CALENDAR APP] Create-event flow opened: title entry.` | `calendar.events.v1` in the shared settings store | `[CALENDAR APP] No civil date available from the hardware RTC; month grid shows no selected day.` | `tests/test_interactive_lifecycle.py` operation 10, launched from the drawer |
@@ -59,7 +60,7 @@ it rather than restating it.
 
 - It does not claim that every application is reachable from the drawer's
   grid. The launcher's catalogue excludes the launcher itself, the compositor
-  and the webview demo, so fourteen of the seventeen applications have a
+  and the webview demo, so fifteen of the eighteen applications have a
   drawer tile and the webview demo has none. The webview demo's journey
   therefore goes through the host bridge, which starts the same binary the
   launcher would; Agent Manager and Video Player do have drawer tiles, and
