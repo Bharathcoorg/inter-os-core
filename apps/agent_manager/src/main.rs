@@ -5217,7 +5217,7 @@ impl AgentManagerApp {
             self.rebuild();
             return true;
         };
-        let streamed = streamed_answer_window(notice);
+        let streamed = streamed_answer_window(&notice);
         let mut slot = [0u8; std::ai::ANSWER_SLOT_BYTES];
         let mut words = [0u8; EMBED_NOTICE_TEXT_MAX];
         let mut collected = 0usize;
