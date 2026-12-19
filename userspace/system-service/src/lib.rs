@@ -4162,6 +4162,12 @@ pub fn run_agent() -> ! {
 
         if let Some(_) = ipc_slot {
             if let Ok((sender_task_id, msg_type, len)) = std::ipc::receive_any(&mut rx_buf) {
+                // WHY the receive is answered even with no bytes: the mailbox
+                // is a queue, so a message that falls out of the loop without
+                // an answer is a caller waiting for a reply that was never
+                // sent. A zero-length message of a known verb is that verb's
+                // own empty request; of an unknown type it is answered as an
+                // unknown message; both are answers the dispatcher can give.
                 if len > 0 {
                     // A lock notification can arrive before the kernel lock.
                     // Hold it until an actual lock/unlock or an authenticated
@@ -4196,6 +4202,9 @@ pub fn run_agent() -> ! {
                             last_recovery_attempt = None;
                         }
                     }
+                } else if sender_task_id != 0 {
+                    let _ = std::log("[agentd] a message with no bytes arrived; it was answered as unanswered rather than dropped.");
+                    emit_agent_ack(sender_task_id, msg_type, 1, b"EMPTY_REQUEST", &mut tx_buf);
                 }
             }
         }
@@ -5070,6 +5079,7 @@ fn handle_agent_ipc(
             let mut success = false;
             let mut resp_payload_len = 0usize;
             let mut resp_payload = [0u8; 64];
+            let mut wait_tx = [0u8; 1024];
 
             let start_tick = std::get_ticks().unwrap_or(0);
             for _ in 0..20 {
@@ -5090,6 +5100,34 @@ fn handle_agent_ipc(
                                 break;
                             }
                         }
+                    } else if is_authorized_agent_admin(sender) {
+                        // WHY everything else this wait consumed is answered:
+                        // the receive above took the caller's message out of
+                        // the kernel's mailbox, and the mailbox is a queue, so
+                        // a message that falls out of neither branch is a
+                        // caller waiting on a reply that was never sent. A
+                        // tool step is in flight, so the request cannot be
+                        // executed now -- refusing it keeps the single request
+                        // at a time rule and tells the caller why.
+                        refuse_unserved_ipc(
+                            sender,
+                            resp_msg,
+                            AGENT_ACK_UNAVAILABLE,
+                            AGENT_STEP_RUNNING_REFUSAL,
+                            &mut wait_tx,
+                        );
+                    } else {
+                        // WHY an unauthorized sender is refused outright: its
+                        // message was consumed too, and answering silence
+                        // leaves that caller waiting for a refusal it never
+                        // hears.
+                        refuse_unserved_ipc(
+                            sender,
+                            resp_msg,
+                            AGENT_ACK_UNAUTHORIZED,
+                            UNAUTHORIZED_CALLER_REFUSAL,
+                            &mut wait_tx,
+                        );
                     }
                 }
                 std::yield_now();
@@ -5138,10 +5176,42 @@ fn emit_agent_ack(
     };
     tx_buf[..hdr_len].copy_from_slice(resp_bytes);
     let total = hdr_len + data.len();
-    if total <= tx_buf.len() {
+    if total <= std::IPC_MAX_PAYLOAD {
         tx_buf[hdr_len..total].copy_from_slice(data);
         if sender_task_id != 0 {
             let _ = std::ipc_send(sender_task_id, msg_type, &tx_buf[..total]);
+        }
+    } else {
+        // WHY the oversized frame is not sent: the mailbox carries 64 bytes
+        // and refuses a longer payload outright, so a frame claiming more
+        // than that would be dropped by the transport and the caller would
+        // wait for a result that never arrived -- the silence this platform
+        // exists to end. The cut is named here instead: the caller is told
+        // the tool answered and how many bytes of its answer did not go,
+        // and the status in the same frame stays the tool's own.
+        let mut digits = [0u8; 12];
+        let mut value = data.len() as u64;
+        let mut index = digits.len();
+        loop {
+            index -= 1;
+            digits[index] = b'0' + (value % 10) as u8;
+            if value == 0 {
+                break;
+            }
+            value /= 10;
+        }
+        let text = core::str::from_utf8(&digits[index..]).unwrap_or("0");
+        let marker = alloc::format!("[result cut: {text} bytes not sent]");
+        let marker = marker.as_bytes();
+        let marker_len = marker.len().min(std::IPC_MAX_PAYLOAD - hdr_len);
+        tx_buf[hdr_len..hdr_len + marker_len].copy_from_slice(&marker[..marker_len]);
+        let _ = std::log("[agentd] a tool result did not fit the mailbox; the caller was told it was cut.");
+        if sender_task_id != 0 {
+            let _ = std::ipc_send(
+                sender_task_id,
+                msg_type,
+                &tx_buf[..hdr_len + marker_len],
+            );
         }
     }
 }
@@ -5865,14 +5935,22 @@ pub(crate) fn emit_response_as(
             write_cut_reply(tx_buf, status);
             if sender_task_id != 0 {
                 match claim_answer_channel(sender_task_id as u32) {
-                    Some(pipe_id) => stream_over_answer_channel(
+                    AnswerPipeClaim::Claimed(pipe_id) => stream_over_answer_channel(
                         pipe_id,
                         sender_task_id,
                         status,
                         notice_type,
                         message,
                     ),
-                    None => {
+                    AnswerPipeClaim::Busy => {
+                        let _ = std::log("[aid] a refusal was longer than the inline mailbox and the answer channel still holds the caller's undrained answer; the caller was told the reason was cut.");
+                        let _ = std::ipc_send(
+                            sender_task_id,
+                            msg_type,
+                            &tx_buf[..reply_header_len() + UNANSWERED_REASON_CUT.len()],
+                        );
+                    }
+                    AnswerPipeClaim::Unavailable => {
                         let _ = std::log("[aid] a refusal was longer than the inline mailbox and no answer channel could be claimed; the caller was told the reason was cut.");
                         let _ = std::ipc_send(
                             sender_task_id,
@@ -6019,8 +6097,8 @@ fn stream_answer(sender_task_id: u64, status: u32, notice_type: u32, message: &[
         return false;
     }
     let pipe_id = match claim_answer_pipe(sender_task_id as u32) {
-        Some(pipe_id) => pipe_id,
-        None => return false,
+        AnswerPipeClaim::Claimed(pipe_id) => pipe_id,
+        AnswerPipeClaim::Busy | AnswerPipeClaim::Unavailable => return false,
     };
 
     let streamed = stream_in_slots(message, std::ai::ANSWER_SLOT_BYTES, |chunk| {
@@ -6065,8 +6143,8 @@ pub(crate) fn stream_model_answer(
         return false;
     }
     let pipe_id = match claim_answer_pipe(sender_task_id as u32) {
-        Some(pipe_id) => pipe_id,
-        None => return false,
+        AnswerPipeClaim::Claimed(pipe_id) => pipe_id,
+        AnswerPipeClaim::Busy | AnswerPipeClaim::Unavailable => return false,
     };
     let streamed = stream_in_slots(message, std::ai::ANSWER_SLOT_BYTES, |chunk| {
         std::shm_pipe_transfer(pipe_id, chunk, 0).is_ok()
@@ -6191,9 +6269,9 @@ fn answer_channel_is_available() -> bool {
 }
 
 /// Claims a channel for `consumer_task_id`, unless the seam denies one.
-fn claim_answer_channel(consumer_task_id: u32) -> Option<u32> {
+fn claim_answer_channel(consumer_task_id: u32) -> AnswerPipeClaim {
     if !answer_channel_is_available() {
-        return None;
+        return AnswerPipeClaim::Unavailable;
     }
     claim_answer_pipe(consumer_task_id)
 }
@@ -6254,14 +6332,51 @@ fn emit_embed_notice(
     }
 }
 
+/// What claiming an answer channel ran into when none could be claimed.
+///
+/// WHY the two refusals are told apart: `PipeBusy` means the caller still
+/// holds an answer the platform never got read, so the next answer would land
+/// under a notice the caller has not drained -- a different problem from no
+/// channel existing at all, and a different repair. Collapsing the two into
+/// one "no channel" sentence sends a reader with a full queue down the wrong
+/// path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AnswerPipeClaim {
+    Claimed(u32),
+    /// Every dynamic channel refused because it still holds an answer the
+    /// caller never drained.
+    Busy,
+    /// No channel could be created for any other reason.
+    Unavailable,
+}
+
+/// The error number the kernel returns for a pipe it refuses to re-claim
+/// while the ring still holds bytes: `SyscallResult::PipeBusy` in
+/// `kernel/src/syscall/mod.rs`. It is a distinct refusal from "no pipe":
+/// the caller owes the platform a drain of its previous answer before the
+/// platform will carry the next one.
+const PIPE_BUSY_ERRNO: i64 = -37;
+
 /// Claims one of the dynamic answer channels for this service-and-app pair.
 ///
 /// WHY a search rather than a fixed id: the channels are few and the pair that
 /// holds one keeps it until either endpoint exits, so the next app to ask is
 /// answered by whichever channel is free.
-fn claim_answer_pipe(consumer_task_id: u32) -> Option<u32> {
+fn claim_answer_pipe(consumer_task_id: u32) -> AnswerPipeClaim {
     let last = std::ai::ANSWER_PIPE_FIRST + std::ai::ANSWER_PIPE_COUNT;
-    (std::ai::ANSWER_PIPE_FIRST..last).find(|pipe_id| std::shm_pipe_create(*pipe_id, 1, consumer_task_id).is_ok())
+    let mut saw_busy = false;
+    for pipe_id in std::ai::ANSWER_PIPE_FIRST..last {
+        match std::shm_pipe_create(pipe_id, 1, consumer_task_id) {
+            Ok(_) => return AnswerPipeClaim::Claimed(pipe_id),
+            Err(err) if err == PIPE_BUSY_ERRNO => saw_busy = true,
+            Err(_) => {}
+        }
+    }
+    if saw_busy {
+        AnswerPipeClaim::Busy
+    } else {
+        AnswerPipeClaim::Unavailable
+    }
 }
 
 /// How many payload bytes an inline mailbox reply can carry after the header.
@@ -6363,7 +6478,10 @@ fn stream_vector_bytes(
     if sender_task_id == 0 {
         return None;
     }
-    let pipe_id = claim_answer_pipe(sender_task_id as u32)?;
+    let pipe_id = match claim_answer_pipe(sender_task_id as u32) {
+        AnswerPipeClaim::Claimed(pipe_id) => pipe_id,
+        AnswerPipeClaim::Busy | AnswerPipeClaim::Unavailable => return None,
+    };
     let streamed = stream_in_slots(vector_bytes, std::ai::ANSWER_SLOT_BYTES, |chunk| {
         std::shm_pipe_transfer(pipe_id, chunk, 0).is_ok()
     });
@@ -10148,7 +10266,22 @@ fn run_installed_generation(
                 };
                 match unserved_ipc_action(&facts) {
                     UnservedIpcAction::Defer => {
-                        push_deferred_ipc(sender, msg_type, &poll_buf[..len]);
+                        if !push_deferred_ipc(sender, msg_type, &poll_buf[..len]) {
+                            // WHY the caller is answered when the ring cannot
+                            // take the message: the receive above consumed the
+                            // caller's request, so a push that failed and was
+                            // ignored is a caller waiting on a reply that was
+                            // never sent. The refusal is the same shape the
+                            // ring-full path already gives.
+                            let mut busy_tx = [0u8; 1024];
+                            refuse_unserved_ipc(
+                                sender,
+                                msg_type,
+                                STATUS_UNAVAILABLE,
+                                UNANSWERED_DURING_GENERATION,
+                                &mut busy_tx,
+                            );
+                        }
                     }
                     UnservedIpcAction::Refuse => {
                         let mut busy_tx = [0u8; 1024];
