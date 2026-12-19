@@ -164,7 +164,9 @@ const PACKAGE_LIST_LINES: &str = concat!(
     "org.interos.messages|messages|/apps/messages.elf\n",
     "org.interos.browser|browser|/apps/browser.elf\n",
     "org.interos.agentmanager|agentmanager|/apps/agentmanager.elf\n",
-    "org.interos.video_player|video_player|/apps/video.elf\n"
+    "org.interos.video_player|video_player|/apps/video.elf\n",
+    "org.interos.webview_demo|webview_demo|/apps/webview_demo.elf\n",
+    "org.interos.agent_store|agent_store|/apps/agent_store.elf\n"
 );
 
 const PACKAGE_REGISTRY_LINES: &str = concat!(
@@ -181,7 +183,9 @@ const PACKAGE_REGISTRY_LINES: &str = concat!(
     "org.interos.messages|messages|1.0.0|active|/apps/messages.elf|Messages|SMS|Communication\n",
     "org.interos.browser|browser|1.0.0|active|/apps/browser.elf|Browser|WEB|Utility\n",
     "org.interos.agentmanager|agentmanager|1.0.0|active|/apps/agentmanager.elf|Agents|AI|System\n",
-    "org.interos.video_player|video_player|1.0.0|active|/apps/video.elf|Video|VID|Media\n"
+    "org.interos.video_player|video_player|1.0.0|active|/apps/video.elf|Video|VID|Media\n",
+    "org.interos.webview_demo|webview_demo|1.0.0|active|/apps/webview_demo.elf|WebView|WEBV|Utility\n",
+    "org.interos.agent_store|agent_store|1.0.0|active|/apps/agent_store.elf|Agent Store|AST|Tools\n"
 );
 
 fn has_system_supervisor_cap(caps: &CapabilityTable) -> bool {

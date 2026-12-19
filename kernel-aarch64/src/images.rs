@@ -124,6 +124,10 @@ pub static APP_WEBVIEW_DEMO_ELF: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../target/aarch64-unknown-none/debug/webview_demo"
 ));
+pub static APP_AGENT_STORE_ELF: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../target/aarch64-unknown-none/debug/agent_store"
+));
 
 pub fn service_image(service_id: u8) -> Option<UserImage> {
     Some(match service_id {
@@ -246,6 +250,10 @@ pub fn app_image(name: &str) -> Option<UserImage> {
         "org.interos.webview_demo" | "webview_demo" | "webview" | "app_webview_demo" => UserImage {
             name: "app_webview_demo",
             elf: APP_WEBVIEW_DEMO_ELF,
+        },
+        "org.interos.agent_store" | "agent_store" | "app_agent_store" => UserImage {
+            name: "app_agent_store",
+            elf: APP_AGENT_STORE_ELF,
         },
         _ => return None,
     })
