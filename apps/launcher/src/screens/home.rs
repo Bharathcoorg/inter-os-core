@@ -923,6 +923,12 @@ fn build(state: &LauncherState) -> Paint {
         // store's own total, which the platform bounds well above nine records, and a
         // single digit could only ever have been the eight-row cache dressed up as a
         // count -- the number the shade then contradicted.
+        //
+        // WHY the total is stated here as well as on the Today card: the
+        // same figure on every surface is a pinned property
+        // (`tests/test_native_ui_truth_contract.py`), not an oversight --
+        // the greeting is the glance, the card is the detail, and the two
+        // must never be free to disagree.
         let mut at = push_decimal(&mut subtitle_buf, 0, state.notification_count);
         at = put(
             &mut subtitle_buf,
@@ -1019,9 +1025,30 @@ fn build(state: &LauncherState) -> Paint {
 
     let dw = f.date_widget;
     let dw_w = dw.w;
-    let date_weekday = Run::centred(dw.x, dw.y + 6, type_scale::SECTION, dw_w.saturating_sub(16), dw_w, full_weekday, theme.primary);
+    // WHY the weekday and month step down instead of ellipsizing: a run's
+    // box is the wider of the bitmap and outline measures (see
+    // `Run::placed_styled`), but `Run::centred` fits by the bitmap measure
+    // alone, so an 8-9 letter word ("DECEMBER", "SEPTEMBER") passed the
+    // fit test and then ran past the tile edge on the outline face. The
+    // tile's own words are a closed set, so step the scale until the wider
+    // measure fits rather than truncating a word the calendar knows whole.
+    let tile_fit = |bytes: &[u8], mut scale: usize| -> usize {
+        while scale > 1 {
+            let em = launcher::outline_text::em_for_scale(scale);
+            let outline_w = interos_std::design::typeface::text_advance_px(bytes, em) as usize;
+            let bitmap_w = text::measure(bytes, scale);
+            if outline_w.max(bitmap_w) <= dw_w.saturating_sub(16) {
+                break;
+            }
+            scale -= 1;
+        }
+        scale
+    };
+    let weekday_scale = tile_fit(full_weekday, type_scale::SECTION);
+    let month_scale = tile_fit(month_slice, type_scale::CAPTION);
+    let date_weekday = Run::centred(dw.x, dw.y + 6, weekday_scale, dw_w.saturating_sub(16), dw_w, full_weekday, theme.primary);
     let date_day = Run::centred(dw.x, dw.y + 40, type_scale::DISPLAY, dw_w.saturating_sub(16), dw_w, day_slice, theme.on_surface);
-    let date_month = Run::centred(dw.x, dw.y + 126, type_scale::CAPTION, dw_w.saturating_sub(16), dw_w, month_slice, theme.on_surface_variant);
+    let date_month = Run::centred(dw.x, dw.y + 126, month_scale, dw_w.saturating_sub(16), dw_w, month_slice, theme.on_surface_variant);
 
     let weather = Run::EMPTY;
 
@@ -1791,7 +1818,10 @@ fn card_row_text(state: &LauncherState, row: usize, out: &mut [u8; CARD_DETAIL_C
             if state.task0_done {
                 put(out, 0, b"All tasks completed")
             } else {
-                put(out, 0, b"1 task pending")
+                // WHY not a count: the state this reads is one flag for the
+                // primary task, not a task list, so "1 task pending"
+                // invented a total the shell cannot see.
+                put(out, 0, b"Primary task pending")
             }
         }
     }

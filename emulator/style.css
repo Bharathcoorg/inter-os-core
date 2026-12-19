@@ -2735,6 +2735,26 @@ body[data-theme="cyberdeck_hud"] .device-screen {
   color: #71717A;
 }
 
+.scanout-no-signal .no-signal-boot {
+  /* The card itself ignores the pointer (taps belong to the guest surface);
+     the one control it carries opts back in. */
+  pointer-events: auto;
+  margin-top: 6px;
+  padding: 7px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.14);
+  color: #10B981;
+  font-size: clamp(0.66rem, 1.5cqw, 0.8rem);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+}
+
+.scanout-no-signal .no-signal-boot:hover {
+  background: rgba(16, 185, 129, 0.24);
+}
+
 .render-hz-badge {
   display: inline-flex;
   align-items: center;
@@ -3243,9 +3263,11 @@ body.studio-focus-mode .emulator-side-toolbar {
   gap: 10px;
   padding: clamp(10px, 3.4cqw, 24px) clamp(8px, 2.5cqw, 18px);
   text-align: center;
+  /* Opaque on purpose: at 94% the standby card's "No guest frame" text
+     ghosted through behind the boot checklist. */
   background:
     radial-gradient(120% 60% at 50% 18%, rgba(16, 185, 129, 0.08), transparent 62%),
-    rgba(2, 2, 4, 0.94);
+    #020204;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;

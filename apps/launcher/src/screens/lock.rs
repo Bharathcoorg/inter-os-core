@@ -2065,6 +2065,25 @@ fn lock_screen_over_backdrop(
         }
     }
 
+    // Camera "Unavailable" caption below the camera disc, on the same
+    // baseline. The box has been measured into the frame since the pair was
+    // made symmetric, but this draw was never written, so the right-hand
+    // control showed no caption while its neighbour did.
+    if f.na_r.contains(x, y) {
+        if let Some(c) = test_text_aa(
+            x,
+            y,
+            f.na_r.x,
+            f.na_r.y,
+            type_scale::CAPTION,
+            LOCK_NA_TEXT,
+            ink,
+            color,
+        ) {
+            return c;
+        }
+    }
+
     // 6. Flashlight / torch control on the left (cx = 72, cy = 1350).
     if let Some(disc) = lock_button_disc(x, y, LOCK_BTN_L_CX, color) {
         if lock_torch_glyph_pixel(x, y) {

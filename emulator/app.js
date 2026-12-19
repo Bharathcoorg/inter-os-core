@@ -425,6 +425,10 @@ document.addEventListener('DOMContentLoaded', () => {
     'reg-efer': ['EFER']
   };
 
+  // Set once the guest registry has answered; gates the Packages tab's
+  // registry poll so a booting guest is not fetched (and failed) every cycle.
+  let guestAppsReady = false;
+
   function updateHardwareProfilerUI(data) {
     if (!data) return;
     const isAlive = !!data.qemu_alive;
@@ -433,16 +437,27 @@ document.addEventListener('DOMContentLoaded', () => {
     // device, and calling that "Standby" would be a claim in the other
     // direction.
     const isUnknown = !isAlive && data.device_state === 'unknown';
+    // WHY "Booting" is its own label: a live QEMU whose launcher has not
+    // presented yet is neither standby nor online, and the pill used to say
+    // "Standby" for it whenever a poll landed before readiness — while the
+    // metrics already showed frames flowing. Alive-but-not-ready is booting.
+    const isBootingNow = isAlive && data.launcher_ready === false;
+    if (data.launcher_ready) guestAppsReady = true;
+    else if (!isAlive) guestAppsReady = false;
 
-    // 1. Header Global Status (Simple & Clean: Online vs Standby)
+    // 1. Header Global Status (Online vs Booting vs Standby)
     if (qemuGlobalText) {
-      qemuGlobalText.textContent = isAlive ? 'Online' : (isUnknown ? 'Unknown' : 'Standby');
+      qemuGlobalText.textContent = isAlive
+        ? (isBootingNow ? 'Booting' : 'Online')
+        : (isUnknown ? 'Unknown' : 'Standby');
     }
     if (qemuGlobalDot) {
       if (isAlive) {
         qemuGlobalDot.classList.add('pulse');
-        qemuGlobalDot.style.background = '#10B981';
-        qemuGlobalDot.style.boxShadow = '0 0 6px rgba(16, 185, 129, 0.6)';
+        qemuGlobalDot.style.background = isBootingNow ? '#F59E0B' : '#10B981';
+        qemuGlobalDot.style.boxShadow = isBootingNow
+          ? '0 0 6px rgba(245, 158, 11, 0.6)'
+          : '0 0 6px rgba(16, 185, 129, 0.6)';
       } else {
         qemuGlobalDot.classList.remove('pulse');
         qemuGlobalDot.style.background = isUnknown ? '#A1A1AA' : '#71717A';
@@ -456,7 +471,7 @@ document.addEventListener('DOMContentLoaded', () => {
         qemuGlobalStatus.classList.remove('online');
       }
       qemuGlobalStatus.title = isAlive
-        ? `QEMU Microkernel: ${data.status ?? 'status unavailable'} (Mode: ${data.mode ?? 'mode unavailable'})`
+        ? `QEMU Microkernel: ${data.status ?? 'status unavailable'} (Mode: ${data.mode ?? 'mode unavailable'})${isBootingNow ? ' — launcher not ready yet' : ''}`
         : (isUnknown
             ? `QEMU Microkernel: ${data.device_reason ?? 'state unknown'}`
             : 'QEMU Microkernel: Standby');
@@ -568,7 +583,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  // One telemetry poll in flight at a time: the endpoint can take seconds
+  // while the monitor is slow, and a 1.5 s interval that ignored that piled
+  // up overlapping polls whose replies arrived long after their moment.
+  let telemetryInFlight = false;
   async function fetchHardwareTelemetry() {
+    if (telemetryInFlight) return;
+    telemetryInFlight = true;
     try {
       const res = await fetch('/api/qemu/telemetry');
       if (res.ok) {
@@ -585,6 +606,8 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (e) {
       updateHardwareProfilerUI({ qemu_alive: false, status: 'offline' });
       updateGuestBootSurface({ qemuAlive: false, launcherReady: false });
+    } finally {
+      telemetryInFlight = false;
     }
   }
 
@@ -1694,6 +1717,7 @@ document.addEventListener('DOMContentLoaded', () => {
     logConsole('warn', '[BOOT] Booting InterOS Sovereign Microkernel...');
     showToast('Booting InterOS...');
 
+    let bootFailure = null;
     try {
       const resp = await fetch('/api/qemu/launch', {
         method: 'POST',
@@ -1704,11 +1728,30 @@ document.addEventListener('DOMContentLoaded', () => {
       if (data.success) {
         logConsole('ok', `[BOOT_OK] ${data.message}`);
       } else {
-        logConsole('err', `[BOOT_FAIL] ${data.message || 'Failed to start QEMU'}`);
+        bootFailure = data.message || 'Failed to start QEMU';
+        logConsole('err', `[BOOT_FAIL] ${bootFailure}`);
       }
     } catch (e) {
+      bootFailure = e.message;
       logConsole('err', `[BOOT_ERROR] ${e.message}`);
     }
+
+    if (bootFailure) {
+      // WHY the failure is shown where the eye already is: the standby card
+      // is the surface a person stares at when boot does not happen, and the
+      // refusal used to live only in the (collapsed) console behind a
+      // 500 the page never surfaced — the device simply stayed on
+      // "Standby" with no reason anywhere on screen. Polling readiness for
+      // a guest that never launched is stopped too.
+      isBooting = false;
+      if (bootCheckInterval) clearInterval(bootCheckInterval);
+      showToast(`Boot failed: ${bootFailure}`);
+      const noSignalSub = document.querySelector('#scanout-no-signal .no-signal-sub');
+      if (noSignalSub) noSignalSub.textContent = `Boot failed — ${bootFailure}`;
+      return;
+    }
+    const noSignalSub = document.querySelector('#scanout-no-signal .no-signal-sub');
+    if (noSignalSub) noSignalSub.textContent = 'Standby — boot the device to start the live scanout';
 
     if (bootCheckInterval) clearInterval(bootCheckInterval);
     bootCheckInterval = setInterval(checkLauncherBootReady, 400);
@@ -1765,6 +1808,16 @@ document.addEventListener('DOMContentLoaded', () => {
       e.preventDefault();
       handlePowerAction();
     });
+  });
+
+  // The standby card's own Boot affordance: the power icon boots a dead
+  // device too (handlePowerAction above), but nothing about its glyph says
+  // so, and a first-time user staring at "boot the device" had no labelled
+  // control to press. This button says what it does.
+  document.getElementById('btn-boot-device')?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    bootMicrokernel();
   });
 
   // Hardware Volume Buttons Action
@@ -2175,6 +2228,14 @@ document.addEventListener('DOMContentLoaded', () => {
   // --- Installed Package Catalog (Packages tab) ---
   function populatePackagesTable() {
     if (!packagesTableBody) return;
+    // WHY gated on readiness: before the launcher presents, the registry
+    // endpoint answers 503 by design (there is no registry to read yet),
+    // and fetching anyway put a failed request in the console on every
+    // cycle of the boot window. The local rows render regardless.
+    if (!guestAppsReady) {
+      renderPackagesRows();
+      return;
+    }
     fetch('/api/apps/list')
       .then(r => r.json())
       .then(data => {

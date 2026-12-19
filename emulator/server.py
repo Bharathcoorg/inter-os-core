@@ -2053,6 +2053,11 @@ def send_qemu_monitor_cmd(cmd_str, host='127.0.0.1', port=None, timeout=0.8):
     if port is None:
         port = (SUPPORTED_PROFILES.get(active_profile_key, {}).get("monitor") or {}).get("port") or MONITOR_PORT
     with _persistent_monitor_lock:
+        # The socket timeout bounds one recv, not the read: a monitor that
+        # trickles bytes without ever sending its prompt reset the clock on
+        # every chunk and held this lock (and every telemetry poll behind
+        # it) indefinitely. The deadline bounds the whole read instead.
+        deadline = time.time() + max(2.0, timeout * 4)
         for attempt in range(2):
             if _persistent_monitor_sock is None:
                 try:
@@ -2061,6 +2066,8 @@ def send_qemu_monitor_cmd(cmd_str, host='127.0.0.1', port=None, timeout=0.8):
                     s.connect((host, port))
                     banner = b''
                     while b'(qemu)' not in banner:
+                        if time.time() >= deadline:
+                            raise TimeoutError("timed out waiting for the QEMU monitor banner")
                         chunk = s.recv(1024)
                         if not chunk: break
                         banner += chunk
@@ -2071,9 +2078,12 @@ def send_qemu_monitor_cmd(cmd_str, host='127.0.0.1', port=None, timeout=0.8):
                         return False, str(e)
                     continue
             try:
+                _persistent_monitor_sock.settimeout(timeout)
                 _persistent_monitor_sock.sendall(cmd_str.strip().encode('utf-8') + b'\n')
                 resp = b''
                 while b'(qemu)' not in resp:
+                    if time.time() >= deadline:
+                        raise TimeoutError("timed out waiting for the QEMU monitor reply")
                     chunk = _persistent_monitor_sock.recv(4096)
                     if not chunk:
                         raise ConnectionResetError("QEMU monitor closed connection")
@@ -7374,6 +7384,16 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
 class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        # A client that navigates away or reloads mid-response aborts the
+        # write; that is the ordinary end of a Studio request, not a server
+        # fault. The default handler prints a full traceback per abort,
+        # which buried every real error under disconnect noise.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionAbortedError, BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
 
 
 if __name__ == '__main__':
