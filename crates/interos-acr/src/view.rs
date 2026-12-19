@@ -154,6 +154,21 @@ pub enum MotionAction {
     Cancel = 3,
 }
 
+/// A transient message an application asked the platform to display with
+/// `Toast.show`, carried by the view that presents the application's surface
+/// rather than by the application's view hierarchy.
+///
+/// WHY it is not a child of the root view: a toast is not laid out in the
+/// application's content flow. Adding it as a child would shift every sibling
+/// and let the layout pass place it wherever the flow happened to put it,
+/// where Android shows it floating over the content. It is therefore held
+/// beside the hierarchy and drawn last, over everything else, and it is
+/// dropped again by simply rebuilding the presented view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastOverlay {
+    pub text: String,
+}
+
 /// MotionEvent representing a user touch gesture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MotionEvent {
@@ -255,6 +270,10 @@ pub struct View {
     pub pending_seek_change: Option<(i32, u32, u32)>,
     pub on_item_click_callback: Option<u32>,
     pub pending_item_click: Option<(i32, usize, u32)>,
+    /// Message the application asked the platform to show (`Toast.show`).
+    /// `None` means nothing is on screen; this is presentation state, so it
+    /// takes no part in measure or layout.
+    pub toast_overlay: Option<ToastOverlay>,
 }
 
 #[inline(always)]
@@ -305,7 +324,57 @@ impl View {
             pending_seek_change: None,
             on_item_click_callback: None,
             pending_item_click: None,
+            toast_overlay: None,
         }
+    }
+
+    /// Attaches a toast overlay to this view, replacing any toast already
+    /// showing: a new `Toast.show` takes the place of the previous one, as it
+    /// does on a device, where only one toast is on screen at a time.
+    pub fn show_toast_overlay(&mut self, text: &str) {
+        self.toast_overlay = Some(ToastOverlay {
+            text: String::from(text),
+        });
+    }
+
+    /// Draws the toast overlay over this view's own bounds.
+    ///
+    /// WHY it is drawn here and not by the caller: the overlay belongs to the
+    /// view that presents the application's surface, so only that view carries
+    /// it, and it must land after every child is drawn or the application's
+    /// own content would cover it.
+    fn draw_toast_overlay(&self, draw_list: &mut DrawList) {
+        let Some(toast) = self.toast_overlay.as_ref() else {
+            return;
+        };
+        if toast.text.is_empty() {
+            return;
+        }
+        let w = self.bounds.width();
+        let h = self.bounds.height();
+        if w == 0 || h == 0 {
+            return;
+        }
+        // A plate two thirds of the way across and 48px tall, centred, near
+        // the bottom of the presenting surface -- where a device puts it.
+        let toast_w = (((w as u64) * 2 / 3).max(64).min(w as u64)) as u32;
+        let toast_h = 48u32.min(h);
+        let toast_x = self.bounds.left + ((w - toast_w) / 2) as i32;
+        let toast_y = self.bounds.bottom - toast_h as i32;
+        let _ = draw_list.push(DrawOp::FillRect {
+            x: toast_x,
+            y: toast_y,
+            width: toast_w,
+            height: toast_h,
+            color: 0xFF303030,
+        });
+        let _ = draw_list.push(DrawOp::DrawText {
+            x: toast_x + 12,
+            y: toast_y + ((toast_h as i32) - 14) / 2,
+            text: toast.text.clone(),
+            color: 0xFFFFFFFF,
+            size: 14,
+        });
     }
 
     /// Installs the application-defined click callback (a DEX method handle).
@@ -721,10 +790,19 @@ impl View {
                         child.layout(cl, ct, cr, cb);
                     }
                     ViewGroupKind::ScrollView => {
+                        // WHY cur_y advances exactly as the ListView arm
+                        // does: a ScrollView stacks its children down the
+                        // content column, so each child starts below the one
+                        // before it. The old arm left cur_y untouched, so
+                        // every child was placed at the same inner_top and
+                        // children after the first were drawn on top of it --
+                        // invisible, and unreachable by scrolling because
+                        // max_scroll_y measured only the tallest child.
                         let child_top = ct - self.scroll_y;
                         let cr = (cl + cw).min(inner_right);
                         let cb = child_top + ch;
                         child.layout(cl, child_top, cr, cb);
+                        cur_y = ct + ch + (child.margins.bottom as i32);
                     }
                     ViewGroupKind::ListView => {
                         let child_top = ct - self.scroll_y;
@@ -764,6 +842,9 @@ impl View {
                 child.draw(draw_list);
             }
             let _ = draw_list.push(DrawOp::PopClip);
+            // Outside the clip: a toast drawn while this container is clipped
+            // would be cut off by this container's own bounds.
+            self.draw_toast_overlay(draw_list);
             return;
         }
 
@@ -992,6 +1073,9 @@ impl View {
                 child.draw(draw_list);
             }
         }
+
+        // 4. Draw the toast overlay last, over this view's own content.
+        self.draw_toast_overlay(draw_list);
     }
 
     /// Dispatches a touch MotionEvent down the view hierarchy.
@@ -1145,11 +1229,22 @@ impl View {
         };
         let viewport_h = self.bounds.height()
             .saturating_sub(self.padding.top + self.padding.bottom) as i32;
-        let content_h = children
-            .iter()
-            .map(|c| c.measured_height as i32)
-            .max()
-            .unwrap_or(0);
+        // WHY the children are summed instead of reduced to the tallest: the
+        // layout arm above stacks every child below the previous one, so the
+        // column a ScrollView scrolls over is the sum of their heights plus
+        // their margins, not the height of the tallest one. Taking the
+        // maximum under-reported the range, and the bottom of the content
+        // could not be scrolled to. Padding is counted on both sides because
+        // it is part of the content and the viewport is measured with the
+        // same padding already removed.
+        let mut content_h: i32 = (self.padding.top + self.padding.bottom) as i32;
+        for child in children.iter() {
+            if child.visibility == ViewVisibility::Gone {
+                continue;
+            }
+            content_h = content_h.saturating_add(child.measured_height as i32);
+            content_h = content_h.saturating_add((child.margins.top + child.margins.bottom) as i32);
+        }
         content_h.saturating_sub(viewport_h).max(0)
     }
 
@@ -1327,6 +1422,170 @@ mod tests {
         assert_eq!(sv.scroll_y, 600);
         assert!(sv.dispatch_scroll(150, 200, -10_000));
         assert_eq!(sv.scroll_y, 0);
+    }
+
+    #[test]
+    fn scroll_view_stacks_multiple_children_and_reports_the_summed_scroll_range() {
+        // WHAT THIS IS FOR: a ScrollView with more than one child must stack
+        // them down its content column and report a scroll range that covers
+        // the whole column. The first version placed every child at the same
+        // inner_top -- each child drawn over the one before it -- and took the
+        // tallest child's height as the range, so the lower children could be
+        // neither seen nor scrolled to.
+        let mut sv = View::new(
+            1,
+            ViewType::ViewGroup {
+                kind: ViewGroupKind::ScrollView,
+                children: Vec::new(),
+            },
+        );
+        let mut first = View::text_view(2, "First", 16, 0xFFFFFFFF);
+        first.layout_height = LayoutDimension::Exact(200);
+        let mut second = View::text_view(3, "Second", 16, 0xFFFFFFFF);
+        second.layout_height = LayoutDimension::Exact(300);
+        sv.add_child(first);
+        sv.add_child(second);
+
+        // Viewport 400px tall, content column 500px tall.
+        sv.measure(
+            MeasureSpec::make(300, MeasureMode::Exactly),
+            MeasureSpec::make(400, MeasureMode::Exactly),
+        );
+        sv.layout(0, 0, 300, 400);
+
+        let (top_first, bottom_first, top_second, bottom_second) =
+            if let ViewType::ViewGroup { children, .. } = &sv.view_type {
+                (
+                    children[0].bounds.top,
+                    children[0].bounds.bottom,
+                    children[1].bounds.top,
+                    children[1].bounds.bottom,
+                )
+            } else {
+                panic!("expected ViewGroup");
+            };
+
+        // Stacked, not overlapping: the second child starts where the first ends.
+        assert_eq!(top_first, 0);
+        assert_eq!(bottom_first, 200);
+        assert_eq!(top_second, 200);
+        assert_eq!(bottom_second, 500);
+
+        // The range is the summed column (200 + 300) minus the viewport (400).
+        assert_eq!(sv.max_scroll_y(), 100);
+
+        // Scrolling to the end of that range lands the last child's bottom on
+        // the viewport's bottom edge, so nothing is left below the fold.
+        assert!(sv.dispatch_scroll(150, 200, 10_000));
+        assert_eq!(sv.scroll_y, 100);
+        if let ViewType::ViewGroup { children, .. } = &sv.view_type {
+            assert_eq!(children[0].bounds.top, -100);
+            assert_eq!(children[1].bounds.top, 100);
+            assert_eq!(children[1].bounds.bottom, 400);
+        } else {
+            panic!("expected ViewGroup");
+        }
+
+        // Scrolling back to the top restores the stacked layout.
+        assert!(sv.dispatch_scroll(150, 200, -10_000));
+        assert_eq!(sv.scroll_y, 0);
+        if let ViewType::ViewGroup { children, .. } = &sv.view_type {
+            assert_eq!(children[0].bounds.top, 0);
+            assert_eq!(children[1].bounds.top, 200);
+        } else {
+            panic!("expected ViewGroup");
+        }
+    }
+
+    #[test]
+    fn toast_overlay_draws_over_the_presenting_surface_content() {
+        // WHAT THIS IS FOR: `Toast.show` used to record the message in the VM
+        // and stop there -- nothing drew it, so the application was told its
+        // toast was on screen and no person could see it. The overlay is
+        // therefore emitted by the presenting view itself, after its own
+        // content, so the message reaches the buffer the compositor scans
+        // out.
+        let mut root = View::linear_layout(1, true);
+        root.layout_width = LayoutDimension::MatchParent;
+        root.layout_height = LayoutDimension::MatchParent;
+        root.background_color = Some(0xFF181818);
+        root.add_child(View::text_view(2, "Settings", 16, 0xFFFFFFFF));
+        root.measure(MeasureSpec::exactly(300), MeasureSpec::exactly(400));
+        root.layout(0, 0, 300, 400);
+
+        let mut plain = DrawList::new();
+        root.draw(&mut plain);
+        assert_eq!(
+            plain
+                .ops()
+                .iter()
+                .filter(|op| matches!(op, DrawOp::DrawText { .. }))
+                .count(),
+            1,
+            "before a toast is shown, only the application's own text is drawn"
+        );
+
+        root.show_toast_overlay("Saved to Gallery");
+        let mut with_toast = DrawList::new();
+        root.draw(&mut with_toast);
+
+        let toast_drawn = with_toast.ops().iter().enumerate().any(|(idx, op)| {
+            matches!(op, DrawOp::DrawText { text, .. } if text == "Saved to Gallery")
+                && idx
+                    > with_toast
+                        .ops()
+                        .iter()
+                        .position(|o| matches!(o, DrawOp::DrawText { text, .. } if text == "Settings"))
+                        .unwrap_or(usize::MAX)
+        });
+        assert!(
+            toast_drawn,
+            "the toast must be drawn, and after the application's own text so it lands on top"
+        );
+
+        let plate = with_toast
+            .ops()
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::FillRect { y, height, .. } if *height == 48 => Some(*y),
+                _ => None,
+            });
+        assert_eq!(
+            plate,
+            Some(352),
+            "the toast plate sits against the bottom of the presenting surface"
+        );
+    }
+
+    #[test]
+    fn toast_overlay_survives_a_scroll_view_presenting_surface() {
+        // WHY this case is separate: `View::draw` returns early for a
+        // ScrollView root after popping its clip, and a toast drawn before
+        // that pop would be cut off by the container's own bounds.
+        let mut root = View::new(
+            1,
+            ViewType::ViewGroup {
+                kind: ViewGroupKind::ScrollView,
+                children: Vec::new(),
+            },
+        );
+        root.add_child(View::text_view(2, "Long list", 16, 0xFFFFFFFF));
+        root.measure(MeasureSpec::exactly(300), MeasureSpec::exactly(400));
+        root.layout(0, 0, 300, 400);
+        root.show_toast_overlay("Synced");
+
+        let mut dl = DrawList::new();
+        root.draw(&mut dl);
+        let toast_idx = dl
+            .ops()
+            .iter()
+            .position(|op| matches!(op, DrawOp::DrawText { text, .. } if text == "Synced"));
+        let pop_idx = dl.ops().iter().position(|op| matches!(op, DrawOp::PopClip));
+        assert!(toast_idx.is_some(), "the toast must be drawn");
+        assert!(
+            toast_idx > pop_idx,
+            "the toast must be drawn outside the ScrollView's clip"
+        );
     }
 
     #[test]

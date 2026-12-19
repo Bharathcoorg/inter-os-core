@@ -223,6 +223,10 @@ pub fn dispatch(
     let class = class_name.strip_prefix('L').and_then(|s| s.strip_suffix(';')).unwrap_or(class_name);
 
     match class {
+        // SHADOWED for guest dispatch: the VM's framework match
+        // (crates/interos-acr/src/runtime.rs, `dispatch_framework_method_inner`,
+        // the "android/util/Log" arm) handles android/util/Log itself; this arm
+        // only serves direct callers of this pure surface.
         "android/util/Log" if matches!(method_name, "v" | "d" | "i" | "w" | "e") => {
             // Android apps are untrusted: logs must not become an unbounded kernel heap sink.
             const MAX_LOG_ENTRIES: usize = 64;
@@ -238,6 +242,13 @@ pub fn dispatch(
             Ok(AndroidFrameworkResult::Return(0))
         }
         // UI Lifecycle: android/app/Activity
+        //
+        // SHADOWED for guest dispatch: the VM's framework match
+        // (crates/interos-acr/src/runtime.rs, `dispatch_framework_method_inner`,
+        // the "android/app/Activity" arms) records lifecycle transitions in the
+        // VM's own `activity_lifecycle` state and routes the remaining methods
+        // to `dispatch_context_method`. The LIFECYCLE_MANAGER static below is a
+        // separate state store for direct callers of this pure surface.
         "android/app/Activity" => {
             match method_name {
                 "onCreate" => {
@@ -291,8 +302,21 @@ pub fn dispatch(
             }
         }
         // Context and Service Surface Resolution
+        //
+        // SHADOWED for guest dispatch: the VM routes android/content/Context
+        // (and ContextWrapper/ContextThemeWrapper/Application) to its own
+        // `dispatch_context_method` (crates/interos-acr/src/runtime.rs, the
+        // "android/content/Context" arm of `dispatch_framework_method_inner`),
+        // and that match answers getSystemService and getFilesDir itself,
+        // failing closed on methods it does not implement. This arm only
+        // serves direct callers of this pure surface.
         "android/content/Context" => {
             match method_name {
+                // The live path (runtime.rs `dispatch_context_method`,
+                // "getSystemService") allocates a service object in the VM
+                // object heap and returns its object id. This arm returns a
+                // fixed service-handle value instead; it must not be mistaken
+                // for the object id the guest actually holds.
                 "getSystemService" => {
                     let service_name = string_args.iter().flatten().copied().find(|s| !s.is_empty()).unwrap_or("");
                     if service_name.is_empty() {
@@ -304,21 +328,34 @@ pub fn dispatch(
                         Err(AndroidFrameworkError::UnsupportedApi)
                     }
                 }
+                // The live path (runtime.rs `dispatch_context_method`,
+                // "getFilesDir") answers with the app's per-app
+                // `private_data_dir`, falling back to "/data/data/files" only
+                // while that field is empty. That field lives in VM state this
+                // pure function cannot see, so the constant below is kept as
+                // the VM's own empty-state fallback and marked: it is NOT the
+                // live per-app answer, and inventing an app package name here
+                // would fake a path the runtime never assigned.
                 "getFilesDir" => Ok(AndroidFrameworkResult::ReturnString("/data/data/files")),
-                "getDataDir" => Ok(AndroidFrameworkResult::ReturnString("/data/data")),
+                // The live path has no getDataDir arm at all
+                // (runtime.rs `dispatch_context_method` fails closed on it),
+                // so this arm refuses too; answering a directory here would
+                // fabricate one on any future reordering of the VM match.
+                "getDataDir" => Err(AndroidFrameworkError::UnsupportedApi),
                 _ => Err(AndroidFrameworkError::UnsupportedApi),
             }
         }
         // Service calls: NotificationManager
         //
-        // WHY this fails closed: this crate holds no notification service. The
-        // call used to write a log line and answer 0, which is the Android
-        // shape of "the notification was posted" -- but nothing was posted,
-        // so the app was told a notification existed that no person could ever
-        // see, and the log line was the only trace of it. The kernel's own
-        // Android surface posts through the platform notification manager;
-        // until this runtime is wired to one, the honest answer is that the
-        // service is unavailable.
+        // SHADOWED for guest dispatch: the VM's framework match
+        // (crates/interos-acr/src/runtime.rs, `dispatch_framework_method_inner`,
+        // the "android/app/NotificationManager" arm) records Notification
+        // objects in the VM's own object heap. This pure surface holds no
+        // notification service of its own, so for its direct callers it fails
+        // closed: the call used to write a log line and answer 0, which is the
+        // Android shape of "the notification was posted" -- but nothing was
+        // posted, so the app was told a notification existed that no person
+        // could ever see, and the log line was the only trace of it.
         "android/app/NotificationManager" => {
             if matches!(method_name, "notify" | "cancel") {
                 push_bounded_log(
@@ -348,6 +385,12 @@ pub fn dispatch(
         // surface has no AudioTrack arm at all and refuses it the same way.
         "android/media/AudioTrack" => Err(AndroidFrameworkError::UnsupportedApi),
         // Service calls: CameraManager
+        //
+        // LIVE arm: the VM has no native CameraManager methods, so guest calls
+        // reach this surface -- but only after the VM's permission gate
+        // (runtime.rs `required_permission_for` plus the `granted_permissions`
+        // check in `dispatch_framework_method_inner`) has verified the
+        // android.permission.CAMERA capability.
         "android/hardware/camera2/CameraManager" => {
             match method_name {
                 "getCameraIdList" => Ok(AndroidFrameworkResult::Return(0)), // 0 cameras (Platform truth)
@@ -363,30 +406,61 @@ pub fn dispatch(
             }
         }
         // Service calls: TelephonyManager
+        //
+        // WHY these answers are the broker's answers and not this file's own
+        // constants: this crate is unprivileged Ring-3 userspace and depends
+        // only on `interos-android-format` and `spin` (crates/interos-acr/
+        // Cargo.toml), so it cannot read `kernel::telephony::SOVEREIGN_SIM`
+        // the way the kernel's Android surface does (kernel/src/compat/android/
+        // framework.rs, TelephonyManager arm, which maps the real SimStatus --
+        // NoSim -> SIM_STATE_ABSENT -- and returns the real carrier string).
+        // On this platform no baseband modem is present and no SIM profile is
+        // provisioned: kernel/src/telephony/mod.rs `init()` (and the reset at
+        // the end of its self-test) leaves `hardware_present = false` and
+        // `SimStatus::NoSim`. The only device state this crate holds is its
+        // own Binder broker, and the broker answers `getSimState` with
+        // SIM_STATE_UNKNOWN (0) and `getNetworkOperator` with an empty string
+        // (crates/interos-acr/src/binder.rs, the HANDLE_TELEPHONY arm,
+        // transactions 2 and 3). This surface used to answer SIM_STATE_READY
+        // (5) and "InterOS Sovereign" from constants -- a SIM card and a
+        // carrier that do not exist on this hardware, which apps gate features
+        // on -- so it now answers exactly what the broker answers.
         "android/telephony/TelephonyManager" => {
             match method_name {
-                "getNetworkOperator" => {
-                    Ok(AndroidFrameworkResult::ReturnString("InterOS Sovereign"))
-                }
-                "getSimState" => {
-                    // 5 = SIM_STATE_READY
-                    Ok(AndroidFrameworkResult::Return(5))
-                }
+                // Agrees with the broker: no operator is reported.
+                "getNetworkOperator" => Ok(AndroidFrameworkResult::ReturnString("")),
+                // Agrees with the broker: SIM_STATE_UNKNOWN (0). This runtime
+                // claims no SIM state it cannot observe -- never READY.
+                "getSimState" => Ok(AndroidFrameworkResult::Return(0)),
                 // Zero Ambient Authority: hardware identifiers denied
                 "getDeviceId" | "getImei" | "getLine1Number" => Err(AndroidFrameworkError::PermissionDenied),
                 _ => Err(AndroidFrameworkError::UnsupportedApi),
             }
         }
         // Service calls: ConnectivityManager
+        //
+        // SHADOWED for guest dispatch: the VM's own framework match
+        // (crates/interos-acr/src/runtime.rs, `dispatch_framework_method_inner`,
+        // the "android/net/ConnectivityManager" arm) answers getActiveNetwork
+        // and its siblings first, and it answers 0 -- no active network is
+        // reported by this runtime. This arm used to say 1, so a reordering of
+        // the VM match would have silently handed the guest a network that
+        // exists on neither path; it now agrees with the live answer.
         "android/net/ConnectivityManager" => {
             match method_name {
                 "getActiveNetwork" => {
-                    Ok(AndroidFrameworkResult::Return(1))
+                    Ok(AndroidFrameworkResult::Return(0))
                 }
                 _ => Err(AndroidFrameworkError::UnsupportedApi),
             }
         }
         // Service calls: LocationManager
+        //
+        // LIVE arm: the VM has no native LocationManager methods, so guest
+        // calls reach this surface -- but only after the VM's permission gate
+        // (runtime.rs `required_permission_for` plus the `granted_permissions`
+        // check in `dispatch_framework_method_inner`) has verified the
+        // android.permission.ACCESS_FINE_LOCATION capability.
         //
         // WHY these answer "no": the device has no location provider and no
         // satellite fix. The answer used to be 1 -- provider "enabled" and a
@@ -426,6 +500,12 @@ pub fn dispatch(
             }
         }
         // Standard Java Library APIs: java/lang/String
+        //
+        // SHADOWED for guest dispatch: the VM's framework match
+        // (crates/interos-acr/src/runtime.rs, `dispatch_framework_method_inner`,
+        // the "java/lang/String" | "java/lang/CharSequence" arm) answers string
+        // methods against the guest's real strings. These stubs are dead for
+        // guest dispatch and only serve direct callers of this pure surface.
         "java/lang/String" => {
             match method_name {
                 "length" => {
@@ -456,6 +536,11 @@ pub fn dispatch(
             }
         }
         // Standard Java Library APIs: java/lang/StringBuilder
+        //
+        // SHADOWED for guest dispatch: the VM's framework match
+        // (crates/interos-acr/src/runtime.rs, `dispatch_framework_method_inner`,
+        // the "java/lang/StringBuilder" | "java/lang/StringBuffer" arm) answers
+        // against the guest's real builder state. Dead for guest dispatch.
         "java/lang/StringBuilder" => {
             match method_name {
                 "<init>" => Ok(AndroidFrameworkResult::Return(0)),
@@ -478,6 +563,12 @@ pub fn dispatch(
             }
         }
         // Standard Java Library APIs: java/lang/Integer, Long, Boolean
+        //
+        // SHADOWED for guest dispatch: the VM's framework match
+        // (crates/interos-acr/src/runtime.rs, `dispatch_framework_method_inner`,
+        // the "java/lang/Integer", "java/lang/Long" and "java/lang/Boolean"
+        // arms) boxes and unboxes the guest's real register values. Dead for
+        // guest dispatch.
         "java/lang/Integer" | "java/lang/Long" => {
             match method_name {
                 "valueOf" => {
@@ -506,6 +597,11 @@ pub fn dispatch(
             }
         }
         // Standard Java Reflection: java/lang/Class
+        //
+        // SHADOWED for guest dispatch: the VM's framework match
+        // (crates/interos-acr/src/runtime.rs, `dispatch_framework_method_inner`,
+        // the "java/lang/Class" arm) resolves classes against the loaded DEXes
+        // and its reflection machinery. Dead for guest dispatch.
         "java/lang/Class" => {
             match method_name {
                 "forName" => Ok(AndroidFrameworkResult::Return(1)),
@@ -522,6 +618,13 @@ pub fn dispatch(
             }
         }
         // Collections: java/util/ArrayList
+        //
+        // SHADOWED for guest dispatch: the VM's framework match
+        // (crates/interos-acr/src/runtime.rs, `dispatch_framework_method_inner`,
+        // the "java/util/ArrayList" arm) keeps the guest's real list state --
+        // its tests add elements and read them back. These stubs (add always
+        // succeeding, size always 0) are dead for guest dispatch and must never
+        // be reached by a match reordering: they would erase real guest state.
         "java/util/ArrayList" => {
             match method_name {
                 "<init>" => Ok(AndroidFrameworkResult::Return(0)),
@@ -534,6 +637,12 @@ pub fn dispatch(
             }
         }
         // Android Intent: android/content/Intent
+        //
+        // SHADOWED for guest dispatch: the VM's framework match
+        // (crates/interos-acr/src/runtime.rs, `dispatch_framework_method_inner`,
+        // the "android/content/Intent" arm) keeps the guest's real intent
+        // state -- action, categories and typed extras. Dead for guest
+        // dispatch; on a match reordering these stubs would erase it.
         "android/content/Intent" => {
             match method_name {
                 "<init>" => Ok(AndroidFrameworkResult::Return(0)),
@@ -545,13 +654,31 @@ pub fn dispatch(
                 _ => Err(AndroidFrameworkError::UnsupportedApi),
             }
         }
-        // Unimplemented UI widgets, layout engines, and asynchronous message handlers
-        // FAIL CLOSED by design — they must NEVER fabricate synthetic success.
+        // Unimplemented UI widgets: FAIL CLOSED by design — they must NEVER
+        // fabricate synthetic success.
+        //
+        // LIVE backstop: the VM's `try_dispatch_view_method`
+        // (crates/interos-acr/src/runtime.rs, the view match keyed on
+        // "android/view/View" | "android/widget/TextView" | ...) answers the
+        // view methods it recognizes from the VM's real view state, and the
+        // VM's framework match has no arm for these classes, so methods the
+        // view dispatcher does not recognize fall all the way through to here.
+        // android/view/SurfaceView is not in the VM's view dispatcher at all,
+        // so every SurfaceView method reaches this arm. Refusing is the live
+        // answer for those methods.
         "android/view/View"
         | "android/view/SurfaceView"
         | "android/widget/TextView"
-        | "android/widget/Button"
-        | "android/os/Bundle"
+        | "android/widget/Button" => Err(AndroidFrameworkError::UnsupportedApi),
+        // Asynchronous message handlers and complex guest structures:
+        //
+        // SHADOWED for guest dispatch: the VM's framework match
+        // (crates/interos-acr/src/runtime.rs, `dispatch_framework_method_inner`,
+        // the "android/os/Bundle", "android/os/Looper" and "android/os/Handler"
+        // arms) keeps the guest's real bundle, looper and handler state and
+        // fails closed on methods it does not implement. Dead for guest
+        // dispatch; they must never fabricate synthetic success either.
+        "android/os/Bundle"
         | "android/os/Looper"
         | "android/os/Handler" => Err(AndroidFrameworkError::UnsupportedApi),
         _ => Err(AndroidFrameworkError::UnsupportedApi),
@@ -711,16 +838,25 @@ mod tests {
             Err(AndroidFrameworkError::UnsupportedApi)
         );
 
-        // 4. TelephonyManager getSimState and getNetworkOperator
-        let sim_res = dispatch("Landroid/telephony/TelephonyManager;", "getSimState", &[], &mut logs);
-        assert!(matches!(sim_res, Ok(AndroidFrameworkResult::Return(_))));
+        // 4. TelephonyManager getSimState and getNetworkOperator -- this
+        // runtime attaches no modem, so the surface answers what the binder's
+        // telephony broker answers: SIM_STATE_UNKNOWN and no operator (see
+        // the_telephony_surface_agrees_with_the_telephony_broker_and_reports_no_sim).
+        assert_eq!(
+            dispatch("Landroid/telephony/TelephonyManager;", "getSimState", &[], &mut logs),
+            Ok(AndroidFrameworkResult::Return(0))
+        );
+        assert_eq!(
+            dispatch("Landroid/telephony/TelephonyManager;", "getNetworkOperator", &[], &mut logs),
+            Ok(AndroidFrameworkResult::ReturnString(""))
+        );
 
-        let op_res = dispatch("Landroid/telephony/TelephonyManager;", "getNetworkOperator", &[], &mut logs);
-        assert!(matches!(op_res, Ok(AndroidFrameworkResult::ReturnString(_))));
-
-        // 5. ConnectivityManager getActiveNetwork
-        let net_res = dispatch("Landroid/net/ConnectivityManager;", "getActiveNetwork", &[], &mut logs);
-        assert!(matches!(net_res, Ok(AndroidFrameworkResult::Return(0 | 1))));
+        // 5. ConnectivityManager getActiveNetwork -- agrees with the live VM
+        // answer (0: no active network is reported by this runtime).
+        assert_eq!(
+            dispatch("Landroid/net/ConnectivityManager;", "getActiveNetwork", &[], &mut logs),
+            Ok(AndroidFrameworkResult::Return(0))
+        );
 
         // 6. Context files directory
         assert_eq!(
@@ -911,6 +1047,106 @@ mod tests {
             Ok(AndroidFrameworkResult::Return(0)),
             "no last known location exists on this device"
         );
+    }
+
+    #[test]
+    fn the_telephony_surface_agrees_with_the_telephony_broker_and_reports_no_sim() {
+        let mut logs = Vec::new();
+
+        // The binder's telephony broker is this crate's own account of the
+        // device. No baseband modem is attached and no SIM profile is
+        // provisioned, so the broker reports no SIM state it could observe
+        // and names no operator.
+        let mut broker = crate::binder::AidlServiceManager::new();
+        let mut caps = interos_android_format::manifest::CapabilityTable::new(8);
+        caps.insert(interos_android_format::manifest::Capability {
+            id: interos_android_format::manifest::CapabilityId(1),
+            cap_type: interos_android_format::manifest::CapabilityType::IpcSend,
+            rights: interos_android_format::manifest::Rights::WRITE,
+            object_id: crate::binder::binder_service_object(crate::binder::HANDLE_TELEPHONY),
+        })
+        .expect("a valid capability slot");
+        let mut request = [0u8; 128];
+        let mut writer = crate::binder::ParcelWriter::new(&mut request);
+        writer
+            .write_interface_token("com.android.internal.telephony.ITelephony")
+            .expect("the interface token must fit the request buffer");
+        let request_len = writer.len();
+        let mut reply = [0u8; 128];
+
+        // Broker transaction 2: getSimState.
+        let len = broker
+            .handle_aidl_transaction(
+                crate::binder::HANDLE_TELEPHONY,
+                2,
+                &request[..request_len],
+                &mut reply,
+                &caps,
+            )
+            .expect("the telephony broker must answer its own handle");
+        let mut reader = crate::binder::ParcelReader::new(&reply[..len]);
+        assert_eq!(
+            reader.read_i32(),
+            Some(crate::binder::EX_NONE),
+            "the broker reply must carry no exception"
+        );
+        let broker_sim_state = reader
+            .read_i32()
+            .expect("the broker must answer getSimState");
+        assert_ne!(
+            broker_sim_state, 5,
+            "the broker must not claim SIM_STATE_READY on a device with no modem"
+        );
+
+        // Broker transaction 3: getNetworkOperator.
+        let len = broker
+            .handle_aidl_transaction(
+                crate::binder::HANDLE_TELEPHONY,
+                3,
+                &request[..request_len],
+                &mut reply,
+                &caps,
+            )
+            .expect("the telephony broker must answer its own handle");
+        let mut reader = crate::binder::ParcelReader::new(&reply[..len]);
+        assert_eq!(
+            reader.read_i32(),
+            Some(crate::binder::EX_NONE),
+            "the broker reply must carry no exception"
+        );
+        let broker_operator = reader
+            .read_string16()
+            .expect("the operator string must parse")
+            .expect("the broker must answer getNetworkOperator");
+        assert!(
+            broker_operator.is_empty(),
+            "the broker must not name an operator on a device with no modem"
+        );
+
+        // The framework surface must say the same thing the broker says: two
+        // paths into the same runtime cannot disagree about the device. The
+        // old answers here -- SIM_STATE_READY (5) and "InterOS Sovereign" --
+        // fabricated a SIM card and a carrier this device does not have, and
+        // apps branch on SIM state.
+        assert_eq!(
+            dispatch("Landroid/telephony/TelephonyManager;", "getSimState", &[], &mut logs),
+            Ok(AndroidFrameworkResult::Return(broker_sim_state as u32)),
+            "the surface must agree with the broker instead of claiming a SIM"
+        );
+        match dispatch("Landroid/telephony/TelephonyManager;", "getNetworkOperator", &[], &mut logs) {
+            Ok(AndroidFrameworkResult::ReturnString(operator)) => {
+                assert_eq!(
+                    operator,
+                    broker_operator.as_str(),
+                    "the surface must agree with the broker's empty operator"
+                );
+                assert!(
+                    operator.is_empty(),
+                    "the surface must not name an operator on a device with no modem"
+                );
+            }
+            other => panic!("getNetworkOperator must answer like the broker, got {other:?}"),
+        }
     }
 
     #[test]

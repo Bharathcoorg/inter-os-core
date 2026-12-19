@@ -843,6 +843,41 @@ pub enum AudioTrackPlayState {
     Playing = 3,
 }
 
+/// The state of the device's real audio backend as far as this service can
+/// observe it.
+///
+/// `AidlServiceManager` is a Binder mediator, not an audio device: it owns no
+/// PCM sink and no mixer. InterOS Core attaches no backend to this runtime, so
+/// the only representable state is [`AudioBackendState::Detached`], and no API
+/// exists to attach one.
+///
+/// Cache contract: [`AidlServiceManager::audio_volume`] and the per-track
+/// playback fields are caches of an attached backend's readings — never the
+/// reading itself. While `Detached` they are inert, and every transaction that
+/// reports or changes device audio state is refused with
+/// [`EX_UNSUPPORTED_OPERATION`]. If a backend is ever attached, the attach point
+/// must populate those caches from the backend, and the transactions must read
+/// from and write to the backend itself (refreshing the cache on read, writing
+/// through on write) so a local field can never be the source of an answer on
+/// its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioBackendState {
+    /// No PCM sink or mixer is attached; device audio state is unobservable and
+    /// every device-audio-state transaction fails closed.
+    #[default]
+    Detached,
+    /// A backend is attached; device audio state must come from the backend and
+    /// the local fields are caches of its readings.
+    Attached,
+}
+
+/// A track record held by the AIDL audio service.
+///
+/// `sample_rate`, `channel_count` and `format` describe the track object this
+/// service allocated — real, local configuration. `state`, `bytes_written` and
+/// `volume` are caches of what an attached PCM backend would report for the
+/// track; while no backend is attached they are inert initial values and are
+/// never reported as device playback state.
 #[derive(Debug, Clone)]
 pub struct AudioTrackState {
     pub sample_rate: u32,
@@ -855,6 +890,13 @@ pub struct AudioTrackState {
 
 /// Sovereign Native AIDL Service Dispatcher for Core Android Framework Services.
 pub struct AidlServiceManager {
+    /// Whether a real audio device backend (PCM sink + mixer) is attached. See
+    /// [`AudioBackendState`] for the cache contract this gates.
+    pub audio_backend: AudioBackendState,
+    /// Cached device volume mirrored from an attached mixer. Inert while the
+    /// backend is [`AudioBackendState::Detached`]: with no mixer there is no
+    /// device volume to cache, and `getStreamVolume` reports unavailability
+    /// instead of this field.
     pub audio_volume: u32,
     pub audio_tracks: BTreeMap<u32, AudioTrackState>,
     pub next_track_id: u32,
@@ -863,10 +905,36 @@ pub struct AidlServiceManager {
 impl AidlServiceManager {
     pub const fn new() -> Self {
         Self {
+            audio_backend: AudioBackendState::Detached,
             audio_volume: 50,
             audio_tracks: BTreeMap::new(),
             next_track_id: 1,
         }
+    }
+
+    /// Refuses a well-formed device-audio-state transaction because no backend
+    /// can produce or consume device audio state.
+    ///
+    /// The local cache fields are deliberately never consulted: device audio
+    /// state comes only from an attached backend. The refusal uses
+    /// [`EX_UNSUPPORTED_OPERATION`] so a caller can distinguish "backend
+    /// unavailable" from a malformed request, which is rejected earlier with
+    /// [`BinderReturn::BrFailedReply`] or [`EX_ILLEGAL_ARGUMENT`].
+    fn write_backend_unavailable(
+        &self,
+        writer: &mut ParcelWriter<'_>,
+        detached_reason: &'static str,
+    ) -> Result<(), BinderReturn> {
+        let reason = match self.audio_backend {
+            AudioBackendState::Detached => detached_reason,
+            // A backend is claimed attached, but nothing is wired to produce
+            // device state from it. Refuse rather than answer from the local
+            // cache, which is not a reading.
+            AudioBackendState::Attached => "audio backend attached but not wired to device state",
+        };
+        writer
+            .write_exception(EX_UNSUPPORTED_OPERATION, reason)
+            .map_err(|_| BinderReturn::BrFailedReply)
     }
 
     pub fn handle_aidl_transaction(
@@ -896,17 +964,30 @@ impl AidlServiceManager {
                 }
                 match code {
                     1 => { // getStreamVolume
-                        writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                        writer.write_i32(self.audio_volume as i32).map_err(|_| BinderReturn::BrFailedReply)?;
+                        // `audio_volume` is a cache of an attached mixer's reading,
+                        // not the reading itself. With no mixer attached there is no
+                        // device volume to report, so fail closed instead of
+                        // answering from the cache.
+                        self.write_backend_unavailable(
+                            &mut writer,
+                            "getStreamVolume: no audio mixer attached",
+                        )?;
                         Ok(writer.len())
                     }
                     2 => { // setStreamVolume
+                        // Validate the request first so a malformed volume stays
+                        // distinguishable from "no mixer attached".
                         let vol = reader.read_i32().ok_or(BinderReturn::BrFailedReply)?;
                         if !(0..=100).contains(&vol) || reader.remaining() != 0 {
                             return Err(BinderReturn::BrFailedReply);
                         }
-                        writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                        self.audio_volume = vol as u32;
+                        // A well-formed volume change requires a mixer to apply it
+                        // to. None is attached, so the cached `audio_volume` is not
+                        // mutated and the change is not confirmed.
+                        self.write_backend_unavailable(
+                            &mut writer,
+                            "setStreamVolume: no audio mixer attached",
+                        )?;
                         Ok(writer.len())
                     }
                     3 => { // openAudioTrack
@@ -951,38 +1032,54 @@ impl AidlServiceManager {
                 }
             }
             h if h >= HANDLE_AUDIO_PLAYER_BASE => {
-                let track = self.audio_tracks.get_mut(&h).ok_or(BinderReturn::BrFailedReply)?;
+                // Unknown track handles fail closed. A known track record exists,
+                // but its device playback state can only come from an attached
+                // PCM backend, never from the local cache fields.
+                if !self.audio_tracks.contains_key(&h) {
+                    return Err(BinderReturn::BrFailedReply);
+                }
                 match code {
                     1 => { // play
                         if reader.remaining() != 0 {
                             return Err(BinderReturn::BrFailedReply);
                         }
-                        writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                        track.state = AudioTrackPlayState::Playing;
+                        // No PCM sink is attached, so playback cannot start and the
+                        // cached `state` is not advanced to `Playing`.
+                        self.write_backend_unavailable(
+                            &mut writer,
+                            "play: no audio output backend attached",
+                        )?;
                         Ok(writer.len())
                     }
                     2 => { // pause
                         if reader.remaining() != 0 {
                             return Err(BinderReturn::BrFailedReply);
                         }
-                        writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                        track.state = AudioTrackPlayState::Paused;
+                        self.write_backend_unavailable(
+                            &mut writer,
+                            "pause: no audio output backend attached",
+                        )?;
                         Ok(writer.len())
                     }
                     3 => { // stop
                         if reader.remaining() != 0 {
                             return Err(BinderReturn::BrFailedReply);
                         }
-                        writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                        track.state = AudioTrackPlayState::Stopped;
+                        self.write_backend_unavailable(
+                            &mut writer,
+                            "stop: no audio output backend attached",
+                        )?;
                         Ok(writer.len())
                     }
                     4 => { // write
                         match reader.read_byte_array() {
                             Ok(Some(_)) if reader.remaining() == 0 => {
-                                // Track metadata is local; no PCM sink is attached.
-                                writer.write_exception(EX_UNSUPPORTED_OPERATION, "Audio output backend unavailable")
-                                    .map_err(|_| BinderReturn::BrFailedReply)?;
+                                // A well-formed PCM buffer, but the track metadata is
+                                // local and no PCM sink is attached to write to.
+                                self.write_backend_unavailable(
+                                    &mut writer,
+                                    "Audio output backend unavailable",
+                                )?;
                             }
                             _ => {
                                 writer.write_exception(EX_ILLEGAL_ARGUMENT, "Invalid PCM buffer")
@@ -992,19 +1089,30 @@ impl AidlServiceManager {
                         Ok(writer.len())
                     }
                     5 => { // setVolume
-                        if let Some(vol) = reader.read_float().filter(|v|
+                        if let Some(_vol) = reader.read_float().filter(|v|
                             v.is_finite() && (0.0..=1.0).contains(v) && reader.remaining() == 0)
                         {
-                            writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                            track.volume = vol;
+                            // A well-formed track volume change requires a mixer to
+                            // apply it to. None is attached, so the cached `volume`
+                            // is not mutated and the change is not confirmed.
+                            self.write_backend_unavailable(
+                                &mut writer,
+                                "setVolume: no audio mixer attached",
+                            )?;
                         } else {
-                            writer.write_exception(EX_ILLEGAL_ARGUMENT, "Invalid volume").map_err(|_| BinderReturn::BrFailedReply)?;
+                            writer.write_exception(EX_ILLEGAL_ARGUMENT, "Invalid volume")
+                                .map_err(|_| BinderReturn::BrFailedReply)?;
                         }
                         Ok(writer.len())
                     }
                     6 => { // getPlayState
-                        writer.write_no_exception().map_err(|_| BinderReturn::BrFailedReply)?;
-                        writer.write_i32(track.state as i32).map_err(|_| BinderReturn::BrFailedReply)?;
+                        // Play state is device state: with no backend attached there
+                        // is no playback state to report, so this fails closed rather
+                        // than answering from the cached `state` (and never `Playing`).
+                        self.write_backend_unavailable(
+                            &mut writer,
+                            "getPlayState: no audio output backend attached",
+                        )?;
                         Ok(writer.len())
                     }
                     _ => {
@@ -1470,7 +1578,16 @@ mod tests {
 
         let mut reply = [0u8; 256];
 
-        // 1. Get initial volume (50)
+        // No PCM sink or mixer is attached to this runtime, so the device-audio
+        // state surface fails closed. This test previously asserted the opposite
+        // -- a volume of 50 reported as the device volume, a successful set to
+        // 80, and `play` advancing the track to `Playing` -- which described an
+        // audio device the service does not have. It now asserts the platform
+        // truth: every device-audio-state transaction is refused with
+        // EX_UNSUPPORTED_OPERATION while the local cache fields stay inert.
+        assert_eq!(sm.audio_backend, AudioBackendState::Detached);
+
+        // 1. getStreamVolume reports no device volume instead of the cache.
         let mut in_buf = [0u8; 128];
         let mut writer = ParcelWriter::new(&mut in_buf);
         writer.write_interface_token("android.media.IAudioService").unwrap();
@@ -1478,10 +1595,12 @@ mod tests {
 
         let len = sm.handle_aidl_transaction(HANDLE_AUDIO, 1, &in_buf[..in_len], &mut reply, &caps).unwrap();
         let mut reader = ParcelReader::new(&reply[..len]);
-        assert_eq!(reader.read_i32(), Some(EX_NONE));
-        assert_eq!(reader.read_i32(), Some(50));
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
+        assert_eq!(sm.audio_volume, 50, "the inert cache is not reported as device volume");
 
-        // 2. Set volume to 80
+        // 2. setStreamVolume validates the request, then refuses: no mixer to
+        //    apply the change to, so the cache is not mutated and nothing is
+        //    confirmed.
         let mut set_buf = [0u8; 128];
         let mut writer = ParcelWriter::new(&mut set_buf);
         writer.write_interface_token("android.media.IAudioService").unwrap();
@@ -1490,18 +1609,20 @@ mod tests {
 
         let len = sm.handle_aidl_transaction(HANDLE_AUDIO, 2, &set_buf[..set_len], &mut reply, &caps).unwrap();
         let mut reader = ParcelReader::new(&reply[..len]);
-        assert_eq!(reader.read_i32(), Some(EX_NONE));
-        assert_eq!(sm.audio_volume, 80);
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
+        assert_eq!(sm.audio_volume, 50, "a refused volume change does not mutate the cache");
 
-        // Truncated requests and replies cannot mutate the volume.
+        // A malformed request is still distinguishable from "no mixer": a
+        // truncated request and an undersized reply both fail as BrFailedReply.
         assert_eq!(sm.handle_aidl_transaction(HANDLE_AUDIO, 2, &in_buf[..in_len], &mut reply, &caps),
             Err(BinderReturn::BrFailedReply));
         let mut short_reply = [0u8; 2];
         assert_eq!(sm.handle_aidl_transaction(HANDLE_AUDIO, 2, &set_buf[..set_len], &mut short_reply, &caps),
             Err(BinderReturn::BrFailedReply));
-        assert_eq!(sm.audio_volume, 80);
+        assert_eq!(sm.audio_volume, 50);
 
-        // 3. Open AudioTrack
+        // 3. openAudioTrack allocates a real track record (a service-side fact),
+        //    so it still succeeds and hands out a track handle.
         let mut open_buf = [0u8; 128];
         let mut writer = ParcelWriter::new(&mut open_buf);
         writer.write_interface_token("android.media.IAudioService").unwrap();
@@ -1521,13 +1642,13 @@ mod tests {
         let track_handle = reader.read_u32().unwrap();
         assert_eq!(track_handle, HANDLE_AUDIO_PLAYER_BASE + 1);
 
-        // 4. Play track
+        // 4. play refuses: no PCM sink, so the track never reaches `Playing`.
         let len = sm.handle_aidl_transaction(track_handle, 1, &[], &mut reply, &caps).unwrap();
         let mut reader = ParcelReader::new(&reply[..len]);
-        assert_eq!(reader.read_i32(), Some(EX_NONE));
-        assert_eq!(sm.audio_tracks.get(&track_handle).unwrap().state, AudioTrackPlayState::Playing);
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
+        assert_eq!(sm.audio_tracks.get(&track_handle).unwrap().state, AudioTrackPlayState::Stopped);
 
-        // 5. Write PCM buffer
+        // 5. write refuses a well-formed PCM buffer: no PCM sink is attached.
         let mut write_buf = [0u8; 128];
         let mut writer = ParcelWriter::new(&mut write_buf);
         writer.write_byte_array(&[0x10, 0x20, 0x30, 0x40]).unwrap();
@@ -1538,11 +1659,183 @@ mod tests {
         assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
         assert_eq!(sm.audio_tracks.get(&track_handle).unwrap().bytes_written, 0);
 
-        // 6. Stop track
+        // 6. stop refuses as well: there is no playback to stop.
         let len = sm.handle_aidl_transaction(track_handle, 3, &[], &mut reply, &caps).unwrap();
         let mut reader = ParcelReader::new(&reply[..len]);
-        assert_eq!(reader.read_i32(), Some(EX_NONE));
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
         assert_eq!(sm.audio_tracks.get(&track_handle).unwrap().state, AudioTrackPlayState::Stopped);
+    }
+
+    /// Opens an audio track against a fresh service and returns its handle.
+    fn open_track_for_test(sm: &mut AidlServiceManager, caps: &CapabilityTable, reply: &mut [u8]) -> u32 {
+        let mut buf = [0u8; 128];
+        let mut writer = ParcelWriter::new(&mut buf);
+        writer.write_interface_token("android.media.IAudioService").unwrap();
+        writer.write_i32(48000).unwrap();
+        writer.write_i32(2).unwrap();
+        writer.write_i32(1).unwrap();
+        let len = writer.len();
+        let reply_len = sm
+            .handle_aidl_transaction(HANDLE_AUDIO, 3, &buf[..len], reply, caps)
+            .expect("openAudioTrack succeeds without a backend");
+        let mut reader = ParcelReader::new(&reply[..reply_len]);
+        assert_eq!(reader.read_i32(), Some(EX_NONE));
+        reader.read_u32().expect("a track handle is returned")
+    }
+
+    fn audio_service_caps(track_handle: u32) -> CapabilityTable {
+        let mut caps = CapabilityTable::new(8);
+        caps.insert(Capability {
+            id: CapabilityId(1),
+            cap_type: CapabilityType::IpcSend,
+            rights: Rights::WRITE,
+            object_id: binder_service_object(HANDLE_AUDIO),
+        })
+        .unwrap();
+        caps.insert(Capability {
+            id: CapabilityId(2),
+            cap_type: CapabilityType::IpcSend,
+            rights: Rights::WRITE,
+            object_id: binder_service_object(track_handle),
+        })
+        .unwrap();
+        caps
+    }
+
+    #[test]
+    fn audiotrack_play_without_pcm_sink_reports_unavailable() {
+        let mut sm = AidlServiceManager::new();
+        let mut reply = [0u8; 256];
+        // Opening only needs the audio-service capability; the track capability
+        // is added once the handle exists.
+        let mut open_caps = CapabilityTable::new(8);
+        open_caps.insert(Capability {
+            id: CapabilityId(1),
+            cap_type: CapabilityType::IpcSend,
+            rights: Rights::WRITE,
+            object_id: binder_service_object(HANDLE_AUDIO),
+        })
+        .unwrap();
+        let track = open_track_for_test(&mut sm, &open_caps, &mut reply);
+        let caps = audio_service_caps(track);
+
+        // `play` must not report success without a PCM sink.
+        let len = sm.handle_aidl_transaction(track, 1, &[], &mut reply, &caps).unwrap();
+        let mut reader = ParcelReader::new(&reply[..len]);
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
+
+        // `getPlayState` must not report `Playing`. With no backend attached it
+        // fails closed with an exception rather than answering a state value.
+        let len = sm.handle_aidl_transaction(track, 6, &[], &mut reply, &caps).unwrap();
+        let mut reader = ParcelReader::new(&reply[..len]);
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
+
+        // The cached track state was never advanced to `Playing`.
+        assert_ne!(
+            sm.audio_tracks.get(&track).unwrap().state,
+            AudioTrackPlayState::Playing
+        );
+    }
+
+    #[test]
+    fn audiotrack_write_and_play_state_are_consistent() {
+        let mut sm = AidlServiceManager::new();
+        let mut reply = [0u8; 256];
+        let mut open_caps = CapabilityTable::new(8);
+        open_caps.insert(Capability {
+            id: CapabilityId(1),
+            cap_type: CapabilityType::IpcSend,
+            rights: Rights::WRITE,
+            object_id: binder_service_object(HANDLE_AUDIO),
+        })
+        .unwrap();
+        let track = open_track_for_test(&mut sm, &open_caps, &mut reply);
+        let caps = audio_service_caps(track);
+
+        // play
+        let len = sm.handle_aidl_transaction(track, 1, &[], &mut reply, &caps).unwrap();
+        let mut reader = ParcelReader::new(&reply[..len]);
+        let play_code = reader.read_i32().expect("play replies");
+
+        // write: a well-formed PCM buffer
+        let mut write_buf = [0u8; 128];
+        let mut writer = ParcelWriter::new(&mut write_buf);
+        writer.write_byte_array(&[0x01, 0x02, 0x03, 0x04]).unwrap();
+        let write_len = writer.len();
+        let len = sm
+            .handle_aidl_transaction(track, 4, &write_buf[..write_len], &mut reply, &caps)
+            .unwrap();
+        let mut reader = ParcelReader::new(&reply[..len]);
+        let write_code = reader.read_i32().expect("write replies");
+
+        // getPlayState
+        let len = sm.handle_aidl_transaction(track, 6, &[], &mut reply, &caps).unwrap();
+        let mut reader = ParcelReader::new(&reply[..len]);
+        let state_code = reader.read_i32().expect("getPlayState replies");
+
+        // A track cannot report successful playback while PCM writes are
+        // unsupported: play, write and getPlayState all refuse with the same
+        // "backend unavailable" reason, and the cached state is not `Playing`.
+        assert_eq!(play_code, EX_UNSUPPORTED_OPERATION);
+        assert_eq!(write_code, EX_UNSUPPORTED_OPERATION);
+        assert_eq!(state_code, EX_UNSUPPORTED_OPERATION);
+        assert_ne!(
+            sm.audio_tracks.get(&track).unwrap().state,
+            AudioTrackPlayState::Playing
+        );
+        assert_eq!(sm.audio_tracks.get(&track).unwrap().bytes_written, 0);
+    }
+
+    #[test]
+    fn audiotrack_volume_without_a_mixer_reports_unavailable() {
+        let mut sm = AidlServiceManager::new();
+        let mut caps = CapabilityTable::new(8);
+        caps.insert(Capability {
+            id: CapabilityId(1),
+            cap_type: CapabilityType::IpcSend,
+            rights: Rights::WRITE,
+            object_id: binder_service_object(HANDLE_AUDIO),
+        })
+        .unwrap();
+        let mut reply = [0u8; 256];
+
+        // getStreamVolume does not report a confirmed device volume.
+        let mut in_buf = [0u8; 128];
+        let mut writer = ParcelWriter::new(&mut in_buf);
+        writer.write_interface_token("android.media.IAudioService").unwrap();
+        let in_len = writer.len();
+        let len = sm
+            .handle_aidl_transaction(HANDLE_AUDIO, 1, &in_buf[..in_len], &mut reply, &caps)
+            .unwrap();
+        let mut reader = ParcelReader::new(&reply[..len]);
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
+
+        // setStreamVolume does not confirm a change to a device volume, and the
+        // inert cache is not mutated.
+        let mut set_buf = [0u8; 128];
+        let mut writer = ParcelWriter::new(&mut set_buf);
+        writer.write_interface_token("android.media.IAudioService").unwrap();
+        writer.write_i32(70).unwrap();
+        let set_len = writer.len();
+        let len = sm
+            .handle_aidl_transaction(HANDLE_AUDIO, 2, &set_buf[..set_len], &mut reply, &caps)
+            .unwrap();
+        let mut reader = ParcelReader::new(&reply[..len]);
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
+        assert_eq!(sm.audio_volume, 50);
+
+        // The per-track setVolume transaction refuses as well.
+        let track = open_track_for_test(&mut sm, &caps, &mut reply);
+        let mut vol_caps = audio_service_caps(track);
+        let mut vol_buf = [0u8; 128];
+        let mut writer = ParcelWriter::new(&mut vol_buf);
+        writer.write_float(0.5).unwrap();
+        let vol_len = writer.len();
+        let len = sm
+            .handle_aidl_transaction(track, 5, &vol_buf[..vol_len], &mut reply, &vol_caps)
+            .unwrap();
+        let mut reader = ParcelReader::new(&reply[..len]);
+        assert_eq!(reader.read_i32(), Some(EX_UNSUPPORTED_OPERATION));
     }
 
     #[test]
