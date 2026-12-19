@@ -124,11 +124,15 @@ pub fn launcher_task_pid() -> u32 {
 }
 
 pub fn post_touch(x: u32, y: u32) {
-    let target = if y >= 1380 {
-        launcher_task_pid()
-    } else {
-        crate::display::focused_task_pid()
-    };
+    // WHY always the focused task: the bottom band (y >= 1380) is where the
+    // launcher's shell nav lives, but it is also where every foreground
+    // app's own navigation bar and home pill live. Routing the band to the
+    // launcher unconditionally starved those apps of their bottom taps
+    // entirely (the Agent Store's tab bar never answered on aarch64 while
+    // riscv64, which routes to the focused task, worked). The launcher is
+    // the focused task on home/lock/drawer, so shell nav still receives
+    // its taps there; a focused app owns its bottom edge everywhere else.
+    let target = crate::display::focused_task_pid();
     INPUT_QUEUE.lock().push(
         target,
         RawInputEvent {
