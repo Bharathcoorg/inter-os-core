@@ -204,7 +204,15 @@ impl ChatRole {
 pub const CHAT_TEXT_MAX: usize = 768;
 
 /// The longest prompt the composer holds.
-pub const CHAT_PROMPT_MAX: usize = 160;
+///
+/// WHY it is the transport's own bound and not a number of this app's: the
+/// generation request IS the prompt, sent raw in one mailbox message, and a
+/// composer that held more than `interos_std::IPC_MAX_PAYLOAD` would accept
+/// bytes the kernel refuses at the send -- which is how the app once armed a
+/// wait, kept an exchange and claimed a request on a prompt that never left
+/// it. The composer's capacity and the transport's capacity are one fact,
+/// derived from one place, so neither can move without the other.
+pub const CHAT_PROMPT_MAX: usize = interos_std::IPC_MAX_PAYLOAD;
 
 /// How many messages the transcript holds.
 ///
@@ -2952,6 +2960,436 @@ pub fn take_stashed_model_command() -> Option<interos_std::ai::ModelCommand> {
     STASHED_MODEL_COMMAND.take()
 }
 
+/// Which waiter a mailbox message belongs to, by its type alone.
+///
+/// WHY this mapping is a library function and not a match written into every
+/// reader: several readers take messages off the one mailbox -- the streaming
+/// answer reader, the install reader, the model reader, the probe readers --
+/// and each of them reads messages that belong to another reader whenever a
+/// reply lands while a different wait is open. One mapping is one rule about
+/// who owns what; a match per reader is a rule that drifts until a reply is
+/// consumed and dropped, which is the defect this names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SideReply {
+    /// A generation answer sent whole by mailbox. Owned by the app's own
+    /// streaming wait, and by nothing else.
+    GenerationAnswer,
+    /// The notice that names a generation answer waiting on a channel.
+    GenerationNotice,
+    /// The notice that names a model-verb answer waiting on a channel.
+    ModelNotice,
+    /// A command the platform's console sent this app.
+    ModelCommand,
+    /// An install report sent whole by mailbox.
+    InstallReport,
+    /// The notice that names an install report waiting on a channel.
+    InstallNotice,
+    /// An embedding reply sent whole by mailbox.
+    EmbedReply,
+    /// The notice that names an embed reply waiting on a channel.
+    EmbedNotice,
+    /// A retrieval reply sent whole by mailbox.
+    SearchReply,
+    /// The notice that names a retrieval reply waiting on a channel.
+    SearchNotice,
+    /// A `voiced` speech-recognition reply (ASR or VAD).
+    VoiceAsr,
+    /// A `voiced` speech-synthesis reply.
+    VoiceTts,
+    /// The kernel's copy of an input event. Not a reply to anything.
+    Input,
+    /// A message no waiter of this app owns.
+    Unowned,
+}
+
+/// Classifies one mailbox message by its type.
+///
+/// WHY the answer is a classification and not a verdict: whether the owner is
+/// actually waiting is the app's state, and the reader checks its own wait
+/// before it records. A reply to a probe that is not waiting is nobody's
+/// answer; a platform command is always interesting.
+pub const fn side_reply_owner(msg_type: u32) -> SideReply {
+    match msg_type {
+        interos_std::ai::MSG_TYPE_GENERATE => SideReply::GenerationAnswer,
+        interos_std::ai::MSG_TYPE_GENERATE_CHUNK => SideReply::GenerationNotice,
+        interos_std::ai::MSG_TYPE_MODEL_NOTICE => SideReply::ModelNotice,
+        interos_std::ai::MSG_TYPE_MODEL_COMMAND => SideReply::ModelCommand,
+        interos_std::ai::MSG_TYPE_INSTALL => SideReply::InstallReport,
+        interos_std::ai::MSG_TYPE_INSTALL_CHUNK => SideReply::InstallNotice,
+        interos_std::ai::MSG_TYPE_EMBED => SideReply::EmbedReply,
+        interos_std::ai::MSG_TYPE_EMBED_CHUNK => SideReply::EmbedNotice,
+        interos_std::ai::MSG_TYPE_SEARCH => SideReply::SearchReply,
+        interos_std::ai::MSG_TYPE_SEARCH_CHUNK => SideReply::SearchNotice,
+        interos_std::audio::MSG_TYPE_VOICE_ASR | interos_std::audio::MSG_TYPE_VOICE_VAD => {
+            SideReply::VoiceAsr
+        }
+        interos_std::audio::MSG_TYPE_VOICE_TTS => SideReply::VoiceTts,
+        interos_std::ipc::MSG_INPUT_EVENT | interos_std::ipc::MSG_WINDOW_FOCUSED => SideReply::Input,
+        _ => SideReply::Unowned,
+    }
+}
+
+/// What recording one mailbox embedding reply did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EmbedRecord {
+    /// The probe was not awaiting, so the reply is not its answer.
+    NotAwaiting,
+    /// The reply was recorded; `carries_vector` is the reply's own claim.
+    Recorded { carries_vector: bool },
+    /// The reply was recorded as one the app cannot read.
+    Unreadable,
+}
+
+/// Records one mailbox embedding reply with the probe that owns it.
+///
+/// WHY the precondition lives here and not in the caller: every reader that
+/// takes a `MSG_TYPE_EMBED` off the mailbox must apply the same rule -- only
+/// a probe that is awaiting takes a reply -- or a stray reply from an older
+/// request becomes the fresh probe's answer.
+pub fn record_embed_reply(probe: &mut EmbedProbe, bytes: &[u8], now: u64) -> EmbedRecord {
+    if probe.state != ProbeState::Awaiting {
+        return EmbedRecord::NotAwaiting;
+    }
+    match read_embed_reply(bytes) {
+        Some(reply) => {
+            let carries_vector = reply.carries_vector();
+            probe.record(&reply, now);
+            EmbedRecord::Recorded { carries_vector }
+        }
+        None => {
+            probe.report_unreadable(now);
+            EmbedRecord::Unreadable
+        }
+    }
+}
+
+/// Records one reply that arrived while another exchange was in flight with
+/// the probe that owns it, honouring each probe's own precondition.
+///
+/// WHY the probes and not the whole app: the voice, retrieval and embedding
+/// probes own their replies outright -- a reply to a probe that is not
+/// waiting is nobody's answer, and the recorders say so. The install
+/// report, the model command and the streamed notices name channels the app
+/// reads beside the probes, and the reader that took the message routes
+/// those itself.
+///
+/// Returns whether a probe recorded the reply, which is also whether the
+/// mailbox message was consumed by its owner rather than lost.
+pub fn record_probe_side_reply(
+    msg_type: u32,
+    payload: &[u8],
+    now: u64,
+    voice: &mut crate::voice::VoiceProbe,
+    rag: &mut crate::rag::RagProbe,
+    embed: &mut EmbedProbe,
+) -> bool {
+    match side_reply_owner(msg_type) {
+        SideReply::VoiceAsr => voice.record_asr_reply(payload, now),
+        SideReply::VoiceTts => voice.record_tts_reply(payload, now),
+        SideReply::SearchReply => {
+            // WHY the wait is checked here and not left to the recorder: the
+            // retrieval probe records whatever frame it is handed, so the
+            // rule that a stray frame is nobody's answer has to sit in front
+            // of it.
+            if !rag.is_awaiting() {
+                return false;
+            }
+            rag.record_reply(payload, now);
+            true
+        }
+        SideReply::EmbedReply => matches!(
+            record_embed_reply(embed, payload, now),
+            EmbedRecord::Recorded { .. } | EmbedRecord::Unreadable
+        ),
+        _ => false,
+    }
+}
+
+/// What the app does with the platform's answer to a generation send.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GenerationSend {
+    /// The platform took the request: the app arms its wait and keeps the
+    /// exchange as one the platform took.
+    Accepted,
+    /// The platform refused the send, carrying the kernel's own code: the app
+    /// arms nothing, presents no request as made, and reports the refusal
+    /// beside the person's text.
+    Refused { code: i64 },
+}
+
+/// Decides what the platform's answer to a generation send means.
+///
+/// WHY the decision is a value and not an inline `is_err()`: the wait, the
+/// transcript and the action strip must all agree that a refused send armed
+/// nothing, and one value the caller branches on is one fact the three of
+/// them read. The code rides with the verdict because it is the only word
+/// the platform gave.
+pub const fn generation_send_outcome(sent: Result<(), i64>) -> GenerationSend {
+    match sent {
+        Ok(()) => GenerationSend::Accepted,
+        Err(code) => GenerationSend::Refused { code },
+    }
+}
+
+/// Writes the line a refused generation send reports: that nothing was sent,
+/// the kernel's code, and the transport bound every send must fit.
+///
+/// WHY the sentence opens with the fact and not the apology: the person's
+/// question never left the app, and every other word on the strip is detail
+/// beside that one. WHY the bound is named even though the composer can no
+/// longer hold more than it: it is the actual rule the send is refused
+/// against, and a reader who saw a shorter prompt refused deserves the
+/// number the kernel enforces rather than a bare "failed".
+pub fn write_generation_send_refusal(code: i64, out: &mut [u8]) -> usize {
+    let mut n = 0;
+    let put = |out: &mut [u8], n: &mut usize, text: &[u8]| {
+        for byte in text {
+            if *n < out.len() {
+                out[*n] = *byte;
+                *n += 1;
+            }
+        }
+    };
+    put(out, &mut n, b"Not sent (kernel code ");
+    let at = n.min(out.len());
+    n += format_i64(code, &mut out[at..]);
+    put(
+        out,
+        &mut n,
+        b"): a send must fit the transport's ",
+    );
+    let at = n.min(out.len());
+    n += format_u32(interos_std::IPC_MAX_PAYLOAD as u32, &mut out[at..]);
+    put(out, &mut n, b" bytes. Nothing left the app; the text is kept.");
+    n
+}
+
+/// Writes the line a failed tool run reports: the tool's own name and the
+/// outcome's own words.
+///
+/// WHY the name is not written twice: the Calculator's own failure sentence
+/// opens with its name, and a prefix repeated on top of it reads as a
+/// stutter rather than a report.
+pub fn write_tool_failure_line(tool: AgentTool, outcome: &AgentToolOutcome, out: &mut [u8]) -> usize {
+    let text = outcome.text();
+    let name = tool.name();
+    let mut n = 0;
+    if text.as_bytes().starts_with(name.as_bytes()) {
+        // WHY the outcome's own text stands alone here: it already names the
+        // tool that failed, and prepending the name again would say it twice.
+        for byte in text.as_bytes() {
+            if n < out.len() {
+                out[n] = *byte;
+                n += 1;
+            }
+        }
+        return n;
+    }
+    for byte in name.as_bytes() {
+        if n < out.len() {
+            out[n] = *byte;
+            n += 1;
+        }
+    }
+    for byte in b": " {
+        if n < out.len() {
+            out[n] = *byte;
+            n += 1;
+        }
+    }
+    for byte in text.as_bytes() {
+        if n < out.len() {
+            out[n] = *byte;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Writes the line the composer shows when the person types past the cap.
+///
+/// WHY the number is the cap the composer enforces: the refusal is about a
+/// bound this app holds, and a number read from the bound rather than typed
+/// beside it cannot drift from the bound that refuses.
+pub fn write_prompt_full_line(out: &mut [u8]) -> usize {
+    let mut n = 0;
+    for byte in b"Prompt is full (" {
+        if n < out.len() {
+            out[n] = *byte;
+            n += 1;
+        }
+    }
+    let at = n.min(out.len());
+    n += format_u32(CHAT_PROMPT_MAX as u32, &mut out[at..]);
+    for byte in b" bytes)." {
+        if n < out.len() {
+            out[n] = *byte;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Writes what the composer's field shows of the prompt being typed,
+/// measured against `max_px` at the given cap height.
+///
+/// WHY the tail and not the head: typing appends at the prompt's end, and a
+/// field that pins the head shows the person the words they typed first
+/// while the new letters land past its edge. The field follows the typing.
+///
+/// WHY the mark leads and not trails: the cut is at the head here, so the
+/// file's three-dot mark is written where the text was cut -- the same mark
+/// `fit_marked` writes at a cut's own end.
+///
+/// WHY the width is walked a byte at a time from the end: the face's advance
+/// is the sum of its glyphs' advances, so the longest fitting suffix is
+/// found by accumulation, and a per-pixel painter that recomputed whole
+/// suffixes would measure every glyph hundreds of times a frame.
+pub fn prompt_field_shown(prompt: &[u8], max_px: usize, cap_px: u32, out: &mut [u8]) -> usize {
+    let em = interos_std::design::outline_text::em_for_cap_height(cap_px);
+    let advance = |run: &[u8]| interos_std::design::typeface::text_advance_px(run, em) as usize;
+    let take = prompt.len().min(out.len());
+    if advance(&prompt[..take.min(interos_std::design::outline_text::KEY_MAX)]) <= max_px {
+        out[..take].copy_from_slice(&prompt[..take]);
+        return take;
+    }
+    // The head cannot hold: lead with the mark, then the longest tail that
+    // fits beside it.
+    let mark = &b"..."[..];
+    let mut width = advance(mark);
+    let mut start = prompt.len();
+    while start > 0 {
+        let byte_w = advance(&prompt[start - 1..start]);
+        if width + byte_w > max_px {
+            break;
+        }
+        width += byte_w;
+        start -= 1;
+    }
+    let mut n = 0;
+    for byte in mark {
+        if n < out.len() {
+            out[n] = *byte;
+            n += 1;
+        }
+    }
+    for byte in &prompt[start..] {
+        if n < out.len() {
+            out[n] = *byte;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The registry row an arrow key moves the model selection to.
+///
+/// WHY the movement is a library function and not inline in the key handler:
+/// the verbs act on the model the selection names, so a movement that
+/// wrapped past the ends would arm a verb for a model the person never
+/// walked past -- the same reason the provider walk stops at its ends.
+///
+/// Returns `None` when the key is not one of the two arrows or the registry
+/// holds no row to move to; the caller announces the unchanged selection in
+/// that case, the way it does when a key changed nothing.
+pub fn arrow_moved_model_index(code: u32, count: usize, current: usize) -> Option<usize> {
+    use interos_std::input_key_code;
+    if count == 0 {
+        return None;
+    }
+    let last = count - 1;
+    let current = current.min(last);
+    match code {
+        input_key_code::ARROW_UP => Some(if current == 0 { 0 } else { current - 1 }),
+        input_key_code::ARROW_DOWN => Some(if current == last { last } else { current + 1 }),
+        _ => None,
+    }
+}
+
+/// Whether the registry row at `index` is the model the person selected.
+///
+/// WHY the count is part of the question: the selection is clamped when the
+/// registry shrinks under it, and a row that no longer exists must not
+/// claim a selection it cannot carry.
+pub const fn registry_row_selected(index: usize, selected_model: usize, count: usize) -> bool {
+    selected_model < count && index == selected_model
+}
+
+/// The bytes a stream notice says its answer occupies on the channel it
+/// names: what the service actually handed over, capped by the answer's
+/// declared total.
+///
+/// WHY one function and not the arithmetic written per reader: the live
+/// readers consume this window as the answer -- a read that runs to its
+/// window empties the ring, which is what lets the kernel release the
+/// channel -- and the discard path drains the same window. Three readers
+/// and one drain asking one function is one bound that cannot drift.
+pub fn streamed_answer_window(notice: &interos_std::ai::AiStreamNotice) -> usize {
+    (notice.streamed_len as usize).min(notice.total_len as usize)
+}
+
+/// Whether a message of this type names an answer channel in its first
+/// sixteen bytes.
+///
+/// WHY the question exists: a notice that names a channel, consumed without
+/// its answer being read, leaves the channel's ring holding bytes the kernel
+/// will not reclaim -- so every path that consumes such a notice without
+/// keeping it must drain it, and every path needs the same answer to "does
+/// this message name a channel?".
+pub const fn notice_names_channel(msg_type: u32) -> bool {
+    matches!(
+        side_reply_owner(msg_type),
+        SideReply::GenerationNotice
+            | SideReply::InstallNotice
+            | SideReply::EmbedNotice
+            | SideReply::SearchNotice
+            | SideReply::ModelNotice
+    )
+}
+
+/// What a reader that took a message off the mailbox does with a notice it
+/// is not keeping.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnownedNotice {
+    /// The message names no channel; dropping it leaves nothing behind.
+    Drop,
+    /// The message names a channel whose ring still holds the answer's
+    /// bytes: the reader drains exactly what the notice announced, then
+    /// drops, so the kernel can release the channel.
+    DrainThenDrop {
+        /// The channel the notice named.
+        pipe_id: u32,
+        /// The bytes the notice says the ring still holds.
+        announced: usize,
+    },
+}
+
+/// Decides the disposition of a notice no waiter owns.
+///
+/// WHY the kernel makes the app do this: the kernel refuses to reclaim a
+/// shared-memory answer channel whose ring still holds bytes, because
+/// emptying the ring would hand the next consumer the NEXT answer under the
+/// PREVIOUS answer's notice -- and two answers of the same length and
+/// status are indistinguishable on the wire. A channel left holding a dead
+/// answer's bytes is never released, so a notice consumed and dropped
+/// without a drain strands its channel for the life of the app.
+///
+/// WHY an unreadable notice is a plain drop: bytes too short or malformed
+/// to parse name no channel this app can vouch for, and reading a pipe id
+/// the app invented would be worse than leaving one channel held.
+pub fn unowned_notice_disposition(msg_type: u32, payload: &[u8]) -> UnownedNotice {
+    if !notice_names_channel(msg_type) {
+        return UnownedNotice::Drop;
+    }
+    let Some(notice) = interos_std::ai::AiStreamNotice::from_bytes(payload) else {
+        return UnownedNotice::Drop;
+    };
+    UnownedNotice::DrainThenDrop {
+        pipe_id: notice.pipe_id,
+        announced: streamed_answer_window(&notice),
+    }
+}
+
 pub fn call_appmcp_tool(
     task_id: u64,
     tool_id: u32,
@@ -4256,6 +4694,38 @@ pub const fn embed_attribution(status: u32) -> Option<&'static [u8]> {
     }
 }
 
+/// What one streamed embed frame carries, decided by the notice's status.
+///
+/// WHY the status and not the bytes decide: the refusal and the vector share
+/// the one notice type and the one channel -- a refusal is a sentence and a
+/// vector is one signed byte per component, and the bytes alone cannot tell
+/// the two apart. The platform's own rule for "this reply is a vector" is
+/// the status rule `EmbedReply::carries_vector` already encodes, and the
+/// attribution beside it is read from the same rule, so the reader never
+/// holds a second, different notion of a vector.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StreamedEmbedFrame {
+    /// The pipe's bytes are the vector's components; `dimension` is the
+    /// notice's declared length, which is the component count.
+    Vector { status: u32, dimension: u32 },
+    /// The pipe's bytes are the service's sentence.
+    Sentence { status: u32 },
+}
+
+/// Classifies a decoded `MSG_TYPE_EMBED_CHUNK` notice.
+pub const fn streamed_embed_frame(notice: &interos_std::ai::AiStreamNotice) -> StreamedEmbedFrame {
+    if embed_attribution(notice.status).is_some() {
+        StreamedEmbedFrame::Vector {
+            status: notice.status,
+            dimension: notice.total_len,
+        }
+    } else {
+        StreamedEmbedFrame::Sentence {
+            status: notice.status,
+        }
+    }
+}
+
 /// Reads one embedding reply, or reports that the bytes are not one.
 ///
 /// WHY `None` and not a zeroed reply: a message shorter than the header names no
@@ -4343,6 +4813,26 @@ pub struct EmbedProbe {
     pub notice_text: [u8; EMBED_NOTICE_TEXT_MAX],
     /// How many bytes of it the channel actually handed the app.
     pub notice_len: u16,
+    /// Whether the recorded vector arrived on the answer channel rather than
+    /// in the mailbox tail.
+    ///
+    /// WHY the route is recorded: the two routes carry different counts. The
+    /// mailbox hands exactly what `payload` holds, but the channel can hand
+    /// more components than the app keeps for its leading-values list, and a
+    /// count read off the kept prefix would report the app's own bound as the
+    /// channel's delivery.
+    pub vector_streamed: bool,
+    /// How many components the channel actually handed over when the vector
+    /// was streamed. Zero when the vector came by mailbox.
+    pub streamed_arrived: u32,
+    /// Whether the streamed delivery was short: the notice declared more
+    /// components than the channel handed over.
+    ///
+    /// WHY it is a field and not a recomputation: the shortfall is the
+    /// difference between two numbers the notice and the channel each stated,
+    /// and the app's own buffer bound is not one of them -- a recomputation
+    /// against the buffer would blame the app for the channel's shortfall.
+    pub streamed_short: bool,
 }
 
 impl EmbedProbe {
@@ -4370,6 +4860,9 @@ impl EmbedProbe {
             offered: 0,
             notice_text: [0; EMBED_NOTICE_TEXT_MAX],
             notice_len: 0,
+            vector_streamed: false,
+            streamed_arrived: 0,
+            streamed_short: false,
         }
     }
 
@@ -4386,6 +4879,13 @@ impl EmbedProbe {
         self.reply_ticks = replied_at_tick.wrapping_sub(self.sent_at_tick);
         self.deadline = 0;
         self.state = ProbeState::Answered;
+        // WHY the streamed route's numbers are reset with the mailbox route's
+        // set: the reply is one or the other, and a card that read a stale
+        // streamed count beside a fresh mailbox one would report a delivery
+        // the last request made.
+        self.vector_streamed = false;
+        self.streamed_arrived = 0;
+        self.streamed_short = false;
     }
 
     /// Records the refusal sentence the service streamed onto an answer channel.
@@ -4428,6 +4928,67 @@ impl EmbedProbe {
         self.payload = [0; PROBE_PAYLOAD_MAX];
         self.payload_len = 0;
         self.offered = offered;
+        self.reply_ticks = replied_at_tick.wrapping_sub(self.sent_at_tick);
+        self.deadline = 0;
+        self.state = ProbeState::Answered;
+        self.vector_streamed = false;
+        self.streamed_arrived = 0;
+        self.streamed_short = false;
+    }
+
+    /// Records the vector components a notice's answer channel handed over.
+    ///
+    /// WHY this is `record_streamed`'s sibling and not a call to it: a streamed
+    /// vector is neither a sentence for `notice_text` nor a mailbox tail for
+    /// `payload`'s "what arrived" count -- the channel can hand more components
+    /// than the app keeps, and the dimension is the notice's `total_len`, one
+    /// byte per Q7 component, not anything the app inferred from what it kept.
+    ///
+    /// WHY the component bytes stay the kept prefix: the card lists the leading
+    /// values it holds and states the count that arrived beside them, so a
+    /// prefix the card can name plus a count the channel stated is the whole
+    /// truth the app can hold of a 768-component answer.
+    ///
+    /// WHY the shortfall is taken from the arguments and not the buffer: the
+    /// notice declared `total_len` bytes and the channel handed
+    /// `channel_arrived`, and their difference is the delivery's own shortfall
+    /// -- the app's forty-component bound is a display bound, not a loss.
+    pub fn record_streamed_vector(
+        &mut self,
+        status: u32,
+        total_len: u32,
+        components: &[i8],
+        channel_arrived: u32,
+        replied_at_tick: u64,
+    ) {
+        let len = components.len().min(PROBE_PAYLOAD_MAX);
+        let mut index = 0;
+        while index < PROBE_PAYLOAD_MAX {
+            self.payload[index] = 0;
+            index += 1;
+        }
+        let mut copy = 0;
+        while copy < len {
+            self.payload[copy] = components[copy];
+            copy += 1;
+        }
+        self.payload_len = len as u8;
+        self.status = status;
+        // WHY the dimension is the notice's total_len: the streamed vector
+        // carries one signed byte per component, so the notice's declared
+        // length is the dimension the service produced -- the one number the
+        // card can state truthfully, and the one number that does not depend
+        // on what the app kept.
+        self.reply_dim = total_len;
+        self.reply_latency = 0;
+        self.reply_is_vector = true;
+        self.attributed = embed_attribution(status).is_some();
+        self.offered = total_len;
+        self.vector_streamed = true;
+        self.streamed_arrived = channel_arrived;
+        self.streamed_short = channel_arrived < total_len;
+        self.notice_text = [0; EMBED_NOTICE_TEXT_MAX];
+        self.notice_len = 0;
         self.reply_ticks = replied_at_tick.wrapping_sub(self.sent_at_tick);
         self.deadline = 0;
         self.state = ProbeState::Answered;
@@ -4487,6 +5048,9 @@ impl EmbedProbe {
             clear += 1;
         }
         self.notice_len = 0;
+        self.vector_streamed = false;
+        self.streamed_arrived = 0;
+        self.streamed_short = false;
         self.state = ProbeState::Awaiting;
     }
 
@@ -4561,8 +5125,19 @@ impl EmbedProbe {
     }
 
     /// How many vector components reached the app.
+    ///
+    /// WHY it is not always `payload_len`: the mailbox route hands exactly what
+    /// `payload` holds, but a streamed vector's channel can hand more
+    /// components than the app keeps for its leading-values list, and a count
+    /// read off the kept prefix would report the app's own bound as the
+    /// channel's delivery. The card's cut line reads this count against
+    /// `offered`, so this is also where a short streamed delivery shows.
     pub fn values_arrived(&self) -> usize {
-        self.payload_len as usize
+        if self.vector_streamed {
+            self.streamed_arrived as usize
+        } else {
+            self.payload_len as usize
+        }
     }
 
     /// Writes the leading vector components the reply carried, and reports how
@@ -7204,5 +7779,626 @@ mod tests {
         assert!(!outcome.ok);
         assert!(outcome.text().contains("Refused"));
         assert!(!refused.is_granted());
+    }
+
+    // -------------------------------------------------------------------------
+    // The reply-dispatch seam: a message read by a reader that was waiting for
+    // something else reaches the waiter that owns it.
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn a_reply_that_arrives_while_a_generation_streams_reaches_its_owner() {
+        // WHAT THIS IS FOR: the streaming reader takes one message at a time off
+        // the one mailbox, and the replies the other waiters own land in it while
+        // a generation runs. A reader that dropped what it did not recognise
+        // consumed a voice reply, a retrieval frame or an embedding vector and
+        // left the waiter it belonged to reporting a wait that expired.
+        let mut voice = crate::voice::VoiceProbe::empty();
+        voice.mark_asr_sent(7, 100, 500);
+        let mut rag = crate::rag::RagProbe::new();
+        rag.mark_sent(100, 0, 500);
+        let mut embed = EmbedProbe::new();
+        embed.start_request(b"text", 4, None, 24, 100, 1, 500);
+
+        // A zero-work voice ASR reply, the type the streaming path used to drop.
+        let asr = interos_std::audio::VoiceAsrResponse {
+            status: interos_std::audio::STATUS_SUCCESS,
+            mel_frames_emitted: 0,
+            vad_start_sample: 0,
+            vad_end_sample: 0,
+            sequence: 7,
+            text_len: 0,
+            flushed: 1,
+            reserved: 0,
+            text_inline: [0; interos_std::audio::VOICE_ASR_INLINE_TEXT_MAX],
+        };
+        let mut asr_wire = [0u8; 64];
+        let asr_len = asr.to_bytes(&mut asr_wire);
+        assert!(record_probe_side_reply(
+            interos_std::audio::MSG_TYPE_VOICE_ASR,
+            &asr_wire[..asr_len],
+            130,
+            &mut voice,
+            &mut rag,
+            &mut embed,
+        ));
+        assert_eq!(voice.asr.chip_label(), "ANSWERED");
+
+        // A retrieval frame, recorded by the probe that is awaiting it.
+        let search_frame = a_reply(interos_std::ai::STATUS_SUCCESS, 0, 0, &[]);
+        assert!(record_probe_side_reply(
+            interos_std::ai::MSG_TYPE_SEARCH,
+            &search_frame,
+            130,
+            &mut voice,
+            &mut rag,
+            &mut embed,
+        ));
+        assert_eq!(rag.state, crate::rag::RagState::Answered);
+
+        // An embedding reply, recorded by the probe that is awaiting it.
+        let embed_frame = a_reply(interos_std::ai::STATUS_BASELINE_LEXICAL, 256, 0, &[3, 4]);
+        assert!(record_probe_side_reply(
+            interos_std::ai::MSG_TYPE_EMBED,
+            &embed_frame,
+            130,
+            &mut voice,
+            &mut rag,
+            &mut embed,
+        ));
+        assert!(embed.reply_is_vector);
+
+        // A generation notice is the streaming reader's own, and no probe takes it.
+        let generation = a_reply(interos_std::ai::STATUS_SUCCESS, 0, 0, &[]);
+        assert!(!record_probe_side_reply(
+            interos_std::ai::MSG_TYPE_GENERATE_CHUNK,
+            &generation,
+            130,
+            &mut voice,
+            &mut rag,
+            &mut embed,
+        ));
+
+        // A reply to a probe that is not awaiting is nobody's answer, and the
+        // precondition is the recorder's own rule, not the caller's.
+        let mut idle_voice = crate::voice::VoiceProbe::empty();
+        assert!(!record_probe_side_reply(
+            interos_std::audio::MSG_TYPE_VOICE_ASR,
+            &asr_wire[..asr_len],
+            130,
+            &mut idle_voice,
+            &mut rag,
+            &mut embed,
+        ));
+        assert_eq!(idle_voice.asr.chip_label(), "ASK");
+    }
+
+    #[test]
+    fn the_owner_mapping_names_every_waiter_the_streaming_reader_used_to_drop() {
+        // WHAT THIS IS FOR: the mapping is the seam. Every reply type that the
+        // streaming reader consumed and dropped must classify as an owner, and
+        // the two kinds of message that are genuinely nobody's reply -- the
+        // kernel's input copies and a type the platform does not answer with --
+        // must classify as their own thing, so the reader's drop is accounted
+        // for rather than silent.
+        assert_eq!(
+            side_reply_owner(interos_std::audio::MSG_TYPE_VOICE_ASR),
+            SideReply::VoiceAsr
+        );
+        assert_eq!(
+            side_reply_owner(interos_std::audio::MSG_TYPE_VOICE_VAD),
+            SideReply::VoiceAsr
+        );
+        assert_eq!(
+            side_reply_owner(interos_std::audio::MSG_TYPE_VOICE_TTS),
+            SideReply::VoiceTts
+        );
+        assert_eq!(
+            side_reply_owner(interos_std::ai::MSG_TYPE_SEARCH),
+            SideReply::SearchReply
+        );
+        assert_eq!(
+            side_reply_owner(interos_std::ai::MSG_TYPE_SEARCH_CHUNK),
+            SideReply::SearchNotice
+        );
+        assert_eq!(
+            side_reply_owner(interos_std::ai::MSG_TYPE_EMBED),
+            SideReply::EmbedReply
+        );
+        assert_eq!(
+            side_reply_owner(interos_std::ai::MSG_TYPE_EMBED_CHUNK),
+            SideReply::EmbedNotice
+        );
+        assert_eq!(
+            side_reply_owner(interos_std::ai::MSG_TYPE_INSTALL),
+            SideReply::InstallReport
+        );
+        assert_eq!(
+            side_reply_owner(interos_std::ai::MSG_TYPE_INSTALL_CHUNK),
+            SideReply::InstallNotice
+        );
+        assert_eq!(
+            side_reply_owner(interos_std::ai::MSG_TYPE_MODEL_COMMAND),
+            SideReply::ModelCommand
+        );
+        assert_eq!(
+            side_reply_owner(interos_std::ipc::MSG_INPUT_EVENT),
+            SideReply::Input
+        );
+        assert_eq!(side_reply_owner(0xDEAD_BEEF), SideReply::Unowned);
+    }
+
+    #[test]
+    fn a_refused_generation_send_arms_nothing_and_names_the_refusal() {
+        // WHAT THIS IS FOR: the kernel refuses a send it cannot take -- a
+        // payload past the transport's bound, or a mailbox with no room -- and
+        // an app that armed its wait on the call rather than on the answer
+        // would present a request that never left it, keep an exchange the
+        // platform never took, and expire into a timeout that names the wrong
+        // failure.
+        assert_eq!(
+            generation_send_outcome(Ok(())),
+            GenerationSend::Accepted,
+            "the platform took the request, so the wait is armed"
+        );
+        assert_eq!(
+            generation_send_outcome(Err(-3)),
+            GenerationSend::Refused { code: -3 },
+            "the platform refused the send, so nothing is armed, and its code is carried"
+        );
+
+        let mut line = [0u8; 128];
+        let n = write_generation_send_refusal(-3, &mut line);
+        let text = core::str::from_utf8(&line[..n]).expect("the line is text");
+        assert!(
+            text.starts_with("Not sent"),
+            "the first word is the fact: nothing was sent"
+        );
+        assert!(text.contains("-3"), "the kernel's own code is carried");
+        assert!(
+            text.contains("64 bytes"),
+            "the transport's actual bound is named"
+        );
+        assert!(
+            text.contains("Nothing left the app"),
+            "the sentence says no byte was delivered"
+        );
+        // The line fits the strip it is painted onto, which cuts at 120.
+        assert!(n <= 120, "the whole sentence reaches the strip");
+        // A narrower buffer is cut rather than written past.
+        let mut small = [0u8; 16];
+        let small_n = write_generation_send_refusal(-3, &mut small);
+        assert_eq!(small_n, 16);
+    }
+
+    #[test]
+    fn the_composer_holds_exactly_what_one_send_can_carry() {
+        // WHAT THIS IS FOR: the composer's capacity and the transport's
+        // capacity must be one fact. When the composer held 160 bytes beside a
+        // transport that carries 64, the app accepted text the kernel refuses
+        // at the send and then claimed the request was made.
+        assert_eq!(
+            CHAT_PROMPT_MAX,
+            interos_std::IPC_MAX_PAYLOAD,
+            "the composer's cap is the transport's own bound, derived not written"
+        );
+        // Every prompt the composer can hold fits one send, so a size refusal
+        // is unreachable from the composer; the send is only ever refused by
+        // the kernel's own answer.
+        for len in 0..=CHAT_PROMPT_MAX {
+            assert!(len <= interos_std::IPC_MAX_PAYLOAD);
+        }
+        // And the bytes past the bound -- which the composer refuses to hold --
+        // are exactly the bytes the transport refuses to carry.
+        assert!(CHAT_PROMPT_MAX + 1 > interos_std::IPC_MAX_PAYLOAD);
+    }
+
+    #[test]
+    fn a_prompt_longer_than_the_transport_cannot_be_claimed_as_sent() {
+        // WHAT THIS IS FOR: the pairing above makes the over-long prompt
+        // unreachable from the composer, so this pins the seam the app
+        // branches on: a send the platform refused reads as a refusal that
+        // arms nothing, and the refusal sentence is what the person is shown
+        // instead of a waiting state.
+        let refused = generation_send_outcome(Err(-3));
+        assert!(matches!(refused, GenerationSend::Refused { .. }));
+        // The decision is the value, not a side effect: an Accepted send is
+        // the only thing that may arm a wait, and the app's branch is on this
+        // value.
+        assert!(matches!(
+            generation_send_outcome(Ok(())),
+            GenerationSend::Accepted
+        ));
+        let mut line = [0u8; 128];
+        let n = write_generation_send_refusal(-3, &mut line);
+        let text = core::str::from_utf8(&line[..n]).expect("the line is text");
+        assert!(
+            !text.contains("requested") && !text.contains("waiting"),
+            "the refusal must not read as a request that was made"
+        );
+    }
+
+    #[test]
+    fn a_failed_tool_names_the_tool_that_failed_in_the_outcomes_own_words() {
+        // WHAT THIS IS FOR: the failure branch spoke about the Calculator for
+        // every tool whose run failed, so a clock that reported an unavailable
+        // RTC was told to type an expression into Chat.
+        let mut clock = AgentToolOutcome {
+            tool: AgentTool::CalendarClock,
+            output: [0u8; 64],
+            output_len: 0,
+            ok: false,
+        };
+        let text = b"RTC unavailable";
+        clock.output[..text.len()].copy_from_slice(text);
+        clock.output_len = text.len() as u8;
+        let mut line = [0u8; 96];
+        let n = write_tool_failure_line(AgentTool::CalendarClock, &clock, &mut line);
+        let said = core::str::from_utf8(&line[..n]).expect("the line is text");
+        assert_eq!(said, "Calendar / RTC: RTC unavailable");
+        assert!(
+            !said.contains("Calculator"),
+            "a clock failure must not produce a Calculator sentence"
+        );
+
+        // An outcome that already opens with the tool's own name is not named twice.
+        let mut calculator = AgentToolOutcome {
+            tool: AgentTool::Calculator,
+            output: [0u8; 64],
+            output_len: 0,
+            ok: false,
+        };
+        let text = b"Calculator: expression not evaluable";
+        calculator.output[..text.len()].copy_from_slice(text);
+        calculator.output_len = text.len() as u8;
+        let n = write_tool_failure_line(AgentTool::Calculator, &calculator, &mut line);
+        assert_eq!(&line[..n], &b"Calculator: expression not evaluable"[..]);
+    }
+
+    #[test]
+    fn the_composer_field_shows_the_tail_of_a_prompt_longer_than_the_field() {
+        // WHAT THIS IS FOR: typing appends at the prompt's end, and a field that
+        // pinned the head showed the person the words they typed first while
+        // the new letters landed where they could not be seen.
+        let mut prompt = [0u8; CHAT_PROMPT_MAX];
+        for (index, byte) in prompt.iter_mut().enumerate() {
+            *byte = b'a' + (index % 26) as u8;
+        }
+        let mut shown = [0u8; 256];
+        // A width that holds the mark and a few bytes, not the whole prompt.
+        let n = prompt_field_shown(&prompt, 96, 18, &mut shown);
+        assert_eq!(&shown[..3], &b"..."[..], "the cut mark leads the tail");
+        assert!(
+            n > 3,
+            "the tail is shown beside the mark, not swallowed by it"
+        );
+        assert_eq!(&shown[n - 3..n], &prompt[prompt.len() - 3..]);
+        let tail = &shown[3..n];
+        let head = prompt.len() - (n - 3);
+        assert_eq!(tail, &prompt[head..]);
+
+        // A prompt the field holds whole is shown whole, with no mark.
+        let mut whole = [0u8; 256];
+        let whole_n = prompt_field_shown(&b"short"[..], 400, 18, &mut whole);
+        assert_eq!(&whole[..whole_n], b"short");
+
+        // The full-cap prompt is exactly the kind of prompt the tail answers.
+        let mut full_shown = [0u8; 256];
+        let full_n = prompt_field_shown(&prompt, 96, 18, &mut full_shown);
+        assert!(
+            full_n < CHAT_PROMPT_MAX,
+            "the field shows a cut, not the whole cap"
+        );
+        assert_eq!(&full_shown[full_n - 1..full_n], &prompt[CHAT_PROMPT_MAX - 1..]);
+    }
+
+    #[test]
+    fn pushing_past_the_cap_refuses_and_names_the_cap_it_enforces() {
+        // WHAT THIS IS FOR: the composer refuses rather than silently dropping,
+        // and a refusal the screen never said was a character the person typed
+        // that vanished.
+        let mut chat = ChatSession::new();
+        for _ in 0..CHAT_PROMPT_MAX {
+            assert!(chat.push_prompt_char(b'x'));
+        }
+        assert_eq!(chat.prompt_text().len(), CHAT_PROMPT_MAX);
+        assert!(
+            !chat.push_prompt_char(b'y'),
+            "the cap refuses rather than dropping the character"
+        );
+        assert_eq!(chat.prompt_text().len(), CHAT_PROMPT_MAX);
+
+        let mut line = [0u8; 32];
+        let n = write_prompt_full_line(&mut line);
+        let said = core::str::from_utf8(&line[..n]).expect("the line is text");
+        let mut cap = [0u8; 8];
+        let cap_n = format_u32(CHAT_PROMPT_MAX as u32, &mut cap);
+        let mut expected = [0u8; 32];
+        let mut expected_len = 0;
+        for byte in b"Prompt is full (" {
+            expected[expected_len] = *byte;
+            expected_len += 1;
+        }
+        expected[expected_len..expected_len + cap_n].copy_from_slice(&cap[..cap_n]);
+        expected_len += cap_n;
+        for byte in b" bytes)." {
+            expected[expected_len] = *byte;
+            expected_len += 1;
+        }
+        assert_eq!(said.as_bytes(), &expected[..expected_len]);
+        // The number is the bound's own, so the words cannot drift from it.
+        let mut number = [0u8; 8];
+        let number_n = format_u32(CHAT_PROMPT_MAX as u32, &mut number);
+        assert!(said.contains(core::str::from_utf8(&number[..number_n]).unwrap()));
+    }
+
+    #[test]
+    fn an_arrow_moves_the_model_selection_and_stops_at_its_ends() {
+        // WHAT THIS IS FOR: the model verbs act on the model the registry row
+        // selects, and a selection the keyboard could not move made the verbs
+        // unreachable from the keyboard. The walk stops at the ends for the
+        // same reason the provider walk does: a key press that wrapped would
+        // arm a verb for a model the person never walked past.
+        assert_eq!(arrow_moved_model_index(interos_std::input_key_code::ARROW_UP, 3, 1), Some(0));
+        assert_eq!(arrow_moved_model_index(interos_std::input_key_code::ARROW_DOWN, 3, 1), Some(2));
+        assert_eq!(arrow_moved_model_index(interos_std::input_key_code::ARROW_UP, 3, 0), Some(0));
+        assert_eq!(arrow_moved_model_index(interos_std::input_key_code::ARROW_DOWN, 3, 2), Some(2));
+        // A selection past the end is clamped to the registry that holds it.
+        assert_eq!(arrow_moved_model_index(interos_std::input_key_code::ARROW_DOWN, 3, 7), Some(2));
+        assert_eq!(
+            arrow_moved_model_index(interos_std::input_key_code::ARROW_DOWN, 0, 0),
+            None,
+            "no row, no movement; the caller announces the unchanged selection"
+        );
+        assert_eq!(arrow_moved_model_index(b'k' as u32, 3, 1), None);
+    }
+
+    #[test]
+    fn the_selected_registry_row_is_the_one_the_person_selected() {
+        assert!(registry_row_selected(1, 1, 3));
+        assert!(!registry_row_selected(0, 1, 3));
+        // A selection the registry shrank under names no row that exists.
+        assert!(!registry_row_selected(2, 2, 2));
+    }
+
+    // -------------------------------------------------------------------------
+    // The streamed embed frame: the notice's status decides between the vector
+    // the service streamed and the refusal sentence the service streamed.
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn a_streamed_vector_notice_is_recorded_as_a_vector_with_its_true_dimension() {
+        // WHAT THIS IS FOR: the mailbox refuses to carry a vector at all -- the
+        // header alone leaves fewer bytes than the smallest dimension needs --
+        // so the vector arrives on the answer channel under the refusal's own
+        // notice type, and the status is the only word that says which it is.
+        let notice = interos_std::ai::AiStreamNotice::from_bytes(&a_notice(
+            interos_std::ai::STATUS_SUCCESS,
+            5,
+            200,
+            768,
+        ))
+        .expect("a notice");
+        assert_eq!(
+            streamed_embed_frame(&notice),
+            StreamedEmbedFrame::Vector {
+                status: interos_std::ai::STATUS_SUCCESS,
+                dimension: 768,
+            },
+            "the notice's total_len is the dimension: one signed byte per component"
+        );
+
+        let mut probe = EmbedProbe::new();
+        probe.sent_at_tick = 1_000;
+        // The channel handed two hundred components; the app keeps the leading
+        // ones its card lists.
+        let mut components = [0i8; PROBE_PAYLOAD_MAX];
+        for (index, value) in components.iter_mut().enumerate() {
+            *value = (index as i8) - 20;
+        }
+        probe.record_streamed_vector(
+            notice.status,
+            notice.total_len,
+            &components,
+            notice.streamed_len,
+            1_040,
+        );
+        assert_eq!(probe.state, ProbeState::Answered);
+        assert!(probe.reply_is_vector, "a streamed vector is a vector");
+        assert_eq!(probe.reply_dim, 768, "the dimension is the notice's own");
+        assert_eq!(probe.status, interos_std::ai::STATUS_SUCCESS);
+        assert!(probe.attributed, "a vector status carries its attribution");
+        assert_eq!(probe.values_arrived(), 200, "the count the channel handed");
+        assert_eq!(probe.payload_len as usize, PROBE_PAYLOAD_MAX);
+        assert_eq!(probe.payload[0], -20);
+        assert!(probe.notice_len == 0, "no refusal wording is held");
+        assert_eq!(probe.reply_ticks, 40);
+        assert_eq!(probe.deadline, 0);
+        // The card's cut line reads the arrived count against the declared one.
+        assert!(probe.values_arrived() < probe.offered as usize);
+        // The leading-values list reads the kept prefix, never the count.
+        let mut line = [0u8; 64];
+        let (written, shown) = probe.leading_values(&mut line);
+        assert!(written > 0 && shown > 0);
+        assert!(shown <= PROBE_VALUES_SHOWN);
+    }
+
+    #[test]
+    fn the_notice_status_decides_between_vector_and_sentence() {
+        // WHAT THIS IS FOR: one notice type carries both answers, and the
+        // rule that says which is which is the platform's own status rule
+        // -- the same one the mailbox reply's `carries_vector` uses -- so the
+        // reader holds one notion of a vector, not two.
+        for status in [interos_std::ai::STATUS_SUCCESS, interos_std::ai::STATUS_BASELINE_LEXICAL] {
+            let notice =
+                interos_std::ai::AiStreamNotice::from_bytes(&a_notice(status, 5, 8, 8))
+                    .expect("a notice");
+            assert!(
+                matches!(streamed_embed_frame(&notice), StreamedEmbedFrame::Vector { .. }),
+                "a vector status names a vector"
+            );
+        }
+        for status in [
+            interos_std::ai::STATUS_ERROR,
+            interos_std::ai::STATUS_UNAVAILABLE,
+            interos_std::ai::STATUS_UNSUPPORTED,
+        ] {
+            let notice =
+                interos_std::ai::AiStreamNotice::from_bytes(&a_notice(status, 5, 8, 8))
+                    .expect("a notice");
+            assert_eq!(
+                streamed_embed_frame(&notice),
+                StreamedEmbedFrame::Sentence { status },
+                "any other status is the refusal sentence it always was"
+            );
+        }
+    }
+
+    #[test]
+    fn a_streamed_vector_shorter_than_its_notice_is_recorded_as_a_short_delivery() {
+        // WHAT THIS IS FOR: the notice declares the vector's full length and the
+        // channel states what it actually handed over, and a delivery that
+        // stopped early is a shortfall the app holds two numbers for -- not a
+        // complete vector and not the app's own buffer bound.
+        let mut probe = EmbedProbe::new();
+        probe.sent_at_tick = 500;
+        let components = [1i8; PROBE_PAYLOAD_MAX];
+        probe.record_streamed_vector(
+            interos_std::ai::STATUS_SUCCESS,
+            256,
+            &components,
+            40,
+            510,
+        );
+        assert!(probe.streamed_short, "40 of the declared 256 arrived");
+        assert_eq!(probe.values_arrived(), 40);
+        assert_eq!(probe.offered, 256);
+        assert_eq!(probe.reply_dim, 256, "the declared dimension stands");
+        assert!(probe.values_arrived() < probe.offered as usize);
+
+        // A delivery that made it whole is not a shortfall.
+        let mut whole = EmbedProbe::new();
+        whole.sent_at_tick = 500;
+        whole.record_streamed_vector(
+            interos_std::ai::STATUS_SUCCESS,
+            128,
+            &components,
+            128,
+            510,
+        );
+        assert!(!whole.streamed_short);
+        assert_eq!(whole.values_arrived(), whole.offered as usize);
+        // The app keeps the leading components it can name, either way.
+        assert_eq!(whole.payload_len as usize, PROBE_PAYLOAD_MAX);
+    }
+
+    #[test]
+    fn no_embedding_dimension_this_platform_offers_fits_the_inline_mailbox_tail() {
+        // WHAT THIS IS FOR: the boundary that made the vector unsendable by
+        // mailbox. The kernel cuts a message at `MAILBOX_PAYLOAD_MAX` and
+        // refuses a send past it, the reply header takes
+        // `REPLY_HEADER_BYTES`, and every dimension the platform's Matryoshka
+        // scale names leaves the header alone wider than the tail -- which is
+        // why the vector travels on the channel and the notice is the only
+        // pointer the mailbox holds.
+        for dim in [128u32, 256, 512, 768] {
+            assert!(
+                MatryoshkaDim::from_u32(dim).is_some(),
+                "the platform offers this dimension"
+            );
+            assert!(
+                dim as usize + REPLY_HEADER_BYTES > MAILBOX_PAYLOAD_MAX,
+                "a {}-component frame cannot travel inline",
+                dim
+            );
+        }
+        assert_eq!(PROBE_PAYLOAD_MAX, MAILBOX_PAYLOAD_MAX - REPLY_HEADER_BYTES);
+        assert_eq!(interos_std::ipc::IPC_MAX_PAYLOAD, MAILBOX_PAYLOAD_MAX);
+    }
+
+    #[test]
+    fn a_discarded_chunk_notice_releases_its_answer_channel() {
+        // WHAT THIS IS FOR: the kernel refuses to reclaim an answer channel
+        // whose ring still holds bytes, so a chunk notice discarded without
+        // its answer being read used to strand the channel for the life of
+        // the app -- and after three strands every later answer fell back to
+        // the inline mailbox, cut at forty payload bytes. The disposition is
+        // the discard paths' one rule: drain what the notice announced, then
+        // drop.
+        let notice = a_notice(interos_std::ai::STATUS_SUCCESS, 5, 300, 768);
+        assert_eq!(
+            unowned_notice_disposition(interos_std::ai::MSG_TYPE_GENERATE_CHUNK, &notice),
+            UnownedNotice::DrainThenDrop {
+                pipe_id: 5,
+                announced: 300
+            },
+            "the drain is requested with the notice's own pipe and announced count"
+        );
+        for msg_type in [
+            interos_std::ai::MSG_TYPE_EMBED_CHUNK,
+            interos_std::ai::MSG_TYPE_SEARCH_CHUNK,
+            interos_std::ai::MSG_TYPE_INSTALL_CHUNK,
+            interos_std::ai::MSG_TYPE_MODEL_NOTICE,
+        ] {
+            assert!(
+                matches!(
+                    unowned_notice_disposition(msg_type, &notice),
+                    UnownedNotice::DrainThenDrop { .. }
+                ),
+                "every channel-naming notice gets the same rule"
+            );
+        }
+        // A notice the app cannot read names no channel it can vouch for, so
+        // the disposition drops it without inventing a pipe to read.
+        assert_eq!(
+            unowned_notice_disposition(interos_std::ai::MSG_TYPE_GENERATE_CHUNK, &[0u8; 8]),
+            UnownedNotice::Drop
+        );
+        // An inline answer and the kernel's input copies name no channel at
+        // all: dropping them leaves nothing behind either way.
+        assert_eq!(
+            unowned_notice_disposition(interos_std::ai::MSG_TYPE_GENERATE, &[0u8; 8]),
+            UnownedNotice::Drop
+        );
+        assert_eq!(
+            unowned_notice_disposition(interos_std::ipc::MSG_INPUT_EVENT, &[0u8; 8]),
+            UnownedNotice::Drop
+        );
+    }
+
+    #[test]
+    fn a_kept_answer_is_not_drained() {
+        // WHAT THIS IS FOR: the live reader consumes the answer as the
+        // answer. Its window is the notice's own announced length, so a read
+        // that runs to its window empties the ring and the kernel can release
+        // the channel without any drain -- the drain is the discard path's
+        // instrument, and the kept reader never asks for one.
+        let notice = interos_std::ai::AiStreamNotice::from_bytes(&a_notice(
+            interos_std::ai::STATUS_SUCCESS,
+            5,
+            300,
+            768,
+        ))
+        .expect("a notice");
+        assert_eq!(
+            streamed_answer_window(&notice),
+            300,
+            "the kept read consumes exactly what the notice announced"
+        );
+        // The same window is what the discard path would drain: one bound,
+        // so the two readers can never disagree about how much the ring
+        // holds.
+        assert_eq!(
+            unowned_notice_disposition(interos_std::ai::MSG_TYPE_GENERATE_CHUNK, &a_notice(
+                interos_std::ai::STATUS_SUCCESS,
+                5,
+                300,
+                768
+            )),
+            UnownedNotice::DrainThenDrop {
+                pipe_id: 5,
+                announced: 300
+            }
+        );
     }
 }

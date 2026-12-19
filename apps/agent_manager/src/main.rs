@@ -48,27 +48,36 @@ use std::design::scroll::ScrollState;
 use agent_manager::theme::THEME;
 
 use agent_manager::{
-    build_embed_request, embed_attribution, format_threshold, format_u32, generation_answer,
-    granted_capability_count, load_saved_provider, probe_capability_grants, providers,
-    read_embed_reply, record_tool_refusal_bubble, resolve_inference_service, save_preferred_provider, service_name,
-    write_refusal_without_words, AgentTool, AgentToolOutcome, CapabilityGrant, ChatRole,
-    ChatSession, ConsentOutcome, DeviceState, EmbedProbe, GenerationAnswer,
+    arrow_moved_model_index, build_embed_request, embed_attribution, format_threshold, format_u32,
+    generation_answer, generation_send_outcome, granted_capability_count, load_saved_provider,
+    prompt_field_shown,
+    probe_capability_grants, providers, record_embed_reply, record_probe_side_reply,
+    record_tool_refusal_bubble, registry_row_selected, resolve_inference_service,
+    save_preferred_provider, service_name, side_reply_owner, streamed_answer_window,
+    streamed_embed_frame, unowned_notice_disposition,
+    write_generation_send_refusal, write_prompt_full_line, write_refusal_without_words,
+    write_tool_failure_line, AgentTool,
+    AgentToolOutcome, CapabilityGrant, ChatRole, ChatSession, ConsentOutcome, DeviceState,
+    EmbedProbe, EmbedRecord, GenerationAnswer, GenerationSend, UnownedNotice,
     InstallState,
     ModelProbeStatus, PackageInstallOutcome, PackageRemoveOutcome, ProbeStage, ProbeState,
-    ProbeStatus, Provider, PublishedModelState, RegistryPackageState, RuntimeBinding,
-    RuntimeDiagnostics, SearchConfiguration, SearchSource, SelfTest, ServiceRegistry, ServiceState,
-    Surface, ToolAuthority,
-    WeightState, transact_package_install, transact_package_remove, CAPABILITY_COUNT, CHAT_PROMPT_MAX,
+    ProbeStatus, Provider, PublishedModelState, RegistryPackageState,
+    RuntimeBinding, RuntimeDiagnostics, SearchConfiguration, SearchSource, SelfTest,
+    ServiceRegistry, ServiceState, SideReply, StreamedEmbedFrame, Surface, ToolAuthority,
+    WeightState, transact_package_install, transact_package_remove, CAPABILITY_COUNT,
+    CHAT_PROMPT_MAX,
     CHAT_TEXT_MAX, EMBED_NOTICE_TEXT_MAX, MAILBOX_PAYLOAD_MAX, MATRYOSHKA_DEFAULT_DIM,
-    MAX_RESULTS_DEFAULT, MODEL_DIRECTORIES, MODEL_DIRECTORY_COUNT, PROBE_REQUEST_TEXT_MAX,
+    MAX_RESULTS_DEFAULT, MODEL_DIRECTORIES, MODEL_DIRECTORY_COUNT, PROBE_PAYLOAD_MAX,
+    PROBE_REQUEST_TEXT_MAX,
     REQUEST_HEADER_BYTES, SELF_TEST_DETAIL_MAX, SERVICE_ABI_MAX_ID, SIMILARITY_DEFAULT_Q15,
     TOOL_LABEL_MAX,     keyboard::{AgentKeyboard, KB_Y0, KB_Y1},
     model_client::{self, Verb},
     rag::{RagProbe, RagState},
     registry::{
-        evaluate_provider_readiness, load_model_role_defaults, ByokCredentialState,
+        evaluate_provider_readiness, load_model_role_defaults, role_default_verdict,
+        write_role_default_value, write_speech_pipeline_word, ByokCredentialState,
         ModelLifecycleStage, ModelRegistry, ProviderExecutionKind, RegistryStatus,
-        SpeechPipelineStatus,
+        RoleDefaultVerdict, SpeechPipelineStatus, SpeechRuntimeEvidence,
     },
     voice::{VoiceEndpointState, VoiceProbe},
 };
@@ -994,6 +1003,13 @@ pub struct Line {
     /// is a state a person has to read, and a state that is written as a
     /// dot and a word is a state a person can find at a glance.
     pub chip: bool,
+    /// Whether this row is the one the person has selected.
+    ///
+    /// WHY the flag lives on the line and not in the painter: which row is
+    /// selected is app state, decided when the body is built, and a painter
+    /// that recomputed it per pixel would answer a different question than
+    /// the builder asked.
+    pub selected: bool,
 }
 
 impl Line {
@@ -1009,6 +1025,7 @@ impl Line {
             row_count: 1,
             action: -1,
             chip: false,
+            selected: false,
         }
     }
 
@@ -1598,10 +1615,14 @@ impl AgentManagerApp {
             if refused {
                 self.set_action(b"Tool execution refused: agent-task capability not held.", Tone::Bad);
             } else {
-                self.set_action(
-                    b"Calculator needs an expression: type it in Chat, then run it.",
-                    Tone::Bad,
-                );
+                // WHY the line names the tool that ran and says what the run
+                // answered: the failure belongs to the tool whose syscall the
+                // platform turned away -- the clock's is the RTC's, storage's is
+                // the driver's -- and a sentence about the Calculator was a
+                // sentence about a tool this tap never asked.
+                let mut line = [0u8; 96];
+                let n = write_tool_failure_line(tool, &self.agent_tools[index], &mut line);
+                self.set_action(&line[..n], Tone::Bad);
             }
         }
         self.rebuild();
@@ -1867,7 +1888,14 @@ impl AgentManagerApp {
                 // reached the screen.
                 self.take_install_report(resp.status, &rx[hdr..len], resp.output_dim)
             }
-            Ok(_) => false,
+            Ok((_, msg_type, len)) => {
+                // WHY the catch-all routes instead of dropping: the reply may
+                // belong to a waiter this reader is not, and a reply consumed
+                // here and lost is the expired wait its owner would have
+                // reported. The command rides first, because a platform
+                // command is always interesting.
+                self.route_side_reply(msg_type, &rx[..len])
+            }
         }
     }
 
@@ -1929,7 +1957,32 @@ impl AgentManagerApp {
         message[n..n + take].copy_from_slice(&id[..take]);
         n += take;
         self.set_action(&message[..n], Tone::Accent);
+        self.announce_model_selection();
         self.rebuild();
+    }
+
+    /// Says which model the app has selected, on the console.
+    ///
+    /// WHY the choice is said out loud, the way the provider's is: the
+    /// selected model decides which of the five verbs acts on what, and the
+    /// management card that names the choice may be a scroll away from the
+    /// row a person just moved. A reader who cannot see the screen learns
+    /// from this line which model is armed.
+    pub fn announce_model_selection(&self) {
+        let mut id_buf = [0u8; std::ai::MODEL_REQUEST_ID_BYTES];
+        let id_len = self.selected_model_id(&mut id_buf).unwrap_or(0);
+        let mut line = [0u8; ACTION_LOG_MAX];
+        let mut n = 0;
+        for byte in b"[AGENT_MGR] Model selected: " {
+            line[n] = *byte;
+            n += 1;
+        }
+        let take = id_len.min(ACTION_LOG_MAX - n);
+        line[n..n + take].copy_from_slice(&id_buf[..take]);
+        n += take;
+        if let Ok(text) = core::str::from_utf8(&line[..n]) {
+            let _ = std::log(text);
+        }
     }
 
     /// Asks the platform to perform the verb the tapped row carries, or cancels
@@ -2081,7 +2134,15 @@ impl AgentManagerApp {
                 self.pending_model_command = Some((verb, command));
                 true
             }
-            Ok((_, msg_type, len)) => self.capture_model_command(msg_type, &rx[..len]),
+            Ok((_, msg_type, len)) => {
+                if self.capture_model_command(msg_type, &rx[..len]) {
+                    return true;
+                }
+                // WHY the catch-all routes instead of dropping: no wait is
+                // open on this path, so the route will find no owner for a
+                // stray reply -- but if one ever is, the reply must reach it.
+                self.route_probe_reply(msg_type, &rx[..len])
+            }
             Err(_) => false,
         }
     }
@@ -2108,6 +2169,175 @@ impl AgentManagerApp {
         };
         self.pending_model_command = Some((verb, command));
         true
+    }
+
+    /// Routes one reply this app took off the mailbox to the waiter that owns
+    /// it, and says whether a waiter recorded it.
+    ///
+    /// WHY the platform's command is captured first: the mailbox carries the
+    /// answers, the tool replies and the platform's model command, and a
+    /// reader that dropped the command would leave the platform waiting for
+    /// an answer that never comes. A command is always interesting; a reply
+    /// to a probe is only interesting when that probe is actually awaiting.
+    fn route_side_reply(&mut self, msg_type: u32, payload: &[u8]) -> bool {
+        if self.capture_model_command(msg_type, payload) {
+            return true;
+        }
+        self.route_probe_reply(msg_type, payload)
+    }
+
+    /// Consumes a message no waiter owns.
+    ///
+    /// WHY a dropped notice still drains its channel: the kernel refuses to
+    /// reclaim a shared-memory answer channel whose ring still holds bytes,
+    /// because emptying the ring would hand the next consumer the NEXT answer
+    /// under the PREVIOUS answer's notice. A channel left holding a dead
+    /// answer's bytes is never released, so a notice consumed and dropped
+    /// without a drain strands its channel -- and after three strands every
+    /// later answer falls back to the inline mailbox, which cuts at forty
+    /// payload bytes.
+    ///
+    /// WHAT THE APP DOES WHEN THE DRAIN COMES UP SHORT: the read is refused
+    /// or the channel is already gone -- the app says so on the console and
+    /// changes nothing else. There is no wait to close: the notice is being
+    /// dropped precisely because no waiter owns it, so nothing on the screen
+    /// can read as "the answer is still pending". A channel that cannot be
+    /// emptied stays held by the kernel until its bytes are gone, and the
+    /// log line is the record that this app knows it.
+    ///
+    /// Returns false: nothing was recorded, so the caller repaints nothing.
+    fn drop_unowned_reply(&mut self, msg_type: u32, payload: &[u8]) -> bool {
+        if let UnownedNotice::DrainThenDrop { pipe_id, announced } =
+            unowned_notice_disposition(msg_type, payload)
+        {
+            let mut slot = [0u8; std::ai::ANSWER_SLOT_BYTES];
+            let mut drained = 0usize;
+            while drained < announced {
+                match std::shm_pipe_receive(pipe_id, &mut slot) {
+                    Ok(read) if read > 0 => drained += read.min(announced - drained),
+                    _ => break,
+                }
+            }
+            if drained < announced {
+                std::log("[AGENT_MGR] a discarded answer's channel could not be emptied; the kernel holds it until its bytes are gone.").ok();
+            }
+        }
+        false
+    }
+
+    /// Routes a reply that no probe has taken yet to the probe that owns it.
+    ///
+    /// WHY every reader goes through this and not its own match: several
+    /// readers take messages off the one mailbox, and the replies of the
+    /// other waits land in whichever reader is open. One route is one rule
+    /// about who owns what; a reader that dropped what it did not recognise
+    /// consumed a reply and left its owner reporting an expired wait that
+    /// the platform had in fact answered.
+    ///
+    /// WHY the generation answers are not routed here: the streaming reader
+    /// owns them, and an answer delivered to a wait that is not open would
+    /// paint an older answer as the fresh one.
+    fn route_probe_reply(&mut self, msg_type: u32, payload: &[u8]) -> bool {
+        match side_reply_owner(msg_type) {
+            SideReply::VoiceAsr | SideReply::VoiceTts => {
+                let now = std::get_ticks().unwrap_or(0);
+                if !record_probe_side_reply(
+                    msg_type,
+                    payload,
+                    now,
+                    &mut self.voice,
+                    &mut self.rag_probe,
+                    &mut self.probe,
+                ) {
+                    return false;
+                }
+                // WHY the strip repeats the endpoint's own sentence: the detail
+                // is the observation the recorder just made, and the strip is
+                // where the person is looking while the card holds it.
+                let state = if matches!(side_reply_owner(msg_type), SideReply::VoiceAsr) {
+                    self.voice.asr
+                } else {
+                    self.voice.tts
+                };
+                self.set_action(state.detail().as_bytes(), voice_endpoint_tone(state));
+                true
+            }
+            SideReply::SearchReply => self.take_search_reply(msg_type, payload),
+            SideReply::EmbedReply => self.take_embedding_reply(payload),
+            SideReply::SearchNotice => {
+                if self.rag_probe.is_awaiting() {
+                    return self.take_search_reply(msg_type, payload);
+                }
+                // WHY the unowned notice still drains: it names a channel whose
+                // ring holds the answer nobody awaited, and a channel left
+                // holding bytes is one the kernel will not release.
+                self.drop_unowned_reply(msg_type, payload)
+            }
+            SideReply::EmbedNotice => {
+                if self.probe.state == ProbeState::Awaiting {
+                    return self.take_streamed_embed_frame(payload);
+                }
+                self.drop_unowned_reply(msg_type, payload)
+            }
+            SideReply::InstallReport => {
+                if self.install_deadline == 0 {
+                    // WHY the report is not recorded here: no install wait is
+                    // open, so no waiter owns it, and a report pressed into a
+                    // closed wait would answer a request the app never made
+                    // on this turn.
+                    return false;
+                }
+                let hdr = core::mem::size_of::<std::ai::AiInferenceResponse>();
+                if payload.len() <= hdr {
+                    self.install_deadline = 0;
+                    self.chat
+                        .push(ChatRole::Notice, b"A reply arrived that this app cannot read.");
+                    self.persist_chat();
+                    self.set_action(
+                        b"Unreadable install report from the inference service.",
+                        Tone::Unavailable,
+                    );
+                    self.rebuild();
+                    return true;
+                }
+                let resp = unsafe {
+                    core::ptr::read_unaligned(payload.as_ptr() as *const std::ai::AiInferenceResponse)
+                };
+                self.take_install_report(resp.status, &payload[hdr..], resp.output_dim)
+            }
+            SideReply::InstallNotice => {
+                if self.install_deadline == 0 {
+                    return self.drop_unowned_reply(msg_type, payload);
+                }
+                let mut notice_bytes = [0u8; std::ai::AiStreamNotice::WIRE_LEN];
+                let take = payload.len().min(notice_bytes.len());
+                notice_bytes[..take].copy_from_slice(&payload[..take]);
+                let mut text = [0u8; 256];
+                match streamed_install_notice(&notice_bytes, &mut text) {
+                    Some((status, read, offered)) => {
+                        self.take_install_report(status, &text[..read], offered)
+                    }
+                    None => {
+                        self.install_deadline = 0;
+                        self.chat
+                            .push(ChatRole::Notice, b"A reply arrived that this app cannot read.");
+                        self.persist_chat();
+                        self.set_action(
+                            b"Unreadable install report from the inference service.",
+                            Tone::Unavailable,
+                        );
+                        self.rebuild();
+                        true
+                    }
+                }
+            }
+            // WHY everything else falls through as unowned: input events are
+            // the kernel's plumbing rather than a reply, and a type no
+            // waiter of this app owns has no owner to record it -- the drop
+            // is the accounted one, and a channel-naming notice among them
+            // is drained before it goes.
+            _ => self.drop_unowned_reply(msg_type, payload),
+        }
     }
 
     /// Issues a model command that was received before the app could safely ask
@@ -2158,7 +2388,9 @@ impl AgentManagerApp {
                 if Some(msg_type) == self.model_verb.map(|verb| verb.msg_type()) {
                     self.take_model_inline(msg_type, &rx[..len])
                 } else {
-                    false
+                    // WHY the catch-all routes instead of dropping: the reply
+                    // may belong to a waiter this reader is not.
+                    self.route_probe_reply(msg_type, &rx[..len])
                 }
             }
         }
@@ -2171,7 +2403,11 @@ impl AgentManagerApp {
             return true;
         };
         if Some(answer.verb) != self.model_verb.map(|verb| verb.msg_type()) {
-            return false;
+            // WHY the mismatched notice still drains: it names a channel whose
+            // ring holds an answer for a verb nobody awaits, and a notice
+            // consumed without a drain strands that channel -- the kernel will
+            // not reclaim one whose ring is not empty.
+            return self.drop_unowned_reply(std::ai::MSG_TYPE_MODEL_NOTICE, bytes);
         }
         // WHY a window wider than one channel slot: the platform's answer to a
         // listing is a list, and a reader that took only the first slot would
@@ -2416,7 +2652,15 @@ impl AgentManagerApp {
                 }
                 Ok((_, std::ipc::MSG_INPUT_EVENT, _))
                 | Ok((_, std::ipc::MSG_WINDOW_FOCUSED, _)) => continue,
-                Ok(_) => break,
+                Ok((_, msg_type, len)) => {
+                    // WHY the catch-all routes instead of dropping: a reply
+                    // consumed here and lost is the expired wait its owner
+                    // would have reported.
+                    if self.route_side_reply(msg_type, &rx[..len]) {
+                        continue;
+                    }
+                    break;
+                }
                 Err(_) => break,
             }
         }
@@ -2493,13 +2737,65 @@ impl AgentManagerApp {
         for _ in 0..MAILBOX_DRAIN {
             match std::ipc::receive_any(&mut rx) {
                 Err(_) => break,
+                // WHY the two search types are dropped outright, and why that
+                // drop is an accounted one: a retrieval reply that predates
+                // this request would be stamped as this request's answer, so
+                // the drain empties them before the new one goes out.
                 Ok((_, std::ai::MSG_TYPE_SEARCH, _)) => continue,
-                Ok((_, std::ai::MSG_TYPE_SEARCH_CHUNK, _)) => continue,
+                Ok((_, std::ai::MSG_TYPE_SEARCH_CHUNK, len)) => {
+                    // WHY the stale notice is dropped through the unowned path:
+                    // it names a channel whose ring still holds the stale
+                    // frame's bytes, and a notice skipped without a drain
+                    // strands that channel.
+                    self.drop_unowned_reply(std::ai::MSG_TYPE_SEARCH_CHUNK, &rx[..len]);
+                    continue;
+                }
                 Ok((_, std::ipc::MSG_INPUT_EVENT, _)) => continue,
                 Ok((_, std::ipc::MSG_WINDOW_FOCUSED, _)) => continue,
-                Ok(_) => break,
+                Ok((_, msg_type, len)) => {
+                    if !self.route_side_reply(msg_type, &rx[..len]) {
+                        break;
+                    }
+                }
             }
         }
+    }
+
+    /// Records one `searchd` reply -- a mailbox frame or a streamed notice --
+    /// with the retrieval probe, and says what the probe now reports.
+    ///
+    /// WHY the wait is checked here and not left to the recorder: the
+    /// retrieval probe records whatever frame it is handed, so the rule that
+    /// a stray frame is nobody's answer has to sit in front of it.
+    fn take_search_reply(&mut self, msg_type: u32, payload: &[u8]) -> bool {
+        if !self.rag_probe.is_awaiting() {
+            return false;
+        }
+        let now = std::get_ticks().unwrap_or(0);
+        let ok = match msg_type {
+            std::ai::MSG_TYPE_SEARCH => self.rag_probe.record_reply(payload, now),
+            std::ai::MSG_TYPE_SEARCH_CHUNK => {
+                // WHY the notice is copied before the frame is read: the frame
+                // lands in the same buffer the mailbox message was received
+                // into, and the channel is only named inside the notice.
+                let mut notice_bytes = [0u8; std::ai::AiStreamNotice::WIRE_LEN];
+                let take = payload.len().min(notice_bytes.len());
+                notice_bytes[..take].copy_from_slice(&payload[..take]);
+                let mut frame = [0u8; 1024];
+                let frame_len = streamed_search_frame(&notice_bytes, &mut frame);
+                self.rag_probe.record_reply(&frame[..frame_len], now)
+            }
+            _ => false,
+        };
+        self.set_action(
+            self.rag_probe.reason.as_bytes(),
+            if ok && self.rag_probe.hit_count > 0 {
+                Tone::Good
+            } else {
+                Tone::Unavailable
+            },
+        );
+        true
     }
 
     /// Polls for a `MSG_TYPE_SEARCH` or `MSG_TYPE_SEARCH_CHUNK` reply from `searchd`.
@@ -2511,43 +2807,24 @@ impl AgentManagerApp {
         let mut doc_buf = [0u8; 1024];
         for _ in 0..MAILBOX_DRAIN {
             match std::ipc::receive_any(&mut doc_buf) {
-                Ok((_, std::ai::MSG_TYPE_SEARCH, len)) => {
-                    let ok = self.rag_probe.record_reply(&doc_buf[..len], now);
-                    self.set_action(
-                        self.rag_probe.reason.as_bytes(),
-                        if ok && self.rag_probe.hit_count > 0 {
-                            Tone::Good
-                        } else {
-                            Tone::Unavailable
-                        },
-                    );
-                    self.rebuild();
-                    return true;
-                }
-                Ok((_, std::ai::MSG_TYPE_SEARCH_CHUNK, len)) => {
-                    let mut notice_bytes = [0u8; std::ai::AiStreamNotice::WIRE_LEN];
-                    let take = len.min(notice_bytes.len());
-                    notice_bytes[..take].copy_from_slice(&doc_buf[..take]);
-                    let frame_len = streamed_search_frame(&notice_bytes, &mut doc_buf);
-                    let ok = self.rag_probe.record_reply(&doc_buf[..frame_len], now);
-                    self.set_action(
-                        self.rag_probe.reason.as_bytes(),
-                        if ok && self.rag_probe.hit_count > 0 {
-                            Tone::Good
-                        } else {
-                            Tone::Unavailable
-                        },
-                    );
-                    self.rebuild();
-                    return true;
-                }
-                Ok((_, std::ipc::MSG_INPUT_EVENT, _))
-                | Ok((_, std::ipc::MSG_WINDOW_FOCUSED, _)) => continue,
-                Ok((_, std::ai::MSG_TYPE_EMBED, len)) => {
-                    self.take_embedding_reply(&doc_buf[..len]);
-                    continue;
-                }
-                Ok(_) => break,
+                Ok((_, msg_type, len)) => match msg_type {
+                    std::ai::MSG_TYPE_SEARCH | std::ai::MSG_TYPE_SEARCH_CHUNK => {
+                        return self.take_search_reply(msg_type, &doc_buf[..len]);
+                    }
+                    std::ipc::MSG_INPUT_EVENT | std::ipc::MSG_WINDOW_FOCUSED => continue,
+                    _ => {
+                        // WHY the catch-all routes instead of dropping: the
+                        // reply may belong to a waiter this reader is not, and
+                        // a reply consumed here and lost is the expired wait
+                        // its owner would have reported. The command rides
+                        // first, because a platform command is always
+                        // interesting.
+                        if self.route_side_reply(msg_type, &doc_buf[..len]) {
+                            return true;
+                        }
+                        break;
+                    }
+                },
                 Err(_) => break,
             }
         }
@@ -2790,23 +3067,36 @@ impl AgentManagerApp {
 
     /// Appends a line with a label and a value.
     fn add_line(&mut self, label: &[u8], value: &[u8], tone: Tone) {
-        self.push_line(label, value, tone, false, -1, false);
+        self.push_line(label, value, tone, false, -1, false, false);
     }
 
     /// Appends a line whose value is a status chip.
     fn add_chip(&mut self, label: &[u8], value: &[u8], tone: Tone) {
-        self.push_line(label, value, tone, false, -1, true);
+        self.push_line(label, value, tone, false, -1, true, false);
     }
 
-    /// Appends a line that can be tapped to select a provider and whose
+    /// Appends a line that can be tapped to select a row of a list and whose
     /// value is a status chip.
-    fn add_selectable_chip(&mut self, label: &[u8], value: &[u8], tone: Tone, action: i8) {
-        self.push_line(label, value, tone, false, action, true);
+    ///
+    /// WHY `selected` is the caller's word and not the builder's: which row
+    /// of which list is the current selection is the surface's own state --
+    /// the registry card selects by model row, the provider catalogue by
+    /// catalogue index -- and a builder that guessed would mark the wrong
+    /// list's rows.
+    fn add_selectable_chip(
+        &mut self,
+        label: &[u8],
+        value: &[u8],
+        tone: Tone,
+        action: i8,
+        selected: bool,
+    ) {
+        self.push_line(label, value, tone, false, action, true, selected);
     }
 
     /// Appends a line that runs the full width of the card.
     fn add_wide(&mut self, value: &[u8], tone: Tone) {
-        self.push_line(b"", value, tone, true, -1, false);
+        self.push_line(b"", value, tone, true, -1, false, false);
     }
 
     fn push_line(
@@ -2817,6 +3107,7 @@ impl AgentManagerApp {
         wide: bool,
         action: i8,
         chip: bool,
+        selected: bool,
     ) {
         let index = self.line_count as usize;
         if index >= MAX_LINES {
@@ -2854,6 +3145,7 @@ impl AgentManagerApp {
         }
         line.action = action;
         line.chip = chip;
+        line.selected = selected;
         self.lines[index] = line;
         self.line_count += 1;
 
@@ -3090,6 +3382,7 @@ impl AgentManagerApp {
                     stage.as_str().as_bytes(),
                     lifecycle_stage_tone(stage),
                     model_client::MODEL_ROW_ACTION_BASE + index as i8,
+                    registry_row_selected(index, self.selected_model, self.registry.count),
                 );
                 let reason = model.reason_str();
                 if !reason.is_empty() {
@@ -3146,6 +3439,7 @@ impl AgentManagerApp {
                 badge.as_bytes(),
                 tone,
                 model_client::MODEL_VERB_ACTION_BASE + index as i8,
+                false,
             );
         }
         if let Some(active_verb) = self.model_verb {
@@ -3154,6 +3448,7 @@ impl AgentManagerApp {
                 active_verb.label().as_bytes(),
                 Tone::Unavailable,
                 MODEL_CANCEL_ACTION,
+                false,
             );
         }
         self.add_wide(
@@ -3178,11 +3473,15 @@ impl AgentManagerApp {
         self.begin_card(b"Provider catalogue", Tone::Accent);
         for (index, provider) in providers().iter().enumerate() {
             let state = provider.install_state(&self.device);
+            // WHY the row carries the selection: the catalogue is a list the
+            // person chooses from, and a list whose selected row looked like
+            // every other row was a choice the list never showed.
             self.add_selectable_chip(
                 provider.display_name().as_bytes(),
                 state.as_str().as_bytes(),
                 install_tone(state),
                 index as i8,
+                index == self.selected,
             );
             self.add_wide(provider.capabilities().role().as_bytes(), Tone::Muted);
         }
@@ -3256,22 +3555,75 @@ impl AgentManagerApp {
 
         self.begin_card(b"Model Role Defaults", Tone::Plain);
         let (defaults, defaults_loaded) = load_model_role_defaults();
+        // WHY the verdicts are solved before the store chip is painted: the
+        // chip says what the store is worth on this device, and the worth is
+        // known only after every binding has been checked against the
+        // registry. The verdicts live in one small array the rows below read
+        // again, so the check and the rows cannot disagree.
+        let mut verdicts = [RoleDefaultVerdict::NotSelected;
+            interos_std::companion::ModelRole::ALL.len()];
+        let mut any_unusable = false;
+        for (index, role) in interos_std::companion::ModelRole::ALL.iter().enumerate() {
+            let binding = defaults.get_binding(*role);
+            let bound_id = binding
+                .filter(|b| !b.model_id_str().is_empty())
+                .map(|b| b.model_id_str());
+            verdicts[index] = role_default_verdict(&self.registry, bound_id);
+            let unusable = match verdicts[index] {
+                // WHY NotInRegistry counts: a model no registry entry carries
+                // is a model this device holds no evidence of, which is the
+                // absence case under another name.
+                RoleDefaultVerdict::NotInRegistry => true,
+                RoleDefaultVerdict::Bound(stage) => stage.is_unusable_default(),
+                RoleDefaultVerdict::NotSelected => false,
+            };
+            any_unusable = any_unusable || unusable;
+        }
         self.add_chip(
             b"Defaults store",
             if defaults_loaded { b"DEVICE" } else { b"UNSET" },
-            if defaults_loaded { Tone::Good } else { Tone::Muted },
-        );
-        for role in interos_std::companion::ModelRole::ALL.iter() {
-            let label = if let Some(b) = defaults.get_binding(*role) {
-                if b.model_id_len == 0 || b.model_id_str().is_empty() {
-                    "Not selected"
-                } else {
-                    b.model_id_str()
-                }
+            if !defaults_loaded {
+                Tone::Muted
+            } else if any_unusable {
+                // WHY this is not good ink even though the file parsed: the
+                // chip would read as "this device's defaults are usable",
+                // and a store whose bindings name absent or refused models is
+                // a store the device cannot put to work.
+                Tone::Plain
             } else {
-                "Not selected"
+                Tone::Good
+            },
+        );
+        for (index, role) in interos_std::companion::ModelRole::ALL.iter().enumerate() {
+            let verdict = verdicts[index];
+            let bound_id = defaults
+                .get_binding(*role)
+                .map(|b| b.model_id_str())
+                .unwrap_or("");
+            // WHY the buffer is wider than the value column: the qualifier is
+            // the word that keeps an unusable binding from reading as usable,
+            // and a buffer that cut it would trade the one word the row exists
+            // to carry for a longer id than the column could show anyway. A
+            // value wider than the column is cut by the painter's own mark.
+            let mut value = [0u8; 64];
+            let n = write_role_default_value(verdict, bound_id, &mut value);
+            // WHY the row carries the stage: "the defaults file names this
+            // model" and "this device can run it" are two facts, and a row
+            // that showed only the id would present the first as the second.
+            // The check is by id, because the binding names a model and the
+            // catalogue may bind a different file to the same role.
+            let tone = match verdict {
+                RoleDefaultVerdict::NotSelected => Tone::Plain,
+                RoleDefaultVerdict::Bound(stage) => lifecycle_stage_tone(stage),
+                RoleDefaultVerdict::NotInRegistry => Tone::Unavailable,
             };
-            self.add_line(role.as_str().as_bytes(), label.as_bytes(), Tone::Plain);
+            self.add_line(role.as_str().as_bytes(), &value[..n], tone);
+        }
+        if defaults_loaded && any_unusable {
+            self.add_wide(
+                b"A binding above names a model this device does not hold, or one the platform refused to run.",
+                Tone::Muted,
+            );
         }
     }
 
@@ -3283,6 +3635,7 @@ impl AgentManagerApp {
             if self.chat_consent { b"ON" } else { b"OFF" },
             if self.chat_consent { Tone::Good } else { Tone::Plain },
             0,
+            false,
         );
         self.add_wide(
             b"Off by default. While off, no transcript byte is written to storage and none is read back.",
@@ -3512,7 +3865,12 @@ impl AgentManagerApp {
             },
         );
 
-        let speech = self.registry.speech_readiness();
+        // WHY the report carries the runtime side: an artifact word alone has
+        // been read as "the speech pipeline is ready" on a device where every
+        // speech request is refused. The rows below render the catalogue's own
+        // artifact state -- exact, never removed -- beside the word for what
+        // the runtime has actually been seen to do.
+        let speech = self.registry.speech_pipeline_report(self.voice.asr, self.voice.tts);
         self.begin_card(b"Voice & speech (voiced)", Tone::Plain);
         self.add_chip(
             b"Voice service",
@@ -3543,27 +3901,37 @@ impl AgentManagerApp {
                 Tone::Bad
             },
         );
+        // WHY the word is composed and not taken from the status alone: the
+        // artifact's stage word stays exact, and the runtime word beside it is
+        // what keeps an installed artifact from reading as an operational
+        // pipeline.
+        let mut asr_word = [0u8; 64];
+        let asr_n = write_speech_pipeline_word(speech.asr_status, speech.asr_runtime, &mut asr_word);
         self.add_chip(
             b"Whisper ASR model",
-            speech.asr.as_str().as_bytes(),
-            speech_pipeline_tone(speech.asr),
+            &asr_word[..asr_n],
+            speech_row_tone(speech.asr_status, speech.asr_runtime),
         );
         self.add_selectable_chip(
             b"Probe Whisper ASR",
             self.voice.asr.chip_label().as_bytes(),
             voice_endpoint_tone(self.voice.asr),
             RUNTIME_VOICE_ASR_ACTION,
+            false,
         );
+        let mut tts_word = [0u8; 64];
+        let tts_n = write_speech_pipeline_word(speech.tts_status, speech.tts_runtime, &mut tts_word);
         self.add_chip(
             b"Kokoro TTS model",
-            speech.tts.as_str().as_bytes(),
-            speech_pipeline_tone(speech.tts),
+            &tts_word[..tts_n],
+            speech_row_tone(speech.tts_status, speech.tts_runtime),
         );
         self.add_selectable_chip(
             b"Probe Kokoro TTS",
             self.voice.tts.chip_label().as_bytes(),
             voice_endpoint_tone(self.voice.tts),
             RUNTIME_VOICE_TTS_ACTION,
+            false,
         );
         if self.voice.asr != VoiceEndpointState::Idle {
             self.add_wide(self.voice.asr.detail().as_bytes(), Tone::Muted);
@@ -3742,6 +4110,7 @@ impl AgentManagerApp {
             self.rag_probe.state.chip_label().as_bytes(),
             rag_state_tone(self.rag_probe.state),
             SEARCH_RUN_RAG_ACTION,
+            false,
         );
         self.add_selectable_chip(
             b"Refresh corpus & config",
@@ -3756,6 +4125,7 @@ impl AgentManagerApp {
                 Tone::Plain
             },
             SEARCH_REFRESH_CORPUS_ACTION,
+            false,
         );
         let rag = self.rag_probe;
         if rag.query_len > 0 {
@@ -4067,11 +4437,16 @@ impl AgentManagerApp {
             self.set_action(b"Nothing to send.", Tone::Muted);
             return;
         }
+        // WHY the text is copied before anything is asked: the send outlives
+        // the borrow of the composer, and a refusal has to be able to leave
+        // the text exactly where the person typed it.
+        //
+        // WHY the copy is bounded by `CHAT_PROMPT_MAX`: that bound is the
+        // transport's own, derived in the library, so everything the composer
+        // can hold is everything one send can carry.
         let mut prompt = [0u8; CHAT_PROMPT_MAX];
         let len = self.chat.prompt_text().len().min(CHAT_PROMPT_MAX);
         prompt[..len].copy_from_slice(&self.chat.prompt_text()[..len]);
-        self.chat.push(ChatRole::User, &prompt[..len]);
-        self.chat.clear_prompt();
 
         // WHY the listing is read again here: the registry reports the
         // services the platform is running now, and this app's snapshot was
@@ -4091,30 +4466,20 @@ impl AgentManagerApp {
             // passed the service gate, and a refused prompt is not a
             // conversation the platform kept. It stays on screen, in
             // memory, for as long as the app holds it.
+            self.chat.push(ChatRole::User, &prompt[..len]);
+            self.chat.clear_prompt();
             self.chat
                 .push(ChatRole::Notice, availability.reason().as_bytes());
             self.set_action(availability.reason().as_bytes(), Tone::Unavailable);
             self.rebuild();
             return;
-        } else {
-            // WHY the band says a request is waiting and not that it is
-            // streaming: the service fills the whole answer onto the channel
-            // and only then posts the notice that names it, so nothing arrives
-            // a token at a time and there is no stream here to describe. What
-            // the app genuinely holds at this point is a request it has made
-            // and an answer it has not yet been given, which is what the band
-            // now says.
-            self.set_action(
-                b"Generation requested: waiting for the platform's answer.",
-                Tone::Accent,
-            );
-            if availability.is_reported_failed() {
-                // WHY the prompt is sent to a service the platform calls failed:
-                // the platform says it has not heard from the service recently,
-                // and a service that is reading a model file does not report
-                // while it reads. The shell asks such a service too.
-                std::log("[AGENT_MGR] the generation request left for a service the platform reports as failed.").ok();
-            }
+        }
+        if availability.is_reported_failed() {
+            // WHY the prompt is sent to a service the platform calls failed:
+            // the platform says it has not heard from the service recently,
+            // and a service that is reading a model file does not report
+            // while it reads. The shell asks such a service too.
+            std::log("[AGENT_MGR] the generation request left for a service the platform reports as failed.").ok();
         }
 
         // WHY the queue is emptied before the prompt is sent: a generation that
@@ -4123,22 +4488,74 @@ impl AgentManagerApp {
         self.discard_stale_answers();
 
         let t0 = std::get_ticks().unwrap_or(0);
-        let _ = std::ipc_send(
+        let sent = std::ipc_send(
             std::ai::SERVICE_INFERENCE_TASK_ID,
             std::ai::MSG_TYPE_GENERATE,
             &prompt[..len],
         );
         let t1 = std::get_ticks().unwrap_or(t0);
+
+        // WHY the send result is read before anything is armed: the mailbox is
+        // bounded, and the kernel refuses a send it cannot take. A wait armed on
+        // a refused send would present a request that never left the app, keep
+        // an exchange the platform never took, and expire into a timeout that
+        // blames the service for a delivery the kernel turned away at the
+        // door.
+        //
+        // WHY the request travels raw and not under a request header: the
+        // service reads a payload that is not header-shaped as the text
+        // itself, and a payload this composer can produce can never be
+        // header-shaped -- the shape test asks the first little-endian word
+        // to be at most 16, and every byte this composer accepts is at least
+        // the space character, so that word is at least 0x20202020. Sending
+        // raw is also what leaves the person the transport's whole bound
+        // rather than the forty bytes a framed request would leave after its
+        // header.
+        if let GenerationSend::Refused { code } = generation_send_outcome(sent) {
+            // WHY nothing is written to the transcript on this arm: the
+            // platform received nothing, and a transcript that records a
+            // turn the platform was never asked would be the app's own
+            // diary, not a conversation. The person's text stays in the
+            // composer, where they can shorten or resend it, and the strip
+            // says what happened and why.
+            let mut line = [0u8; 128];
+            let n = write_generation_send_refusal(code, &mut line);
+            self.set_action(&line[..n], Tone::Unavailable);
+            self.rebuild();
+            return;
+        }
+
+        // WHY the turn is recorded here and only here: the platform has just
+        // taken the prompt, so this is the first moment the transcript can
+        // record the exchange as one the platform received.
+        self.chat.push(ChatRole::User, &prompt[..len]);
+        self.chat.clear_prompt();
+
+        // WHY the interval is only recorded for a send the platform took: a
+        // refused send is not a delivery, and an interval beside it would read
+        // as a measurement of one.
         self.ipc_latency_ticks = t1.saturating_sub(t0);
 
+        // WHY the band says a request is waiting and not that it is
+        // streaming: the service fills the whole answer onto the channel
+        // and only then posts the notice that names it, so nothing arrives
+        // a token at a time and there is no stream here to describe. What
+        // the app genuinely holds at this point is a request the platform
+        // took and an answer it has not yet been given, which is what the
+        // band now says.
+        self.set_action(
+            b"Generation requested: waiting for the platform's answer.",
+            Tone::Accent,
+        );
         // WHY the answer is not read here: the service has only just been told, so
         // anything already in the queue is from before this prompt. The event loop
         // reads it once the platform says a message is waiting.
         self.chat.start_stream(&prompt[..len]);
         self.answer_deadline = t1.saturating_add(ANSWER_TIMEOUT_TICKS);
         // WHY persistence sits here: the exchange has passed the service
-        // gate, so the prompt is part of a conversation the platform took.
-        // Whether it is written at all is still the person's consent.
+        // gate and the send, so the prompt is part of a conversation the
+        // platform took. Whether it is written at all is still the person's
+        // consent.
         self.persist_chat();
         self.rebuild();
     }
@@ -4149,10 +4566,27 @@ impl AgentManagerApp {
         for _ in 0..MAILBOX_DRAIN {
             match std::ipc::receive_any(&mut rx) {
                 Err(_) => break,
-                Ok((_, std::ai::MSG_TYPE_GENERATE_CHUNK, _)) => continue,
+                Ok((_, std::ai::MSG_TYPE_GENERATE_CHUNK, len)) => {
+                    // WHY the stale notice is dropped through the unowned path:
+                    // it names a channel whose ring still holds the stale
+                    // answer's bytes, and a notice skipped without a drain
+                    // strands that channel -- the kernel will not reclaim one
+                    // whose ring is not empty.
+                    self.drop_unowned_reply(std::ai::MSG_TYPE_GENERATE_CHUNK, &rx[..len]);
+                    continue;
+                }
                 Ok((_, std::ipc::MSG_INPUT_EVENT, _)) => continue,
                 Ok((_, std::ipc::MSG_WINDOW_FOCUSED, _)) => continue,
-                Ok(_) => break,
+                Ok((_, msg_type, len)) => {
+                    // WHY the catch-all routes instead of dropping: a reply a
+                    // waiter still owns -- an install report, a voice reply --
+                    // must reach it even from this drain; only a message no
+                    // waiter owns ends the drain, and a channel-naming notice
+                    // among those is drained before it goes.
+                    if !self.route_side_reply(msg_type, &rx[..len]) {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -4232,7 +4666,16 @@ impl AgentManagerApp {
             {
                 self.take_model_inline(msg_type, &rx[..len])
             }
-            Ok(_) => false,
+            Ok((_, msg_type, len)) => {
+                // WHY the catch-all routes instead of dropping: while this
+                // wait is open the other waiters receive nothing -- the event
+                // loop sleeps in this one step -- so a voice, embedding,
+                // retrieval or install reply that lands here is a reply only
+                // this reader can deliver. Consuming it and dropping it left
+                // its owner reporting an expired wait the platform had in
+                // fact answered.
+                self.route_side_reply(msg_type, &rx[..len])
+            }
         }
     }
 
@@ -4270,7 +4713,12 @@ impl AgentManagerApp {
         let Some(notice) = std::ai::AiStreamNotice::from_bytes(notice_bytes) else {
             return self.report_unreadable_reply();
         };
-        let streamed = (notice.streamed_len as usize).min(notice.total_len as usize);
+        // WHY the window is the library's and not this arm's arithmetic: the
+        // live reader's bound is one fact shared with the tests that hold it.
+        // A read that runs to its window empties the ring, so the kernel can
+        // release the channel without any drain -- the drain is the discard
+        // path's instrument, and this reader never asks for one.
+        let streamed = streamed_answer_window(&notice);
         let mut buf = [0u8; std::ai::ANSWER_SLOT_BYTES];
         let mut collected = 0usize;
         while collected < streamed {
@@ -4528,11 +4976,28 @@ impl AgentManagerApp {
         for _ in 0..MAILBOX_DRAIN {
             match std::ipc::receive_any(&mut rx) {
                 Err(_) => break,
+                // WHY the two embed types are dropped outright, and why that
+                // drop is an accounted one: the service answers a single
+                // embedding request twice -- the vector, then the sentence
+                // that measures the run -- and a probe that read the leftover
+                // sentence of the previous request would stamp the words of
+                // an older answer as this one's.
                 Ok((_, std::ai::MSG_TYPE_EMBED, _)) => continue,
-                Ok((_, std::ai::MSG_TYPE_EMBED_CHUNK, _)) => continue,
+                Ok((_, std::ai::MSG_TYPE_EMBED_CHUNK, len)) => {
+                    // WHY the stale notice is dropped through the unowned path:
+                    // it names a channel whose ring still holds the stale
+                    // reply's bytes, and a notice skipped without a drain
+                    // strands that channel.
+                    self.drop_unowned_reply(std::ai::MSG_TYPE_EMBED_CHUNK, &rx[..len]);
+                    continue;
+                }
                 Ok((_, std::ipc::MSG_INPUT_EVENT, _)) => continue,
                 Ok((_, std::ipc::MSG_WINDOW_FOCUSED, _)) => continue,
-                Ok(_) => break,
+                Ok((_, msg_type, len)) => {
+                    if !self.route_side_reply(msg_type, &rx[..len]) {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -4574,33 +5039,47 @@ impl AgentManagerApp {
                 true
             }
             Ok((_, std::ai::MSG_TYPE_EMBED_CHUNK, len)) => {
-                // WHY the notice is copied before the channel is read: the sentence
-                // lands in the same buffer the mailbox message was received into,
-                // and the channel is only named inside it -- the same reason the
-                // install reader copies its notice out first.
+                // WHY the notice is copied before the channel is read: the
+                // answer lands in the same buffer the mailbox message was
+                // received into, and the channel is only named inside it --
+                // the same reason the install reader copies its notice out
+                // first. WHY the frame is read as a whole: the notice's status
+                // says whether the pipe carries the vector the mailbox could
+                // never carry or the refusal's sentence, and the two share
+                // this one notice type.
                 let mut notice_bytes = [0u8; std::ai::AiStreamNotice::WIRE_LEN];
                 let take = len.min(notice_bytes.len());
                 notice_bytes[..take].copy_from_slice(&rx[..take]);
-                self.take_streamed_embed_notice(&notice_bytes)
+                self.take_streamed_embed_frame(&notice_bytes)
             }
-            Ok(_) => false,
+            Ok((_, msg_type, len)) => {
+                // WHY the catch-all routes instead of dropping: the reply may
+                // belong to a waiter this reader is not, and a reply consumed
+                // here and lost is the expired wait its owner would have
+                // reported. The command rides first, because a platform
+                // command is always interesting.
+                self.route_side_reply(msg_type, &rx[..len])
+            }
         }
     }
 
     /// Reads one embedding reply into the probe and says what it supports saying.
-    fn take_embedding_reply(&mut self, bytes: &[u8]) {
-        if self.probe.state != ProbeState::Awaiting {
-            // WHY the second reply of a file-backed run is left unread: the
-            // service sends the vector and then the sentence that measures the run,
-            // and the first is the answer this card reports. Reading the second
-            // into the probe would stamp the sentence's byte count as a dimension.
-            return;
-        }
+    ///
+    /// Returns whether the reply was recorded by the probe; a reply that
+    /// arrived while the probe was not awaiting is nobody's answer, and the
+    /// caller is told so rather than left to assume.
+    fn take_embedding_reply(&mut self, bytes: &[u8]) -> bool {
         let now = std::get_ticks().unwrap_or(0);
-        match read_embed_reply(bytes) {
-            Some(reply) => {
-                self.probe.record(&reply, now);
-                if reply.carries_vector() {
+        match record_embed_reply(&mut self.probe, bytes, now) {
+            EmbedRecord::NotAwaiting => {
+                // WHY the second reply of a file-backed run is left unread: the
+                // service sends the vector and then the sentence that measures the run,
+                // and the first is the answer this card reports. Reading the second
+                // into the probe would stamp the sentence's byte count as a dimension.
+                false
+            }
+            EmbedRecord::Recorded { carries_vector } => {
+                if carries_vector {
                     self.set_action(b"Embedding reply read.", Tone::Good);
                 } else {
                     // WHY the strip does not repeat the sentence: the platform's own
@@ -4608,15 +5087,106 @@ impl AgentManagerApp {
                     // request was refused -- the same division `close_answer` makes.
                     self.set_action(b"The inference service refused the request.", Tone::Unavailable);
                 }
+                true
             }
-            None => {
-                self.probe.report_unreadable(now);
+            EmbedRecord::Unreadable => {
                 self.set_action(
                     b"Unreadable reply from the inference service.",
                     Tone::Unavailable,
                 );
+                true
             }
         }
+    }
+
+    /// Reads one `MSG_TYPE_EMBED_CHUNK` notice: the vector's components when
+    /// the notice's status is a vector status, the refusal's sentence
+    /// otherwise.
+    ///
+    /// WHY the status decides and not the byte shape: the refusal and the
+    /// vector share the one notice type and the one channel -- a refusal is a
+    /// sentence and a vector is one signed byte per component -- and the
+    /// platform's own rule for "this reply is a vector" is the status rule
+    /// the mailbox reply already uses. Reading the notice first is what makes
+    /// the two answers distinguishable at all; a reader that treated every
+    /// pipe as a sentence would print a 768-component vector as 768 bytes of
+    /// prose.
+    fn take_streamed_embed_frame(&mut self, notice_bytes: &[u8]) -> bool {
+        let now = std::get_ticks().unwrap_or(0);
+        let Some(notice) = std::ai::AiStreamNotice::from_bytes(notice_bytes) else {
+            self.probe.report_unreadable(now);
+            self.set_action(
+                b"Unreadable reply from the inference service.",
+                Tone::Unavailable,
+            );
+            self.rebuild();
+            return true;
+        };
+        match streamed_embed_frame(&notice) {
+            StreamedEmbedFrame::Vector { .. } => self.take_streamed_vector(&notice),
+            StreamedEmbedFrame::Sentence { .. } => self.take_streamed_embed_notice(notice_bytes),
+        }
+    }
+
+    /// Reads the vector the service streamed onto the channel its notice
+    /// named, and records it as the vector reply the mailbox could never
+    /// carry.
+    ///
+    /// WHY the components are drained the way the refusal sentence is: the
+    /// channel hands a slot of `ANSWER_SLOT_BYTES` at a time and the notice
+    /// says how many bytes the service actually filled, so the app takes that
+    /// many and no more -- and a channel that stops early is a shortfall the
+    /// notice's two numbers name, not a complete vector the app guessed at.
+    ///
+    /// WHY only the leading components are kept: the card lists the leading
+    /// values it holds and states the count that arrived beside them, so a
+    /// prefix the card can name plus the channel's own count is the whole
+    /// truth the app can hold of a several-hundred-component answer.
+    fn take_streamed_vector(&mut self, notice: &std::ai::AiStreamNotice) -> bool {
+        let now = std::get_ticks().unwrap_or(0);
+        let streamed = streamed_answer_window(notice);
+        let mut slot = [0u8; std::ai::ANSWER_SLOT_BYTES];
+        let mut components = [0i8; PROBE_PAYLOAD_MAX];
+        let mut kept = 0usize;
+        let mut arrived = 0usize;
+        while arrived < streamed {
+            let read = match std::shm_pipe_receive(notice.pipe_id, &mut slot) {
+                Ok(read) if read > 0 => read,
+                _ => break,
+            };
+            let take = read.min(streamed - arrived);
+            for index in 0..take {
+                if kept < components.len() {
+                    components[kept] = slot[index] as i8;
+                    kept += 1;
+                }
+                arrived += 1;
+            }
+        }
+        // WHY the dimension is the notice's declared length: the streamed
+        // vector carries one signed byte per component, so `total_len` is the
+        // dimension the service produced -- the one number that does not
+        // depend on what the app kept.
+        self.probe.record_streamed_vector(
+            notice.status,
+            notice.total_len,
+            &components[..kept],
+            arrived as u32,
+            now,
+        );
+        if arrived as u32 >= notice.total_len {
+            self.set_action(b"Embedding reply read.", Tone::Good);
+        } else {
+            // WHY the strip does not carry both numbers: the card holds the
+            // arrived count beside the declared one, and the strip only has
+            // to say that the delivery stopped early.
+            self.set_action(
+                b"The streamed vector arrived short of the length its notice declared.",
+                Tone::Unavailable,
+            );
+        }
+        self.rebuild();
+        true
     }
 
     /// Reads the refusal the service placed on the channel its notice named.
@@ -4647,7 +5217,7 @@ impl AgentManagerApp {
             self.rebuild();
             return true;
         };
-        let streamed = (notice.streamed_len as usize).min(notice.total_len as usize);
+        let streamed = streamed_answer_window(notice);
         let mut slot = [0u8; std::ai::ANSWER_SLOT_BYTES];
         let mut words = [0u8; EMBED_NOTICE_TEXT_MAX];
         let mut collected = 0usize;
@@ -4730,6 +5300,7 @@ impl AgentManagerApp {
                 if outcome.ok { b"OK" } else { b"UNAVAILABLE" },
                 if outcome.ok { Tone::Good } else { Tone::Unavailable },
                 i as i8,
+                false,
             );
             self.add_line(outcome.tool.description().as_bytes(), outcome.text().as_bytes(), Tone::Plain);
         }
@@ -5016,6 +5587,50 @@ fn handle_provider_key(app: &mut AgentManagerApp, code: u32) -> bool {
     }
 }
 
+/// Moves the selected registry model with the arrow keys.
+///
+/// WHY this exists: the model verbs act on the model the registry row
+/// selects, and that row was reachable only by tapping a row whose place on
+/// the screen depends on how much the body above it measured. A keyboard
+/// user could not arm LIST, INSTALL, LOAD or UNLOAD for any model but the
+/// one a tap had left selected.
+///
+/// WHY up and down and not left and right: the provider catalogue beside it
+/// walks left and right, so the two lists answer different keys and one key
+/// press never moves both.
+///
+/// WHY the page keys still scroll: taking the arrows for the selection takes
+/// them from the scroll, and a two-axis surface needs one axis that still
+/// moves the page. The movement itself is the library's
+/// `arrow_moved_model_index`, so the ends-stop rule is one rule the tests
+/// hold.
+fn handle_model_key(app: &mut AgentManagerApp, code: u32) -> bool {
+    if app.surface != Surface::Models {
+        return false;
+    }
+    match arrow_moved_model_index(code, app.registry.count, app.selected_model) {
+        Some(index) => {
+            app.select_registry_model(index);
+            true
+        }
+        // WHY the unchanged selection is still announced: a reader that
+        // cannot see the screen has to learn that the key was heard, and
+        // silence would read as a key that was swallowed -- the same rule the
+        // provider walk follows at its ends.
+        None => {
+            if matches!(
+                code,
+                std::input_key_code::ARROW_UP | std::input_key_code::ARROW_DOWN
+            ) {
+                app.announce_model_selection();
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 /// What a key press did to the composer.
 enum ChatKey {
     /// The composer changed, so the body has to be rebuilt.
@@ -5055,7 +5670,14 @@ fn handle_chat_key(app: &mut AgentManagerApp, code: u32) -> ChatKey {
                 app.rebuild();
                 ChatKey::Edited
             } else {
-                ChatKey::Ignored
+                // WHY the refusal is said and not swallowed: the composer
+                // refuses rather than dropping, and a refusal the screen never
+                // stated was a character the person typed that vanished.
+                let mut line = [0u8; 32];
+                let n = write_prompt_full_line(&mut line);
+                app.set_action(&line[..n], Tone::Muted);
+                app.rebuild();
+                ChatKey::Edited
             }
         }
         _ => ChatKey::Ignored,
@@ -5107,10 +5729,41 @@ fn speech_pipeline_tone(status: SpeechPipelineStatus) -> Tone {
     }
 }
 
+/// The tone for a speech model row: the artifact's stage tone when the
+/// runtime has been seen to do its work, and the runtime's own answer
+/// otherwise.
+///
+/// WHY the unverified row is muted rather than plain or good: an artifact
+/// whose runtime has never been seen to run must not paint in the ink of a
+/// thing that works, and the muted ink is the one for a fact the app holds
+/// but cannot carry further.
+///
+/// WHY the refused, mismatched and not-installed rows keep their own tone
+/// even without a probe answer: their words already say the pipeline is not
+/// there to judge, and doubling the verdict would spend the unavailable ink
+/// on a fact the word states.
+fn speech_row_tone(status: SpeechPipelineStatus, runtime: SpeechRuntimeEvidence) -> Tone {
+    match runtime {
+        SpeechRuntimeEvidence::Working => speech_pipeline_tone(status),
+        SpeechRuntimeEvidence::Unavailable => Tone::Unavailable,
+        SpeechRuntimeEvidence::Unverified => match status {
+            SpeechPipelineStatus::NotInstalled
+            | SpeechPipelineStatus::Refused
+            | SpeechPipelineStatus::Mismatched => speech_pipeline_tone(status),
+            _ => Tone::Muted,
+        },
+    }
+}
+
 fn voice_endpoint_tone(state: VoiceEndpointState) -> Tone {
     match state {
         VoiceEndpointState::Idle => Tone::Plain,
         VoiceEndpointState::Awaiting { .. } => Tone::Accent,
+        // WHY an answered zero-work probe is not good ink: the probe carries no
+        // speech, so a SUCCESS with zero frames and zero samples is the service
+        // answering and nothing more -- the good ink is for a reply whose
+        // counts say the pipeline did work.
+        VoiceEndpointState::Responded { count: 0, .. } => Tone::Plain,
         VoiceEndpointState::Responded { .. } => Tone::Good,
         VoiceEndpointState::Denied { .. } => Tone::Bad,
         VoiceEndpointState::Unavailable { .. }
@@ -5801,6 +6454,17 @@ fn body_cards_pixel(x: usize, y: usize, app: &AgentManagerApp) -> Option<u32> {
                     let label = &line.label[..line.label_len as usize];
                     let mut shown = [0u8; 256];
                     let len = fit_marked(label, LABEL_W - LABEL_GAP, cap_caption(), &mut shown);
+                    // WHY the selected row's label is the accent ink and bold:
+                    // the theme reserves colour for status and selection, and
+                    // a list whose selected row looked like every other row
+                    // was a choice the list never showed. The value chip keeps
+                    // its own status tone, so the marker adds one fact without
+                    // repainting another.
+                    let (label_ink, label_bold) = if line.selected {
+                        (THEME.accent, true)
+                    } else {
+                        (THEME.on_surface_variant, false)
+                    };
                     if let Some(c) = text(
                         x,
                         y,
@@ -5808,9 +6472,9 @@ fn body_cards_pixel(x: usize, y: usize, app: &AgentManagerApp) -> Option<u32> {
                         screen_y + (row_h() - line_caption()) / 2,
                         cap_caption(),
                         &shown[..len],
-                        THEME.on_surface_variant,
+                        label_ink,
                         THEME.surface_container,
-                        false,
+                        label_bold,
                     ) {
                         colour = c;
                     }
@@ -6072,7 +6736,21 @@ fn composer_pixel(x: usize, y: usize, app: &AgentManagerApp) -> u32 {
             (prompt, THEME.on_surface)
         };
         let mut shown = [0u8; 256];
-        let len = fit_marked(body, field.w.saturating_sub(28), cap_body(), &mut shown);
+        // WHY the prompt is shown through the tail reader and the placeholder
+        // through the plain one: typing appends at the prompt's end, and a
+        // field that pinned the head would show the person the words they
+        // typed first while the new letters landed past its edge. The
+        // placeholder has no tail to follow.
+        let len = if app.chat.prompt_is_empty() {
+            fit_marked(body, field.w.saturating_sub(28), cap_body(), &mut shown)
+        } else {
+            prompt_field_shown(
+                prompt,
+                field.w.saturating_sub(28),
+                cap_body(),
+                &mut shown,
+            )
+        };
         if let Some(c) = text(
             x,
             y,
@@ -6280,7 +6958,14 @@ fn handle_tap(app: &mut AgentManagerApp, x: u32, y: u32) -> Tap {
             app.keyboard.set_pressed(Some(action));
             match action {
                 KeyAction::Char(c) => {
-                    app.chat.push_prompt_char(c);
+                    // WHY the refusal is said and not swallowed: the touch key
+                    // discarded this result, so a prompt at its cap swallowed
+                    // every further tap without a word.
+                    if !app.chat.push_prompt_char(c) {
+                        let mut line = [0u8; 32];
+                        let n = write_prompt_full_line(&mut line);
+                        app.set_action(&line[..n], Tone::Muted);
+                    }
                     app.rebuild();
                 }
                 KeyAction::Backspace => {
@@ -6643,7 +7328,8 @@ pub extern "C" fn _start() -> ! {
                             ChatKey::Ignored => {}
                         }
                     } else if app.surface == Surface::Models
-                        && handle_provider_key(&mut app, key.code)
+                        && (handle_provider_key(&mut app, key.code)
+                            || handle_model_key(&mut app, key.code))
                     {
                         dirty = Dirty::All;
                     } else if handle_scroll_key(&mut app, key.code) {

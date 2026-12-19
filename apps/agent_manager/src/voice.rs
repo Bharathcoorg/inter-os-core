@@ -24,6 +24,14 @@ pub enum VoiceEndpointState {
         sent_at_tick: u64,
         deadline: u64,
     },
+    /// The service answered the probe.
+    ///
+    /// WHY `count` decides what the answer is worth: this app's probes carry no
+    /// speech -- the ASR probe sends no samples and the TTS probe sends no text
+    /// -- so a SUCCESS reply that names zero mel frames or zero PCM samples
+    /// says only that the service answered. The counts the reply carries are
+    /// the evidence that the pipeline did work, and a count of zero is the
+    /// evidence that it did none.
     Responded {
         count: u32,
         extra: u32,
@@ -48,6 +56,13 @@ impl VoiceEndpointState {
         match self {
             Self::Idle => "ASK",
             Self::Awaiting { .. } => "WAITING",
+            // WHY an answered zero-work probe is not ONLINE: the chip is the
+            // word for a pipeline the probe saw do work, and a SUCCESS reply
+            // that carried no frames and no samples is the service answering,
+            // not the pipeline running. ONLINE would paint a decode that
+            // decoded nothing and a synthesis that synthesised nothing as a
+            // verified runtime.
+            Self::Responded { count: 0, .. } => "ANSWERED",
             Self::Responded { .. } => "ONLINE",
             Self::Denied { .. } => "DENIED",
             Self::Unavailable { .. } => "UNAVAILABLE",
@@ -60,6 +75,16 @@ impl VoiceEndpointState {
         match self {
             Self::Idle => "Not probed yet. Tap row or button to query voiced.",
             Self::Awaiting { .. } => "Voice probe sent: waiting for voiced response.",
+            // WHY the zero-work reply has its own sentence: the probe carries no
+            // speech, so the platform's SUCCESS with zero frames and zero
+            // samples says the service answered and nothing more. A sentence
+            // claiming a verified runtime would be the app's wish for the
+            // pipeline, not what the reply held.
+            Self::Responded {
+                count: 0,
+                extra: _,
+                reply_ticks: _,
+            } => "voiced answered. The probe carried no speech to decode or synthesise, so the reply verifies no runtime work.",
             Self::Responded { .. } => "voiced answered and verified speech pipeline runtime.",
             Self::Denied { reason } => reason,
             Self::Unavailable { reason } => reason,
@@ -582,5 +607,87 @@ mod tests {
         probe.mark_asr_sent(req.sequence, 10, 100);
         assert!(probe.record_asr_reply(&[0u8; 8], 20));
         assert_eq!(probe.asr.chip_label(), "UNREADABLE");
+    }
+
+    #[test]
+    fn a_success_reply_that_carried_no_work_is_not_a_verified_runtime() {
+        // WHAT THIS IS FOR: the probes send no speech -- the ASR probe names
+        // zero samples and no pipe, the TTS probe zero text and zero frames --
+        // so a SUCCESS reply with zero counts is the service answering, and a
+        // chip of ONLINE beside a detail that claimed a verified runtime was
+        // the app's wish for the pipeline rather than what the reply held.
+        let reg = running_voice_registry();
+        let mut probe = VoiceProbe::empty();
+
+        let asr_req = probe
+            .prepare_asr_probe(&reg, Ok(0x1001), Ok(0x1002), Err(-1))
+            .expect("valid ASR request");
+        probe.mark_asr_sent(asr_req.sequence, 10, 500);
+        let asr_zero = std::audio::VoiceAsrResponse {
+            status: std::audio::STATUS_SUCCESS,
+            mel_frames_emitted: 0,
+            vad_start_sample: 0,
+            vad_end_sample: 0,
+            sequence: asr_req.sequence,
+            text_len: 0,
+            flushed: 1,
+            reserved: 0,
+            text_inline: [0; std::audio::VOICE_ASR_INLINE_TEXT_MAX],
+        };
+        let mut wire = [0u8; std::audio::VoiceAsrResponse::WIRE_LEN];
+        asr_zero.to_bytes(&mut wire);
+        assert!(probe.record_asr_reply(&wire, 40));
+        assert_eq!(
+            probe.asr.chip_label(),
+            "ANSWERED",
+            "a decode that produced no frames is not an ONLINE pipeline"
+        );
+        assert_eq!(
+            probe.asr.detail(),
+            "voiced answered. The probe carried no speech to decode or synthesise, so the reply verifies no runtime work."
+        );
+
+        let tts_req = probe
+            .prepare_tts_probe(&reg, Ok(0x1001), Err(-1), Ok(0x1003))
+            .expect("valid TTS request");
+        probe.mark_tts_sent(tts_req.sequence, 50, 500);
+        let tts_zero = std::audio::VoiceTtsResponse {
+            status: std::audio::STATUS_SUCCESS,
+            pcm_samples_synthesized: 0,
+            sample_rate_hz: std::audio::KOKORO_SAMPLE_RATE_HZ,
+            sequence: tts_req.sequence,
+            flushed: 1,
+            playback_started: 0,
+            reserved: 0,
+            pipe_id: 0,
+        };
+        let mut tts_wire = [0u8; std::audio::VoiceTtsResponse::WIRE_LEN];
+        tts_zero.to_bytes(&mut tts_wire);
+        assert!(probe.record_tts_reply(&tts_wire, 80));
+        assert_eq!(
+            probe.tts.chip_label(),
+            "ANSWERED",
+            "a synthesis that produced no samples is not an ONLINE pipeline"
+        );
+
+        // A reply that names work the service actually did is the one an
+        // ONLINE chip and a verified-runtime sentence are allowed to describe.
+        let mut probe = VoiceProbe::empty();
+        let req = probe
+            .prepare_tts_probe(&reg, Ok(0x1001), Err(-1), Ok(0x1003))
+            .expect("valid TTS request");
+        probe.mark_tts_sent(req.sequence, 50, 500);
+        let tts_work = std::audio::VoiceTtsResponse {
+            pcm_samples_synthesized: 2_048,
+            sequence: req.sequence,
+            ..tts_zero
+        };
+        tts_work.to_bytes(&mut tts_wire);
+        assert!(probe.record_tts_reply(&tts_wire, 80));
+        assert_eq!(probe.tts.chip_label(), "ONLINE");
+        assert_eq!(
+            probe.tts.detail(),
+            "voiced answered and verified speech pipeline runtime."
+        );
     }
 }

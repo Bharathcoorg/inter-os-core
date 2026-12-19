@@ -17,6 +17,8 @@
 
 use interos_std::companion::ModelRole;
 
+use crate::voice::VoiceEndpointState;
+
 /// Where the storage service publishes the device's model registry.
 pub const PATH_REGISTRY_STATE: &str = "/data/models/registry.state";
 
@@ -269,6 +271,18 @@ impl ModelLifecycleStage {
     pub const fn is_problem(self) -> bool {
         matches!(self, Self::Mismatched | Self::Refused)
     }
+
+    /// Whether a default bound to a model at this stage names a model the
+    /// device cannot put to work: the bytes are not on the device, they do
+    /// not match the catalogue, or the platform refused to run them.
+    ///
+    /// WHY `Downloaded` is not on the list: the artifact is on the device and
+    /// the platform has not refused it, so the binding is not the thing that
+    /// is unusable -- the model is just not verified or loaded yet, and the
+    /// stage word beside the id says which.
+    pub const fn is_unusable_default(self) -> bool {
+        matches!(self, Self::Absent | Self::Mismatched | Self::Refused)
+    }
 }
 
 /// Speech modality supported by on-device voice models.
@@ -278,11 +292,23 @@ pub enum SpeechModality {
     Tts,
 }
 
-/// Truthful readiness of an on-device speech pipeline (Whisper ASR / Kokoro TTS).
+/// The artifact side of a speech model's state (Whisper ASR / Kokoro TTS):
+/// what the device's registry says about the file, read off the lifecycle
+/// stage.
+///
+/// WHY this is only the artifact's side and says so: an artifact that is on
+/// the device is not by that fact a pipeline the device can run -- the
+/// catalogue can mark a model artifact-only, and the runtime behind it can
+/// refuse the work. What the runtime has actually been seen to do is a
+/// separate word, `SpeechRuntimeEvidence`, and the row that renders both is
+/// the row that cannot be read as ready from artifact state alone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SpeechPipelineStatus {
     Ready,
     InstalledNotLoaded,
+    /// Artifact is installed on the device, but the catalogue's own admission
+    /// marks it artifact-only: present, not admitted for execution.
+    ArtifactOnly,
     DownloadedNotVerified,
     NotInstalled,
     Refused,
@@ -294,6 +320,7 @@ impl SpeechPipelineStatus {
         match self {
             Self::Ready => "READY",
             Self::InstalledNotLoaded => "INSTALLED",
+            Self::ArtifactOnly => "ARTIFACT ONLY",
             Self::DownloadedNotVerified => "DOWNLOADED",
             Self::NotInstalled => "NOT INSTALLED",
             Self::Refused => "REFUSED",
@@ -304,9 +331,14 @@ impl SpeechPipelineStatus {
     pub const fn from_stage(stage: ModelLifecycleStage) -> Self {
         match stage {
             ModelLifecycleStage::Ready => Self::Ready,
-            ModelLifecycleStage::Installed
-            | ModelLifecycleStage::Verified
-            | ModelLifecycleStage::Unloaded => Self::InstalledNotLoaded,
+            ModelLifecycleStage::Installed | ModelLifecycleStage::Unloaded => {
+                Self::InstalledNotLoaded
+            }
+            // WHY the catalogue's own word is kept: a model the catalogue
+            // marks artifact-only is one the platform has not admitted for
+            // execution, and "INSTALLED" alone would read as an operational
+            // pipeline the catalogue itself declines to promise.
+            ModelLifecycleStage::Verified => Self::ArtifactOnly,
             ModelLifecycleStage::Downloaded => Self::DownloadedNotVerified,
             ModelLifecycleStage::Absent => Self::NotInstalled,
             ModelLifecycleStage::Refused => Self::Refused,
@@ -321,8 +353,183 @@ impl SpeechPipelineStatus {
 
     /// Whether this speech pipeline's artifact is present or verified on disk.
     pub const fn is_on_device(self) -> bool {
-        matches!(self, Self::Ready | Self::InstalledNotLoaded | Self::DownloadedNotVerified)
+        matches!(
+            self,
+            Self::Ready | Self::InstalledNotLoaded | Self::ArtifactOnly | Self::DownloadedNotVerified
+        )
     }
+
+    /// Whether the bare artifact word would read as an operational speech
+    /// pipeline and needs the runtime word beside it.
+    ///
+    /// WHY these three and not all of them: "READY", "INSTALLED" and "ARTIFACT
+    /// ONLY" each put bytes on the device in the ink of a thing that could be
+    /// asked to speak; "DOWNLOADED" claims bytes and nothing more, and "NOT
+    /// INSTALLED", "REFUSED" and "MISMATCHED" already say the pipeline is not
+    /// there to judge.
+    pub const fn implies_runtime(self) -> bool {
+        matches!(
+            self,
+            Self::Ready | Self::InstalledNotLoaded | Self::ArtifactOnly
+        )
+    }
+}
+
+/// What the runtime behind a speech model has actually been seen to do.
+///
+/// WHY it is evidence and not a state: the app does not hold the runtime's
+/// gates -- it holds the catalogue's own admission word and, when a probe
+/// has been answered, the service's own reply. The row renders this beside
+/// the artifact word so an installed artifact whose runtime has never been
+/// seen to work never reads as an operational speech pipeline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SpeechRuntimeEvidence {
+    /// A probe answer carried work: the pipeline ran what was asked of it.
+    Working,
+    /// The catalogue or a probe answer says the runtime does not run this
+    /// model: an artifact-only admission, or a probe answered with no work
+    /// done.
+    Unavailable,
+    /// The app holds no evidence either way: the probe has not been answered.
+    Unverified,
+}
+
+/// The runtime evidence for one speech endpoint: the catalogue's own
+/// admission first, then the endpoint's probe answer.
+///
+/// WHY the catalogue's admission decides before the probe: an artifact-only
+/// model is one the catalogue itself marks as present on the device but not
+/// admitted for execution -- the platform's publication says the runtime
+/// cannot run it, and no probe answer about a different operation can turn
+/// that around.
+///
+/// WHY a probe answer with zero work counts as unavailable: the probe sends
+/// no speech, so a SUCCESS with zero frames and zero samples says the
+/// service answered and nothing more. The counts are the evidence, and a
+/// count of zero is the evidence that nothing ran.
+pub const fn speech_runtime_evidence(
+    stage: ModelLifecycleStage,
+    probe: VoiceEndpointState,
+) -> SpeechRuntimeEvidence {
+    match stage {
+        ModelLifecycleStage::Verified | ModelLifecycleStage::Refused | ModelLifecycleStage::Mismatched => {
+            SpeechRuntimeEvidence::Unavailable
+        }
+        _ => match probe {
+            VoiceEndpointState::Responded { count: 0, .. } => SpeechRuntimeEvidence::Unavailable,
+            VoiceEndpointState::Responded { .. } => SpeechRuntimeEvidence::Working,
+            _ => SpeechRuntimeEvidence::Unverified,
+        },
+    }
+}
+
+/// Writes the value the Runtime surface's speech model row shows: the
+/// artifact's own lifecycle word, and -- beside it, whenever that word alone
+/// would read as an operational pipeline -- the word for what the runtime
+/// has actually been seen to do.
+///
+/// WHY the qualifier is never dropped for the artifact-only stage: the
+/// catalogue's admission is the platform saying the runtime cannot run the
+/// model, and a probe answer about another operation does not overturn the
+/// publication.
+pub fn write_speech_pipeline_word(
+    status: SpeechPipelineStatus,
+    runtime: SpeechRuntimeEvidence,
+    out: &mut [u8],
+) -> usize {
+    let word = status.as_str().as_bytes();
+    let mut n = 0;
+    for byte in word {
+        if n < out.len() {
+            out[n] = *byte;
+            n += 1;
+        }
+    }
+    if status.implies_runtime() {
+        let qualifier: Option<&[u8]> = match runtime {
+            SpeechRuntimeEvidence::Working => None,
+            SpeechRuntimeEvidence::Unavailable => Some(b" / RUNTIME UNAVAILABLE"),
+            SpeechRuntimeEvidence::Unverified => Some(b" / RUNTIME UNVERIFIED"),
+        };
+        if let Some(qualifier) = qualifier {
+            for byte in qualifier {
+                if n < out.len() {
+                    out[n] = *byte;
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// What one role default names, as the device's own registry answers it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RoleDefaultVerdict {
+    /// The defaults file binds no model to the role.
+    NotSelected,
+    /// The registry names the bound model, and this is its lifecycle stage.
+    Bound(ModelLifecycleStage),
+    /// No registry entry carries the bound model's id, so the device holds no
+    /// evidence that it holds the model at all.
+    NotInRegistry,
+}
+
+/// Looks the bound model up in the registry by its id.
+///
+/// WHY by id and not by role: the binding names a model, and the catalogue
+/// may bind a different file to the same role. A check by role would report
+/// the best stage of any model of that role -- a different model's state --
+/// as the bound model's.
+pub fn role_default_verdict(registry: &ModelRegistry, bound_id: Option<&str>) -> RoleDefaultVerdict {
+    let Some(id) = bound_id else {
+        return RoleDefaultVerdict::NotSelected;
+    };
+    if id.is_empty() {
+        return RoleDefaultVerdict::NotSelected;
+    }
+    let index = (0..registry.count).find(|&i| registry.models[i].id_str() == id);
+    match index {
+        Some(i) => RoleDefaultVerdict::Bound(registry.stage_at(i)),
+        None => RoleDefaultVerdict::NotInRegistry,
+    }
+}
+
+/// Writes the value the role row shows: the bound model's id when there is
+/// one, then the stage the device's registry reports for that id, with the
+/// word that keeps an unusable binding from reading as a default the device
+/// can put to work.
+///
+/// WHY the stage is always carried: "the defaults file names this model" and
+/// "this device can run it" are two facts, and a row that showed only the id
+/// would present the first as the second.
+pub fn write_role_default_value(
+    verdict: RoleDefaultVerdict,
+    bound_id: &str,
+    out: &mut [u8],
+) -> usize {
+    let mut n = 0;
+    let put = |out: &mut [u8], n: &mut usize, text: &[u8]| {
+        for byte in text {
+            if *n < out.len() {
+                out[*n] = *byte;
+                *n += 1;
+            }
+        }
+    };
+    match verdict {
+        RoleDefaultVerdict::NotSelected => put(out, &mut n, b"Not selected"),
+        RoleDefaultVerdict::Bound(stage) => {
+            put(out, &mut n, bound_id.as_bytes());
+            put(out, &mut n, b" ");
+            put(out, &mut n, stage.as_str().as_bytes());
+        }
+        RoleDefaultVerdict::NotInRegistry => {
+            put(out, &mut n, bound_id.as_bytes());
+            put(out, &mut n, b" NOT IN REGISTRY");
+        }
+    }
+    n
 }
 
 /// Combined ASR (Whisper) and TTS (Kokoro) readiness derived from the registry.
@@ -330,6 +537,17 @@ impl SpeechPipelineStatus {
 pub struct SpeechReadiness {
     pub asr: SpeechPipelineStatus,
     pub tts: SpeechPipelineStatus,
+}
+
+/// Both speech endpoints as the Runtime surface renders them: the artifact
+/// side each registry entry supports, and the runtime side the catalogue's
+/// admission and the app's own probes speak to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SpeechPipelineReport {
+    pub asr_status: SpeechPipelineStatus,
+    pub asr_runtime: SpeechRuntimeEvidence,
+    pub tts_status: SpeechPipelineStatus,
+    pub tts_runtime: SpeechRuntimeEvidence,
 }
 
 /// Distinguishes on-device native execution from Bring-Your-Own-Key remote providers.
@@ -569,15 +787,42 @@ impl ModelRegistry {
     /// planning is not a speech recognition model, and a pipeline that counted
     /// it would report a stage the platform never described.
     pub fn speech_readiness(&self) -> SpeechReadiness {
-        let asr = self
+        let report = self.speech_pipeline_report(
+            VoiceEndpointState::Idle,
+            VoiceEndpointState::Idle,
+        );
+        SpeechReadiness {
+            asr: report.asr_status,
+            tts: report.tts_status,
+        }
+    }
+
+    /// Derives both speech endpoints: the artifact side the registry observed,
+    /// and the runtime side the catalogue's admission and the app's own probe
+    /// answers speak to.
+    ///
+    /// WHY the report carries both sides: an artifact word alone has been read
+    /// as "the speech pipeline is ready" on a device where every speech
+    /// request is refused, and the two words beside each other are what stops
+    /// an installed artifact from presenting itself as an operational
+    /// pipeline.
+    pub fn speech_pipeline_report(
+        &self,
+        asr_probe: VoiceEndpointState,
+        tts_probe: VoiceEndpointState,
+    ) -> SpeechPipelineReport {
+        let asr_stage = self
             .stage_for_role(ModelRole::SpeechRecognition)
-            .map(SpeechPipelineStatus::from_stage)
-            .unwrap_or(SpeechPipelineStatus::NotInstalled);
-        let tts = self
+            .unwrap_or(ModelLifecycleStage::Absent);
+        let tts_stage = self
             .stage_for_role(ModelRole::SpeechSynthesis)
-            .map(SpeechPipelineStatus::from_stage)
-            .unwrap_or(SpeechPipelineStatus::NotInstalled);
-        SpeechReadiness { asr, tts }
+            .unwrap_or(ModelLifecycleStage::Absent);
+        SpeechPipelineReport {
+            asr_status: SpeechPipelineStatus::from_stage(asr_stage),
+            asr_runtime: speech_runtime_evidence(asr_stage, asr_probe),
+            tts_status: SpeechPipelineStatus::from_stage(tts_stage),
+            tts_runtime: speech_runtime_evidence(tts_stage, tts_probe),
+        }
     }
 
     /// Reads the device's registry record.
@@ -975,6 +1220,184 @@ mod tests {
         let loaded = reg.speech_readiness();
         assert_eq!(loaded.asr, SpeechPipelineStatus::Ready);
         assert_eq!(loaded.tts, SpeechPipelineStatus::DownloadedNotVerified);
+    }
+
+    #[test]
+    fn an_artifact_only_speech_record_is_never_rendered_as_an_operational_pipeline() {
+        // WHAT THIS IS FOR: the catalogue marks the Kokoro entries artifact-only,
+        // and a row that read "INSTALLED" beside a model name was read as "the
+        // speech pipeline is ready" on a device where every synthesis request is
+        // refused. The artifact's own word stays exact; the runtime word beside
+        // it is what stops the read.
+        let raw = b"interos-model-registry\t2\n\
+            whisper-tiny\tinstalled\tadmitted\tspeech-recognition\t4096\t1111\t/data/models/whisper-tiny.gguf\t\n\
+            kokoro-82m\tinstalled\tartifact-only\tspeech-synthesis\t8192\t2222\t/data/models/kokoro-82m.gguf\t\n";
+        let reg = ModelRegistry::parse(raw);
+        let report = reg.speech_pipeline_report(
+            crate::voice::VoiceEndpointState::Idle,
+            crate::voice::VoiceEndpointState::Idle,
+        );
+        // The artifact stays visible and exact: the catalogue really does have
+        // the bytes on the device.
+        assert_eq!(report.tts_status, SpeechPipelineStatus::ArtifactOnly);
+        assert_eq!(report.tts_status.as_str(), "ARTIFACT ONLY");
+        // The catalogue's own admission is the runtime fact: artifact-only is
+        // the platform saying the runtime cannot run it.
+        assert_eq!(
+            report.tts_runtime,
+            SpeechRuntimeEvidence::Unavailable,
+            "the catalogue's artifact-only admission is the runtime answer"
+        );
+        let mut word = [0u8; 64];
+        let n = write_speech_pipeline_word(report.tts_status, report.tts_runtime, &mut word);
+        let said = core::str::from_utf8(&word[..n]).expect("the row is text");
+        assert_eq!(said, "ARTIFACT ONLY / RUNTIME UNAVAILABLE");
+        assert!(!said.contains("INSTALLED"));
+
+        // The admitted, installed ASR model says so without the unavailable
+        // word -- its admission is not the gate.
+        assert_eq!(report.asr_status, SpeechPipelineStatus::InstalledNotLoaded);
+        assert_eq!(report.asr_runtime, SpeechRuntimeEvidence::Unverified);
+        let n = write_speech_pipeline_word(report.asr_status, report.asr_runtime, &mut word);
+        let said = core::str::from_utf8(&word[..n]).expect("the row is text");
+        assert_eq!(said, "INSTALLED / RUNTIME UNVERIFIED");
+        assert!(!said.contains("UNAVAILABLE"));
+    }
+
+    #[test]
+    fn a_refused_speech_record_is_not_rendered_as_an_operational_pipeline() {
+        let raw = b"interos-model-registry\t2\n\
+            whisper-tiny\trefused\trefused\tspeech-recognition\t4096\t1111\t/data/models/whisper-tiny.gguf\tthe graph is unwalkable\n\
+            kokoro-82m\tinstalled\tartifact-only\tspeech-synthesis\t8192\t2222\t/data/models/kokoro-82m.gguf\t\n";
+        let reg = ModelRegistry::parse(raw);
+        let report = reg.speech_pipeline_report(
+            crate::voice::VoiceEndpointState::Idle,
+            crate::voice::VoiceEndpointState::Idle,
+        );
+        assert_eq!(report.asr_status, SpeechPipelineStatus::Refused);
+        let mut word = [0u8; 64];
+        let n = write_speech_pipeline_word(report.asr_status, report.asr_runtime, &mut word);
+        let said = core::str::from_utf8(&word[..n]).expect("the row is text");
+        assert_eq!(said, "REFUSED", "the refused word is whole on its own");
+        assert!(!said.contains("READY") && !said.contains("INSTALLED"));
+
+        // An artifact-only model never gains the runtime word's working claim,
+        // whatever a probe of another operation answered.
+        let work = crate::voice::VoiceEndpointState::Responded {
+            count: 2_048,
+            extra: 24_000,
+            reply_ticks: 12,
+        };
+        let with_work = reg.speech_pipeline_report(crate::voice::VoiceEndpointState::Idle, work);
+        assert_eq!(
+            with_work.tts_runtime,
+            SpeechRuntimeEvidence::Unavailable,
+            "the catalogue's admission outranks a probe's success"
+        );
+    }
+
+    #[test]
+    fn a_proven_working_runtime_clears_the_qualifier_for_an_admitted_model() {
+        // WHAT THIS IS FOR: the runtime side is a real answer, not a permanent
+        // caveat. When a probe of an admitted, installed model comes back with
+        // work the reply counts as done, the row no longer carries the
+        // unavailable word -- and an artifact-only model still does, because
+        // the catalogue's admission is the gate that probe cannot overturn.
+        let raw = b"interos-model-registry\t2\n\
+            whisper-tiny\tinstalled\tadmitted\tspeech-recognition\t4096\t1111\t/data/models/whisper-tiny.gguf\t\n\
+            kokoro-82m\tinstalled\tartifact-only\tspeech-synthesis\t8192\t2222\t/data/models/kokoro-82m.gguf\t\n";
+        let reg = ModelRegistry::parse(raw);
+        let work = crate::voice::VoiceEndpointState::Responded {
+            count: 320,
+            extra: 16_000,
+            reply_ticks: 9,
+        };
+        let report = reg.speech_pipeline_report(work, crate::voice::VoiceEndpointState::Idle);
+        assert_eq!(report.asr_runtime, SpeechRuntimeEvidence::Working);
+        let mut word = [0u8; 64];
+        let n = write_speech_pipeline_word(report.asr_status, report.asr_runtime, &mut word);
+        let said = core::str::from_utf8(&word[..n]).expect("the row is text");
+        assert_eq!(said, "INSTALLED", "a proven runtime needs no qualifier");
+        assert!(!said.contains("RUNTIME"));
+
+        // A probe answered with no work is the unavailable evidence it is.
+        let zero = crate::voice::VoiceEndpointState::Responded {
+            count: 0,
+            extra: 0,
+            reply_ticks: 9,
+        };
+        let report = reg.speech_pipeline_report(zero, zero);
+        assert_eq!(report.asr_runtime, SpeechRuntimeEvidence::Unavailable);
+        let n = write_speech_pipeline_word(report.asr_status, report.asr_runtime, &mut word);
+        let said = core::str::from_utf8(&word[..n]).expect("the row is text");
+        assert_eq!(said, "INSTALLED / RUNTIME UNAVAILABLE");
+    }
+
+    #[test]
+    fn a_role_default_whose_model_is_absent_or_refused_is_labelled_unusable() {
+        // WHAT THIS IS FOR: the defaults card painted every bound id as though
+        // the device could put it to work. The check is by id, because the
+        // binding names a model and the catalogue may bind a different file to
+        // the same role -- a check by role would report another model's stage
+        // as the bound model's.
+        let raw = b"interos-model-registry\t2\n\
+            gemma-2-2b-it\tinstalled\tadmitted\tgenerative-text\t2210000000\t1111\t/data/models/gemma.gguf\t\n\
+            kokoro-82m\tabsent\tadmitted\tspeech-synthesis\t8192\t2222\t/data/models/kokoro.gguf\t\n\
+            whisper-tiny\trefused\trefused\tspeech-recognition\t4096\t3333\t/data/models/whisper.gguf\tthe graph is unwalkable\n";
+        let reg = ModelRegistry::parse(raw);
+
+        // The bound generative model is present and admitted: no qualifier.
+        let verdict = role_default_verdict(&reg, Some("gemma-2-2b-it"));
+        assert_eq!(verdict, RoleDefaultVerdict::Bound(ModelLifecycleStage::Installed));
+        let mut value = [0u8; 64];
+        let n = write_role_default_value(verdict, "gemma-2-2b-it", &mut value);
+        let said = core::str::from_utf8(&value[..n]).expect("the row is text");
+        assert_eq!(said, "gemma-2-2b-it INSTALLED");
+        assert!(!said.contains("ABSENT") && !said.contains("NOT IN REGISTRY"));
+
+        // The bound speech model is absent: the stage word is the qualifier.
+        let verdict = role_default_verdict(&reg, Some("kokoro-82m"));
+        assert_eq!(verdict, RoleDefaultVerdict::Bound(ModelLifecycleStage::Absent));
+        let n = write_role_default_value(verdict, "kokoro-82m", &mut value);
+        let said = core::str::from_utf8(&value[..n]).expect("the row is text");
+        assert_eq!(said, "kokoro-82m ABSENT");
+        assert!(verdict != RoleDefaultVerdict::Bound(ModelLifecycleStage::Installed));
+
+        // The bound model the platform refused: named for what it is.
+        let verdict = role_default_verdict(&reg, Some("whisper-tiny"));
+        assert_eq!(verdict, RoleDefaultVerdict::Bound(ModelLifecycleStage::Refused));
+        let n = write_role_default_value(verdict, "whisper-tiny", &mut value);
+        let said = core::str::from_utf8(&value[..n]).expect("the row is text");
+        assert_eq!(said, "whisper-tiny REFUSED");
+
+        // A binding whose model no registry entry carries names a model this
+        // device does not hold.
+        let verdict = role_default_verdict(&reg, Some("piper-en-low"));
+        assert_eq!(verdict, RoleDefaultVerdict::NotInRegistry);
+        let n = write_role_default_value(verdict, "piper-en-low", &mut value);
+        let said = core::str::from_utf8(&value[..n]).expect("the row is text");
+        assert_eq!(said, "piper-en-low NOT IN REGISTRY");
+
+        // An unselected role claims nothing.
+        assert_eq!(
+            role_default_verdict(&reg, None),
+            RoleDefaultVerdict::NotSelected
+        );
+        assert_eq!(
+            role_default_verdict(&reg, Some("")),
+            RoleDefaultVerdict::NotSelected
+        );
+        let n = write_role_default_value(RoleDefaultVerdict::NotSelected, "", &mut value);
+        assert_eq!(&value[..n], &b"Not selected"[..]);
+
+        // The stage that makes a default unusable is the one the chip does not
+        // celebrate.
+        assert!(ModelLifecycleStage::Absent.is_unusable_default());
+        assert!(ModelLifecycleStage::Mismatched.is_unusable_default());
+        assert!(ModelLifecycleStage::Refused.is_unusable_default());
+        assert!(!ModelLifecycleStage::Installed.is_unusable_default());
+        assert!(!ModelLifecycleStage::Ready.is_unusable_default());
+        assert!(!ModelLifecycleStage::Downloaded.is_unusable_default());
     }
 
     #[test]
