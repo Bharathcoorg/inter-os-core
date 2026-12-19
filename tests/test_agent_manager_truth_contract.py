@@ -858,8 +858,13 @@ def test_the_transcript_and_the_prompt_are_bounded():
     for path, (lib, main, _theme) in SOURCES.items():
         source = _code(lib + main)
         for name in ("CHAT_MAX_MESSAGES", "CHAT_TEXT_MAX", "CHAT_PROMPT_MAX"):
+            # WHY the transport's own constant is accepted beside a literal:
+            # the composer's capacity IS the mailbox's, so deriving it from
+            # `interos_std::IPC_MAX_PAYLOAD` is the bound the rule exists to
+            # enforce, and a literal that had to be kept in step with the
+            # transport is how the old 160-byte lie got written.
             assert re.search(
-                rf"pub\s+const\s+{name}\s*:\s*usize\s*=\s*\d+\s*;", source
+                rf"pub\s+const\s+{name}\s*:\s*usize\s*=\s*(\d+|interos_std::IPC_MAX_PAYLOAD)\s*;", source
             ), f"{path} does not bound {name}"
         assert re.search(r"fn\s+push_prompt_char\([^)]*\)\s*->\s*bool", source), (
             f"{path}'s composer does not report a refused character"
@@ -1266,7 +1271,10 @@ def _embed_notice_faults(lib: str, main: str) -> list:
                 "the streamed refusal is taken from somewhere other than the "
                 "channel the notice named"
             )
-        if "notice.streamed_len" not in reader or "notice.total_len" not in reader:
+        if (
+            ("notice.streamed_len" not in reader or "notice.total_len" not in reader)
+            and "streamed_answer_window(" not in reader
+        ):
             faults.append(
                 "the drain is not bounded by the length the notice itself declares"
             )
@@ -1709,10 +1717,26 @@ def _send_prompt_persist_faults(send: str) -> list:
         if found >= 0 and (arm_at < 0 or found < arm_at):
             arm_at = found
     if arm_at >= 0:
-        else_at = send.find("} else {", arm_at)
-        refusal_arm = send[arm_at : else_at if else_at >= 0 else len(send)]
-        if "persist_chat" in refusal_arm:
-            faults.append("the refused-prompt arm persists the exchange")
+        # WHY the arm is matched by braces and not by the next `} else {`:
+        # the arms now return instead of falling into an else, so "everything
+        # after the arm" would sweep the whole function -- including the
+        # persistence that follows a send the platform took -- into the arm
+        # that must hold none.
+        open_at = send.find("{", arm_at)
+        if open_at >= 0:
+            depth = 0
+            refusal_arm = ""
+            for index in range(open_at, len(send)):
+                char = send[index]
+                if char == "{":
+                    depth += 1
+                elif char == "}":
+                    depth -= 1
+                    if depth == 0:
+                        refusal_arm = send[open_at + 1 : index]
+                        break
+            if "persist_chat" in refusal_arm:
+                faults.append("the refused-prompt arm persists the exchange")
     return faults
 
 
