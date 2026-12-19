@@ -2664,8 +2664,8 @@ impl AcrManager {
     }
 
     /// Resolves an explicit or implicit activity [`IntentRequest`] against
-    /// `target_pid`'s declared activities, enforcing `enabled` and cross-app
-    /// `exported` checks.
+    /// `target_pid`'s declared activities, enforcing `enabled`, cross-app
+    /// `exported`, and `permission` checks.
     pub fn resolve_activity_intent(
         &self,
         caller: ComponentCaller,
@@ -2684,7 +2684,13 @@ impl AcrManager {
             if !decl.is_enabled() {
                 return Err(AcrError::ComponentDisabled);
             }
-            authorize_component_caller(&self.apps, caller, target_pid, decl.is_exported(), None)?;
+            authorize_component_caller(
+                &self.apps,
+                caller,
+                target_pid,
+                decl.is_exported(),
+                decl.permission.as_deref(),
+            )?;
             return Ok(ResolvedIntentTarget {
                 pid: target_pid,
                 class_name: decl.class_name.clone(),
@@ -2711,7 +2717,7 @@ impl AcrManager {
                 caller,
                 target_pid,
                 decl.is_exported(),
-                None,
+                decl.permission.as_deref(),
             ) {
                 Ok(()) => {
                     return Ok(ResolvedIntentTarget {
@@ -5261,6 +5267,7 @@ mod tests {
                 class_name: String::from("Lorg/example/intents/WebViewActivity;"),
                 exported: Some(true),
                 enabled: Some(true),
+                permission: None,
                 launch_mode: ActivityLaunchMode::Standard,
                 intent_filters: alloc::vec![IntentFilter {
                     actions: alloc::vec![String::from("android.intent.action.VIEW")],
@@ -5277,6 +5284,7 @@ mod tests {
                 class_name: String::from("Lorg/example/intents/PrivateActivity;"),
                 exported: Some(false),
                 enabled: Some(true),
+                permission: None,
                 launch_mode: ActivityLaunchMode::Standard,
                 intent_filters: alloc::vec![IntentFilter {
                     actions: alloc::vec![String::from("org.example.action.INTERNAL")],
@@ -5472,6 +5480,184 @@ mod tests {
                 class_name: String::from("Lorg/example/intents/PrivateReceiver;"),
                 reason: AcrError::ComponentNotExported,
             }
+        );
+    }
+
+    #[test]
+    fn activity_intent_resolution_enforces_declared_permission_for_explicit_and_implicit_intents() {
+        const REQUIRED_PERMISSION: &str = "android.permission.CAMERA";
+        const PROTECTED_ACTION: &str = "org.example.action.PROTECTED_ACTIVITY";
+
+        use interos_android_format::xml::{AxmlAttribute, AxmlDocument, AxmlElement};
+
+        fn string_attribute(name: &str, value: &str) -> AxmlAttribute {
+            AxmlAttribute {
+                namespace: None,
+                name: String::from(name),
+                raw_value: Some(String::from(value)),
+                data_type: 0x03,
+                data_value: 0,
+                resource_id: 0,
+            }
+        }
+
+        fn boolean_attribute(name: &str, value: bool) -> AxmlAttribute {
+            AxmlAttribute {
+                namespace: None,
+                name: String::from(name),
+                raw_value: None,
+                data_type: 0x12,
+                data_value: if value { 1 } else { 0 },
+                resource_id: 0,
+            }
+        }
+
+        fn element(tag: &str, attributes: Vec<(&str, AxmlAttribute)>) -> AxmlElement {
+            let mut element = AxmlElement::new(String::from(tag), None);
+            for (name, attribute) in attributes {
+                element.attributes.insert(String::from(name), attribute);
+            }
+            element
+        }
+
+        let target_pkg = "org.example.protectedactivity";
+        let target_dex = create_multi_class_test_dex(&[
+            ("Lorg/example/protectedactivity/MainActivity;", &["onCreate"]),
+            (
+                "Lorg/example/protectedactivity/ProtectedActivity;",
+                &["onCreate"],
+            ),
+        ]);
+        let target_apk = interos_android_format::apk::create_signed_test_apk_with_dex(
+            target_pkg,
+            &[],
+            &target_dex,
+        );
+
+        let caller_without_permission_dex = create_multi_class_test_dex(&[(
+            "Lorg/example/activitycallerwithout/MainActivity;",
+            &["onCreate"],
+        )]);
+        let caller_without_permission_apk =
+            interos_android_format::apk::create_signed_test_apk_with_dex(
+                "org.example.activitycallerwithout",
+                &[],
+                &caller_without_permission_dex,
+            );
+
+        let caller_with_permission_dex = create_multi_class_test_dex(&[(
+            "Lorg/example/activitycallerwith/MainActivity;",
+            &["onCreate"],
+        )]);
+        let caller_with_permission_apk =
+            interos_android_format::apk::create_signed_test_apk_with_dex(
+                "org.example.activitycallerwith",
+                &[REQUIRED_PERMISSION],
+                &caller_with_permission_dex,
+            );
+
+        let mut manager = AcrManager::new();
+        let target_pid = manager
+            .install_and_launch(&target_apk, 1, 1024 * 1024)
+            .expect("permission-protected activity host launches");
+        let caller_without_permission_pid = manager
+            .install_and_launch(&caller_without_permission_apk, 2, 1024 * 1024)
+            .expect("unprivileged caller launches");
+        let caller_with_permission_pid = manager
+            .install_and_launch(&caller_with_permission_apk, 3, 1024 * 1024)
+            .expect("privileged caller launches");
+        let mut protected_filter = element("intent-filter", Vec::new());
+        protected_filter.children.push(element(
+            "action",
+            alloc::vec![("name", string_attribute("name", PROTECTED_ACTION))],
+        ));
+        protected_filter.children.push(element(
+            "category",
+            alloc::vec![(
+                "name",
+                string_attribute("name", "android.intent.category.DEFAULT"),
+            )],
+        ));
+        let mut protected_activity = element(
+            "activity",
+            alloc::vec![
+                ("name", string_attribute("name", ".ProtectedActivity")),
+                ("exported", boolean_attribute("exported", true)),
+                (
+                    "permission",
+                    string_attribute("permission", REQUIRED_PERMISSION),
+                ),
+            ],
+        );
+        protected_activity.children.push(protected_filter);
+        let mut application = element("application", Vec::new());
+        application.children.push(protected_activity);
+        let mut manifest_root = element(
+            "manifest",
+            alloc::vec![(
+                "package",
+                string_attribute("package", target_pkg),
+            )],
+        );
+        manifest_root.children.push(application);
+        let parsed_manifest = AndroidManifest::from_axml_document(&AxmlDocument {
+            root: Some(manifest_root),
+        })
+        .expect("permission-protected activity manifest parses");
+        let protected_activity = parsed_manifest
+            .activities
+            .into_iter()
+            .find(|activity| activity.name == ".ProtectedActivity")
+            .expect("permission-protected activity is declared");
+        {
+            let target_app = manager.apps.get_mut(&target_pid).unwrap();
+            target_app.declared_activities.push(protected_activity);
+        }
+
+        assert!(!manager.has_permission(caller_without_permission_pid, REQUIRED_PERMISSION));
+        assert!(manager.has_permission(caller_with_permission_pid, REQUIRED_PERMISSION));
+
+        let explicit_intent = IntentRequest::explicit(PROTECTED_ACTION, ".ProtectedActivity");
+        assert_eq!(
+            manager.resolve_activity_intent(
+                ComponentCaller::App(caller_without_permission_pid),
+                target_pid,
+                &explicit_intent,
+            ),
+            Err(AcrError::PermissionDenied)
+        );
+        let explicit_target = manager
+            .resolve_activity_intent(
+                ComponentCaller::App(caller_with_permission_pid),
+                target_pid,
+                &explicit_intent,
+            )
+            .expect("caller holding the required permission resolves an explicit intent");
+        assert_eq!(
+            explicit_target.class_name,
+            "Lorg/example/protectedactivity/ProtectedActivity;"
+        );
+
+        let implicit_intent = IntentRequest::implicit(PROTECTED_ACTION)
+            .with_category("android.intent.category.DEFAULT");
+        assert_eq!(
+            manager.resolve_activity_intent(
+                ComponentCaller::App(caller_without_permission_pid),
+                target_pid,
+                &implicit_intent,
+            ),
+            Err(AcrError::PermissionDenied)
+        );
+        let implicit_target = manager
+            .resolve_activity_intent(
+                ComponentCaller::App(caller_with_permission_pid),
+                target_pid,
+                &implicit_intent,
+            )
+            .expect("caller holding the required permission resolves an implicit intent");
+        assert_eq!(
+            implicit_target.class_name,
+            "Lorg/example/protectedactivity/ProtectedActivity;"
         );
     }
 
@@ -6230,6 +6416,7 @@ mod tests {
                 class_name: String::from(target_pub),
                 exported: Some(true),
                 enabled: Some(true),
+                permission: None,
                 launch_mode: interos_android_format::manifest::ActivityLaunchMode::Standard,
                 intent_filters: Vec::new(),
             });
@@ -6238,6 +6425,7 @@ mod tests {
                 class_name: String::from(target_priv),
                 exported: Some(false),
                 enabled: Some(true),
+                permission: None,
                 launch_mode: interos_android_format::manifest::ActivityLaunchMode::Standard,
                 intent_filters: Vec::new(),
             });
@@ -6346,6 +6534,7 @@ mod tests {
                 class_name: String::from(picker_act),
                 exported: Some(true),
                 enabled: Some(true),
+                permission: None,
                 launch_mode: interos_android_format::manifest::ActivityLaunchMode::Standard,
                 intent_filters: Vec::new(),
             });

@@ -136,6 +136,7 @@ pub struct ActivityDeclaration {
     pub class_name: String,
     pub exported: Option<bool>,
     pub enabled: Option<bool>,
+    pub permission: Option<String>,
     pub launch_mode: ActivityLaunchMode,
     pub intent_filters: Vec<IntentFilter>,
 }
@@ -855,6 +856,7 @@ fn parse_activity(
         class_name,
         exported: parse_manifest_bool_attr(element, "exported", ManifestParseError::InvalidExported)?,
         enabled: parse_manifest_bool_attr(element, "enabled", ManifestParseError::InvalidEnabled)?,
+        permission: parse_manifest_optional_permission(element, "permission"),
         launch_mode: parse_manifest_launch_mode(element)?,
         intent_filters: parse_manifest_intent_filters(element)?,
     })
@@ -1352,6 +1354,32 @@ mod tests {
                 String::from("org.example.alt"),
             ],
             "a provider that spells two authorities declares both of them"
+        );
+    }
+
+    /// An activity's required permission is read from its manifest.
+    ///
+    /// WHY this matters: the platform must know which permission guards an
+    /// activity before it lets another application start that activity.
+    #[test]
+    fn an_activity_permission_is_read_from_the_manifest() {
+        let doc = component_manifest(alloc::vec![elem(
+            "activity",
+            alloc::vec![
+                attr_str("name", ".ProtectedActivity"),
+                attr_bool("exported", true),
+                attr_str("permission", "android.permission.CAMERA"),
+            ],
+            Vec::new(),
+        )]);
+
+        let manifest = AndroidManifest::from_axml_document(&doc).expect("manifest parses");
+        let activity = &manifest.activities[0];
+        assert_eq!(activity.name, ".ProtectedActivity");
+        assert_eq!(activity.exported, Some(true));
+        assert_eq!(
+            activity.permission.as_deref(),
+            Some("android.permission.CAMERA")
         );
     }
 
