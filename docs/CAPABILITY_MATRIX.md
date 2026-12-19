@@ -153,22 +153,22 @@ does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2254` |
-| `ipc_send` | `ai.inference`, `ai.resource_discovery`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:2965` |
-| `receive_any` | `ipc.receive` | `apps/agent_manager/src/main.rs:2059` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:3028` |
-| `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:3101` |
-| `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:3113` |
-| `shm_pipe_receive` | `shm.consumer` | `apps/agent_manager/src/main.rs:917` |
-| `log` | `serial.output` | `apps/agent_manager/src/main.rs:1529` |
-| `package_install` | `fs.read`, `fs.write` | `apps/agent_manager/src/main.rs:1707` |
-| `get_ticks` | `timer.tick` | `apps/agent_manager/src/main.rs:1785` |
-| `event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:1815` |
-| `package_uninstall` | `fs.write` | `apps/agent_manager/src/main.rs:2573` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6579` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6592` |
-| `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:6632` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:6680` |
+| `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2262` |
+| `ipc_send` | `ai.inference`, `ai.resource_discovery`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:3403` |
+| `receive_any` | `ipc.receive` | `apps/agent_manager/src/main.rs:2112` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:3466` |
+| `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:3539` |
+| `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:3551` |
+| `shm_pipe_receive` | `shm.consumer` | `apps/agent_manager/src/main.rs:926` |
+| `log` | `serial.output` | `apps/agent_manager/src/main.rs:1546` |
+| `package_install` | `fs.read`, `fs.write` | `apps/agent_manager/src/main.rs:1728` |
+| `get_ticks` | `timer.tick` | `apps/agent_manager/src/main.rs:1806` |
+| `event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:1836` |
+| `package_uninstall` | `fs.write` | `apps/agent_manager/src/main.rs:2850` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:7264` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:7277` |
+| `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:7317` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:7366` |
 
 **Declared but not exercised**: `CAP_CONTENT_INDEX`
 
@@ -412,19 +412,19 @@ the answer for being unparseable.
 | --- | --- | --- |
 | `get_ticks` | `timer.tick` | `apps/launcher/src/main.rs:399` |
 | `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:425` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/launcher/src/main.rs:1007` |
-| `log` | `serial.output` | `apps/launcher/src/main.rs:1152` |
-| `storage_query` | `fs.read`, `storage.raw_block` | `apps/launcher/src/main.rs:1492` |
-| `service_list` | `system.control` | `apps/launcher/src/main.rs:1818` |
-| `app_launch` | `process.spawn`, `system.control` | `apps/launcher/src/main.rs:2484` |
-| `settings_set` | `fs.write` | `apps/launcher/src/main.rs:2483` |
-| `window_list` | `framebuffer.direct` | `apps/launcher/src/main.rs:2550` |
-| `window_set_geometry` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:3349` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:3824` |
-| `event_poll` | `event.poll` | `apps/launcher/src/main.rs:3904` |
-| `input_event_poll` | `event.poll` | `apps/launcher/src/main.rs:4022` |
-| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/launcher/src/search.rs:679` |
-| `shm_pipe_receive` | `shm.consumer` | `apps/launcher/src/search.rs:709` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/launcher/src/main.rs:1084` |
+| `log` | `serial.output` | `apps/launcher/src/main.rs:1219` |
+| `storage_query` | `fs.read`, `storage.raw_block` | `apps/launcher/src/main.rs:1569` |
+| `service_list` | `system.control` | `apps/launcher/src/main.rs:1895` |
+| `app_launch` | `process.spawn`, `system.control` | `apps/launcher/src/main.rs:2915` |
+| `settings_set` | `fs.write` | `apps/launcher/src/main.rs:2929` |
+| `window_list` | `framebuffer.direct` | `apps/launcher/src/main.rs:2996` |
+| `window_set_geometry` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:3795` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:4265` |
+| `event_poll` | `event.poll` | `apps/launcher/src/main.rs:4351` |
+| `input_event_poll` | `event.poll` | `apps/launcher/src/main.rs:4436` |
+| `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/launcher/src/search.rs:904` |
+| `shm_pipe_receive` | `shm.consumer` | `apps/launcher/src/search.rs:962` |
 
 **Declared but not exercised**: none
 
