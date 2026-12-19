@@ -77,6 +77,17 @@ pub enum AcrError {
     ResourceBudgetExceeded,
 }
 
+/// The most activity launches one manager may have in flight at once.
+///
+/// WHY a bound and not cycle detection: the recursion this stops is guest
+/// code that starts an activity whose own lifecycle starts another one,
+/// directly or through another application. Each level runs guest bytecode
+/// on the stack, and a chain the guest controls is a chain that can grow
+/// without limit -- a stack overflow the guest times. A cycle detector would
+/// answer a different question; the platform's rule is that one launch chain
+/// cannot go deeper than this, and the refusal is the guest's own to handle.
+const MAX_ACTIVITY_LAUNCH_DEPTH: u32 = 16;
+
 /// The private directory an application keeps its own files in.
 ///
 /// WHY the name is checked before it becomes a path: the directory is made
@@ -1561,6 +1572,9 @@ pub struct AcrManager {
     pub apps: BTreeMap<u32, AcrAppInstance>,
     pub active_pid: Option<u32>,
     pub last_launch_diagnostic: Option<(Vec<String>, Option<UnsupportedFrameworkApiInfo>)>,
+    /// How many activity launches are in flight through this manager right
+    /// now, counting every nested one a guest's own code started.
+    activity_launch_depth: u32,
 }
 
 impl AcrManager {
@@ -1570,6 +1584,7 @@ impl AcrManager {
             apps: BTreeMap::new(),
             active_pid: None,
             last_launch_diagnostic: None,
+            activity_launch_depth: 0,
         }
     }
 
@@ -3008,6 +3023,16 @@ impl ComponentHost for AcrManager {
         intent: &HostIntent,
         request_code: Option<i32>,
     ) -> Result<Option<HostActivityResult>, HostComponentError> {
+        // WHY the depth is bounded: the recursion this stops is guest code
+        // that starts an activity whose own lifecycle starts another one,
+        // directly or through another application. Each level runs guest
+        // bytecode on the stack, and a chain the guest controls is a chain
+        // that can grow without limit -- a stack overflow the guest times.
+        if self.activity_launch_depth >= MAX_ACTIVITY_LAUNCH_DEPTH {
+            return Err(HostComponentError::ExecutionFailed);
+        }
+        self.activity_launch_depth += 1;
+        let outcome = (|| {
         let req = if let Some(comp) = intent.component.as_deref() {
             IntentRequest::explicit(intent.action.as_deref().unwrap_or(""), comp)
         } else if let Some(act) = intent.action.as_deref() {
@@ -3139,6 +3164,9 @@ impl ComponentHost for AcrManager {
             }));
         }
         Ok(None)
+        })();
+        self.activity_launch_depth -= 1;
+        outcome
     }
 
     fn host_start_service(
@@ -4586,6 +4614,197 @@ mod tests {
 
     /// Synthesizes a valid Dalvik Executable (`classes.dex`) defining multiple
     /// classes and methods, each executing `const-string` + `return-void`.
+    /// A DEX whose one activity's `onCreate` starts an activity again, the
+    /// recursion the manager's launch-depth bound exists to stop.
+    ///
+    /// WHY the intent is explicit: an implicit action would need a manifest
+    /// filter the fixture builder does not emit, while an explicit component
+    /// resolves against the activity the manifest already declares.
+    fn create_recursive_launch_dex() -> Vec<u8> {
+        let mut strings: Vec<String> = alloc::vec![
+            String::from("V"),                                  // 0
+            String::from("Ljava/lang/Object;"),                 // 1
+            String::from("Lorg/interos/Recursive;"),            // 2
+            String::from("onCreate"),                           // 3
+            String::from("Landroid/content/Intent;"),           // 4
+            String::from("setClassName"),                       // 5
+            String::from("Landroid/app/Activity;"),             // 6
+            String::from("startActivity"),                      // 7
+            String::from("org.interos.recursive"),              // 8
+            String::from("Ljava/lang/String;"),                 // 9
+            String::from("(Ljava/lang/String;Ljava/lang/String;)V"), // 10
+            String::from("(Landroid/content/Intent;)V"),        // 11
+        ];
+        let dex_header_size = 0x70usize;
+        let string_ids_off = dex_header_size;
+        let string_ids_size = strings.len();
+        // type_ids: 0 "V", 1 Object, then the four class types below.
+        let type_indices: [u32; 4] = [2, 4, 6, 9];
+        let type_ids_off = string_ids_off + string_ids_size * 4;
+        let type_ids_size = type_indices.len();
+        let proto_ids_off = type_ids_off + type_ids_size * 4;
+        // proto 0: ()V (the lifecycle's own method). proto 1: setClassName's
+        // descriptor. proto 2: startActivity's descriptor. The frame-shape
+        // check reads the shorty, so both must state their real shape.
+        let proto_ids_size = 3usize;
+        let method_ids_off = proto_ids_off + proto_ids_size * 12;
+        // method 0: Recursive.onCreate, 1: Intent.setClassName,
+        // 2: Activity.startActivity.
+        let method_ids_size = 3usize;
+        let class_defs_off = method_ids_off + method_ids_size * 8;
+        let class_defs_size = 1usize;
+        let data_off = class_defs_off + class_defs_size * 32;
+
+        let mut dex = alloc::vec![0u8; data_off];
+
+        let mut string_offsets = Vec::with_capacity(strings.len());
+        for s in &strings {
+            let off = dex.len() as u32;
+            string_offsets.push(off);
+            let bytes = s.as_bytes();
+            dex.push(bytes.len() as u8);
+            dex.extend_from_slice(bytes);
+            dex.push(0);
+        }
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        // The code item: registers 0..3 are used, so registers_size is 4.
+        let code_off = dex.len() as u32;
+        dex.extend_from_slice(&4u16.to_le_bytes()); // registers_size
+        dex.extend_from_slice(&1u16.to_le_bytes()); // ins_size
+        dex.extend_from_slice(&3u16.to_le_bytes()); // outs_size
+        dex.extend_from_slice(&0u16.to_le_bytes()); // tries_size
+        dex.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off
+        dex.extend_from_slice(&13u32.to_le_bytes()); // insns_size = 13 units
+        dex.extend_from_slice(&[0x22, 0x01, 0x04, 0x00]); // new-instance v1, Intent
+        dex.extend_from_slice(&[0x1a, 0x02, 0x08, 0x00]); // const-string v2, package
+        dex.extend_from_slice(&[0x1a, 0x03, 0x02, 0x00]); // const-string v3, class
+        // invoke-virtual {v1, v2, v3}, Intent;->setClassName (method 1)
+        dex.extend_from_slice(&[0x6e, 0x30, 0x01, 0x00, 0x21, 0x03]);
+        // invoke-virtual {v0, v1}, Activity;->startActivity (method 2)
+        dex.extend_from_slice(&[0x6e, 0x20, 0x02, 0x00, 0x10, 0x00]);
+        dex.extend_from_slice(&[0x0e, 0x00]); // return-void
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        let class_data_off = dex.len() as u32;
+        dex.push(0); // static_fields_size
+        dex.push(0); // instance_fields_size
+        dex.push(1); // direct_methods_size
+        dex.push(0); // virtual_methods_size
+        dex.push(0); // method_idx_diff = 0 (method 0)
+        dex.push(1); // access_flags = ACC_PUBLIC
+        let mut coff = code_off;
+        loop {
+            let mut byte = (coff & 0x7f) as u8;
+            coff >>= 7;
+            if coff != 0 {
+                byte |= 0x80;
+            }
+            dex.push(byte);
+            if coff == 0 {
+                break;
+            }
+        }
+
+        let file_size = dex.len() as u32;
+        dex[0..8].copy_from_slice(b"dex\n035\0");
+        dex[32..36].copy_from_slice(&file_size.to_le_bytes());
+        dex[36..40].copy_from_slice(&(dex_header_size as u32).to_le_bytes());
+        dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        dex[56..60].copy_from_slice(&(string_ids_size as u32).to_le_bytes());
+        dex[60..64].copy_from_slice(&(string_ids_off as u32).to_le_bytes());
+        dex[64..68].copy_from_slice(&(type_ids_size as u32).to_le_bytes());
+        dex[68..72].copy_from_slice(&(type_ids_off as u32).to_le_bytes());
+        dex[80..84].copy_from_slice(&(proto_ids_size as u32).to_le_bytes());
+        dex[84..88].copy_from_slice(&(proto_ids_off as u32).to_le_bytes());
+        dex[88..92].copy_from_slice(&(method_ids_size as u32).to_le_bytes());
+        dex[92..96].copy_from_slice(&(method_ids_off as u32).to_le_bytes());
+        dex[96..100].copy_from_slice(&(class_defs_size as u32).to_le_bytes());
+        dex[100..104].copy_from_slice(&(class_defs_off as u32).to_le_bytes());
+        dex[104..108].copy_from_slice(&(file_size - data_off as u32).to_le_bytes());
+        dex[108..112].copy_from_slice(&(data_off as u32).to_le_bytes());
+
+        for (i, off) in string_offsets.iter().enumerate() {
+            let pos = string_ids_off + i * 4;
+            dex[pos..pos + 4].copy_from_slice(&off.to_le_bytes());
+        }
+        dex[type_ids_off..type_ids_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        dex[type_ids_off + 4..type_ids_off + 8].copy_from_slice(&1u32.to_le_bytes());
+        for (i, &s_idx) in type_indices.iter().enumerate() {
+            let pos = type_ids_off + (2 + i) * 4;
+            dex[pos..pos + 4].copy_from_slice(&s_idx.to_le_bytes());
+        }
+        // proto 0: shorty "V" (string 0).
+        dex[proto_ids_off..proto_ids_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        // proto 1: setClassName's descriptor (string 10).
+        let pos = proto_ids_off + 12;
+        dex[pos..pos + 4].copy_from_slice(&10u32.to_le_bytes());
+        // proto 2: startActivity's descriptor (string 11).
+        let pos = proto_ids_off + 24;
+        dex[pos..pos + 4].copy_from_slice(&11u32.to_le_bytes());
+        // method 0: Recursive.onCreate, proto 0, name "onCreate" (string 3).
+        let pos = method_ids_off;
+        dex[pos..pos + 2].copy_from_slice(&2u16.to_le_bytes());
+        dex[pos + 2..pos + 4].copy_from_slice(&0u16.to_le_bytes());
+        dex[pos + 4..pos + 8].copy_from_slice(&3u32.to_le_bytes());
+        // method 1: Intent.setClassName, proto 1, name "setClassName" (string 5).
+        let pos = method_ids_off + 8;
+        dex[pos..pos + 2].copy_from_slice(&4u16.to_le_bytes());
+        dex[pos + 2..pos + 4].copy_from_slice(&1u16.to_le_bytes());
+        dex[pos + 4..pos + 8].copy_from_slice(&5u32.to_le_bytes());
+        // method 2: Activity.startActivity, proto 2, name "startActivity" (string 7).
+        let pos = method_ids_off + 16;
+        dex[pos..pos + 2].copy_from_slice(&6u16.to_le_bytes());
+        dex[pos + 2..pos + 4].copy_from_slice(&2u16.to_le_bytes());
+        dex[pos + 4..pos + 8].copy_from_slice(&7u32.to_le_bytes());
+        // class_def: type 2 (Recursive), superclass 1 (Object), class_data_off.
+        dex[class_defs_off..class_defs_off + 4].copy_from_slice(&2u32.to_le_bytes());
+        dex[class_defs_off + 8..class_defs_off + 12].copy_from_slice(&1u32.to_le_bytes());
+        dex[class_defs_off + 24..class_defs_off + 28]
+            .copy_from_slice(&class_data_off.to_le_bytes());
+
+        let mut a: u32 = 1;
+        let mut b: u32 = 0;
+        for &byte in &dex[12..] {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        let checksum = (b << 16) | a;
+        dex[8..12].copy_from_slice(&checksum.to_le_bytes());
+
+        dex
+    }
+
+    #[test]
+    fn a_guest_activity_launch_chain_is_bounded_by_the_manager_depth() {
+        // WHAT THIS IS FOR: an activity whose own lifecycle starts an
+        // activity again recurses through the manager's host, and every
+        // level runs guest bytecode on the stack. Without a bound the chain
+        // is a stack overflow the guest controls; with it the chain is
+        // refused at the bound and the launch completes with an error.
+        let dex = create_recursive_launch_dex();
+        let apk = interos_android_format::apk::create_signed_test_apk_with_dex_and_launcher(
+            "org.interos.recursive",
+            &[],
+            &dex,
+            Some("Lorg/interos/Recursive;"),
+        );
+        let mut manager = AcrManager::new();
+        let outcome = manager.install_and_launch(&apk, 1, 1024 * 1024);
+        assert!(
+            outcome.is_err(),
+            "an unbounded launch chain must be refused, not run"
+        );
+        assert_eq!(
+            manager.activity_launch_depth, 0,
+            "the depth returns to zero after the refused chain"
+        );
+    }
+
     fn create_multi_class_test_dex(classes: &[(&str, &[&str])]) -> Vec<u8> {
         let mut strings: Vec<String> = alloc::vec![
             String::from("V"),
