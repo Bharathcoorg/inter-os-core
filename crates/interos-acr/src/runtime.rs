@@ -2583,6 +2583,11 @@ pub struct DalvikVmState {
     pub activity_result_extras: BTreeMap<String, BundleValue>,
     pub posted_notifications: Vec<PostedNotification>,
     pub shown_toasts: Vec<ShownToast>,
+    /// Messages drained from the main Looper that carried neither a
+    /// Runnable nor a handler target, so no guest callback could run.
+    /// Counted separately from dispatched messages because a count of these
+    /// is not a count of callbacks that ran.
+    pub undispatchable_messages: u64,
     pub notification_channels: BTreeSet<String>,
     pub native_libraries: BTreeMap<String, Vec<u8>>,
     pub loaded_native_libs: BTreeMap<String, interos_android_format::elf::LoadedElf>,
@@ -4649,6 +4654,7 @@ impl DalvikVmState {
             activity_result_extras: BTreeMap::new(),
             posted_notifications: Vec::new(),
             shown_toasts: Vec::new(),
+            undispatchable_messages: 0,
             notification_channels: BTreeSet::new(),
             native_libraries: BTreeMap::new(),
             loaded_native_libs: BTreeMap::new(),
@@ -4755,11 +4761,24 @@ impl DalvikVmState {
 
     /// Drains all due messages from `main_looper` and invokes `Runnable.run()` on posted callbacks.
     pub fn pump_looper(&mut self, dex: &DexPackage) -> Result<usize, DalvikVmError> {
+        // WHY both shapes are dispatched here: `pump_looper` is the only path in
+        // this crate that actually invokes a guest callback, and it used to
+        // handle only the Runnable half of the Handler contract -- a message
+        // carrying a target handler was drained and nothing happened, so
+        // `sendEmptyMessage` never reached `Handler.handleMessage`. It also
+        // had no production caller: the manager and the service child pump
+        // `Looper::loop_once`, which drains the queue without invoking
+        // anything.
         let mut dispatched = 0usize;
         while dispatched < super::looper::MAX_MESSAGES_PER_PUMP {
             let Some(msg) = self.main_looper.queue.poll_next(self.now_ticks) else { break; };
-            self.main_looper.messages_dispatched = self.main_looper.messages_dispatched.saturating_add(1);
-            dispatched += 1;
+            // A message carrying neither a Runnable nor a handler target is
+            // drained and reported, not counted: counting it would claim a
+            // callback ran when nothing could have.
+            if msg.obj_id == 0 && msg.target_handler_id == 0 {
+                self.undispatchable_messages = self.undispatchable_messages.saturating_add(1);
+                continue;
+            }
             if msg.obj_id != 0 {
                 let runnable_cls = self.get_object(msg.obj_id).ok().map(|o| o.class_descriptor.clone());
                 if let Some(cls) = runnable_cls {
@@ -4769,7 +4788,30 @@ impl DalvikVmState {
                         self.invoke_method(dex, &cls, "run")?;
                     }
                 }
+            } else if let Some(handler_cls) = self
+                .get_object(msg.target_handler_id)
+                .ok()
+                .map(|o| o.class_descriptor.clone())
+                .filter(|c| {
+                    dex.methods
+                        .iter()
+                        .any(|m| m.class_name == *c && m.method_name == "handleMessage")
+                })
+            {
+                // `handleMessage(Message)` receives the delivered message, so the
+                // fields the queue carried are rebuilt as a Message object the
+                // guest can read.
+                let msg_id = self.allocate_object("Landroid/os/Message;")?;
+                if let Ok(obj) = self.get_object_mut(msg_id) {
+                    obj.set_field(FIELD_MSG_WHAT, msg.what);
+                    obj.set_field(FIELD_MSG_ARG1, msg.arg1 as u32);
+                    obj.set_field(FIELD_MSG_ARG2, msg.arg2 as u32);
+                }
+                self.registers[0] = msg.target_handler_id;
+                self.invoke_method_with_host_and_args(dex, &handler_cls, "handleMessage", None, &[msg_id])?;
             }
+            self.main_looper.messages_dispatched = self.main_looper.messages_dispatched.saturating_add(1);
+            dispatched += 1;
         }
         Ok(dispatched)
     }
@@ -6897,6 +6939,42 @@ impl DalvikVmState {
         Ok(id)
     }
 
+    /// Whether this runtime actually pumps the queue of the Looper identified
+    /// by `looper_id`.
+    ///
+    /// The VM owns exactly one Looper -- `self.main_looper`, the main thread's --
+    /// and that is the only queue anything ever drains. A Handler constructed
+    /// for a different Looper (a background thread that called
+    /// `Looper.prepare()`) therefore has no queue this runtime services, so
+    /// posts to it are refused rather than silently redirected to the main
+    /// queue: a caller that asked for one Looper and got another was given
+    /// something other than what it asked for, and its deferred work would
+    /// then run against the wrong thread's queue.
+    fn looper_is_pumpable(&self, looper_id: u32) -> bool {
+        if looper_id == 0 {
+            return false;
+        }
+        self.get_object(looper_id)
+            .ok()
+            .and_then(|o| match o.payload {
+                ObjectPayload::Looper { thread_id } => Some(thread_id == 1),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// The Looper a Handler object is bound to, or `0` when the reference is
+    /// not a Handler or the binding is absent.
+    fn handler_bound_looper_id(&self, handler_id: u32) -> u32 {
+        self.get_object(handler_id)
+            .ok()
+            .and_then(|o| match o.payload {
+                ObjectPayload::Handler { looper_id } => Some(looper_id),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
     /// Returns the `Landroid/os/Looper;` object ID bound to `self.current_thread_id`, or `0` if none exists.
     fn current_thread_looper_id(&mut self) -> Result<u32, DalvikVmError> {
         if self.current_thread_id == 1 {
@@ -6962,6 +7040,59 @@ impl DalvikVmState {
 
     pub fn throw_arithmetic(&mut self, message: Option<&str>) -> DalvikVmError {
         self.throw_exception("Ljava/lang/ArithmeticException;", message)
+    }
+
+    /// Raises the Java exception carried by `fault` and routes it through the
+    /// current method's try/catch table, returning the handler's byte pc on
+    /// `Ok`.
+    ///
+    /// `uncaught` is `Some(sentinel)` at the interpreter's fault sites -- those
+    /// sites returned a bare `DalvikVmError` sentinel before this existed, so
+    /// `a / 0` had to keep surfacing as `DivideByZero` for the callers that
+    /// rely on that shape. It is `None` where the fault was already raised as a
+    /// Java exception (`check-cast`, monitor ops, a null invoke receiver),
+    /// because there the error to return unchanged is the fault itself.
+    ///
+    /// WHY this exists: the fault sites returned their sentinels directly and
+    /// so bypassed `find_catch_handler` entirely, which meant
+    /// `try { a / 0 } catch (ArithmeticException e)` aborted the method
+    /// instead of entering its handler -- even though `is_exception_compatible`
+    /// lists these classes as catchable and `OP_APUT` already raised a
+    /// catchable NPE for its null case. Only the *caught* path changes: an
+    /// uncaught fault produces the same error it always did.
+    fn raise_and_route_fault(
+        &mut self,
+        dex: &DexPackage,
+        insns: &[u8],
+        code_offset: usize,
+        pc: usize,
+        fault: DalvikVmError,
+        uncaught: Option<DalvikVmError>,
+    ) -> Result<usize, DalvikVmError> {
+        // The error an uncaught fault must produce: the caller's sentinel at
+        // the interpreter's fault sites, or the fault itself where the fault
+        // already carried a raised Java exception.
+        let fallback = uncaught.unwrap_or_else(|| fault.clone());
+        let DalvikVmError::UnhandledException(ex_id) = fault else {
+            return Err(fallback);
+        };
+        // A method with no try table cannot catch anything, so there is no
+        // point consulting one -- and the legacy `interpret_insns` entry runs
+        // with code_offset 0, which is where the existing tests exercise these
+        // faults.
+        if code_offset == 0 {
+            return Err(fallback);
+        }
+        let ex_class = self.get_object(ex_id).map(|o| o.class_descriptor.clone()).ok();
+        let Some(handler_pc) = find_catch_handler(dex, code_offset, pc, ex_class.as_deref()) else {
+            return Err(fallback);
+        };
+        // Same rule the OP_THROW arm uses: the exception object is installed
+        // only for a handler that begins with move-exception, so the handler
+        // receives it in its register the way javac emits it.
+        let handler_is_move_ex = insns.get(handler_pc).copied() == Some(OP_MOVE_EXCEPTION);
+        self.pending_exception = if handler_is_move_ex { Some(ex_id) } else { None };
+        Ok(handler_pc)
     }
 
     /// Dispatches Java standard library and Android framework methods with genuine VM-managed state.
@@ -10757,7 +10888,7 @@ impl DalvikVmState {
                                 } else {
                                     0
                                 };
-                                let accepted = self.main_looper.queue.enqueue_message(super::looper::Message {
+                                let accepted = self.main_looper.queue.enqueue_message(crate::looper::Message {
                                     what: 0,
                                     arg1: 0,
                                     arg2: 0,
@@ -14260,8 +14391,22 @@ impl DalvikVmState {
     /// Renders the Activity content view as a real [`crate::view::View`] tree
     /// for the system service to measure, layout, and draw. Returns `None` when
     /// no content view has been set through the VM view model.
+    ///
+    /// WHY the pending toast is attached here: `Toast.show` records the
+    /// message in `self.shown_toasts`, and until now nothing outside this
+    /// module read that record, so the application was answered with the
+    /// Android shape of "the toast was shown" while nobody could see it. This
+    /// is the accessor the presented surface is built from --
+    /// `AcrManager::refresh_content_view` calls it and
+    /// `userspace/system-service` calls it directly -- so attaching the newest
+    /// toast to the tree returned here is what puts the message on the buffer
+    /// that reaches the compositor's scanout.
     pub fn content_view(&self) -> Option<crate::view::View> {
-        self.build_view(self.content_view_id?)
+        let mut view = self.build_view(self.content_view_id?)?;
+        if let Some(toast) = self.shown_toasts.last() {
+            view.show_toast_overlay(&toast.text);
+        }
+        Some(view)
     }
 
     fn resolve_arg_string(
@@ -22039,6 +22184,19 @@ impl DalvikVmState {
                         }
                         bounded_text.push(ch);
                     }
+                    // WHY answering 0 is now backed rather than
+                    // fabricated: the record used to stop at
+                    // `self.shown_toasts`, a vector no reader anywhere in the
+                    // repository drained, so the application was told its
+                    // toast was on screen while nothing drew it.
+                    // `content_view()` now attaches the newest shown toast to
+                    // the view tree it returns, and `view::View::draw` emits it
+                    // over the application's own content, so the message
+                    // reaches the buffer the presenting host writes to its
+                    // surface and the compositor scans out. The overlay is not
+                    // timed -- this runtime holds no clock it could expire it
+                    // on -- so it stays until the application cancels the
+                    // toast or shows another one.
                     if self.shown_toasts.len() >= MAX_SHOWN_TOASTS {
                         self.shown_toasts.remove(0);
                     }
@@ -23985,49 +24143,44 @@ impl DalvikVmState {
                                 Some("android.permission.POST_NOTIFICATIONS"),
                             ));
                         }
-                        let (tag, id, notif_obj_id) = if arg_values.len() >= 4 {
-                            (
-                                Some(self.resolve_view_string_arg(dex, arg_registers, arg_values, 1)),
-                                arg_values[2] as i32,
-                                arg_values[3],
-                            )
+                        // WHY the argument form is still parsed: `notify(tag,
+                        // id, notification)` and `notify(id, notification)`
+                        // both reach this arm, and the null check has to look
+                        // at the right register in either form.
+                        let notif_obj_id = if arg_values.len() >= 4 {
+                            arg_values[3]
                         } else {
-                            (
-                                None,
-                                arg_values.get(1).copied().unwrap_or(0) as i32,
-                                arg_values.get(2).copied().unwrap_or(0),
-                            )
+                            arg_values.get(2).copied().unwrap_or(0)
                         };
                         if notif_obj_id == 0 {
                             return Err(self.throw_npe(Some("Null Notification in NotificationManager.notify")));
                         }
-                        let (title_id, text_id, ch_id, small_icon, ongoing) = {
-                            let n = self.get_object(notif_obj_id)?;
-                            (
-                                n.get_field(FIELD_NOTIF_TITLE_OBJ),
-                                n.get_field(FIELD_NOTIF_TEXT_OBJ),
-                                n.get_field(FIELD_NOTIF_CHANNEL_OBJ),
-                                n.get_field(FIELD_NOTIF_ICON),
-                                n.get_field(FIELD_NOTIF_ONGOING) != 0,
-                            )
-                        };
-                        let posted = PostedNotification {
-                            id,
-                            tag: tag.clone(),
-                            channel_id: self.get_string_payload(ch_id).unwrap_or_default(),
-                            title: self.get_string_payload(title_id).unwrap_or_default(),
-                            text: self.get_string_payload(text_id).unwrap_or_default(),
-                            small_icon,
-                            ongoing,
-                        };
-                        if let Some(existing) = self.posted_notifications.iter_mut().find(|n| n.id == id && n.tag == tag) {
-                            *existing = posted;
-                        } else if self.posted_notifications.len() < 64 {
-                            self.posted_notifications.push(posted);
-                        }
-                        self.last_return_value = 0;
-                        self.last_return_string = None;
-                        Ok(0)
+                        // WHY this refuses instead of recording the post: the
+                        // kernel does own a platform notification manager
+                        // (`kernel/src/notification/mod.rs`), but nothing
+                        // carries a post from this runtime to it -- there is
+                        // no binder handle for it in `crates/interos-acr/src/
+                        // binder.rs`, no syscall, and no service in
+                        // `userspace/system-service` that accepts one. The
+                        // crate's own shadow surface already refuses this
+                        // class, and that refusal was dead code because this
+                        // arm matched first: it pushed a `PostedNotification`
+                        // into `self.posted_notifications`, a vector no
+                        // reader anywhere in the repository drains, and
+                        // answered 0 -- the Android shape of "the
+                        // notification was posted". An application was
+                        // therefore told a notification existed that no
+                        // person could ever see. Nothing is recorded either,
+                        // because a local entry would read as a post that
+                        // never happened; `cancel`/`cancelAll` keep operating
+                        // on that set and claim nothing about the user.
+                        //
+                        // The object handle is still resolved so a
+                        // notification id that names no object fails exactly
+                        // as it did before; its contents are not read, since
+                        // there is nowhere to deliver them.
+                        let _ = self.get_object(notif_obj_id)?;
+                        Err(DalvikVmError::UnsupportedFrameworkApi)
                     }
                     "cancel" => {
                         if arg_values.len() >= 3 {
@@ -24072,7 +24225,7 @@ impl DalvikVmState {
                 "execute" | "submit" => {
                     let runnable_id = arg_values.get(1).copied().unwrap_or(0);
                     if runnable_id != 0 {
-                        let msg = super::looper::Message {
+                        let msg = crate::looper::Message {
                             what: 0,
                             arg1: 0,
                             arg2: 0,
@@ -29933,7 +30086,18 @@ impl DalvikVmState {
                         } else {
                             0
                         };
-                        let accepted = self.main_looper.queue.enqueue_message(super::looper::Message {
+                        // WHY the bound Looper is consulted first: the Handler records
+                        // the Looper it was constructed for and used to ignore it,
+                        // so a post naming a background Looper landed on the main
+                        // queue instead. A Looper this runtime does not pump gets a
+                        // refused post -- `post()` returns a boolean, and `false` is
+                        // the honest answer when the message could not be queued.
+                        if !self.looper_is_pumpable(self.handler_bound_looper_id(receiver_id)) {
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            return Ok(0);
+                        }
+                        let accepted = self.main_looper.queue.enqueue_message(crate::looper::Message {
                             what: 0,
                             arg1: 0,
                             arg2: 0,
@@ -29954,7 +30118,13 @@ impl DalvikVmState {
                         } else {
                             0
                         };
-                        let accepted = self.main_looper.queue.enqueue_message(super::looper::Message {
+                        // Same bound-Looper refusal as `post` above.
+                        if !self.looper_is_pumpable(self.handler_bound_looper_id(receiver_id)) {
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            return Ok(0);
+                        }
+                        let accepted = self.main_looper.queue.enqueue_message(crate::looper::Message {
                             what,
                             arg1: 0,
                             arg2: 0,
@@ -30051,7 +30221,13 @@ impl DalvikVmState {
                         } else {
                             0
                         };
-                        let accepted = self.main_looper.queue.enqueue_message(super::looper::Message {
+                        // Same bound-Looper refusal as `post` above.
+                        if !self.looper_is_pumpable(self.handler_bound_looper_id(receiver_id)) {
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            return Ok(0);
+                        }
+                        let accepted = self.main_looper.queue.enqueue_message(crate::looper::Message {
                             what,
                             arg1: arg1 as i32,
                             arg2: arg2 as i32,
@@ -31595,19 +31771,39 @@ impl DalvikVmState {
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
             "android/app/KeyguardManager" => match method_name {
+                // WHY these refuse: the device does hold real lock state --
+                // the kernel's account manager keeps
+                // `UserLockState::{Locked, Unlocked, Lockout}` per user
+                // (`kernel/src/user/mod.rs`), which is what the lock screen
+                // renders -- and an application keeps running behind that
+                // screen. This crate cannot reach that state: it depends
+                // only on `interos-android-format` and `spin`, makes no
+                // syscall, and no binder handle in this crate answers
+                // `HANDLE_POWER` or a keyguard service (`crates/interos-acr/
+                // src/binder.rs` implements only the audio handles). A
+                // hardcoded 0 would claim "no secure keyguard, device
+                // unlocked" for a device that can be locked, which is a
+                // fabricated reading, so the question is refused the way
+                // this crate refuses the other device questions it cannot
+                // answer (`framework.rs` refuses `AudioManager` the same
+                // way).
                 "isKeyguardSecure" | "isDeviceSecure" | "isKeyguardLocked" | "inKeyguardRestrictedInputMode" => {
-                    self.last_return_value = 0;
-                    self.last_return_string = None;
-                    Ok(0)
+                    Err(DalvikVmError::UnsupportedFrameworkApi)
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
             "android/os/PowerManager" => match method_name {
-                "isInteractive" | "isScreenOn" => {
-                    self.last_return_value = 1;
-                    self.last_return_string = None;
-                    Ok(1)
-                }
+                // WHY these refuse: the device's real display power state is
+                // the kernel compositor's `DRM_KMS.powered`
+                // (`kernel/src/drivers/display_kms.rs`), which the power key
+                // (`kernel/src/serial.rs`) and `sys_device_power`
+                // (`kernel/src/syscall/mod.rs`) toggle -- so the screen can
+                // be off while this runtime is executing an application.
+                // This crate has no path to that flag: no syscall, no
+                // kernel dependency, no binder arm for `HANDLE_POWER`. A
+                // hardcoded 1 would therefore be a fabricated reading of
+                // hardware telemetry, so the question is refused instead.
+                "isInteractive" | "isScreenOn" => Err(DalvikVmError::UnsupportedFrameworkApi),
                 "isPowerSaveMode" | "isIgnoringBatteryOptimizations" | "isDeviceIdleMode" => {
                     self.last_return_value = 0;
                     self.last_return_string = None;
@@ -31616,16 +31812,43 @@ impl DalvikVmState {
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
             "android/os/Vibrator" => match method_name {
+                // WHY these answer false and stay unchanged: the platform does
+                // have a haptic click emitter, but it is not an
+                // application-controllable vibrator motor. The only actuator
+                // path is the kernel's speaker-driver click
+                // (`kernel/src/audio/speaker.rs::haptic_click`, a fixed
+                // 1200 Hz micro-burst), reached from
+                // `kernel/src/audio/mod.rs::AudioFeedback::HapticClick`
+                // through the `AudioControl` syscall
+                // (`kernel/src/syscall/mod.rs::sys_audio_control`), and action
+                // 0 of that syscall takes no parameter -- no duration and no
+                // amplitude. Android's `vibrate(millis)` and
+                // `hasAmplitudeControl` describe parameterised hardware this
+                // platform does not expose to an application, so the honest
+                // answers are false. They are capability questions rather
+                // than readings of state, so unlike the arm below they are
+                // not refusable.
                 "hasVibrator" | "hasAmplitudeControl" => {
                     self.last_return_value = 0;
                     self.last_return_string = None;
                     Ok(0)
                 }
-                "vibrate" | "cancel" => {
-                    self.last_return_value = 0;
-                    self.last_return_string = None;
-                    Ok(0)
-                }
+                // WHY these refuse: this runtime holds no haptic backend.
+                // `vibrate` answered 0, the Android shape of "the vibration
+                // was delivered", which told the application the device
+                // buzzed when nothing in this crate can produce that effect.
+                // The platform's only actuator is the kernel's
+                // speaker-driver click, reached through the `AudioControl`
+                // syscall, and this crate cannot reach it: it depends only on
+                // `interos-android-format` and `spin` and issues no syscall at
+                // all, so there is no path from here to that entry point
+                // whether or not the surrounding process holds the
+                // `SystemControl` grant the syscall demands, and no binder
+                // arm carries it either. `cancel` is refused for the same
+                // reason `AlarmManager.cancel` is: a vibration that was never
+                // started cannot be cancelled, and the `vibrate` that would
+                // have started it is refused too.
+                "vibrate" | "cancel" => Err(DalvikVmError::UnsupportedFrameworkApi),
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
             "android/net/ConnectivityManager" => match method_name {
@@ -31637,15 +31860,29 @@ impl DalvikVmState {
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
             "android/app/AlarmManager" => match method_name {
+                // WHY this still answers 0: the answer is a fixed property of
+                // this device's policy, not a reading of a clock. No exact
+                // alarm can be scheduled here, so no application holds that
+                // permission and the honest answer is "cannot schedule".
                 "canScheduleExactAlarms" => {
                     self.last_return_value = 0;
                     self.last_return_string = None;
                     Ok(0)
                 }
+                // WHY these refuse: this runtime holds no alarm backend. There
+                // is no alarm service in `manager.rs`, no alarm concept in
+                // `looper.rs`, and no host wiring in
+                // `userspace/system-service` that would carry one, so nothing
+                // wakes the device at the requested time. Answering 0 is the
+                // Android shape of "the alarm was registered", which would
+                // tell an application that its backup, sync or reminder was
+                // going to happen when no mechanism exists to deliver it --
+                // `docs/ANDROID_COMPATIBILITY.md` rules out replacing missing
+                // behavior with a successful no-op. Cancelling is refused for
+                // the same reason: an alarm that was never scheduled cannot be
+                // cancelled.
                 "set" | "setExact" | "setExactAndAllowWhileIdle" | "setInexactRepeating" | "cancel" => {
-                    self.last_return_value = 0;
-                    self.last_return_string = None;
-                    Ok(0)
+                    Err(DalvikVmError::UnsupportedFrameworkApi)
                 }
                 _ => Err(DalvikVmError::UnsupportedFrameworkApi),
             },
@@ -33197,7 +33434,24 @@ impl DalvikVmState {
                 ) {
                     Ok(found) => found,
                     Err(DalvikVmError::NullPointerDereference) => {
-                        return Err(self.throw_npe(Some("Null receiver for virtual invoke")));
+                        // WHY this is routed instead of returned straight out: the exception
+                        // object was already raised, but returning it bypassed the method's
+                        // try/catch table, so `try { n.foo(); } catch (NullPointerException e)`
+                        // aborted the method instead of entering its handler.
+                        let fault = self.throw_npe(Some("Null receiver for virtual invoke"));
+                        let DalvikVmError::UnhandledException(ex_id) = fault else {
+                            return Err(fault);
+                        };
+                        let ex_class = self.get_object(ex_id).map(|o| o.class_descriptor.clone()).ok();
+                        if let Some(handler_pc) = find_catch_handler(dex, code_offset, pc, ex_class.as_deref()) {
+                            let handler_is_move_ex = code_offset
+                                .checked_add(16 + handler_pc)
+                                .and_then(|off| dex.raw.get(off).copied())
+                                == Some(OP_MOVE_EXCEPTION);
+                            self.pending_exception = if handler_is_move_ex { Some(ex_id) } else { None };
+                            return Ok(Some(handler_pc));
+                        }
+                        return Err(DalvikVmError::UnhandledException(ex_id));
                     }
                     Err(e) => return Err(e),
                 }
@@ -33284,7 +33538,24 @@ impl DalvikVmState {
             ) {
                 Ok(found) => Some(found),
                 Err(DalvikVmError::NullPointerDereference) => {
-                    return Err(self.throw_npe(Some("Null receiver for virtual invoke")));
+                    // WHY this is routed instead of returned straight out: the exception
+                    // object was already raised, but returning it bypassed the method's
+                    // try/catch table, so `try { n.foo(); } catch (NullPointerException e)`
+                    // aborted the method instead of entering its handler.
+                    let fault = self.throw_npe(Some("Null receiver for virtual invoke"));
+                    let DalvikVmError::UnhandledException(ex_id) = fault else {
+                        return Err(fault);
+                    };
+                    let ex_class = self.get_object(ex_id).map(|o| o.class_descriptor.clone()).ok();
+                    if let Some(handler_pc) = find_catch_handler(dex, code_offset, pc, ex_class.as_deref()) {
+                        let handler_is_move_ex = code_offset
+                            .checked_add(16 + handler_pc)
+                            .and_then(|off| dex.raw.get(off).copied())
+                            == Some(OP_MOVE_EXCEPTION);
+                        self.pending_exception = if handler_is_move_ex { Some(ex_id) } else { None };
+                        return Ok(Some(handler_pc));
+                    }
+                    return Err(DalvikVmError::UnhandledException(ex_id));
                 }
                 Err(DalvikVmError::MethodNotFound) if optional_framework => None,
                 Err(DalvikVmError::MethodNotFound) if is_virtual || is_super => {
@@ -33924,7 +34195,14 @@ impl DalvikVmState {
                     }
                     let divisor = self.registers[v_b] as i32;
                     if divisor == 0 {
-                        return Err(DalvikVmError::DivideByZero);
+                        let fault = self.throw_arithmetic(Some("Divide by zero"));
+                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::DivideByZero)) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     let dividend = self.registers[v_a] as i32;
                     self.registers[v_a] = dividend.wrapping_div(divisor) as u32;
@@ -33942,7 +34220,14 @@ impl DalvikVmState {
                     }
                     let divisor = self.registers[v_b] as i32;
                     if divisor == 0 {
-                        return Err(DalvikVmError::DivideByZero);
+                        let fault = self.throw_arithmetic(Some("Divide by zero"));
+                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::DivideByZero)) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     let dividend = self.registers[v_a] as i32;
                     self.registers[v_a] = dividend.wrapping_rem(divisor) as u32;
@@ -34049,12 +34334,30 @@ impl DalvikVmState {
                         OP_MUL_INT => rb.wrapping_mul(rc),
                         OP_DIV_INT => {
                             let divisor = rc as i32;
-                            if divisor == 0 { return Err(DalvikVmError::DivideByZero); }
+                            if divisor == 0 {
+                                let fault = self.throw_arithmetic(Some("Divide by zero"));
+                                match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::DivideByZero)) {
+                                    Ok(handler_pc) => {
+                                        pc = handler_pc;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
                             (rb as i32).wrapping_div(divisor) as u32
                         }
                         OP_REM_INT => {
                             let divisor = rc as i32;
-                            if divisor == 0 { return Err(DalvikVmError::DivideByZero); }
+                            if divisor == 0 {
+                                let fault = self.throw_arithmetic(Some("Divide by zero"));
+                                match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::DivideByZero)) {
+                                    Ok(handler_pc) => {
+                                        pc = handler_pc;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
                             (rb as i32).wrapping_rem(divisor) as u32
                         }
                         OP_AND_INT => rb & rc,
@@ -34152,7 +34455,28 @@ impl DalvikVmState {
                         return Err(DalvikVmError::RegisterOutOfBounds);
                     }
                     let elem_type = dex.get_type_slice(type_idx as u32).map_err(|_| DalvikVmError::InvalidBytecode)?;
-                    let length = self.registers[v_b] as usize;
+                    let length_i = self.registers[v_b] as i32;
+                    if length_i < 0 {
+                        let fault = self.throw_exception(
+                            "Ljava/lang/NegativeArraySizeException;",
+                            Some("Negative array size"),
+                        );
+                        match self.raise_and_route_fault(
+                            dex,
+                            insns,
+                            code_offset,
+                            pc,
+                            fault,
+                            Some(DalvikVmError::ObjectHeapLimitExceeded),
+                        ) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    let length = length_i as usize;
                     let obj_id = self.allocate_array(elem_type, length)?;
                     self.registers[v_a] = obj_id;
                     self.string_registers[v_a] = None;
@@ -34266,10 +34590,27 @@ impl DalvikVmState {
                     }
                     let arr_id = self.registers[v_arr];
                     let idx = self.registers[v_idx] as usize;
+                    if arr_id == 0 {
+                        let fault = self.throw_npe(Some("Null array reference in aget"));
+                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::NullPointerDereference)) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                     let obj = self.get_object(arr_id)?;
                     let elements = obj.array_elements.as_ref().ok_or(DalvikVmError::NullPointerDereference)?;
                     if idx >= elements.len() {
-                        return Err(DalvikVmError::ArrayIndexOutOfBounds);
+                        let fault = self.throw_oob(Some("Array index out of bounds"));
+                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::ArrayIndexOutOfBounds)) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     let raw = elements[idx];
                     self.registers[v_dest] = match opcode {
@@ -34299,11 +34640,28 @@ impl DalvikVmState {
                     let arr_id = self.registers[v_arr];
                     let idx = self.registers[v_idx] as usize;
                     let (val_lo, val_hi) = {
+                        if arr_id == 0 {
+                            let fault = self.throw_npe(Some("Null array reference in aget-wide"));
+                            match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::NullPointerDereference)) {
+                                Ok(handler_pc) => {
+                                    pc = handler_pc;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
                         let obj = self.get_object(arr_id)?;
                         let elements = obj.array_elements.as_ref().ok_or(DalvikVmError::NullPointerDereference)?;
                         let slot = idx * 2;
                         if slot + 1 >= elements.len() {
-                            return Err(DalvikVmError::ArrayIndexOutOfBounds);
+                            let fault = self.throw_oob(Some("Array index out of bounds"));
+                            match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::ArrayIndexOutOfBounds)) {
+                                Ok(handler_pc) => {
+                                    pc = handler_pc;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                         (elements[slot], elements[slot + 1])
                     };
@@ -34342,7 +34700,14 @@ impl DalvikVmState {
                     let obj = self.get_object_mut(arr_id)?;
                     let elements = obj.array_elements.as_mut().ok_or(DalvikVmError::NullPointerDereference)?;
                     if idx >= elements.len() {
-                        return Err(DalvikVmError::ArrayIndexOutOfBounds);
+                        let fault = self.throw_oob(Some("Array index out of bounds"));
+                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::ArrayIndexOutOfBounds)) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     elements[idx] = match opcode {
                         OP_APUT_BOOLEAN => val & 0x01,
@@ -34367,11 +34732,28 @@ impl DalvikVmState {
                     let idx = self.registers[v_idx] as usize;
                     let val_lo = self.registers[v_val];
                     let val_hi = self.registers[v_val + 1];
+                    if arr_id == 0 {
+                        let fault = self.throw_npe(Some("Null array reference in aput-wide"));
+                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::NullPointerDereference)) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                     let obj = self.get_object_mut(arr_id)?;
                     let elements = obj.array_elements.as_mut().ok_or(DalvikVmError::NullPointerDereference)?;
                     let slot = idx * 2;
                     if slot + 1 >= elements.len() {
-                        return Err(DalvikVmError::ArrayIndexOutOfBounds);
+                        let fault = self.throw_oob(Some("Array index out of bounds"));
+                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::ArrayIndexOutOfBounds)) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     elements[slot] = val_lo;
                     elements[slot + 1] = val_hi;
@@ -34388,6 +34770,16 @@ impl DalvikVmState {
                         return Err(DalvikVmError::RegisterOutOfBounds);
                     }
                     let obj_id = self.registers[v_b];
+                    if obj_id == 0 {
+                        let fault = self.throw_npe(Some("Null object reference in iget"));
+                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::NullPointerDereference)) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                     let obj = self.get_object(obj_id)?;
                     if obj.array_elements.is_some() || obj.class_descriptor.starts_with('[') {
                         return Err(DalvikVmError::InvalidBytecode);
@@ -34418,6 +34810,16 @@ impl DalvikVmState {
                         return Err(DalvikVmError::RegisterOutOfBounds);
                     }
                     let obj_id = self.registers[v_b];
+                    if obj_id == 0 {
+                        let fault = self.throw_npe(Some("Null object reference in iget-wide"));
+                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::NullPointerDereference)) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                     let (val_lo, val_hi) = {
                         let obj = self.get_object(obj_id)?;
                         if obj.array_elements.is_some() || obj.class_descriptor.starts_with('[') {
@@ -34443,6 +34845,16 @@ impl DalvikVmState {
                     }
                     let val = self.registers[v_a];
                     let obj_id = self.registers[v_b];
+                    if obj_id == 0 {
+                        let fault = self.throw_npe(Some("Null object reference in iput"));
+                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::NullPointerDereference)) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                     let obj = self.get_object_mut(obj_id)?;
                     if obj.array_elements.is_some() || obj.class_descriptor.starts_with('[') {
                         return Err(DalvikVmError::InvalidBytecode);
@@ -34467,6 +34879,16 @@ impl DalvikVmState {
                     let val_lo = self.registers[v_a];
                     let val_hi = self.registers[v_a + 1];
                     let obj_id = self.registers[v_b];
+                    if obj_id == 0 {
+                        let fault = self.throw_npe(Some("Null object reference in iput"));
+                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::NullPointerDereference)) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                     let obj = self.get_object_mut(obj_id)?;
                     if obj.array_elements.is_some() || obj.class_descriptor.starts_with('[') {
                         return Err(DalvikVmError::InvalidBytecode);
@@ -34961,7 +35383,14 @@ impl DalvikVmState {
 
                     if let Some(rec) = self.monitors.get_mut(&obj_id) {
                         if rec.owner_thread != tid || rec.recursion_count == 0 {
-                            return Err(self.throw_illegal_monitor_state(Some("Current thread does not own monitor")));
+                            let fault = self.throw_illegal_monitor_state(Some("Current thread does not own monitor"));
+                            match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, None) {
+                                Ok(handler_pc) => {
+                                    pc = handler_pc;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                         rec.recursion_count -= 1;
                         if rec.recursion_count == 0 {
@@ -34977,7 +35406,14 @@ impl DalvikVmState {
                             }
                         }
                     } else {
-                        return Err(self.throw_illegal_monitor_state(Some("Monitor not locked")));
+                        let fault = self.throw_illegal_monitor_state(Some("Monitor not locked"));
+                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, None) {
+                            Ok(handler_pc) => {
+                                pc = handler_pc;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
 
                     if should_remove {
@@ -35011,7 +35447,14 @@ impl DalvikVmState {
                         let obj = self.get_object(obj_id)?;
                         if !self.is_type_compatible(dex, &obj.class_descriptor, target_type) {
                             let msg = alloc::format!("{} cannot be cast to {}", obj.class_descriptor, target_type);
-                            return Err(self.throw_class_cast(Some(&msg)));
+                            let fault = self.throw_class_cast(Some(&msg));
+                            match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, None) {
+                                Ok(handler_pc) => {
+                                    pc = handler_pc;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
                     pc += 4;
@@ -35233,11 +35676,29 @@ impl DalvikVmState {
                         OP_RSUB_INT_LIT8 => lit8.wrapping_sub(src_val) as u32,
                         OP_MUL_INT_LIT8 => src_val.wrapping_mul(lit8) as u32,
                         OP_DIV_INT_LIT8 => {
-                            if lit8 == 0 { return Err(DalvikVmError::DivideByZero); }
+                            if lit8 == 0 {
+                                let fault = self.throw_arithmetic(Some("Divide by zero"));
+                                match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::DivideByZero)) {
+                                    Ok(handler_pc) => {
+                                        pc = handler_pc;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
                             src_val.wrapping_div(lit8) as u32
                         }
                         OP_REM_INT_LIT8 => {
-                            if lit8 == 0 { return Err(DalvikVmError::DivideByZero); }
+                            if lit8 == 0 {
+                                let fault = self.throw_arithmetic(Some("Divide by zero"));
+                                match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::DivideByZero)) {
+                                    Ok(handler_pc) => {
+                                        pc = handler_pc;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
                             src_val.wrapping_rem(lit8) as u32
                         }
                         OP_AND_INT_LIT8 => (src_val & lit8) as u32,
@@ -35265,11 +35726,29 @@ impl DalvikVmState {
                         OP_RSUB_INT => lit16.wrapping_sub(src_val) as u32,
                         OP_MUL_INT_LIT16 => src_val.wrapping_mul(lit16) as u32,
                         OP_DIV_INT_LIT16 => {
-                            if lit16 == 0 { return Err(DalvikVmError::DivideByZero); }
+                            if lit16 == 0 {
+                                let fault = self.throw_arithmetic(Some("Divide by zero"));
+                                match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::DivideByZero)) {
+                                    Ok(handler_pc) => {
+                                        pc = handler_pc;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
                             src_val.wrapping_div(lit16) as u32
                         }
                         OP_REM_INT_LIT16 => {
-                            if lit16 == 0 { return Err(DalvikVmError::DivideByZero); }
+                            if lit16 == 0 {
+                                let fault = self.throw_arithmetic(Some("Divide by zero"));
+                                match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::DivideByZero)) {
+                                    Ok(handler_pc) => {
+                                        pc = handler_pc;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
                             src_val.wrapping_rem(lit16) as u32
                         }
                         OP_AND_INT_LIT16 => (src_val & lit16) as u32,
@@ -35308,11 +35787,29 @@ impl DalvikVmState {
                                 OP_SUB_LONG => b.wrapping_sub(c),
                                 OP_MUL_LONG => b.wrapping_mul(c),
                                 OP_DIV_LONG => {
-                                    if c == 0 { return Err(DalvikVmError::DivideByZero); }
+                                    if c == 0 {
+                                        let fault = self.throw_arithmetic(Some("Divide by zero"));
+                                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::DivideByZero)) {
+                                            Ok(handler_pc) => {
+                                                pc = handler_pc;
+                                                continue;
+                                            }
+                                            Err(e) => return Err(e),
+                                        }
+                                    }
                                     b.wrapping_div(c)
                                 }
                                 OP_REM_LONG => {
-                                    if c == 0 { return Err(DalvikVmError::DivideByZero); }
+                                    if c == 0 {
+                                        let fault = self.throw_arithmetic(Some("Divide by zero"));
+                                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::DivideByZero)) {
+                                            Ok(handler_pc) => {
+                                                pc = handler_pc;
+                                                continue;
+                                            }
+                                            Err(e) => return Err(e),
+                                        }
+                                    }
                                     b.wrapping_rem(c)
                                 }
                                 OP_AND_LONG => b & c,
@@ -35351,11 +35848,29 @@ impl DalvikVmState {
                                 OP_SUB_LONG_2ADDR => a.wrapping_sub(b),
                                 OP_MUL_LONG_2ADDR => a.wrapping_mul(b),
                                 OP_DIV_LONG_2ADDR => {
-                                    if b == 0 { return Err(DalvikVmError::DivideByZero); }
+                                    if b == 0 {
+                                        let fault = self.throw_arithmetic(Some("Divide by zero"));
+                                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::DivideByZero)) {
+                                            Ok(handler_pc) => {
+                                                pc = handler_pc;
+                                                continue;
+                                            }
+                                            Err(e) => return Err(e),
+                                        }
+                                    }
                                     a.wrapping_div(b)
                                 }
                                 OP_REM_LONG_2ADDR => {
-                                    if b == 0 { return Err(DalvikVmError::DivideByZero); }
+                                    if b == 0 {
+                                        let fault = self.throw_arithmetic(Some("Divide by zero"));
+                                        match self.raise_and_route_fault(dex, insns, code_offset, pc, fault, Some(DalvikVmError::DivideByZero)) {
+                                            Ok(handler_pc) => {
+                                                pc = handler_pc;
+                                                continue;
+                                            }
+                                            Err(e) => return Err(e),
+                                        }
+                                    }
                                     a.wrapping_rem(b)
                                 }
                                 OP_AND_LONG_2ADDR => a & b,
@@ -36509,6 +37024,104 @@ mod tests {
 
         vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "cancel", &[0], &[toast_id]).unwrap();
         assert!(vm.shown_toasts.is_empty());
+    }
+
+    #[test]
+    fn toast_show_reaches_the_surface_the_host_presents() {
+        // WHAT THIS IS FOR: `Toast.show` used to record the message in
+        // `shown_toasts` and stop there -- no reader anywhere drained that
+        // vector -- so the application was answered with the Android shape of
+        // "the toast was shown" while nobody could see it. The presented
+        // surface is built from `content_view()`, so the toast has to be
+        // observable there for the success answer to be true.
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        let root_id = vm.allocate_object("Landroid/widget/LinearLayout;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "<init>", &[0], &[root_id])
+            .unwrap();
+        let label = vm.allocate_string("Settings").unwrap();
+        let row_id = vm.allocate_object("Landroid/widget/TextView;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "<init>", &[0], &[row_id])
+            .unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/TextView;", "setText", &[0, 1], &[row_id, label])
+            .unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/widget/LinearLayout;", "addView", &[0, 1], &[root_id, row_id])
+            .unwrap();
+        let activity_id = vm.allocate_object("Landroid/app/Activity;").unwrap();
+        vm.dispatch_framework_method(
+            &dex,
+            "Landroid/app/Activity;",
+            "setContentView",
+            &[0, 1],
+            &[activity_id, root_id],
+        )
+        .unwrap();
+
+        // Nothing is on screen before the application asks for a toast.
+        let mut plain = crate::draw::DrawList::new();
+        let plain_view = vm.content_view().expect("content view should render");
+        plain_view.draw(&mut plain);
+        assert!(
+            !plain
+                .ops()
+                .iter()
+                .any(|op| matches!(op, crate::draw::DrawOp::DrawText { text, .. } if text == "Saved to Gallery")),
+            "a toast the application never asked for must not be drawn"
+        );
+
+        let ctx_id = vm.allocate_object("Landroid/app/Activity;").unwrap();
+        let msg = vm.allocate_string("Saved to Gallery").unwrap();
+        let toast_id = vm
+            .dispatch_framework_method(&dex, "Landroid/widget/Toast;", "makeText", &[0, 1, 2], &[ctx_id, msg, 0])
+            .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "show", &[0], &[toast_id]),
+            Ok(0)
+        );
+
+        // The host draws the presented tree; the toast has to be in that
+        // output, over the application's own content.
+        let mut presented = crate::draw::DrawList::new();
+        let mut presented_view = vm.content_view().expect("content view should render");
+        presented_view.measure(
+            crate::view::MeasureSpec::exactly(720),
+            crate::view::MeasureSpec::exactly(1440),
+        );
+        presented_view.layout(0, 0, 720, 1440);
+        presented_view.draw(&mut presented);
+        let toast_pos = presented
+            .ops()
+            .iter()
+            .position(|op| matches!(op, crate::draw::DrawOp::DrawText { text, .. } if text == "Saved to Gallery"));
+        assert!(
+            toast_pos.is_some(),
+            "a shown toast must be drawn into the surface the host presents"
+        );
+        assert!(
+            toast_pos
+                > presented
+                    .ops()
+                    .iter()
+                    .position(|op| matches!(op, crate::draw::DrawOp::DrawText { text, .. } if text == "Settings")),
+            "the toast must be drawn after the application's own content so it lands on top"
+        );
+
+        // Cancelling removes it from the presented surface again.
+        vm.dispatch_framework_method(&dex, "Landroid/widget/Toast;", "cancel", &[0], &[toast_id])
+            .unwrap();
+        let mut after_cancel = crate::draw::DrawList::new();
+        vm.content_view()
+            .expect("content view should render")
+            .draw(&mut after_cancel);
+        assert!(
+            !after_cancel
+                .ops()
+                .iter()
+                .any(|op| matches!(op, crate::draw::DrawOp::DrawText { text, .. } if text == "Saved to Gallery")),
+            "a cancelled toast must not stay on the presented surface"
+        );
     }
 
     #[test]
@@ -39035,6 +39648,465 @@ mod tests {
         assert_eq!(&read_bytes, b"{\"ok\":true}");
     }
 
+/// Builds a DEX whose single method `Lorg/interos/Fault;` -> `compute()I`
+    /// carries a try/catch table, so the interpreter can be driven through
+    /// `find_catch_handler` for real.
+    ///
+    /// The layout is fixed by this builder and every test below asserts against
+    /// the byte offsets it produces:
+    ///   0x00  the guarded instruction (the fault site under test)
+    ///   0x04  const/16 v1, 4242   -- the "recovered" value the handler returns
+    ///   0x08  return v1
+    ///   0x0A  move-exception v2    -- handler entry
+    ///   0x0C  const/16 v1, 4242
+    ///   0x10  return v1
+    /// `catch_type_idx` is the type_ids index of the caught exception class.
+    fn build_fault_dex(catch_type_idx: u16, guard: &[u8; 4]) -> (Vec<u8>, usize) {
+        let mut dex = Vec::new();
+        let strings = [
+            "Lorg/interos/Fault;",       // 0
+            "Ljava/lang/Object;",        // 1
+            "Ljava/lang/ArithmeticException;", // 2
+            "Ljava/lang/IndexOutOfBoundsException;", // 3
+            "Ljava/lang/NullPointerException;", // 4
+            "compute",                   // 5
+            "I",                         // 6
+        ];
+        let string_ids_off = DEX_HEADER_SIZE;
+        let type_ids_off = string_ids_off + strings.len() * 4;
+        let proto_ids_off = type_ids_off + 5 * 4;
+        let method_ids_off = proto_ids_off + 12;
+        let class_defs_off = method_ids_off + 1 * 8;
+        let data_off = class_defs_off + 32;
+        dex.resize(data_off, 0);
+
+        let mut string_offsets = Vec::with_capacity(strings.len());
+        for s in &strings {
+            string_offsets.push(dex.len() as u32);
+            let b = s.as_bytes();
+            dex.push(b.len() as u8);
+            dex.extend_from_slice(b);
+            dex.push(0);
+        }
+        // The string_ids table holds the offset of each string in the data
+        // section, one u32 per entry for this parser. Without it the table is
+        // all zeros and every string reads as the file's own magic bytes.
+        for (i, offset) in string_offsets.iter().enumerate() {
+            let at = string_ids_off + i * 4;
+            dex[at..at + 4].copy_from_slice(&offset.to_le_bytes());
+        }
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        // type_ids: 0 Fault, 1 Object, 2 Arithmetic, 3 IndexOOB, 4 NPE
+        for i in 0..5u32 {
+            let at = type_ids_off + i as usize * 4;
+            dex[at..at + 4].copy_from_slice(&i.to_le_bytes());
+        }
+        // proto_ids[0]: shorty "I" (string 6), return type 0, no parameters.
+        {
+            let shorty_at = proto_ids_off;
+            dex[shorty_at..shorty_at + 4].copy_from_slice(&6u32.to_le_bytes());
+            let ret_at = proto_ids_off + 4;
+            dex[ret_at..ret_at + 4].copy_from_slice(&0u32.to_le_bytes());
+            let params_at = proto_ids_off + 8;
+            dex[params_at..params_at + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        // method_ids[0]: class 0 (Fault), proto 0, name 5 (compute)
+        {
+            let at = method_ids_off;
+            dex[at..at + 2].copy_from_slice(&0u16.to_le_bytes()); // class_idx
+            dex[at + 2..at + 4].copy_from_slice(&0u16.to_le_bytes()); // proto_idx
+            dex[at + 4..at + 8].copy_from_slice(&5u32.to_le_bytes()); // name_idx
+        }
+
+        let code_off = dex.len() as u32;
+        dex.extend_from_slice(&6u16.to_le_bytes()); // registers_size
+        dex.extend_from_slice(&0u16.to_le_bytes()); // ins_size
+        dex.extend_from_slice(&0u16.to_le_bytes()); // outs_size
+        dex.extend_from_slice(&1u16.to_le_bytes()); // tries_size = 1
+        dex.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off
+        // Nine code units of instructions below (18 bytes). The try table is
+        // located from this count, so it must match the bytes that follow.
+        dex.extend_from_slice(&9u32.to_le_bytes()); // insns_size = 9 units
+        dex.extend_from_slice(guard); // 00: the faulting instruction under test
+        dex.extend_from_slice(&[OP_CONST_16, 0x01, 0x92, 0x10]); // 04: const/16 v1
+        dex.extend_from_slice(&[OP_RETURN, 0x01]); // 08: return v1
+        dex.extend_from_slice(&[OP_MOVE_EXCEPTION, 0x02]); // 0A: move-exception v2
+        dex.extend_from_slice(&[OP_CONST_16, 0x01, 0x92, 0x10]); // 0C: const/16 v1
+        dex.extend_from_slice(&[OP_RETURN, 0x01]); // 10: return v1
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        // try_items[] entry: covers code units 0..3 (the guard and the two
+        // instructions after it). handler_off is the byte offset of the
+        // encoded_catch_handler from the start of the handler list, which is
+        // where the list begins in this fixture, so it is 0.
+        dex.extend_from_slice(&0u32.to_le_bytes()); // start_addr = 0
+        dex.extend_from_slice(&3u16.to_le_bytes()); // insn_count = 3 units
+        dex.extend_from_slice(&0u16.to_le_bytes()); // handler_off = 0
+        // encoded_catch_handler: size 1, then (type_idx, address) pairs, then
+        // the catch_all address. The handler address is a code-unit offset
+        // into the instructions, and the handler entry is the move-exception
+        // at byte 0x0A, i.e. code unit 5.
+        dex.push(1); // handler_size
+        dex.push(catch_type_idx as u8); // caught type
+        dex.push(5); // handler address in code units (byte 0x0A)
+        dex.push(5); // catch_all address in code units
+
+        let _class_data_off = dex.len() as u32;
+        dex.push(0); // static_fields
+        dex.push(0); // instance_fields
+        dex.push(1); // direct_methods
+        dex.push(0); // virtual_methods
+        dex.push(0); // method_idx_diff = 0
+        dex.push(0x09); // public static
+        let mut v = code_off;
+        loop {
+            let mut byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            dex.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+
+        let file_size = dex.len() as u32;
+        let hdr = DexHeader {
+            magic: *DEX_MAGIC,
+            checksum: 0,
+            signature: [0u8; 20],
+            file_size,
+            header_size: (DEX_HEADER_SIZE as u32).to_le(),
+            endian_tag: ENDIAN_CONSTANT.to_le(),
+            link_size: 0,
+            link_off: 0,
+            map_off: 0,
+            string_ids_size: (strings.len() as u32).to_le(),
+            string_ids_off: (string_ids_off as u32).to_le(),
+            type_ids_size: 5u32.to_le(),
+            type_ids_off: (type_ids_off as u32).to_le(),
+            proto_ids_size: 1u32.to_le(),
+            proto_ids_off: (proto_ids_off as u32).to_le(),
+            field_ids_size: 0,
+            field_ids_off: 0,
+            method_ids_size: 1u32.to_le(),
+            method_ids_off: (method_ids_off as u32).to_le(),
+            class_defs_size: 1u32.to_le(),
+            class_defs_off: (class_defs_off as u32).to_le(),
+            data_size: (file_size - (data_off as u32)).to_le(),
+            data_off: data_off as u32,
+        };
+        let header_bytes =
+            unsafe { core::slice::from_raw_parts(&hdr as *const DexHeader as *const u8, DEX_HEADER_SIZE) };
+        dex[..DEX_HEADER_SIZE].copy_from_slice(header_bytes);
+        // The parser refuses a file whose checksum field does not match the
+        // Adler-32 of everything after it, so the fixture has to state the
+        // checksum of the bytes it actually built.
+        let checksum = compute_adler32(&dex[12..]);
+        dex[8..12].copy_from_slice(&checksum.to_le_bytes());
+        (dex, code_off as usize)
+    }
+
+    /// Runs the guarded instruction through the interpreter entry that carries
+    /// the code_item's offset, so the try/catch table is consulted.
+    fn run_guarded(vm: &mut DalvikVmState, dex: &DexPackage, code_offset: usize) -> Result<u32, DalvikVmError> {
+        let insns_units = u32::from_le_bytes(
+            dex.raw[code_offset + 12..code_offset + 16]
+                .try_into()
+                .expect("insns_size is 4 bytes"),
+        ) as usize;
+        let start = code_offset + 16;
+        let end = start + insns_units * 2;
+        vm.interpret_insns_with_code_offset(dex, 6, code_offset, &dex.raw[start..end])
+    }
+
+    #[test]
+    fn caught_arithmetic_fault_enters_the_handler_and_returns_its_value() {
+        // WHAT THIS IS FOR: `a / 0` returned a bare DivideByZero sentinel from
+        // the division sites, which bypassed find_catch_handler entirely, so a
+        // method that guarded the divide never entered its handler. The fault
+        // must be raised as an ArithmeticException, routed through the
+        // method's try table, and the handler's value returned.
+        let (dex_bytes, code_offset) = build_fault_dex(2, &[OP_DIV_INT, 0x01, 0x00, 0x01]); // catch ArithmeticException
+        let dex = DexPackage::parse(&dex_bytes).expect("fault DEX should parse");
+        let mut vm = DalvikVmState::new();
+
+        vm.registers[0] = 50; // dividend
+        vm.registers[1] = 0; // divisor
+
+        let result = run_guarded(&mut vm, &dex, code_offset).expect("the handler must run");
+        assert_eq!(result, 4242, "the catch handler's own value must be returned");
+    }
+
+    #[test]
+    fn caught_index_fault_enters_the_handler_and_returns_its_value() {
+        // WHAT THIS IS FOR: OP_AGET out of bounds returned a bare
+        // ArrayIndexOutOfBounds sentinel, so a guarding method aborted instead
+        // of recovering.
+        let (dex_bytes, code_offset) = build_fault_dex(3, &[OP_AGET, 0x02, 0x00, 0x01]); // catch IndexOutOfBoundsException
+        let dex = DexPackage::parse(&dex_bytes).expect("fault DEX should parse");
+        let mut vm = DalvikVmState::new();
+        let arr = vm.allocate_array("[I", 2).unwrap();
+
+        vm.registers[0] = arr; // array reference
+        vm.registers[1] = 99; // out-of-range index
+
+        let result = run_guarded(&mut vm, &dex, code_offset).expect("the handler must run");
+        assert_eq!(result, 4242, "the catch handler's own value must be returned");
+    }
+
+    #[test]
+    fn caught_null_fault_enters_the_handler_and_returns_its_value() {
+        // WHAT THIS IS FOR: OP_IGET on a null object reached a bare
+        // NullPointerDereference through get_object, while OP_APUT already
+        // raised a catchable NPE for its null case -- the asymmetry the fault
+        // sites were routed to remove.
+        let (dex_bytes, code_offset) = build_fault_dex(4, &[OP_IGET, 0x01, 0x00, 0x00]); // catch NullPointerException
+        let dex = DexPackage::parse(&dex_bytes).expect("fault DEX should parse");
+        let mut vm = DalvikVmState::new();
+
+        vm.registers[0] = 0; // null object reference for iget v1, v0, field@0
+
+        let result = run_guarded(&mut vm, &dex, code_offset).expect("the handler must run");
+        assert_eq!(result, 4242, "the catch handler's own value must be returned");
+    }
+
+    #[test]
+    fn uncaught_divide_by_zero_still_surfaces_the_same_sentinel() {
+        // WHAT THIS IS FOR: the routing must not change the uncaught path. An
+        // unguarded method has no try table, so the bare sentinel the callers
+        // already rely on must still be produced.
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+
+        vm.registers[0] = 50;
+        vm.registers[1] = 0;
+
+        let insns = [OP_DIV_INT_2ADDR, 0x10, OP_RETURN, 0x00];
+        assert_eq!(
+            vm.interpret_insns(&dex, 2, &insns),
+            Err(DalvikVmError::DivideByZero)
+        );
+
+        let insns = [OP_DIV_INT, 0x00, 0x00, 0x01, OP_RETURN, 0x00];
+        assert_eq!(
+            vm.interpret_insns(&dex, 2, &insns),
+            Err(DalvikVmError::DivideByZero)
+        );
+    }
+
+    #[test]
+    fn an_arithmetic_handler_does_not_catch_an_array_fault() {
+        // WHAT THIS IS FOR: the exception types must match, not merely be
+        // catchable. A table that catches ArithmeticException must not swallow
+        // an IndexOutOfBoundsException, or one malformed catch clause would
+        // silently hide unrelated faults.
+        let (dex_bytes, code_offset) = build_fault_dex(2, &[OP_AGET, 0x02, 0x00, 0x01]); // catch ArithmeticException only
+        let dex = DexPackage::parse(&dex_bytes).expect("fault DEX should parse");
+        let mut vm = DalvikVmState::new();
+        let arr = vm.allocate_array("[I", 2).unwrap();
+
+        vm.registers[0] = arr;
+        vm.registers[1] = 99;
+
+        assert_eq!(
+            run_guarded(&mut vm, &dex, code_offset),
+            Err(DalvikVmError::ArrayIndexOutOfBounds),
+            "an ArithmeticException handler must not catch an array fault"
+        );
+    }
+#[test]
+    fn handler_post_runnable_runs_during_runtime_tick() {
+        // WHAT THIS IS FOR: `pump_looper` is the only path in this crate that
+        // actually invokes a guest callback, and it had no production caller
+        // -- the manager and the service child pump `Looper::loop_once`, which
+        // drains the queue without invoking anything. So `Handler.post` could
+        // return true while the Runnable never ran. Assert the observable side
+        // effect and that the queue was drained.
+        let dex_bytes = create_test_dex("Lorg/interos/MyRunnable;", "run", "ran");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        let looper = vm
+            .dispatch_framework_method(&dex, "Landroid/os/Looper;", "getMainLooper", &[], &[])
+            .unwrap();
+        let handler = vm.allocate_object("Landroid/os/Handler;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "<init>", &[0, 1], &[handler, looper])
+            .unwrap();
+
+        let r = vm.allocate_object("Lorg/interos/MyRunnable;").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "post", &[0, 1], &[handler, r]),
+            Ok(1),
+            "post to the main Looper must be accepted"
+        );
+        assert_eq!(vm.main_looper.queue.len(), 1, "the Runnable must be queued");
+
+        let before = vm.instructions_executed;
+        assert_eq!(vm.pump_looper(&dex).unwrap(), 1, "one message must be dispatched");
+        // WHY the instruction count is the observable: the fixture DEX's
+        // Runnable body is trivial and writes no field a test could read, so
+        // the fact that its bytecode executed at all -- guest instructions
+        // stepping in this VM -- is the side effect that proves the post was
+        // delivered rather than merely counted.
+        assert!(
+            vm.instructions_executed > before,
+            "the Runnable's own bytecode must have executed during the pump"
+        );
+        assert!(
+            vm.main_looper.queue.is_empty(),
+            "pumping must drain the queue, not merely count it"
+        );
+    }
+
+    #[test]
+    fn handler_send_empty_message_reaches_handle_message() {
+        // WHAT THIS IS FOR: `pump_looper` invoked only `Runnable.run()` for a
+        // message carrying an object id. A message carrying a target handler
+        // -- the `sendEmptyMessage` / `handleMessage` shape -- was drained and
+        // nothing happened, so `Handler.handleMessage` never ran even once the
+        // queue was pumped.
+        let dex_bytes = create_test_dex("Lorg/interos/MyHandler;", "handleMessage", "handled");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        let looper = vm
+            .dispatch_framework_method(&dex, "Landroid/os/Looper;", "getMainLooper", &[], &[])
+            .unwrap();
+        let handler = vm.allocate_object("Lorg/interos/MyHandler;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "<init>", &[0, 1], &[handler, looper])
+            .unwrap();
+
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "sendEmptyMessage", &[0, 1], &[handler, 7]),
+            Ok(1),
+            "sendEmptyMessage to the main Looper must be accepted"
+        );
+        assert_eq!(vm.main_looper.queue.len(), 1);
+
+        let before = vm.instructions_executed;
+        assert_eq!(vm.pump_looper(&dex).unwrap(), 1, "the message must be dispatched");
+        // WHY the instruction count is the observable: the fixture DEX's
+        // handleMessage body is trivial and writes no field a test could
+        // read, so the fact that its bytecode executed at all is the proof
+        // that handleMessage ran rather than the message being drained.
+        assert!(
+            vm.instructions_executed > before,
+            "handleMessage must have executed during the pump"
+        );
+        assert!(vm.main_looper.queue.is_empty(), "the queue must be drained");
+        // The delivered Message object the runtime builds for handleMessage
+        // exists, which only happens on the dispatch path.
+        assert!(
+            vm.objects.iter().any(|o| o.class_descriptor == "Landroid/os/Message;"),
+            "a Message must have been built for the handler, which only the
+            dispatch path does"
+        );
+    }
+
+    #[test]
+    fn a_handler_bound_to_another_looper_is_refused() {
+        // WHAT THIS IS FOR: the Handler recorded the `looper_id` it was
+        // constructed for and then ignored it, so a post naming a background
+        // Looper silently landed on the main queue -- a caller given something
+        // other than what it asked for. The post must be refused and must not
+        // land on the main queue.
+        let dex_bytes = create_test_dex("Lorg/interos/MyRunnable;", "run", "ran");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        let main_looper = vm
+            .dispatch_framework_method(&dex, "Landroid/os/Looper;", "getMainLooper", &[], &[])
+            .unwrap();
+
+        // Prepare a Looper on a background thread, then construct the Handler
+        // against it.
+        vm.current_thread_id = 2;
+        vm.dispatch_framework_method(&dex, "Landroid/os/Looper;", "prepare", &[], &[])
+            .unwrap();
+        let thread_looper = vm
+            .dispatch_framework_method(&dex, "Landroid/os/Looper;", "myLooper", &[], &[])
+            .unwrap();
+        assert_ne!(thread_looper, main_looper, "a background Looper must be a distinct object");
+
+        let handler = vm.allocate_object("Landroid/os/Handler;").unwrap();
+        vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "<init>", &[0, 1], &[handler, thread_looper])
+            .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "getLooper", &[0], &[handler])
+                .unwrap(),
+            thread_looper,
+            "the Handler must report the Looper it was bound to"
+        );
+
+        let r = vm.allocate_object("Lorg/interos/MyRunnable;").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "post", &[0, 1], &[handler, r]),
+            Ok(0),
+            "a post to a Looper this runtime does not pump must be refused, not redirected"
+        );
+        assert!(
+            vm.main_looper.queue.is_empty(),
+            "a refused post must not land on the main queue"
+        );
+        assert_eq!(
+            vm.pump_looper(&dex).unwrap(),
+            0,
+            "nothing may be dispatched for a refused post"
+        );
+
+        // sendEmptyMessage is refused the same way.
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Handler;", "sendEmptyMessage", &[0, 1], &[handler, 7]),
+            Ok(0),
+            "sendEmptyMessage must be refused for the same reason"
+        );
+        assert!(vm.main_looper.queue.is_empty());
+    }
+
+    #[test]
+    fn a_message_with_neither_runnable_nor_handler_is_reported_undispatchable() {
+        // WHAT THIS IS FOR: a message carrying neither a Runnable nor a handler
+        // target used to be counted as dispatched, which claimed a callback ran
+        // when nothing could have. It must be drained and reported, not
+        // counted.
+        let dex_bytes = create_test_dex("Lorg/interos/MyRunnable;", "run", "ran");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        assert!(
+            vm.main_looper.queue.enqueue_message(crate::looper::Message {
+                what: 3,
+                arg1: 0,
+                arg2: 0,
+                obj_id: 0,
+                target_handler_id: 0,
+                when_ticks: vm.now_ticks,
+            }),
+            "the queue must accept the bare message so the drain can be observed"
+        );
+
+        assert_eq!(
+            vm.pump_looper(&dex).unwrap(),
+            0,
+            "a message with no callback target must not be counted as dispatched"
+        );
+        assert_eq!(
+            vm.undispatchable_messages, 1,
+            "the undispatchable message must be reported, not silently dropped"
+        );
+        assert!(
+            vm.main_looper.queue.is_empty(),
+            "an undispatchable message must still be drained"
+        );
+    }
     #[test]
     fn looper_and_handler_post_delayed_and_pump_dispatches_in_order() {
         let dex_bytes = create_test_dex("Lorg/interos/MyRunnable;", "run", "ran");
@@ -39368,7 +40440,8 @@ mod tests {
         assert_eq!(vm.dispatch_framework_method(&dex, "Ljava/io/ByteArrayInputStream;", "read", &[0], &[es]).unwrap(), b'n' as u32);
         vm.dispatch_framework_method(&dex, "Ljava/net/HttpURLConnection;", "disconnect", &[0], &[conn]).unwrap();
 
-        // 2. NotificationManager + Notification.Builder: denied without POST_NOTIFICATIONS, succeeds with permission
+        // 2. NotificationManager + Notification.Builder: denied without POST_NOTIFICATIONS,
+        // refused with it because no notification service is attached
         let ctx = vm.allocate_object("Landroid/content/Context;").unwrap();
         let svc_name = vm.allocate_string("notification").unwrap();
         let nm = vm.dispatch_framework_method(&dex, "Landroid/content/Context;", "getSystemService", &[0, 1], &[ctx, svc_name]).unwrap();
@@ -39397,15 +40470,24 @@ mod tests {
         ));
         assert!(vm.posted_notifications.is_empty());
 
-        // Grant POST_NOTIFICATIONS -> notify succeeds, cancel removes
+        // Grant POST_NOTIFICATIONS -> notify refuses, and nothing is recorded:
+        // this runtime has no notification service to hand the post to, so
+        // answering 0 -- the Android shape of "the notification was posted"
+        // -- would tell the application a person could see a notification
+        // that no person can see.
         vm.granted_permissions.insert(String::from("android.permission.POST_NOTIFICATIONS"));
-        vm.dispatch_framework_method(&dex, "Landroid/app/NotificationManager;", "notify", &[0, 1, 2], &[nm, 7, notif]).unwrap();
-        assert_eq!(vm.posted_notifications.len(), 1);
-        assert_eq!(vm.posted_notifications[0].title, "Sync Complete");
-        assert_eq!(vm.posted_notifications[0].text, "3 items updated");
-        assert_eq!(vm.posted_notifications[0].channel_id, "alerts");
-        assert!(vm.posted_notifications[0].ongoing);
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/app/NotificationManager;", "notify", &[0, 1, 2], &[nm, 7, notif]),
+            Err(DalvikVmError::UnsupportedFrameworkApi),
+            "notify must not report a post the runtime cannot deliver"
+        );
+        assert!(
+            vm.posted_notifications.is_empty(),
+            "an unsupported post must not leave a record that reads as a delivered notification"
+        );
 
+        // cancel keeps operating on the (empty) local set and claims nothing
+        // about the user.
         vm.dispatch_framework_method(&dex, "Landroid/app/NotificationManager;", "cancel", &[0, 1], &[nm, 7]).unwrap();
         assert!(vm.posted_notifications.is_empty());
     }
@@ -40097,6 +41179,161 @@ mod tests {
             &[0],
         );
         assert!(matches!(err, Err(DalvikVmError::UnhandledException(id)) if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"));
+    }
+
+    #[test]
+    fn alarm_manager_scheduling_and_cancel_refuse_instead_of_reporting_success() {
+        // WHAT THIS IS FOR: `AlarmManager.set` and its siblings answered 0,
+        // which is the Android shape of "the alarm was registered". This
+        // runtime holds no alarm backend at all -- no alarm service in
+        // `manager.rs`, no alarm concept in `looper.rs`, no host wiring in
+        // `userspace/system-service` -- so nothing would ever fire, and an
+        // application scheduling a backup, a sync or a reminder was told it
+        // was scheduled with no way to detect that it never happened.
+        let dex_bytes = create_test_dex("Lorg/example/App;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+        let alarm = vm.allocate_object("Landroid/app/AlarmManager;").unwrap();
+        let pending = vm.allocate_object("Landroid/app/PendingIntent;").unwrap();
+
+        for method in ["set", "setExact", "setExactAndAllowWhileIdle", "setInexactRepeating"] {
+            assert_eq!(
+                vm.dispatch_framework_method(
+                    &dex,
+                    "Landroid/app/AlarmManager;",
+                    method,
+                    &[0, 1, 2],
+                    &[alarm, 0, pending],
+                ),
+                Err(DalvikVmError::UnsupportedFrameworkApi),
+                "{method} must not claim an alarm was registered when nothing can fire it"
+            );
+        }
+
+        // Cancelling is refused for the same reason: an alarm that was never
+        // scheduled cannot be cancelled.
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/app/AlarmManager;",
+                "cancel",
+                &[0, 1],
+                &[alarm, pending],
+            ),
+            Err(DalvikVmError::UnsupportedFrameworkApi)
+        );
+    }
+
+    #[test]
+    fn power_and_keyguard_queries_refuse_instead_of_answering_a_constant() {
+        // WHAT THIS IS FOR: `PowerManager.isInteractive`/`isScreenOn` answered
+        // a hardcoded 1 and the four `KeyguardManager` queries a hardcoded 0.
+        // The device really does have both states -- the kernel compositor's
+        // `DRM_KMS.powered` and the account manager's `UserLockState` -- and
+        // it can be in either one while an application runs, but this runtime
+        // has no path to either, so both constants were readings of state the
+        // crate never observed.
+        let dex_bytes = create_test_dex("Lorg/example/App;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+        let power = vm.allocate_object("Landroid/os/PowerManager;").unwrap();
+        let keyguard = vm.allocate_object("Landroid/app/KeyguardManager;").unwrap();
+
+        for method in ["isInteractive", "isScreenOn"] {
+            assert_eq!(
+                vm.dispatch_framework_method(&dex, "Landroid/os/PowerManager;", method, &[0], &[power]),
+                Err(DalvikVmError::UnsupportedFrameworkApi),
+                "{method} must not report hardware state this runtime cannot read"
+            );
+        }
+
+        for method in [
+            "isKeyguardSecure",
+            "isDeviceSecure",
+            "isKeyguardLocked",
+            "inKeyguardRestrictedInputMode",
+        ] {
+            assert_eq!(
+                vm.dispatch_framework_method(&dex, "Landroid/app/KeyguardManager;", method, &[0], &[keyguard]),
+                Err(DalvikVmError::UnsupportedFrameworkApi),
+                "{method} must not report lock state this runtime cannot read"
+            );
+        }
+    }
+
+    #[test]
+    fn vibrator_refuses_to_promise_a_vibration_it_cannot_deliver() {
+        // WHAT THIS IS FOR: `Vibrator.vibrate` and `Vibrator.cancel` answered
+        // 0, the Android shape of "the vibration was delivered" and "the
+        // vibration was cancelled". This runtime has no haptic backend: the
+        // platform's only actuator is the kernel's speaker-driver click,
+        // reached through the `AudioControl` syscall, and this crate issues
+        // no syscall at all, so the effect cannot be produced from here. The
+        // success shape therefore promised an effect nobody produced, so both
+        // calls refuse instead.
+        let dex_bytes = create_test_dex("Lorg/example/App;", "onCreate", "ok");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+        let vibrator = vm.allocate_object("Landroid/os/Vibrator;").unwrap();
+
+        // The capability questions stay answered: the platform has a haptic
+        // click emitter for touch feedback, but no parameterised vibration
+        // motor, so both are honestly false.
+        for method in ["hasVibrator", "hasAmplitudeControl"] {
+            assert_eq!(
+                vm.dispatch_framework_method(&dex, "Landroid/os/Vibrator;", method, &[0], &[vibrator]),
+                Ok(0),
+                "{method} describes parameterised hardware this platform does not expose, so it is false"
+            );
+        }
+
+        // WHICH FORM THE ARGUMENTS TAKE: `vibrate(long)` and
+        // `vibrate(long, AudioAttributes)` both reach this arm, so both the
+        // one- and two-argument forms are dispatched to be sure neither keeps
+        // reporting success.
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Vibrator;", "vibrate", &[0, 1], &[vibrator, 0]),
+            Err(DalvikVmError::UnsupportedFrameworkApi),
+            "vibrate(millis) must not claim a vibration was delivered"
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(
+                &dex,
+                "Landroid/os/Vibrator;",
+                "vibrate",
+                &[0, 1, 2],
+                &[vibrator, 0, 0]
+            ),
+            Err(DalvikVmError::UnsupportedFrameworkApi),
+            "vibrate(millis, attributes) must not claim a vibration was delivered"
+        );
+
+        // WHY cancel is refused too: nothing was started, so there is nothing
+        // to cancel -- the same reason `AlarmManager.cancel` refuses.
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/os/Vibrator;", "cancel", &[0], &[vibrator]),
+            Err(DalvikVmError::UnsupportedFrameworkApi),
+            "cancel must not claim a vibration was cancelled when none was ever started"
+        );
+
+        // WHY the return state is pinned: the interpreter consumes
+        // `last_return_value` and `last_return_string` only on a successful
+        // dispatch -- `runtime.rs:8126` and `runtime.rs:8159` read them inside
+        // the `Ok(_)` branch of the invoke wrapper, and every `Err` discards
+        // them -- so a refusal leaves no success-shaped value the application
+        // can observe. The one other reader is the collector's deliberate
+        // conservative root (`runtime.rs:5931`), which over-retains rather
+        // than frees an object early, so a leftover value there costs at most
+        // one deferred collection cycle. The assertions below pin that the
+        // refusal introduces no return value and no string.
+        assert_eq!(
+            vm.last_return_value, 0,
+            "a refused vibrate must leave no return value that reads as a delivered vibration"
+        );
+        assert_eq!(
+            vm.last_return_string, None,
+            "a refused vibrate must leave no string behind"
+        );
     }
 
     #[test]
