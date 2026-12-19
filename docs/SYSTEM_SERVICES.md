@@ -279,6 +279,31 @@ offset 24 of the mailbox frame. A request-pipe route is therefore a platform
 change, not a client change, and until it exists the 64-byte mailbox is the
 honest limit on what can be asked.
 
+#### The chat template is read and reported, not applied
+
+A model file may carry `tokenizer.chat_template`. The service reads it,
+records its declared length, and reports it in the model-gap notice
+(`template N bytes from file`, `template built-in default`, or the length a
+refusal stated) — but the generative route does **not** frame the prompt with
+it. The route encodes the prompt's raw bytes, and that is deliberate.
+
+WHY: the platform's published reference answer for the generative route was
+measured on the raw prompt. `tests/verify_e2b_guest_generation.py` pins the
+guest's per-token digest chain and final digest for the prompt `Hi`;
+`tests/test_inference_decode_read_efficiency_contract.py` pins the same
+reference ids and digest; `weights.rs`'s host harness reproduces them; and
+`models/registry.json` records the run. Framing the prompt with the file's
+template would tokenize a different byte sequence, produce different token
+ids, and invalidate all four together — the device would stop reproducing
+the answer the platform has published as measured.
+
+The template machinery (`format_prompt`, `DEFAULT_CHAT_TEMPLATE`, the
+`{prompt}` marker) exists and is unit-tested; it is not wired into the
+encoding path, and a reader should not expect the model's own formatting to
+run on this route. Wiring it in is a change to the published reference, not
+a client-side option, and it must be made together with a re-measured
+reference run — not silently, and not as a side effect of a refactor.
+
 ---
 
 ## 5. Verification Reality Boundary
