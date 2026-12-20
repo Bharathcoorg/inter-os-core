@@ -7,7 +7,7 @@
 //! compatible strings and node names within the binary Flattened Device Tree (FDT / DTB).
 //!
 //! Discovers:
-//! - PrimeCell PL011 UART (`"arm,pl011"`) or Allwinner 8250 UART (`"allwinner,sun50i-a64-uart"`, `"snps,dw-apb-uart"`)
+//! - PrimeCell PL011 UART (`"arm,pl011"`) or 8250 UART (`"allwinner,sun50i-a64-uart"`, `"snps,dw-apb-uart"`)
 //! - ARM Generic Interrupt Controller (`"arm,cortex-a15-gic"`, `"arm,gic-400"`)
 //! - ARM Generic Architectural Timer (`"arm,armv8-timer"`)
 //! - Simple Framebuffer (`"simple-framebuffer"`, `"allwinner,simple-framebuffer"`)
@@ -68,7 +68,7 @@ impl DiscoveredHardware {
             hw.ram_size = size;
         }
 
-        // 2. Discover UART: Check Allwinner A64 8250 UART first, then PL011
+        // 2. Discover UART: Check the 8250 UART first, then PL011
         if parser
             .find_node_by_compatible("allwinner,sun50i-a64-uart")
             .is_ok()

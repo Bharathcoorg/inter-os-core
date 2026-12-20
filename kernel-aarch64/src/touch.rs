@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-//! Mobile Capacitive Multi-Touch Digitizer Driver (Goodix GT911 / GT917D I2C Protocol)
+//! Mobile Capacitive Multi-Touch Digitizer Driver (GT911 / GT917D I2C Protocol)
 //!
 //! Standard mobile smartphone touch controller protocol over I2C bus.
-//! Target hardware: PinePhone A64 (Goodix GT917D on Allwinner A64 TWI0 at `0x01c2ac00`).
+//! Target hardware: physical handset board (GT917D on board TWI0 at `0x01c2ac00`).
 //! Decodes up to 10 concurrent capacitive touch contacts, tracking IDs,
 //! and coordinates with zero heap allocation.
 
@@ -48,7 +48,7 @@ pub trait I2cBusAdapter {
 }
 
 // ============================================================================
-// Allwinner A64 TWI (Two-Wire Interface / I2C0) MMIO Driver
+// Board TWI (Two-Wire Interface / I2C0) MMIO Driver
 // ============================================================================
 
 pub const TWI_ADDR: usize = 0x00;
@@ -210,7 +210,7 @@ impl I2cBusAdapter for AllwinnerA64Twi {
 }
 
 // ============================================================================
-// Goodix Multi-Touch Controller Protocol Driver
+// GT911 / GT917D Multi-Touch Controller Protocol Driver
 // ============================================================================
 
 pub struct GoodixGt911Driver {
@@ -236,7 +236,7 @@ impl GoodixGt911Driver {
         }
     }
 
-    /// Convenience constructor for PinePhone A64 720x1440 panel.
+    /// Convenience constructor for the physical handset 720x1440 panel.
     pub const fn new_pinephone(i2c_addr: u8) -> Self {
         Self::new(i2c_addr, PINEPHONE_TOUCH_WIDTH, PINEPHONE_TOUCH_HEIGHT)
     }
@@ -266,8 +266,8 @@ impl GoodixGt911Driver {
         Ok(buf.len())
     }
 
-    /// Probes the Goodix controller over I2C and verifies the 4-byte product ID.
-    /// Supports GT911, GT917D (PinePhone A64), GT9271, and GT928.
+    /// Probes the touch controller over I2C and verifies the 4-byte product ID.
+    /// Supports GT911, GT917D (physical handset target), GT9271, and GT928.
     pub fn probe<B: I2cBusAdapter>(&self, bus: &mut B) -> Result<[u8; 4], &'static str> {
         let mut id = [0u8; 4];
         bus.read_reg16(self.i2c_addr, GT911_REG_PRODUCT_ID, &mut id)?;

@@ -5,9 +5,9 @@
 //!
 //! Conforms to SD Host Controller Standard Specification (v3.00 / v4.20)
 //! driving non-volatile flash storage on physical smartphones:
-//! - PinePhone (Allwinner A64 eMMC 5.1 & microSD)
-//! - Qualcomm Snapdragon mobile platforms (SDHCI / eMMC / UFS bridge)
-//! - Raspberry Pi Compute Module 4 (Broadcom eMMC)
+//! - Physical handset boards (eMMC 5.1 & microSD)
+//! - Mobile SoC platforms (SDHCI / eMMC / UFS bridge)
+//! - Single-board compute modules (eMMC)
 //!
 //! It is also the AArch64 implementation of the platform-neutral block device
 //! contract the shared kernel core's journal commits through

@@ -5,7 +5,7 @@
 //!
 //! Provides bare-metal serial console support for:
 //! 1. ARM PrimeCell PL011 UART (MMIO base: `0x09000000` on QEMU `virt`).
-//! 2. Allwinner 8250 / Synopsys DesignWare 16550A UART (MMIO base: `0x01c28000` on PinePhone A64).
+//! 2. 8250 / Synopsys DesignWare 16550A UART (MMIO base: `0x01c28000` on the physical handset board).
 
 use crate::sync::IrqSpinLock;
 use core::fmt;
@@ -137,17 +137,17 @@ impl fmt::Write for Pl011Uart {
 }
 
 // ============================================================================
-// Allwinner 8250 / Synopsys DesignWare 16550A Register Definitions (PinePhone A64)
+// 8250 / Synopsys DesignWare 16550A Register Definitions (physical handset board)
 // ============================================================================
 
-/// PinePhone A64 physical UART0 MMIO address.
+/// Physical handset-board UART0 MMIO address.
 /// Connected to APB2 bus; accessible via 3.5mm headphone jack debug cable.
 pub const ALLWINNER_A64_UART0_BASE: usize = 0x01c28000;
 
-/// Allwinner A64 APB2 UART source clock (24 MHz OSC24M oscillator).
+/// APB2 UART source clock (24 MHz OSC24M oscillator).
 pub const ALLWINNER_A64_UART_CLOCK: u32 = 24_000_000;
 
-// Allwinner 16550 registers are 32-bit spaced (reg-shift = 2, 4-byte stride).
+// 16550 registers are 32-bit spaced (reg-shift = 2, 4-byte stride).
 pub const NS16550_RBR: usize = 0x00; // Receive Buffer Register (Read, DLAB=0)
 pub const NS16550_THR: usize = 0x00; // Transmitter Holding Register (Write, DLAB=0)
 pub const NS16550_DLL: usize = 0x00; // Divisor Latch Low (Read/Write, DLAB=1)
@@ -204,7 +204,7 @@ impl Ns16550Uart {
         core::ptr::write_volatile(ptr, val);
     }
 
-    /// Initializes the 16550 / Allwinner 8250 UART to 8N1 at the requested baud.
+    /// Initializes the 16550 / 8250 UART to 8N1 at the requested baud.
     pub unsafe fn init(&self, clock_hz: u32, baud: u32) {
         if self.base_address == 0 {
             return;
@@ -287,11 +287,11 @@ impl fmt::Write for Ns16550Uart {
 }
 
 // ============================================================================
-// Qualcomm GENI QUP Serial UART (Snapdragon SM8250 / SDM845)
+// vendor GENI/QUP-class serial engine (mobile SoC class)
 // ============================================================================
 
-pub const QUALCOMM_SM8250_UART0_BASE: usize = 0x00A9_0000;
-pub const QUALCOMM_SM8250_UART1_BASE: usize = 0x0088_4000;
+pub const GENI_QUP_UART0_BASE: usize = 0x00A9_0000;
+pub const GENI_QUP_UART1_BASE: usize = 0x0088_4000;
 
 pub const GENI_STATUS: usize = 0x0040;
 pub const GENI_FORCE_DEFAULT_REG: usize = 0x0020;
@@ -308,9 +308,9 @@ pub struct QcomGeniUart {
 }
 
 impl QcomGeniUart {
-    /// Creates a Qualcomm GENI QUP UART instance.
+    /// Creates a GENI/QUP-class serial UART instance.
     ///
-    /// NOTE on Platform Truth: On Qualcomm mobile platforms, clock tree distribution,
+    /// NOTE on Platform Truth: On vendor mobile platforms, clock tree distribution,
     /// power domains (RPMh), and baud divisors for the GENI serial engine are configured
     /// by early bootloader firmware (ABL/XBL). The microkernel driver attaches to the
     /// active FIFO registers in early-handoff mode. Full bare-metal clock synthesizer

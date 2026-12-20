@@ -4,7 +4,7 @@
 //! Sovereign Mobile Multi-Core SMP Bring-Up, Inter-Processor Interrupts (IPI) & big.LITTLE Energy Scheduler (AArch64)
 //!
 //! Provides bare-metal SMP multi-core management for mobile ARM SoCs
-//! (Allwinner A64 quad-core, Qualcomm Snapdragon octa-core, Google Tensor big.LITTLE / DynamIQ).
+//! (big.LITTLE / DynamIQ multi-core mobile SoCs).
 //!
 //! Features:
 //! - Multi-core CPU topology tracking (LITTLE efficiency cores vs big performance cores)

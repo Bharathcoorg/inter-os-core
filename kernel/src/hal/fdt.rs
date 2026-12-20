@@ -4,7 +4,7 @@
 //! Flattened Device Tree (FDT / DTB v0.4) Binary Parser
 //!
 //! Provides zero-allocation, bare-metal hardware discovery for mobile ARM64 SoCs
-//! (Snapdragon, Dimensity, Tensor, Apple Silicon, and QEMU-virt AArch64).
+//! (vendor mobile SoC classes, and QEMU-virt AArch64).
 //! Parses Devicetree blobs passed by mobile bootloaders into peripheral descriptors.
 
 use alloc::string::String;
@@ -188,7 +188,7 @@ pub fn build_synthetic_dtb() -> Vec<u8> {
 
     structs.extend_from_slice(&FDT_END_NODE.to_be_bytes());
 
-    // Node 2: touchscreen@5d (Goodix GT911 Capacitive Touchscreen on I2C)
+    // Node 2: touchscreen@5d (GT911 Capacitive Touchscreen on I2C)
     structs.extend_from_slice(&FDT_BEGIN_NODE.to_be_bytes());
     structs.extend_from_slice(b"touchscreen@5d\0");
     align_struct(&mut structs);

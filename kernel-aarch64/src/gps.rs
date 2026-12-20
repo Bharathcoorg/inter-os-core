@@ -4,7 +4,7 @@
 //! Sovereign Mobile GNSS / GPS Multi-Constellation Satellite Navigation Subsystem (AArch64)
 //!
 //! Provides bare-metal driver support for physical smartphone GNSS chipsets
-//! (Quectel EG25-G GNSS, Qualcomm Gen9, u-blox M8/M9) mapped at MMIO base `0x09080000`.
+//! (vendor GNSS chipset classes) mapped at MMIO base `0x09080000`.
 //!
 //! Features:
 //! - Multi-constellation tracking (GPS, GLONASS, Galileo, BeiDou)

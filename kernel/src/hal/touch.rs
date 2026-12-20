@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-//! Capacitive Touch Input HAL Implementation (Goodix GT911)
+//! Capacitive Touch Input HAL Implementation (GT911)
 //!
 //! Bridges the `TouchInputHal` trait in `hal::traits` to the `GoodixGt911Driver`
 //! over an `I2cBusAdapter`. Supports multi-touch frame decoding, slot tracking,
@@ -17,7 +17,7 @@ use crate::drivers::touch_i2c::{
 use crate::hal::traits::{DriverKind, TouchInputHal};
 use crate::input::touch::{MAX_TOUCH_SLOTS, TouchPhase, TouchPoint};
 
-/// Goodix GT911 implementation of [`TouchInputHal`].
+/// GT911 implementation of [`TouchInputHal`].
 pub struct Gt911TouchHal<B: I2cBusAdapter + Send + Sync = MemoryI2cAdapter> {
     bus: B,
     driver: GoodixGt911Driver,

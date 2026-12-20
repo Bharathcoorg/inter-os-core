@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-//! Mobile Capacitive Multi-Touch Digitizer Driver (Goodix GT911 / I2C Protocol)
+//! Mobile Capacitive Multi-Touch Digitizer Driver (GT911 / I2C Protocol)
 //!
 //! Standard mobile smartphone touch controller protocol over I2C bus.
 //! Decodes up to 5 concurrent capacitive touch contacts, tracking IDs,
@@ -11,11 +11,11 @@ use crate::input::touch::{TouchPhase, TouchPoint, MAX_TOUCH_SLOTS};
 use alloc::vec::Vec;
 use crate::input::{CoordinateSpace, CoordinateTransform, Point};
 
-/// Standard Goodix GT911 I2C slave addresses (7-bit).
+/// Standard GT911 I2C slave addresses (7-bit).
 pub const GT911_I2C_ADDR_PRIMARY: u8 = 0x5D;
 pub const GT911_I2C_ADDR_SECONDARY: u8 = 0x14;
 
-/// Goodix GT911 Register Map (16-bit big-endian register addresses).
+/// GT911 Register Map (16-bit big-endian register addresses).
 pub const GT911_REG_COMMAND: u16 = 0x8040;
 pub const GT911_REG_CONFIG_VERSION: u16 = 0x8047;
 pub const GT911_REG_PRODUCT_ID: u16 = 0x8140; // 4 bytes ASCII
@@ -34,7 +34,7 @@ pub trait I2cBusAdapter {
     fn write_reg16(&mut self, addr: u8, reg: u16, data: &[u8]) -> Result<(), &'static str>;
 }
 
-/// Goodix GT911 Mobile Touchscreen Driver.
+/// GT911 Mobile Touchscreen Driver.
 pub struct GoodixGt911Driver {
     i2c_addr: u8,
     active_slots: [bool; MAX_TOUCH_SLOTS],

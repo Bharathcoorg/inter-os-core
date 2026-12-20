@@ -2022,8 +2022,8 @@ def find_qemu_executable(arch):
         ]
     elif sys.platform == "darwin":
         prefixes = [
-            "/opt/homebrew/bin",       # Apple Silicon Homebrew
-            "/usr/local/bin",           # Intel Homebrew / MacPorts
+            "/opt/homebrew/bin",       # arm64 Homebrew prefix
+            "/usr/local/bin",           # x86_64 Homebrew / MacPorts
             "/usr/bin",
             os.path.join(os.path.expanduser("~"), "qemu"),
         ]

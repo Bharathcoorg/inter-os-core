@@ -397,7 +397,7 @@ impl<'a> ArmFdtParser<'a> {
         Err(FdtError::NodeNotFound)
     }
 
-    /// Returns true if this device tree describes a Pine64 PinePhone or Allwinner A64 SoC.
+    /// Returns true if this device tree describes the physical handset board target.
     pub fn is_pinephone(&self) -> bool {
         if let Ok(root) = self.find_root_node() {
             if let Ok(prop) = self.get_node_property(&root, "compatible") {

@@ -4,7 +4,7 @@
 //! ARM Power State Coordination Interface (PSCI v1.1)
 //!
 //! Provides bare-metal CPU power management and multi-core SMP bring-up for mobile ARM SoCs
-//! (Qualcomm Snapdragon, MediaTek Dimensity, Google Tensor, PinePhone Allwinner A64).
+//! (mainstream vendor mobile SoC classes).
 //!
 //! Executes standard EL1 -> EL3 firmware calls (`smc` / `hvc`) conforming to the
 //! ARM PSCI v1.1 specification (ARM DEN 0022D).

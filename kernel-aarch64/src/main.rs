@@ -99,7 +99,7 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         }
     }
 
-    // 1. Initialize serial console: Allwinner 8250 on PinePhone A64, PL011 on QEMU virt
+    // 1. Initialize serial console: 8250 on the physical handset board, PL011 on QEMU virt
     if early_is_pinephone {
         unsafe {
             let uart = Ns16550Uart::new(crate::uart::ALLWINNER_A64_UART0_BASE);
@@ -488,7 +488,7 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         }
     }
 
-    // 9. Goodix GT911 / GT917D Multi-Touch Digitizer Protocol
+    // 9. GT911 / GT917D Multi-Touch Digitizer Protocol
     kprintln!("--- [Testing Goodix GT911/GT917D multi-touch protocol] ---");
     let touch_addr = if is_pinephone {
         GT917D_I2C_ADDR_PRIMARY

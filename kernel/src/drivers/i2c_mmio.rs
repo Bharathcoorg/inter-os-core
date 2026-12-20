@@ -4,11 +4,11 @@
 //! Memory-Mapped I/O (MMIO) I2C Host Controller Driver
 //!
 //! Provides bare-metal register-level communication with mobile SoC I2C host controllers
-//! (Synopsys DesignWare APB I2C / Qualcomm QUP / Allwinner TWI) driving smartphone peripherals:
-//! - Capacitive multi-touch digitizers (Goodix GT911, FocalTech FT5406)
+//! (Synopsys DesignWare APB I2C / QUP / TWI) driving smartphone peripherals:
+//! - Capacitive multi-touch digitizers (GT911, FT5406)
 //! - Ambient light & proximity optical sensors (TCS34725, APDS9960)
-//! - Inertial measurement units (Bosch BMI160, InvenSense MPU6050)
-//! - Battery fuel gauge PMICs (Maxim MAX17048, TI BQ27441)
+//! - Inertial measurement units (BMI160, MPU6050)
+//! - Battery fuel gauge PMICs (MAX17048, BQ27441)
 //!
 //! Complies with the standard mobile I2C bus protocol (100 kHz Standard Mode / 400 kHz Fast Mode)
 //! with hardware FIFO buffers and 7-bit/10-bit slave addressing.
@@ -247,7 +247,7 @@ impl MmioI2cController {
 
 impl I2cBusAdapter for MmioI2cController {
     /// Reads `buf.len()` bytes from a 16-bit register offset on a 7-bit slave device.
-    /// Used directly by capacitive multi-touch controllers (Goodix GT911).
+    /// Used directly by capacitive multi-touch controllers (GT911).
     fn read_reg16(&mut self, addr: u8, reg: u16, buf: &mut [u8]) -> Result<(), &'static str> {
         if buf.is_empty() {
             return Ok(());
@@ -347,7 +347,7 @@ impl EmulatedMmioBank {
         bank
     }
 
-    /// Sets up default Goodix GT911 Product ID ("911\0") at register 0x8140
+    /// Sets up default GT911 Product ID ("911\0") at register 0x8140
     pub fn setup_mock_gt911(&mut self) {
         self.mock_gt911_buffer[0] = b'9';
         self.mock_gt911_buffer[1] = b'1';
@@ -375,7 +375,7 @@ pub fn test_mmio_i2c_host() {
         );
 
         // Verify hardware register access:
-        mmio_write32(base_vaddr, IC_TAR, 0x5D); // Goodix GT911 I2C Primary Address
+        mmio_write32(base_vaddr, IC_TAR, 0x5D); // GT911 I2C Primary Address
         let read_tar = mmio_read32(base_vaddr, IC_TAR);
         assert_eq!(read_tar, 0x5D, "IC_TAR must match written slave address");
 

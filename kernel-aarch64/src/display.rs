@@ -4,7 +4,7 @@
 //! AArch64 Physical Smartphone Display Driver (Simple Framebuffer / SimpleFB)
 //!
 //! Provides bare-metal display scanout support on physical mobile ARM64 hardware
-//! (PinePhone Allwinner A64, Qualcomm Snapdragon, MediaTek Dimensity, Raspberry Pi CM4).
+//! (physical handset boards and single-board compute modules).
 
 use crate::fdt::ArmFdtParser;
 use core::sync::atomic::{compiler_fence, Ordering};
@@ -270,7 +270,7 @@ impl SimpleFramebuffer {
                 reg[0], reg[1], reg[2], reg[3], reg[4], reg[5], reg[6], reg[7],
             ]) as usize
         } else if reg.len() >= 8 {
-            // On 32-bit SoC bus (Allwinner A64 / U-Boot), reg is <addr size> = 8 bytes.
+            // On 32-bit SoC bus (physical board / U-Boot), reg is <addr size> = 8 bytes.
             // If the first 4 bytes are non-zero, it is a 32-bit address.
             if reg[0..4] != [0, 0, 0, 0] {
                 u32::from_be_bytes([reg[0], reg[1], reg[2], reg[3]]) as usize

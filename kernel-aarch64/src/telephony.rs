@@ -4,7 +4,7 @@
 //! Streaming Serial RIL (Radio Interface Layer) Engine (AArch64)
 //!
 //! Provides bare-metal character-stream processing for cellular baseband modems
-//! (Qualcomm Snapdragon X55/X65, MediaTek Dimensity, Quectel RM500Q)
+//! (5G/LTE class)
 //! communicating over high-speed UART or USB CDC-ACM character devices.
 
 extern crate alloc;

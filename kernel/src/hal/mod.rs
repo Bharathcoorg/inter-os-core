@@ -320,7 +320,7 @@ pub fn init() {
     assert_eq!(uart_base, 0x09000000, "UART base address mismatch");
     assert_eq!(uart_size, 0x1000, "UART address size mismatch");
 
-    // Verify Mobile Capacitive Touchscreen peripheral mapping (Goodix GT911)
+    // Verify Mobile Capacitive Touchscreen peripheral mapping (GT911)
     let touch_node = parser.find_compatible_node("goodix,gt911").expect("Touch scan failed").expect("GT911 node not found");
     let touch_irq = touch_node.get_prop("interrupts").and_then(|p| p.as_u32()).expect("Touch IRQ missing");
     assert_eq!(touch_irq, 35, "Touchscreen IRQ line mismatch");
@@ -356,7 +356,7 @@ pub fn init() {
         }
     }
 
-    // 6. Goodix GT911 Capacitive Touch Digitizer HAL Verification
+    // 6. GT911 Capacitive Touch Digitizer HAL Verification
     let mut touch = Gt911TouchHal::new_simulator(1080, 2400);
     let touch_state = match touch.init() {
         Ok(id) => {

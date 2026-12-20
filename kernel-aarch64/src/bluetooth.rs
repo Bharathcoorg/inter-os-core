@@ -4,7 +4,7 @@
 //! Sovereign Mobile Bluetooth Low Energy (BLE 5.2 / HCI UART) Subsystem (AArch64)
 //!
 //! This module is an **HCI packet codec and capability boundary, not a controller driver**.
-//! No Broadcom/Qualcomm/Murata Bluetooth silicon is described, addressed, or emulated here, and this
+//! No vendor Bluetooth silicon is described, addressed, or emulated here, and this
 //! file performs no read or write against `mmio_base`. `mmio_base` is retained only as the bind
 //! point a concrete controller driver would be written against; until `set_hardware_present(true)`
 //! is called by such a driver, no controller exists and every controller operation fails closed.

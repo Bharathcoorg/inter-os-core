@@ -5,8 +5,8 @@
 # ==============================================================================
 # Inter OS — Sovereign Smartphone Hardware Flashing Tool (AArch64 Fastboot Automator)
 # ==============================================================================
-# Flashes or tether-boots Inter OS onto physical smartphone hardware (PinePhone,
-# Qualcomm Snapdragon, Google Pixel, MediaTek Dimensity) using the standard
+# Flashes or tether-boots Inter OS onto physical smartphone hardware (generic
+# Android fastboot targets across mainstream mobile SoC classes) using the standard
 # Android Fastboot protocol (AOSP Boot Image v2).
 #
 # MODES

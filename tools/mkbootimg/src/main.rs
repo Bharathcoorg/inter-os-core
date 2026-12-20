@@ -219,7 +219,7 @@ fn arch_name(machine: u16) -> &'static str {
 /// WHY this exists: an Android boot image targets a physical smartphone, which is
 /// always ARM64. This tool previously packaged whatever file it was handed, so
 /// `qemu/build.ps1` produced `boot.img` from the *x86_64* kernel and then
-/// printed Pixel/PinePhone flash instructions for it. The container was
+/// printed physical-handset flash instructions for it. The container was
 /// well-formed and would have flashed without complaint, and the device would
 /// have failed to boot with no explanation. Reading `e_machine` turns that
 /// silent mismatch into a refusal.
@@ -270,7 +270,7 @@ fn main() {
     println!("============================================================");
     println!("  [Inter OS] Android Boot Image Generator (Fastboot v2)");
     println!("============================================================");
-    println!("Container target: AArch64 physical smartphone (Pixel, PinePhone, Snapdragon)");
+    println!("Container target: AArch64 physical smartphone (generic AArch64 handset)");
     println!("Kernel Binary: {}", kernel_path.display());
     println!("Output Target: {}", out_path.display());
 

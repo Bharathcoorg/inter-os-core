@@ -4,7 +4,7 @@
 //! Sovereign Mobile Wi-Fi 6 (802.11ax / WPA3-SAE) & Ad-Hoc Direct Mesh Station HAL (AArch64)
 //!
 //! This module is an **802.11 protocol codec and capability boundary, not a chipset driver**.
-//! No Broadcom/Qualcomm/MediaTek Wi-Fi silicon is described, addressed, or emulated here, and this
+//! No vendor Wi-Fi silicon is described, addressed, or emulated here, and this
 //! file performs no read or write against `mmio_base`. `mmio_base` is retained only as the bind
 //! point a concrete chipset driver would be written against; until `set_hardware_present(true)` is
 //! called by such a driver, no radio exists and every radio operation fails closed.
@@ -182,7 +182,7 @@ impl WifiController {
             enabled: false,
             hardware_present: false,
             state: WifiStationState::Disconnected,
-            // WHY None: seeding a literal MAC (previously Apple OUI 54:38:12) asserted an identity
+            // WHY None: seeding a literal MAC (previously a vendor-assigned OUI prefix) asserted an identity
             // this device does not have. Without a bound controller there is no address at all.
             current_mac: None,
             channel: 6,

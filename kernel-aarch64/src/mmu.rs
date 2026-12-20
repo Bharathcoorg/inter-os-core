@@ -258,7 +258,7 @@ impl ArmMmu {
                 | DESC_BLOCK
                 | DESC_VALID;
 
-            // Block 8 (0x0100_0000): Allwinner DE2 Display Engine & DSI (2MB) - Device MMIO (PXN + UXN)
+            // Block 8 (0x0100_0000): Vendor display engine & DSI (2MB) - Device MMIO (PXN + UXN)
             L2_TABLE.entries[8] = 0x0100_0000
                 | DESC_AF
                 | DESC_SH_OUTER
@@ -269,7 +269,7 @@ impl ArmMmu {
                 | DESC_BLOCK
                 | DESC_VALID;
 
-            // Block 14 (0x01c0_0000): Allwinner UART0 (0x01c28000), TWI0/I2C0 (0x01c2ac00),
+            // Block 14 (0x01c0_0000): UART0 (0x01c28000), TWI0/I2C0 (0x01c2ac00),
             // GICD (0x01c81000), GICC (0x01c82000) (2MB) - Device MMIO (PXN + UXN)
             L2_TABLE.entries[14] = 0x01c0_0000
                 | DESC_AF
@@ -281,7 +281,7 @@ impl ArmMmu {
                 | DESC_BLOCK
                 | DESC_VALID;
 
-            // Block 15 (0x01e0_0000): Allwinner Clock, Reset, and SysCon Registers (2MB) - Device MMIO (PXN + UXN)
+            // Block 15 (0x01e0_0000): Clock, Reset, and SysCon Registers (2MB) - Device MMIO (PXN + UXN)
             L2_TABLE.entries[15] = 0x01e0_0000
                 | DESC_AF
                 | DESC_SH_OUTER
@@ -314,7 +314,7 @@ impl ArmMmu {
                 | DESC_BLOCK
                 | DESC_VALID;
 
-            // Block 5 (0x00a0_0000): Qualcomm GENI QUP UART (0x00a9_0000) (2MB) - Device MMIO (PXN + UXN)
+            // Block 5 (0x00a0_0000): GENI/QUP-class UART (0x00a9_0000) (2MB) - Device MMIO (PXN + UXN)
             L2_TABLE.entries[5] = 0x00a0_0000
                 | DESC_AF
                 | DESC_SH_OUTER
@@ -325,7 +325,7 @@ impl ArmMmu {
                 | DESC_BLOCK
                 | DESC_VALID;
 
-            // Block 189 (0x17a0_0000): Qualcomm SM8250 GICv3 Distributor (0x17a0_0000) & Redistributors (0x17a6_0000) (2MB) - Device MMIO (PXN + UXN)
+            // Block 189 (0x17a0_0000): GICv3 Distributor (0x17a0_0000) & Redistributors (0x17a6_0000) (2MB) - Device MMIO (PXN + UXN)
             L2_TABLE.entries[189] = 0x17a0_0000
                 | DESC_AF
                 | DESC_SH_OUTER
@@ -339,13 +339,13 @@ impl ArmMmu {
             // Record the identity-mapped device windows so borrowed-MMIO
             // validation accepts them on real boards, not only the QEMU `virt`
             // apertures. These are the same 2 MiB blocks mapped above.
-            register_mmio_window(0x0100_0000, 0x20_0000); // Allwinner DE2 Display Engine & DSI
-            register_mmio_window(0x01c0_0000, 0x20_0000); // Allwinner UART0/TWI0/GIC-400
-            register_mmio_window(0x01e0_0000, 0x20_0000); // Allwinner Clock/Reset/SysCon
+            register_mmio_window(0x0100_0000, 0x20_0000); // Vendor display engine & DSI
+            register_mmio_window(0x01c0_0000, 0x20_0000); // UART0/TWI0/GIC-400
+            register_mmio_window(0x01e0_0000, 0x20_0000); // Clock/Reset/SysCon
             register_mmio_window(0x0800_0000, 0x20_0000); // GICv2 Distributor & CPU interface
             register_mmio_window(0x0900_0000, 0x20_0000); // PrimeCell PL011 UART
-            register_mmio_window(0x00a0_0000, 0x20_0000); // Qualcomm GENI QUP UART
-            register_mmio_window(0x17a0_0000, 0x20_0000); // Qualcomm SM8250 GICv3
+            register_mmio_window(0x00a0_0000, 0x20_0000); // GENI/QUP-class UART
+            register_mmio_window(0x17a0_0000, 0x20_0000); // GICv3
 
             // 5. Configure MAIR_EL1
             #[cfg(target_arch = "aarch64")]
@@ -822,7 +822,7 @@ impl ArmMmu {
             | DESC_BLOCK
             | DESC_VALID;
 
-        // PinePhone A64 MMIO: Block 8 (DE2 Display Engine) (Kernel ONLY, PXN + UXN)
+        // Handset-target MMIO: Block 8 (display engine) (Kernel ONLY, PXN + UXN)
         user_l2.entries[8] = 0x0100_0000
             | DESC_AF
             | DESC_SH_OUTER
@@ -833,7 +833,7 @@ impl ArmMmu {
             | DESC_BLOCK
             | DESC_VALID;
 
-        // PinePhone A64 MMIO: Block 14 (UART0, TWI0, GIC-400) (Kernel ONLY, PXN + UXN)
+        // Handset-target MMIO: Block 14 (UART0, TWI0, GIC-400) (Kernel ONLY, PXN + UXN)
         user_l2.entries[14] = 0x01c0_0000
             | DESC_AF
             | DESC_SH_OUTER
@@ -844,7 +844,7 @@ impl ArmMmu {
             | DESC_BLOCK
             | DESC_VALID;
 
-        // PinePhone A64 MMIO: Block 15 (Clock/SysCon) (Kernel ONLY, PXN + UXN)
+        // Handset-target MMIO: Block 15 (Clock/SysCon) (Kernel ONLY, PXN + UXN)
         user_l2.entries[15] = 0x01e0_0000
             | DESC_AF
             | DESC_SH_OUTER

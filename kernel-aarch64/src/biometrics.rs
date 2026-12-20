@@ -4,7 +4,7 @@
 //! Sovereign Mobile Biometric Authentication & Hardware Fingerprint Enclave HAL (AArch64)
 //!
 //! Provides bare-metal driver support for physical smartphone biometric fingerprint sensors
-//! (Goodix GF3208, FPC1020, Qualcomm 3D Sonic Ultrasonic) mapped at MMIO base `0x090A0000`.
+//! (optical and ultrasonic fingerprint sensor classes) mapped at MMIO base `0x090A0000`.
 //!
 //! Features:
 //! - Secure Enclave Minutiae Extraction & Template Storage

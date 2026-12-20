@@ -2840,7 +2840,7 @@ body[data-theme="cyberdeck_hud"] .device-screen {
 }
 
 /* --------------------------------------------------------------------------
-   Pure Consumer Smartphone Stage & Pixel Chassis
+   Pure Consumer Smartphone Stage & Flagship Chassis
    -------------------------------------------------------------------------- */
 .phone-and-nav-container {
   display: flex;
@@ -3487,7 +3487,7 @@ body.studio-focus-mode .emulator-side-toolbar {
 }
 
 /* =========================================================================
-   In-Screen Modern Smartphone Volume HUD Overlay (Pixel / iOS Style)
+   In-Screen Modern Smartphone Volume HUD Overlay (mainstream handset styling)
    ========================================================================= */
 .screen-volume-hud {
   position: absolute;

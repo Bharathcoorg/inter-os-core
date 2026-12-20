@@ -6,7 +6,7 @@
 //! Provides bare-metal hardware interrupt routing, CPU core affinity,
 //! and priority masking for ARM Cortex-A mobile platforms:
 //! - QEMU `virt`: GICD @ `0x08000000`, GICC @ `0x08010000`
-//! - PinePhone A64 (Allwinner A64): GICD @ `0x01c81000`, GICC @ `0x01c82000`
+//! - Physical handset board: GICD @ `0x01c81000`, GICC @ `0x01c82000`
 
 use crate::fdt::ArmFdtParser;
 use alloc::vec::Vec;
@@ -76,7 +76,7 @@ fn reg_windows_with_sizes(
             address_cells = 2;
             size_cells = 2;
         } else if reg.len() >= 16 {
-            // 32-bit addresses and sizes (Allwinner A64 32-bit SoC bus)
+            // 32-bit addresses and sizes (handset-board 32-bit SoC bus)
             address_cells = 1;
             size_cells = 1;
         } else {
@@ -709,7 +709,7 @@ pub fn is_pe_online(logical_id: usize) -> bool {
     }
 }
 
-/// GICv3 system-register and memory-mapped driver for modern ARM SoCs (e.g. Qualcomm Snapdragon SM8250).
+/// GICv3 system-register and memory-mapped driver for modern ARM SoCs (recent mobile SoC class).
 #[derive(Debug, Clone, Copy)]
 pub struct Gicv3 {
     pub distributor_base: usize,

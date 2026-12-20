@@ -4,7 +4,7 @@
 //! Sovereign Mobile USB Type-C Power Delivery (USB-PD 3.0) & Data Port Lockdown HAL (AArch64)
 //!
 //! Provides bare-metal driver support for physical smartphone USB Type-C Port Controllers
-//! (TCPCI / TCPM, Qualcomm PMIC, Richtek RT1711, TI TPS6598x) mapped at MMIO base `0x090B0000`.
+//! (TCPCI / TCPM, vendor PMIC and USB-PD controller silicon) mapped at MMIO base `0x090B0000`.
 //!
 //! Features:
 //! - USB Type-C CC line orientation & role detection (Sink, Source, Dual-Role DRP)

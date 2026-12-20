@@ -7,8 +7,8 @@
 
 .DESCRIPTION
     Flashes or tether-boots experimental AArch64 builds onto compatible Fastboot/development
-    hardware (PinePhone bring-up targets) using the standard Android Fastboot protocol
-    (AOSP Boot Image v2). Retail Qualcomm/Pixel/MediaTek devices require explicit device trees
+    hardware (physical handset bring-up targets) using the standard Android Fastboot protocol
+    (AOSP Boot Image v2). Retail commercial devices require explicit device trees
     and proprietary vendor firmware not verified in this core repository.
 
 .PARAMETER Mode
