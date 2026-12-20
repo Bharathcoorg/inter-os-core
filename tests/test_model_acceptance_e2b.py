@@ -18,7 +18,7 @@ on the development host, and the suite reads that measurement out of the run
 rather than out of a report. Host-backed is not device-verified: the device proof
 is a separate claim, made only when the same file is installed and generated
 inside the guest. The quantisation blockers are gone -- the engine's decode set is
-[0,1,2,8,12,13,14,35], so this file's TQ2_0 (35) token embedding and FFN
+[0,1,2,8,12,13,14,30,35], so this file's TQ2_0 (35) token embedding and FFN
 matrices now decode, and the F16 per_layer_model_proj is mapped. The file's GRAPH
 is walked as it declares itself: 20 shared key/value layers (15..34), a 256-wide
 per-layer input, no output.weight head, and a logit softcapping of 30.0. The
@@ -78,7 +78,7 @@ LEAD_SECTION = 2_170_403_348
 
 CEILING = 134_213_632                 # per-mapping ceiling, never weakened
 READ_WINDOW = 65_536                  # positioned-read bound, both sides
-MAPPED_DTYPES = [0, 1, 2, 8, 12, 13, 14, 35]  # the engine's DECODE set (inference.rs)
+MAPPED_DTYPES = [0, 1, 2, 8, 12, 13, 14, 30, 35]  # the engine's DECODE set (inference.rs)
 
 # GGML block geometry for PLACEMENT arithmetic: (elements per block, bytes per
 # block). Legacy quants are 32-element blocks; K-quants and TQ are 256-element
@@ -662,7 +662,7 @@ def test_point_05_the_over_ceiling_table_is_row_streamable(gguf):
 
 def test_point_06_dtype_census_and_the_undecodable_tensors(gguf):
     """VERIFIED: census {0:263, 1:1, 2:146, 8:70, 35:61}; every tensor this
-    file declares is DECODABLE -- the decode set is [0,1,2,8,12,13,14,35], so
+    file declares is DECODABLE -- the decode set is [0,1,2,8,12,13,14,30,35], so
     the 61 TQ2_0 tensors (token_embd.weight and the FFN matrices) and the F16
     per_layer_model_proj are all mapped, and the unmapped set is empty. All 541
     tensors are PLACEABLE (the placement table sizes 16 ids including TQ2_0 35),
@@ -1133,7 +1133,7 @@ def test_meta_ceiling_enumeration_can_fail(gguf):
 
 
 def test_meta_refusal_gate_can_fail():
-    """A sixth decode arm, or a refusal replaced by a neighbour's layout, must
+    """A tenth decode arm, or a refusal replaced by a neighbour's layout, must
     trip the refusal detector."""
     inference = read("inference.rs")
     weights = read("weights.rs")

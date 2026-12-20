@@ -99,17 +99,17 @@ use core::mem::size_of;
 /// the descriptors: a name wider than the reader's own window is not comparable.
 pub const MAX_NAME_BYTES: usize = crate::gguf::MAX_TENSOR_NAME_LEN;
 
-/// The eight quantisations `gemv` and `embedding_row_into` know the byte layout of:
-/// dtype ids 0 (F32), 1 (F16), 2 (Q4_0), 8 (Q8_0), 12 (Q4_K), 13 (Q5_K), 14 (Q6_K)
-/// and 35 (TQ2_0).
+/// The nine quantisations `gemv` and `embedding_row_into` know the byte layout of:
+/// dtype ids 0 (F32), 1 (F16), 2 (Q4_0), 8 (Q8_0), 12 (Q4_K), 13 (Q5_K), 14 (Q6_K),
+/// 30 (BF16) and 35 (TQ2_0).
 ///
 /// WHY the decode layouts are a list and not a table: the engine's arithmetic is
 /// the authority for reading a row, and a loader that carried its own decode table
 /// could disagree with it about a block's width without either one saying so. The
 /// row sizes are asked for through `quantised_row_bytes`, which returns `None` for
 /// anything else, and `None` becomes `LoadError::UnsupportedDtype` naming the tensor
-/// and the number. A dtype outside those eight -- Q4_1, Q5_0, Q5_1, Q8_1, Q2_K,
-/// Q3_K, Q8_K and BF16 are the ones the GGML format names and this engine has no row
+/// and the number. A dtype outside those nine -- Q4_1, Q5_0, Q5_1, Q8_1, Q2_K,
+/// Q3_K and Q8_K are the ones the GGML format names and this engine has no row
 /// layout for -- is refused outright rather than read with a neighbour's scale bytes,
 /// so the count above is what this build can decode and not what the format has room
 /// for.
@@ -206,7 +206,7 @@ impl From<InferenceError> for LoadError {
 /// WHY this lives here and covers more than the engine decodes: the descriptor walk
 /// has to size a payload to place it and bound its read, and a published file may
 /// quantise a tensor in a layout the engine does not decode (Q4_1, Q5_0, Q5_1,
-/// Q8_1, Q2_K, Q3_K, Q8_K, BF16). Sizing those from the format's own block
+/// Q8_1, Q2_K, Q3_K, Q8_K). Sizing those from the format's own block
 /// geometry lets the table be walked and the unsupported ones refused by number at
 /// the read, instead of the walk dying on the first descriptor it cannot size. This
 /// is placement arithmetic only -- it never dequantises a row, and `None` for an id
@@ -4082,6 +4082,11 @@ pub mod tests {
         assert_eq!(quantised_row_bytes(0, 768), Some(3072));
         assert_eq!(quantised_row_bytes(2, 768), Some(432));
         assert_eq!(quantised_row_bytes(12, 768), Some(432));
+        // BF16 is two bytes an element, the row shape F16 has, at the two
+        // widths the reference conversion runs at: the family's 512-wide
+        // stream, and its per-layer projection's own 512-element row.
+        assert_eq!(quantised_row_bytes(30, 768), Some(1536));
+        assert_eq!(quantised_row_bytes(30, 512), Some(1024));
         // Q4_1 has no layout in this engine and is refused by number, not read as
         // Q4_0 or Q8_0 with a neighbour's block width.
         assert_eq!(quantised_row_bytes(3, 768), None);
@@ -7051,6 +7056,308 @@ pub mod tests {
             table.blocks_stated(),
             0,
             "a block index that does not fit a machine word stated a block"
+        );
+    }
+
+    /// Resolves a published EmbeddingGemma 2 artifact by exact file name, the
+    /// way `real_model_paths` resolves its own: an environment variable naming
+    /// the file first, then the depot directories this crate's cases search.
+    ///
+    /// WHY a local resolver and not the family's: `real_model_paths` prefers the
+    /// Q4_K_XL conversion of the family, and these cases need each file by name --
+    /// the reference conversion's bytes are the reason the BF16 case exists, and
+    /// the cross-check below names the admitted conversion it compares against.
+    /// Accepting whichever of the family's two files is present would make the
+    /// case measure a file it does not name.
+    fn resolve_eg2_artifact(named_var: &str, file_name: &str) -> Option<rust_std::string::String> {
+        if let Ok(named) = rust_std::env::var(named_var) {
+            if rust_std::path::Path::new(&named).exists() {
+                return Some(named);
+            }
+        }
+        for directory in [
+            "../../models",
+            "../../target/verify/models",
+            "models",
+            "target/verify/models",
+        ] {
+            let candidate = rust_std::format!("{directory}/{file_name}");
+            if rust_std::path::Path::new(&candidate).exists() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// The reference conversion of the published EmbeddingGemma 2, read through
+    /// the BF16 layout this module's engine gained.
+    ///
+    /// WHAT THIS IS: the development host running the shipping engine over the
+    /// ggml-org reference conversion `embeddinggemma-2-Q8_0.gguf` -- the file the
+    /// catalogue holds at `artifact-only` because its `per_layer_model_proj.weight`
+    /// is stored as BF16 (dtype 30), the one tensor this engine had no row layout
+    /// for. It is NOT the guest: nothing here is a device execution, and the run
+    /// is labelled host-backed wherever it is reported.
+    ///
+    /// WHAT IT PROVES: the tensor the catalogue refused by number is placed, read
+    /// and dequantised by the engine's own arithmetic -- the projection's own
+    /// descriptor byte count agrees with the BF16 row width, one row decodes to
+    /// finite non-zero values, the family's graph runs over the file's bytes, and
+    /// the 768-wide vector is finite and L2-normalised.
+    ///
+    /// CROSS-CHECK: when the admitted Q4_K_XL conversion of the same published
+    /// model is also on this host, the same prompt over both files gives two
+    /// vectors and their cosine over all 768 components is reported: the same
+    /// model at two quantisations, so the number is the quantisation gap and not
+    /// a different graph answering.
+    ///
+    /// GATING: absent file -> print "NOT VERIFIED" and skip (return), never panic,
+    /// so the suite stays green on a machine without the published weights.
+    #[test]
+    fn the_reference_conversion_bf16_projection_reads_and_answers() {
+        let Some(path) =
+            resolve_eg2_artifact("INTEROS_REAL_GGUF_EG2_REF_PATH", "embeddinggemma-2-Q8_0.gguf")
+        else {
+            rust_std::println!(
+                "NOT VERIFIED: no reference-conversion EmbeddingGemma 2 file found (set \
+                 INTEROS_REAL_GGUF_EG2_REF_PATH or place embeddinggemma-2-Q8_0.gguf under \
+                 models). Skipping the BF16 projection run."
+            );
+            return;
+        };
+
+        // The published tokenizer's own sequence for the text `hi`, unless the
+        // caller names another one -- the same variable and the same default the
+        // family's case in `inference` runs, so the two files are compared on the
+        // same input.
+        let prompt: Vec<u32> = match rust_std::env::var("INTEROS_EG2_PROMPT") {
+            Ok(named) => named
+                .split(',')
+                .map(|part| {
+                    part.trim().parse::<u32>().unwrap_or_else(|error| {
+                        panic!("INTEROS_EG2_PROMPT holds a token that is not a number: {error}")
+                    })
+                })
+                .collect(),
+            Err(_) => rust_std::vec![2u32, 2202, 1],
+        };
+
+        // 1. The descriptor table, and the projection's own descriptor: dtype 30,
+        // 12,288 rows of 512 elements, and a byte count that is exactly the BF16
+        // row width times the rows -- the file's statement and the engine's
+        // geometry agreeing on the tensor the catalogue refused.
+        let (table, prefix, prefix_bytes) = walk_the_installed_table(&path)
+            .unwrap_or_else(|why| panic!("the descriptor table of {path} never walked: {why}"));
+        let projection_entry = table
+            .find(TENSOR_PER_LAYER_MODEL_PROJ.as_bytes())
+            .unwrap_or_else(|| panic!("{path} states no per_layer_model_proj.weight"));
+        assert_eq!(
+            projection_entry.dtype, 30,
+            "the reference conversion stores the projection as BF16"
+        );
+        assert_eq!(
+            (projection_entry.cols, projection_entry.rows),
+            (512, 12288),
+            "the projection's declared shape is not the family's"
+        );
+        let bf16_row = quantised_row_bytes(30, projection_entry.cols as usize)
+            .expect("BF16 rows size") as u64;
+        assert_eq!(
+            projection_entry.byte_len,
+            projection_entry.rows * bf16_row,
+            "the descriptor's own byte count disagrees with the BF16 row width"
+        );
+        rust_std::println!(
+            "TABLE: {} descriptors over {} prefix bytes; per_layer_model_proj.weight is \
+             dtype {} (BF16), {} rows x {} cols, {} bytes -- the tensor the catalogue \
+             refused by number",
+            table.count(),
+            prefix_bytes,
+            projection_entry.dtype,
+            projection_entry.rows,
+            projection_entry.cols,
+            projection_entry.byte_len,
+        );
+
+        // 2. The graph is priced from the file. The host has no device memory
+        // telemetry, so the budgets are stated here, as the family's case in
+        // `inference` states them.
+        let mut info_stream = crate::gguf::GgufStream::from_slice(&prefix);
+        let info = crate::gguf::read_model_info_stream(&mut info_stream)
+            .unwrap_or_else(|error| panic!("{path} did not configure the engine: {error:?}"));
+        let depth = if prompt.len() > 64 { prompt.len() } else { 64 };
+        let config = ModelConfig::from_gguf_against(
+            &info,
+            depth,
+            2 * 1024 * 1024 * 1024,
+            2 * 1024 * 1024 * 1024,
+        )
+        .unwrap_or_else(|error| panic!("{path} was refused by the engine config: {error:?}"));
+        assert_eq!(
+            config.family,
+            crate::inference::GraphFamily::GemmaEmbedding2,
+            "the file is not this family"
+        );
+        assert_eq!(config.hidden_dim, 512, "the family's stream is 512-wide");
+        assert_eq!(config.embedding_length_out, Some(768), "the file projects to 768");
+        assert_eq!(config.num_layers, 24, "the file states 24 blocks");
+
+        // 3. The projection itself: read whole, one row decoded by the shipping
+        // reader. The decode is exact by construction -- the value bits in the
+        // top half of each f32 -- so a row read with the right layout is finite
+        // and not all zero; a row read with a neighbour's layout would be noise
+        // either way, which is why the magnitudes are printed and not asserted.
+        let source = HostFileSource {
+            file: rust_std::fs::File::open(&path)
+                .unwrap_or_else(|error| panic!("{path} could not be opened: {error}")),
+        };
+        let mut reader = WeightReader::new(table, source);
+        let mut projection: Vec<u8> = Vec::new();
+        let (projection_dtype, rows, cols) = reader
+            .load_per_layer_model_projection(&mut projection)
+            .expect("the BF16 projection reads -- this is the refusal the increment removes");
+        assert_eq!((projection_dtype, rows, cols), (30, 12288, 512));
+        let row_bytes = quantised_row_bytes(30, cols).expect("BF16 rows size");
+        let mut decoded = rust_std::vec![0.0f32; cols];
+        embedding_row_into(&projection[..row_bytes], 30, 1.0, &mut decoded)
+            .expect("the first BF16 projection row decodes");
+        assert!(
+            decoded.iter().all(|v| v.is_finite()),
+            "a decoded BF16 row holds a non-finite value"
+        );
+        assert!(
+            decoded.iter().any(|v| *v != 0.0),
+            "the decoded BF16 row is all zero"
+        );
+        rust_std::println!(
+            "PROJECTION: dtype {projection_dtype}, {rows} rows x {cols} cols, {row_bytes} bytes \
+             a row; first four weights of row 0: {:.6}, {:.6}, {:.6}, {:.6}",
+            decoded[0], decoded[1], decoded[2], decoded[3],
+        );
+
+        // 4. The whole graph over the file's bytes, block by block.
+        let final_norm = reader
+            .load_final_norm(config.hidden_dim)
+            .unwrap_or_else(|error| panic!("output_norm reads: {error:?}"));
+        let mut scratch = Scratch::new(&config).expect("the run's scratch is under budget");
+        let mut kv_cache = KvCache::new(&config).expect("the run's cache is under budget");
+        let mut out: Vec<f32> = rust_std::vec![0.0f32; 768];
+        let mut row: Vec<u8> = Vec::new();
+        let started = rust_std::time::Instant::now();
+        let (report, head_applied) = run_streamed_embedding(
+            &mut reader,
+            &config,
+            &prompt,
+            &mut scratch,
+            &mut kv_cache,
+            &final_norm,
+            &mut row,
+            &mut out,
+        )
+        .unwrap_or_else(|error| panic!("the reference conversion failed to run the graph: {error:?}"));
+        assert!(head_applied, "the file's output projection was not applied");
+        assert_eq!(report.positions, prompt.len());
+        assert_eq!(report.blocks_run, prompt.len() * config.num_layers);
+        assert_eq!(out.len(), 768, "the embedding is not 768-wide");
+        assert!(
+            out.iter().all(|v| v.is_finite()),
+            "the embedding holds a non-finite value"
+        );
+        let mut sq = 0.0f64;
+        for &v in out.iter() {
+            sq += v as f64 * v as f64;
+        }
+        assert!(
+            (sq - 1.0).abs() < 0.01,
+            "the embedding is not L2-normalised (squared length {sq})"
+        );
+        rust_std::println!(
+            "REAL EMBEDDING (host-backed, NOT guest): prompt {prompt:?}, {} positions x {} \
+             blocks, {} tensors, {} bytes read, output projection applied, in {:?}, first \
+             four components [{:.6}, {:.6}, {:.6}, {:.6}], squared length {:.7}",
+            report.positions,
+            config.num_layers,
+            report.tensors_read,
+            report.bytes_read,
+            started.elapsed(),
+            out[0],
+            out[1],
+            out[2],
+            out[3],
+            sq,
+        );
+
+        // 5. The cross-check: the admitted Q4_K_XL conversion of the same
+        // published model, the same prompt, and the cosine between the two
+        // vectors over all 768 components. Same model, two quantisations, so the
+        // number is the quantisation gap and not a different graph answering.
+        let Some(xl_path) =
+            resolve_eg2_artifact("INTEROS_REAL_GGUF_EG2_XL_PATH", "embeddinggemma-2-UD-Q4_K_XL.gguf")
+        else {
+            rust_std::println!(
+                "CROSS-CHECK: embeddinggemma-2-UD-Q4_K_XL.gguf is not on this host; the \
+                 BF16 run stands on its own numbers above."
+            );
+            return;
+        };
+        let (xl_table, xl_prefix, _) = walk_the_installed_table(&xl_path)
+            .unwrap_or_else(|why| panic!("the descriptor table of {xl_path} never walked: {why}"));
+        let mut xl_info_stream = crate::gguf::GgufStream::from_slice(&xl_prefix);
+        let xl_info = crate::gguf::read_model_info_stream(&mut xl_info_stream)
+            .unwrap_or_else(|error| panic!("{xl_path} did not configure the engine: {error:?}"));
+        let xl_config = ModelConfig::from_gguf_against(
+            &xl_info,
+            depth,
+            2 * 1024 * 1024 * 1024,
+            2 * 1024 * 1024 * 1024,
+        )
+        .unwrap_or_else(|error| panic!("{xl_path} was refused by the engine config: {error:?}"));
+        assert_eq!(
+            (xl_config.hidden_dim, xl_config.num_layers, xl_config.embedding_length_out),
+            (config.hidden_dim, config.num_layers, config.embedding_length_out),
+            "the two files are not the same model"
+        );
+        let xl_source = HostFileSource {
+            file: rust_std::fs::File::open(&xl_path)
+                .unwrap_or_else(|error| panic!("{xl_path} could not be opened: {error}")),
+        };
+        let mut xl_reader = WeightReader::new(xl_table, xl_source);
+        let xl_final_norm = xl_reader
+            .load_final_norm(xl_config.hidden_dim)
+            .unwrap_or_else(|error| panic!("output_norm reads: {error:?}"));
+        let mut xl_scratch = Scratch::new(&xl_config).expect("the run's scratch is under budget");
+        let mut xl_kv_cache = KvCache::new(&xl_config).expect("the run's cache is under budget");
+        let mut xl_out: Vec<f32> = rust_std::vec![0.0f32; 768];
+        let mut xl_row: Vec<u8> = Vec::new();
+        run_streamed_embedding(
+            &mut xl_reader,
+            &xl_config,
+            &prompt,
+            &mut xl_scratch,
+            &mut xl_kv_cache,
+            &xl_final_norm,
+            &mut xl_row,
+            &mut xl_out,
+        )
+        .unwrap_or_else(|error| panic!("the Q4_K_XL conversion failed to run the graph: {error:?}"));
+        let mut dot = 0.0f64;
+        let mut own_sq = 0.0f64;
+        let mut xl_sq = 0.0f64;
+        for index in 0..768 {
+            dot += out[index] as f64 * xl_out[index] as f64;
+            own_sq += out[index] as f64 * out[index] as f64;
+            xl_sq += xl_out[index] as f64 * xl_out[index] as f64;
+        }
+        let cosine = dot / (own_sq.sqrt() * xl_sq.sqrt());
+        rust_std::println!(
+            "CROSS-CHECK: cosine over all 768 components between the BF16 reference \
+             conversion's vector and the Q4_K_XL conversion's, same prompt {prompt:?}: \
+             {cosine:.6} (same model, two quantisations)"
+        );
+        assert!(
+            cosine > 0.99,
+            "the two conversions of the same model disagree beyond the quantisation gap \
+             (cosine {cosine})"
         );
     }
 }

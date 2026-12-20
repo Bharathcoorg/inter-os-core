@@ -16,7 +16,7 @@ previous-generation model that must never be presented as this one.
 
 HONESTY RULE: point 14 (end-to-end embedding generation) is VERIFIED as a
 host-backed measurement, and the device claim is not made here. The quantisation
-blockers are gone -- the engine's decode set is [0,1,2,8,12,13,14,35], so this
+blockers are gone -- the engine's decode set is [0,1,2,8,12,13,14,30,35], so this
 file's Q5_K (13) and Q6_K (14) tensors are mapped and the unmapped set is empty
 -- and the graph blockers are gone with the engine work that followed: this
 family's per-layer inputs (a 512-wide projection of the token's own embedding,
@@ -84,7 +84,7 @@ LEAD_SECTION = 159_907_491
 
 CEILING = 134_213_632                 # per-mapping ceiling, never weakened
 READ_WINDOW = 65_536                  # positioned-read bound, both sides
-MAPPED_DTYPES = [0, 1, 2, 8, 12, 13, 14, 35]  # the engine's DECODE set (inference.rs)
+MAPPED_DTYPES = [0, 1, 2, 8, 12, 13, 14, 30, 35]  # the engine's DECODE set (inference.rs)
 
 # GGML block geometry for PLACEMENT arithmetic: (elements per block, bytes per
 # block). Legacy quants are 32-element blocks; K-quants and TQ are 256-element
@@ -557,7 +557,7 @@ def test_point_05_placement_geometry_is_not_the_decode_set(gguf):
 
     weights.rs's `ggml_block_geometry` sizes sixteen dtype ids for placement
     arithmetic (including Q5_K 13 and Q6_K 14), while row decoding goes through
-    the engine's eight-id `quantised_row_bytes`. Every EG2 tensor's delta matches
+    the engine's nine-id `quantised_row_bytes`. Every EG2 tensor's delta matches
     the placement geometry -- so the walk can place all 413 tensors -- and every
     dtype the file declares is in the decode set, so none of them is refused.
     """
@@ -579,7 +579,7 @@ def test_point_05_placement_geometry_is_not_the_decode_set(gguf):
 
 def test_point_06_dtype_census_and_the_undecodable_tensors(gguf):
     """VERIFIED: census {0:194, 8:48, 12:169, 13:1, 14:1}; every tensor this
-    file declares is DECODABLE -- the decode set is [0,1,2,8,12,13,14,35], so
+    file declares is DECODABLE -- the decode set is [0,1,2,8,12,13,14,30,35], so
     the Q6_K `output.weight` (14) and the Q5_K `per_layer_model_proj.weight` (13)
     are mapped and the unmapped set is empty.
 
@@ -1013,7 +1013,7 @@ def test_meta_wrong_block_table_can_fail(gguf):
 
 
 def test_meta_refusal_gate_can_fail():
-    """A sixth decode arm, or a refusal replaced by a neighbour's layout, must
+    """A tenth decode arm, or a refusal replaced by a neighbour's layout, must
     trip the refusal detector."""
     inference = read("inference.rs")
     weights = read("weights.rs")

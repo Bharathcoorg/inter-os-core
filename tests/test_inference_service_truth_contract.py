@@ -3382,11 +3382,11 @@ def test_the_engine_header_names_every_quantisation_it_decodes():
     """The engine's own header names the quantisations its arithmetic decodes.
 
     The header listed five -- F32, F16, Q4_0, Q8_0 and Q4_K -- while `gemv`,
-    `quantised_row_bytes` and `embedding_row_into` each carry eight arms: the
-    three k-quants and TQ2_0 were added to the arithmetic and the sentence a
-    reader opens first was never told. Understating is not harmless in the
-    direction it seems: the next contributor reads the header, concludes three
-    layouts are missing, and writes them a second time.
+    `quantised_row_bytes` and `embedding_row_into` each carried eight arms at
+    the time: the three k-quants and TQ2_0 were added to the arithmetic and
+    the sentence a reader opens first was never told. Understating is not
+    harmless in the direction it seems: the next contributor reads the header,
+    concludes three layouts are missing, and writes them a second time.
 
     WHY the header and not a test file: the header is the claim, `gemv`'s match is
     the fact, and the two are held apart by nothing else in the tree. A pin here
@@ -3396,9 +3396,9 @@ def test_the_engine_header_names_every_quantisation_it_decodes():
     header = module_header(inference)
     decoded = gemv_dtype_ids(inference)
 
-    assert len(decoded) == 8, (
+    assert len(decoded) == 9, (
         f"`gemv` decodes {len(decoded)} quantisations ({decoded}); this gate "
-        "reads an eight-arm engine and its own fixture no longer matches"
+        "reads a nine-arm engine and its own fixture no longer matches"
     )
     assert ids_named(header, decoded) == decoded, (
         "the engine's module header does not name every quantisation `gemv` "
@@ -3432,13 +3432,13 @@ def test_the_engine_header_quantisation_gate_can_fail():
     assert ids_named(header, decoded) == decoded
 
     shortened = inference.replace(
-        "F16 (1), Q4_0 (2), Q8_0 (8), Q4_K (12), Q5_K (13),\n//!   Q6_K (14) and TQ2_0 (35).",
+        "F16 (1), Q4_0 (2), Q8_0 (8), Q4_K (12), Q5_K (13),\n//!   Q6_K (14), BF16 (30) and TQ2_0 (35).",
         "F16, Q4_0, Q8_0 and Q4_K to F32); any other type id is refused by number.",
         1,
     )
     assert shortened != inference, "the header's id list moved; this fixture is stale"
     assert ids_named(module_header(shortened), decoded) != decoded, (
-        "a header naming five of eight quantisations would still pass the gate"
+        "a header naming five of nine quantisations would still pass the gate"
     )
 
 
@@ -3453,10 +3453,10 @@ def test_the_quantisation_claim_gate_can_fail():
     weights = read("weights.rs")
     ids = mapped_dtype_ids(inference)
 
-    # 1. The claim as it shipped: nine named over an eight-id engine.
-    inflated = weights.replace("The eight quantisations", "The nine quantisations", 1)
-    assert inflated != weights, "the reader's count sentence moved; this fixture is stale"
-    claimed, _ = quantisation_claim(inflated)
+    # 1. The claim taken down by one: eight named over a nine-id engine.
+    deflated = weights.replace("The nine quantisations", "The eight quantisations", 1)
+    assert deflated != weights, "the reader's count sentence moved; this fixture is stale"
+    claimed, _ = quantisation_claim(deflated)
     assert claimed != len(ids), (
         "claiming eight over the ids the engine maps no longer parts the two numbers"
     )
@@ -3480,7 +3480,7 @@ def test_the_quantisation_claim_gate_can_fail():
     # 3. The count stays right while the enumeration goes: the reader would be
     # back to asserting a number a reader cannot check.
     unlisted = weights.replace(
-        "dtype ids 0 (F32), 1 (F16), 2 (Q4_0), 8 (Q8_0), 12 (Q4_K), 13 (Q5_K), 14 (Q6_K)\n/// and 35 (TQ2_0).",
+        "dtype ids 0 (F32), 1 (F16), 2 (Q4_0), 8 (Q8_0), 12 (Q4_K), 13 (Q5_K), 14 (Q6_K),\n/// 30 (BF16) and 35 (TQ2_0).",
         "the dtype ids the engine names",
         1,
     )
@@ -3502,7 +3502,7 @@ def test_the_quantisation_claim_gate_can_fail():
 
     # None of those faults are in the service as it stands.
     claimed, paragraph = quantisation_claim(weights)
-    assert claimed == len(ids) == 8 and ids == [0, 1, 2, 8, 12, 13, 14, 35]
+    assert claimed == len(ids) == 9 and ids == [0, 1, 2, 8, 12, 13, 14, 30, 35]
     assert ids_named(paragraph, ids) == ids
     assert DECODE_REFUSAL.search(paragraph)
 

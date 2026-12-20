@@ -13,15 +13,16 @@
 //! one `aid` holds, and no other daemon in the crate reaches a path that
 //! allocates.
 //! Implements real tensor operations:
-//! - Dequantization to F32 of the eight quantisations this engine has a row
+//! - Dequantization to F32 of the nine quantisations this engine has a row
 //!   layout for -- F32 (0), F16 (1), Q4_0 (2), Q8_0 (8), Q4_K (12), Q5_K (13),
-//!   Q6_K (14) and TQ2_0 (35). `quantised_row_bytes`, `embedding_row_into` and
-//!   `gemv` each carry the same eight ids and refuse anything else by number
-//!   (`InferenceError::UnsupportedQuantization`), so the list above is what this
-//!   build decodes and not a sample of it. The GGML format numbers sixteen; the
-//!   eight it names that this engine cannot read (Q4_1, Q5_0, Q5_1, Q8_1, Q2_K,
-//!   Q3_K, Q8_K, BF16) are sized by `weights::ggml_block_geometry` for descriptor
-//!   placement only and are never dequantised there.
+//!   Q6_K (14), BF16 (30) and TQ2_0 (35). `quantised_row_bytes`,
+//!   `embedding_row_into` and `gemv` each carry the same nine ids and refuse
+//!   anything else by number (`InferenceError::UnsupportedQuantization`), so the
+//!   list above is what this build decodes and not a sample of it. The GGML
+//!   format numbers more; the ids it names that this engine cannot read (Q4_1,
+//!   Q5_0, Q5_1, Q8_1, Q2_K, Q3_K, Q8_K) are sized by
+//!   `weights::ggml_block_geometry` for descriptor placement only and are never
+//!   dequantised there.
 //! - Matrix-vector multiplication (GEMV) with on-the-fly row dequantization
 //! - RMSNorm (Root Mean Square Layer Normalization)
 //! - RoPE (Rotary Positional Embeddings), in the pairing the file's own
@@ -189,8 +190,8 @@ pub enum InferenceError {
     /// The GGML type id the tensor declares. Only the ids `gemv` dequantizes reach
     /// the arithmetic, so a type whose layout the engine has not been given
     /// authoritatively is refused by number instead of read with a guess.
-    /// Q4_K, Q5_K, Q6_K and TQ2_0 are the K-quant ids it knows; Q4_1, Q5_0, Q5_1,
-    /// Q8_1, Q2_K, Q3_K, Q8_K and BF16 are not among them.
+    /// Q4_K, Q5_K, Q6_K, BF16 and TQ2_0 are ids it knows; Q4_1, Q5_0, Q5_1,
+    /// Q8_1, Q2_K, Q3_K and Q8_K are not among them.
     UnsupportedQuantization(u32),
     CorruptedWeights,
     BufferTooSmall,
@@ -593,6 +594,19 @@ pub fn f16_to_f32(h: u16) -> f32 {
         let mant32 = mant << 13;
         f32::from_bits((sign << 31) | (exp32 << 23) | mant32)
     }
+}
+
+/// Converts brain float (bf16) to single-precision float (f32).
+///
+/// WHY this is a shift and not an exponent walk: bf16 carries f32's own
+/// eight-bit exponent and a seven-bit mantissa, so the conversion is the
+/// value bits moved into the top half of an f32. It is exact for every
+/// finite value, for both zeros, for both infinities and for NaN -- the
+/// payload moves with the bits, the quiet bit included -- and there is no
+/// rounding and no denormal case to get wrong twice: the bits that are
+/// there move, and the bits that are not are zero.
+pub fn bf16_to_f32(h: u16) -> f32 {
+    f32::from_bits((h as u32) << 16)
 }
 
 // -----------------------------------------------------------------------------
@@ -2144,6 +2158,55 @@ pub fn gemv(
                         }
                     }
                     sum += d * block_sum;
+                }
+                out[i] = sum;
+            }
+            Ok(())
+        }
+        // GGML_TYPE_BF16: the same row shape F16 carries -- two bytes an
+        // element, no blocks, no scales -- and the same on-the-fly decode into
+        // the dot product. The decode is exact, so the only difference this
+        // path can have against reading the row element by element is the
+        // summation order the chunking gives it.
+        30 => {
+            let row_stride_bytes = cols.checked_mul(2).ok_or(InferenceError::CorruptedWeights)?;
+            let needed = rows
+                .checked_mul(row_stride_bytes)
+                .ok_or(InferenceError::CorruptedWeights)?;
+            if w_bytes.len() < needed {
+                return Err(InferenceError::CorruptedWeights);
+            }
+            for i in 0..rows {
+                // WHY the report is here: one row of this loop is the smallest
+                // unit of work the engine does, and a whole matrix-vector
+                // product is long enough on an emulated device for the kernel
+                // to declare this service dead while it is still multiplying.
+                crate::report_inference_liveness();
+                let row_slice = &w_bytes[i * row_stride_bytes..(i + 1) * row_stride_bytes];
+                let mut sum = 0.0f32;
+                let mut j = 0usize;
+                while j + 32 <= cols {
+                    let mut w_tmp = [0.0f32; 32];
+                    for k in 0..32 {
+                        let h = u16::from_le_bytes([row_slice[(j + k) * 2], row_slice[(j + k) * 2 + 1]]);
+                        w_tmp[k] = bf16_to_f32(h);
+                    }
+                    sum += f32_dot(&w_tmp, &x[j..j + 32]);
+                    j += 32;
+                }
+                while j + 8 <= cols {
+                    let mut w_tmp = [0.0f32; 8];
+                    for k in 0..8 {
+                        let h = u16::from_le_bytes([row_slice[(j + k) * 2], row_slice[(j + k) * 2 + 1]]);
+                        w_tmp[k] = bf16_to_f32(h);
+                    }
+                    sum += f32_dot(&w_tmp, &x[j..j + 8]);
+                    j += 8;
+                }
+                while j < cols {
+                    let h = u16::from_le_bytes([row_slice[j * 2], row_slice[j * 2 + 1]]);
+                    sum += bf16_to_f32(h) * x[j];
+                    j += 1;
                 }
                 out[i] = sum;
             }
@@ -5341,6 +5404,9 @@ pub fn quantised_row_bytes(dtype: u32, width: usize) -> Option<usize> {
         12 => blocks(Q4_K_WEIGHTS, Q4_K_BLOCK_BYTES),
         13 => blocks(Q5_K_WEIGHTS, Q5_K_BLOCK_BYTES),
         14 => blocks(Q6_K_WEIGHTS, Q6_K_BLOCK_BYTES),
+        // GGML_TYPE_BF16: two bytes an element, the row shape F16 has -- no
+        // blocks, no scales, nothing that can straddle a row boundary.
+        30 => width.checked_mul(2),
         35 => blocks(TQ2_0_WEIGHTS, TQ2_0_BLOCK_BYTES),
         _ => None,
     }
@@ -5383,6 +5449,20 @@ pub fn embedding_row_into(
             for (j, slot) in out.iter_mut().enumerate() {
                 let at = j * 2;
                 *slot = f16_to_f32(u16::from_le_bytes([raw[at], raw[at + 1]])) * scale;
+            }
+            Ok(())
+        }
+        // GGML_TYPE_BF16: the row is the value bits in the top half of each
+        // f32, so the decode is the same shift `bf16_to_f32` performs, per
+        // element, and the scale is applied the way every other arm's is.
+        30 => {
+            let count = out.len();
+            if raw.len() < count.saturating_mul(2) {
+                return Err(InferenceError::CorruptedWeights);
+            }
+            for (j, slot) in out.iter_mut().enumerate() {
+                let at = j * 2;
+                *slot = bf16_to_f32(u16::from_le_bytes([raw[at], raw[at + 1]])) * scale;
             }
             Ok(())
         }
@@ -8286,12 +8366,12 @@ pub mod tests {
     /// everything outside the set -- refused by number, never read with a
     /// neighbour's block width.
     #[test]
-    fn the_engine_maps_exactly_eight_dtype_ids_and_refuses_the_rest_by_number() {
-        // 0 F32, 1 F16, 2 Q4_0, 8 Q8_0, 12 Q4_K, 13 Q5_K, 14 Q6_K, 35 TQ2_0.
-        // Q4_1 (3), Q5_0 (6), Q5_1 (7), Q8_1 (9), Q2_K (10), Q3_K (11), Q8_K (15)
-        // and BF16 (30) are ids the GGML format names that no arithmetic in this
-        // service reads.
-        let mapped = [0u32, 1, 2, 8, 12, 13, 14, 35];
+    fn the_engine_maps_exactly_nine_dtype_ids_and_refuses_the_rest_by_number() {
+        // 0 F32, 1 F16, 2 Q4_0, 8 Q8_0, 12 Q4_K, 13 Q5_K, 14 Q6_K, 30 BF16,
+        // 35 TQ2_0. Q4_1 (3), Q5_0 (6), Q5_1 (7), Q8_1 (9), Q2_K (10), Q3_K
+        // (11) and Q8_K (15) are ids the GGML format names that no arithmetic
+        // in this service reads.
+        let mapped = [0u32, 1, 2, 8, 12, 13, 14, 30, 35];
         let mut answered: Vec<u32> = Vec::new();
         for dtype in 0..=64u32 {
             if quantised_row_bytes(dtype, 768).is_some() {
@@ -10533,6 +10613,102 @@ pub mod tests {
         let mut out = alloc::vec![0f32; 1];
         gemv(&zero, 14, &x, &mut out, 1, 256).expect("q6_k gemv");
         assert_eq!(out[0], 0.0);
+    }
+
+    /// BF16 sizes as two bytes an element and decodes exactly by a
+    /// sixteen-bit shift: the layout the reference conversion's
+    /// `per_layer_model_proj.weight` is stored in, checked against bit
+    /// patterns whose f32 values are known here rather than against this
+    /// code's own output.
+    #[test]
+    fn bf16_rows_size_and_decode_exactly_by_a_sixteen_bit_shift() {
+        // The sizing: a BF16 row is two bytes an element, the shape F16 has,
+        // at the two widths the reference conversion runs at -- 768 the
+        // predecessor file's stream width, 512 the reference conversion's
+        // per-layer projection row.
+        assert_eq!(quantised_row_bytes(30, 768), Some(1536));
+        assert_eq!(quantised_row_bytes(30, 512), Some(1024));
+        assert_eq!(quantised_row_bytes(30, 0), Some(0));
+
+        // The conversion itself, on the bit patterns whose f32 values are
+        // known: 1.0 is 0x3F800000, so bf16 0x3F80; -2.0 is 0xC0000000, so
+        // 0xC000; 0.5 is 0x3F000000, so 0x3F00. The special values move their
+        // payload with them: both infinities, and a NaN whose quiet bit and
+        // payload survive the shift.
+        assert_eq!(bf16_to_f32(0x3F80), 1.0f32);
+        assert_eq!(bf16_to_f32(0xC000), -2.0f32);
+        assert_eq!(bf16_to_f32(0x3F00), 0.5f32);
+        assert_eq!(bf16_to_f32(0x0000), 0.0f32);
+        assert!(!bf16_to_f32(0x0000).is_sign_negative());
+        assert!(bf16_to_f32(0x8000).is_sign_negative());
+        assert_eq!(bf16_to_f32(0x7F80), f32::INFINITY);
+        assert_eq!(bf16_to_f32(0xFF80), f32::NEG_INFINITY);
+        assert!(bf16_to_f32(0x7FC1).is_nan());
+        assert_eq!(bf16_to_f32(0x7FC1).to_bits(), 0x7FC10000u32);
+
+        // A row of known values, decoded by the shipping reader: the bytes are
+        // the u16 LE forms of the patterns above, and the decoded floats are
+        // their f32 forms, bit for bit. The scale is applied the way every
+        // other layout's is.
+        let row: [u8; 8] = [
+            0x80, 0x3F, //  1.0
+            0x00, 0xC0, // -2.0
+            0x00, 0x3F, //  0.5
+            0x00, 0x00, //  0.0
+        ];
+        let mut stream = [0.0f32; 4];
+        embedding_row_into(&row, 30, 1.0, &mut stream).expect("a BF16 row decodes");
+        assert_eq!(stream, [1.0f32, -2.0, 0.5, 0.0]);
+        embedding_row_into(&row, 30, 2.0, &mut stream).expect("the scaled row decodes");
+        assert_eq!(stream, [2.0f32, -4.0, 1.0, 0.0]);
+
+        // A row that stops short of its declared width is refused, not read
+        // with the buffer's tail: the same rule the float and F16 arms carry.
+        assert_eq!(
+            embedding_row_into(&row[..7], 30, 1.0, &mut stream),
+            Err(InferenceError::CorruptedWeights)
+        );
+
+        // The gemv path over a small BF16 matrix whose values are the
+        // truncated bf16 forms of deterministic f32 values: the fused dot
+        // product against the same bytes decoded one row at a time, the
+        // cross-check shape the Q4_0/Q8_0 cases carry. BF16 decode is exact,
+        // so the only difference the two paths can have is summation order.
+        let rows = 3usize;
+        let cols = 64usize;
+        let x = make_deterministic_x(cols);
+        let values = make_deterministic_x(rows * cols);
+        let mut w = alloc::vec![0u8; rows * cols * 2];
+        let mut w_f32 = alloc::vec![0f32; rows * cols];
+        for (index, slot) in w_f32.iter_mut().enumerate() {
+            let h = (values[index].to_bits() >> 16) as u16;
+            w[index * 2..index * 2 + 2].copy_from_slice(&h.to_le_bytes());
+            *slot = bf16_to_f32(h);
+        }
+        let mut fused_out = alloc::vec![0f32; rows];
+        gemv(&w, 30, &x, &mut fused_out, rows, cols).expect("bf16 gemv");
+        for r in 0..rows {
+            let ref_dot: f32 = w_f32[r * cols..(r + 1) * cols]
+                .iter()
+                .zip(x.iter())
+                .map(|(a, b)| a * b)
+                .sum();
+            let diff = (fused_out[r] - ref_dot).abs();
+            let tol = 1e-4 * ref_dot.abs().max(1.0);
+            assert!(
+                diff <= tol,
+                "bf16 row {r}: got={} vs ref={ref_dot} (diff {diff})",
+                fused_out[r]
+            );
+        }
+        // A weight buffer that stops short of the declared matrix is refused:
+        // the full `rows x cols` matrix is asked for, and the buffer carries two
+        // bytes fewer than `rows * cols * 2`, so the row the last output needs
+        // is not wholly in the buffer.
+        assert_eq!(
+            gemv(&w[..w.len() - 2], 30, &x, &mut fused_out, rows, cols),
+            Err(InferenceError::CorruptedWeights)
+        );
     }
 
     #[test]
