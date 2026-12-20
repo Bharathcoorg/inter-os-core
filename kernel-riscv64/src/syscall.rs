@@ -1028,20 +1028,39 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
 
         // 81: ServiceList
         SYS_SERVICE_LIST => {
-            let (addr, len) = if a0 < 0x1000 && a2 > 0 {
-                (a1, a2)
-            } else {
-                (a0, a1)
+            // Capability gate: the service snapshot is privileged metadata.
+            // Launcher/compositor hold SystemResource rw_admin via the service
+            // supervisor; settings/agent_manager get it rw via app launch
+            // (see the app-launch SystemResource grant below). All other apps
+            // are denied fail-closed. Gating on READ keeps the grant minimal
+            // for this read-only query.
+            let is_allowed = match get_caller_identity_and_caps() {
+                Ok((_pid, caps)) => caps
+                    .check(
+                        crate::capability::CapabilityType::SystemResource,
+                        crate::capability::Rights::READ,
+                    )
+                    .is_ok(),
+                Err(_) => false,
             };
-            if len == 0 {
-                -22
+            if !is_allowed {
+                -13 // -EACCES: service enumeration is privileged
             } else {
-                let mut kbuf = [0u8; 512];
-                let n = crate::services::snapshot(&mut kbuf[..len.min(512)]);
-                if copy_to_user(addr, &kbuf[..n]).is_err() {
-                    -14
+                let (addr, len) = if a0 < 0x1000 && a2 > 0 {
+                    (a1, a2)
                 } else {
-                    n as i64
+                    (a0, a1)
+                };
+                if len == 0 {
+                    -22
+                } else {
+                    let mut kbuf = [0u8; 512];
+                    let n = crate::services::snapshot(&mut kbuf[..len.min(512)]);
+                    if copy_to_user(addr, &kbuf[..n]).is_err() {
+                        -14
+                    } else {
+                        n as i64
+                    }
                 }
             }
         }
@@ -1215,8 +1234,23 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                                     ) {
                                         let _ = caps.mint(crate::capability::CapabilityType::FileSystemWrite, crate::capability::Rights::WRITE, None);
                                     }
-                                    if matches!(user_img.name, "launcher" | "compositor" | "settings") {
-                                        let _ = caps.mint(crate::capability::CapabilityType::SystemResource, crate::capability::Rights::WRITE, None);
+                                    if matches!(
+                                        user_img.name,
+                                        "launcher"
+                                            | "compositor"
+                                            | "settings"
+                                            | "app_agent_manager"
+                                            | "agent_manager"
+                                            | "agentmanager"
+                                    ) {
+                                        let _ = caps.mint(
+                                            crate::capability::CapabilityType::SystemResource,
+                                            crate::capability::Rights(
+                                                crate::capability::Rights::READ.0
+                                                    | crate::capability::Rights::WRITE.0,
+                                            ),
+                                            None,
+                                        );
                                     }
                                     if matches!(user_img.name, "browser" | "calendar" | "messages" | "vault") {
                                         let _ = caps.mint(crate::capability::CapabilityType::CryptoEntropyRead, crate::capability::Rights::READ, None);

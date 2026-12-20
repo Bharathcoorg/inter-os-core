@@ -680,6 +680,44 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         "EventPoll without EventPoll cap must return -EACCES"
     );
 
+    // 26c. SYS_SERVICE_LIST capability gate (B1/B-2): the service snapshot is
+    //      privileged metadata. Denial is proven on a fresh empty-caps child
+    //      (refused fail-closed before any copy); the allow path grants
+    //      SystemResource READ to the current task and asserts the gate admits
+    //      it. The boot probe may not map a user buffer, so allow asserts gate
+    //      admission (not -EACCES / not -EINVAL) rather than a data count; a
+    //      clean data return needs a mapped user buffer (follow-up).
+    {
+        let mut sched = task::SCHEDULER.lock();
+        sched.spawn("svc_list_deny_probe", svc_list_deny_probe);
+        drop(sched);
+        let mut spins = 0u32;
+        while SVC_LIST_DENY_RESULT.load(core::sync::atomic::Ordering::SeqCst) == i64::MIN
+            && spins < 500_000
+        {
+            task::yield_now();
+            spins += 1;
+        }
+        let deny_res = SVC_LIST_DENY_RESULT.load(core::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            deny_res, -13,
+            "SYS_SERVICE_LIST without SystemResource must return -EACCES (got {deny_res})"
+        );
+
+        let mut sched = task::SCHEDULER.lock();
+        let curr_idx = sched.current_task_idx;
+        sched.tasks[curr_idx]
+            .cap_table
+            .mint(capability::CapabilityType::SystemResource, capability::Rights::READ, None);
+        drop(sched);
+        let allow_res = syscall::sys_dispatch(syscall::SYS_SERVICE_LIST, 0x1000, 512, 0, 0, 0);
+        assert!(
+            allow_res != -13 && allow_res != -22,
+            "SYS_SERVICE_LIST with SystemResource READ must pass the gate and arg checks (got {allow_res})"
+        );
+        kprintln!("[TEST] AArch64 SYS_SERVICE_LIST gate (B1/B-2): unprivileged child denied (-EACCES), SystemResource READ admitted VERIFIED.");
+    }
+
     // Verify SYS_EXIT_WITH_CODE records exit code
     let exit_res = syscall::sys_dispatch(syscall::SYS_EXIT_WITH_CODE, 0, 0, 0, 0, 0);
     assert_eq!(exit_res, 0);
@@ -3688,6 +3726,19 @@ static SMP_COORD_ONLINE_COUNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(1);
 static SMP_COORD_ELF_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static SMP_COORD_ELF_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+// B1/B-2 SYS_SERVICE_LIST gate probe: an empty-caps kernel task that invokes
+// the syscall and records the raw result for the self-test to assert on.
+static SVC_LIST_DENY_RESULT: core::sync::atomic::AtomicI64 =
+    core::sync::atomic::AtomicI64::new(i64::MIN);
+
+fn svc_list_deny_probe() -> ! {
+    let r = syscall::sys_dispatch(syscall::SYS_SERVICE_LIST, 0x1000, 512, 0, 0, 0);
+    SVC_LIST_DENY_RESULT.store(r, core::sync::atomic::Ordering::SeqCst);
+    loop {
+        task::yield_now();
+    }
+}
 
 fn smp_mark_self_done(code: i32) -> ! {
     let cid = task::current_cpu_logical_id();

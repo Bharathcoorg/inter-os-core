@@ -1045,6 +1045,22 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
             }
         }
         SYS_SERVICE_LIST => {
+            // Capability gate: the service snapshot is privileged metadata.
+            // The launcher, compositor, settings, and agent_manager hold
+            // SystemResource (rw via app launch, rw_admin via the service
+            // supervisor for launcher/compositor); every other app is denied
+            // fail-closed. Gating on READ keeps the grant minimal for this
+            // read-only query.
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::SystemResource, Rights::READ)
+                .is_err()
+            {
+                return -13; // -EACCES: service enumeration is privileged
+            }
             let (addr, len) = if a0 < 0x1000 && a2 > 0 {
                 (a1, a2 as usize)
             } else {
