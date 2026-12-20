@@ -38,7 +38,7 @@ platform's own way of putting a file into it. A journey that wrote the
 document through a debug console would be testing the console.
 
 Run it with:
-    INTEROS_ACCEPTANCE_MODEL=models/embeddinggemma-300M-Q8_0.gguf \\
+    INTEROS_ACCEPTANCE_MODEL=models/embeddinggemma-2-UD-Q4_K_XL.gguf \\
         python tests/test_qemu_launcher_retrieval_acceptance.py
 """
 
@@ -75,9 +75,13 @@ WORKSPACE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL_VFS_PATH = os.environ.get(
     "INTEROS_ACCEPTANCE_VFS_PATH", "/data/models/model.gguf"
 )
+# WHY the default is EmbeddingGemma 2 Q4_K_XL: it is the platform's canonical
+# search embedding model (recorded guest retrieval run, models/registry.json).
+# The previous-generation 300M Q8_0 is the proven fallback and stays selectable
+# through the same environment variable.
 MODEL_HOST_FILE = os.environ.get(
     "INTEROS_ACCEPTANCE_MODEL",
-    os.path.join(WORKSPACE, "models", "embeddinggemma-300M-Q8_0.gguf"),
+    os.path.join(WORKSPACE, "models", "embeddinggemma-2-UD-Q4_K_XL.gguf"),
 )
 MODEL_DISK = os.environ.get(
     "INTEROS_ACCEPTANCE_MODEL_DISK",
