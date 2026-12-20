@@ -18,6 +18,9 @@ repository. Logs are recorded by their PASS/FAIL line as printed by the tool.
 | 2026-12-20 | 19f07695 | `cargo test --manifest-path kernel/Cargo.toml` | 1385 passed, 0 failed, 1 ignored (incl. 2 new K4 WASM accounting/delta tests) | — |
 | 2026-12-20 | 19f07695 | `cargo check --workspace` | exit 0 (pre-existing `ota-qemu-tool` dead_code warning only) | — |
 | 2026-12-20 | 19f07695 | `cargo test -p ota-qemu-tool` | 3 passed, 0 failed | — |
+| 2026-12-20 | ca20cea1 | `cargo test -p agent_store` | 23 passed, 0 failed (7 new: version parse/compare, code mapping, newer-staged rules, message/log content, layout invariants, tap open/cancel, card render) | — |
+| 2026-12-20 | ca20cea1 | `cargo build -p agent_store --target x86_64-unknown-none` | exit 0 | — |
+| 2026-12-20 | ca20cea1 | `python tests/run_all_contracts.py` | 2033/2033 passed, 0 failed; runner floor OK; 2061 accounted (C5 tree) | — |
 
 ## Boot gate (real QEMU)
 
