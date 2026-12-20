@@ -341,11 +341,11 @@ The developer emulator backend (`emulator/server.py`) operates under strict isol
 | **Trap / Syscall Entry** | MSR Fast Syscall (LSTAR) | Synchronous EL0 Exception | `stvec` Direct Trap Handler |
 | **Syscall Pointer Safety** | Full per-task page-table validation | Per-task TTBR0 page-table validation & bounded user-copy helpers | Per-task Sv39 page-table validation & bounded user-copy helpers |
 | **Per-Task Kernel Stack** | TSS RSP0 / IST Double Fault | SP_EL1 per-thread | `sscratch` saved frame |
-| **Capability Model** | QEMU-enforced | Unit-tested | Unit-tested |
+| **Capability Model** | QEMU-enforced | QEMU-enforced (EL0 isolation & capability-guarded IPC pinned at boot; narrower denial breadth than x86) | QEMU-enforced (fail-closed syscall evidence pinned at boot; narrower denial breadth than x86) |
 | **Multicore / SMP** | Uniprocessor (APIC SIPI unimplemented) | Generic PSCI `CPU_ON`, secondary MMU/caches, `TPIDR_EL1` per-CPU state, IRQ-safe preemptive SMP scheduler, cross-CPU migration & `SGI 1` TLB shootdown (`-smp 2`, `-smp 4` QEMU-verified); GICv2 fallback supported | Uniprocessor QEMU boot |
-| **Framebuffer GUI** | 720x1440 software KMS scanout (1:1 composition from the 720x1440 authoring space) | SimpleFB Framebuffer | NS16550A Serial |
+| **Framebuffer GUI** | 720x1440 software KMS scanout (1:1 composition from the 720x1440 authoring space) | SimpleFB Framebuffer | Bochs VBE 720x1440 scanout + serial console (interactive touch journey QEMU-verified) |
 | **ACR Container** | Shared crate ready | Shared crate ready | Shared crate ready |
-| **Verification State** | **QEMU-verified** | **Unit-tested / QEMU virt (UP & GICv3 SMP)** | **Unit-tested / QEMU virt** |
+| **Verification State** | **QEMU-verified** | **QEMU-verified** (boot, UP & GICv3 SMP, interactive UI — registered verifiers) | **QEMU-verified** (boot, interactive display/touch — registered verifiers) |
 
 ---
 

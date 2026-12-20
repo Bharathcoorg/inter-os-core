@@ -11,7 +11,10 @@
 //! for rolling back — is pure logic and belongs where a host can test it. The
 //! half that *touches hardware* — the virtio-mmio transport, the eMMC
 //! controller, the sector cache — belongs in the architecture kernel. This
-//! crate is the first half; `kernel-aarch64/src/ota.rs` is the second.
+//! crate is the first half. The x86 kernel's `kernel/src/ota.rs` is its second
+//! half today, through an ATA-backed staging device; `kernel-aarch64/src/ota.rs`
+//! is a separate, independent in-kernel engine that does not link this crate,
+//! so it is not the second half -- making it one is open work, not history.
 //!
 //! WHY IT IS `no_std` AND DEPENDENCY-FREE: the state machine is linked into a
 //! microkernel that has no standard library, and the repository forbids
