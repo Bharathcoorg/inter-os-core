@@ -870,6 +870,210 @@ fn push_bytes(out: &mut [u8], at: &mut usize, bytes: &[u8]) {
 // The app state
 // -----------------------------------------------------------------------------
 
+// -----------------------------------------------------------------------------
+// Library detail decisions and outcome mapping (pure; host-tested)
+// -----------------------------------------------------------------------------
+
+/// Parses a dotted numeric version `major.minor.patch`.
+///
+/// Returns `None` for anything that is not exactly three non-negative
+/// decimal components -- a malformed version is never guessed at, matching
+/// the "a decision, not a guess" rule the list parsing follows. Components
+/// are parsed as `u32` so wide versions compare correctly.
+pub fn parse_version(b: &[u8]) -> Option<(u32, u32, u32)> {
+    let mut parts = b.split(|&byte| byte == b'.');
+    let digit = |part: Option<&[u8]>| -> Option<u32> {
+        let part = part?;
+        if part.is_empty() {
+            return None;
+        }
+        let mut value: u32 = 0;
+        for &byte in part {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            value = value.checked_mul(10)?.checked_add((byte - b'0') as u32)?;
+        }
+        Some(value)
+    };
+    let one = digit(parts.next())?;
+    let two = digit(parts.next())?;
+    let three = digit(parts.next())?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((one, two, three))
+}
+
+/// Compares two dotted numeric versions.
+///
+/// `None` when either side is malformed (see [`parse_version`]) so a caller
+/// never treats an unparseable version as equal-to or less-than a real one.
+pub fn compare_versions(a: &[u8], b: &[u8]) -> Option<core::cmp::Ordering> {
+    Some(parse_version(a)?.cmp(&parse_version(b)?))
+}
+
+/// The platform's answer to a package action (install/update/uninstall).
+///
+/// The kernel returns a single `i64` code; this maps it to a named outcome so
+/// the app can show a truthful sentence and log a stable token instead of a
+/// bare number, while still printing the raw code for the unmapped cases.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PackageActionReport {
+    Succeeded,
+    PermissionDenied,
+    NotFound,
+    IntegrityViolation,
+    DeviceError,
+    InUse,
+    Failed(i64),
+}
+
+/// Maps a package syscall return code to its outcome.
+///
+/// The codes mirror the kernel's negative `DeviceError` values (`-1` permission,
+/// `-8` not found, `-11` integrity, `-12` device/registry refusal, `-30` in use).
+/// Any other value is kept verbatim as [`PackageActionReport::Failed`] so the
+/// app reports the platform's exact answer rather than reclassifying it.
+pub fn map_package_code(code: i64) -> PackageActionReport {
+    match code {
+        0 => PackageActionReport::Succeeded,
+        -1 => PackageActionReport::PermissionDenied,
+        -8 => PackageActionReport::NotFound,
+        -11 => PackageActionReport::IntegrityViolation,
+        -12 => PackageActionReport::DeviceError,
+        -30 => PackageActionReport::InUse,
+        other => PackageActionReport::Failed(other),
+    }
+}
+
+/// A short stable token for a report, used in the console log line.
+fn report_token(report: PackageActionReport) -> &'static [u8] {
+    match report {
+        PackageActionReport::Succeeded => b"OK",
+        PackageActionReport::PermissionDenied => b"REFUSED_PERMISSION",
+        PackageActionReport::NotFound => b"REFUSED_NOT_FOUND",
+        PackageActionReport::IntegrityViolation => b"REFUSED_INTEGRITY",
+        PackageActionReport::DeviceError => b"REFUSED_DEVICE",
+        PackageActionReport::InUse => b"REFUSED_IN_USE",
+        PackageActionReport::Failed(code) => {
+            let _ = code;
+            b"REFUSED_FAILED"
+        }
+    }
+}
+
+/// The newest verified staged build of `id` that is newer than `installed_version`.
+///
+/// Returns the index into `staged[..count]` or `None`. A staged row counts only
+/// when the platform verified it, its verified identifier equals `id`, and its
+/// version is strictly greater (numeric, via [`compare_versions`]). An equal or
+/// older build, an unverified row, or a different package all yield `None` --
+/// the store never offers an update it cannot prove is newer and verified.
+pub fn newer_staged_index(
+    staged: &[StagedRow],
+    count: usize,
+    id: &[u8],
+    installed_version: &[u8],
+) -> Option<usize> {
+    for index in 0..count {
+        let row = staged.get(index)?;
+        if !row.verified {
+            continue;
+        }
+        if row.id() != id {
+            continue;
+        }
+        match compare_versions(row.version(), installed_version) {
+            Some(core::cmp::Ordering::Greater) => return Some(index),
+            _ => continue,
+        }
+    }
+    None
+}
+
+/// Builds the on-screen sentence for a package action into `out`; returns its length.
+fn build_action_message(
+    verb: &[u8],
+    id: &[u8],
+    report: PackageActionReport,
+    out: &mut [u8],
+) -> usize {
+    let mut n = 0usize;
+    push_bytes(out, &mut n, verb);
+    push_bytes(out, &mut n, b" ");
+    match report {
+        PackageActionReport::Succeeded => {
+            push_bytes(out, &mut n, id);
+            push_bytes(out, &mut n, b" is now active on this device.");
+        }
+        PackageActionReport::PermissionDenied => {
+            push_bytes(out, &mut n, id);
+            push_bytes(
+                out,
+                &mut n,
+                b" refused by the platform (permission denied: a system package or not permitted).",
+            );
+        }
+        PackageActionReport::NotFound => {
+            push_bytes(out, &mut n, id);
+            push_bytes(out, &mut n, b" refused: the package is not present in the registry.");
+        }
+        PackageActionReport::IntegrityViolation => {
+            push_bytes(out, &mut n, id);
+            push_bytes(out, &mut n, b" refused: verification failed (signature/digest/trust/revocation).");
+        }
+        PackageActionReport::DeviceError => {
+            push_bytes(out, &mut n, id);
+            push_bytes(
+                out,
+                &mut n,
+                b" refused by the registry (device/version/dependency/persist); the log carries the platform's code.",
+            );
+        }
+        PackageActionReport::InUse => {
+            push_bytes(out, &mut n, id);
+            push_bytes(out, &mut n, b" refused: the package is running; close it first.");
+        }
+        PackageActionReport::Failed(code) => {
+            push_bytes(out, &mut n, id);
+            push_bytes(out, &mut n, b" failed; the platform's exact code is: ");
+            let mut code_buf = [0u8; 24];
+            let rendered = format_u32(code.unsigned_abs() as u32, &mut code_buf);
+            push_bytes(out, &mut n, &code_buf[..rendered]);
+        }
+    }
+    n
+}
+
+/// Builds the console log line for a package action into `out`; returns its length.
+fn build_action_log(
+    verb: &[u8],
+    id: &[u8],
+    report: PackageActionReport,
+    out: &mut [u8],
+) -> usize {
+    let mut n = 0usize;
+    push_bytes(out, &mut n, b"[AGENT_STORE] ");
+    push_bytes(out, &mut n, verb);
+    push_bytes(out, &mut n, b" ");
+    push_bytes(out, &mut n, id);
+    push_bytes(out, &mut n, b": ");
+    push_bytes(out, &mut n, report_token(report));
+    if let PackageActionReport::Failed(code) = report {
+        push_bytes(out, &mut n, b" code=");
+        let mut code_buf = [0u8; 24];
+        let rendered = format_u32(code.unsigned_abs() as u32, &mut code_buf);
+        push_bytes(out, &mut n, &code_buf[..rendered]);
+    }
+    n
+}
+
+/// The honest notice shown in a Library detail card: the platform does not
+/// expose manifest dependencies or permissions to apps, so none are listed
+/// rather than invented.
+pub const LIBRARY_DETAIL_INFO: &[u8] = b"Manifest dependencies and permissions are not exposed to apps on this platform.";
+
 /// The Agent Store's state: where the person is, what the registry
 /// said, what the host staged, and the one transient message the screen
 /// can show.
@@ -902,6 +1106,12 @@ pub struct StoreApp {
     discover: DiscoverStatus,
     /// The row the confirmation card is drawn for, or `None`.
     pending: Option<usize>,
+    /// The row the Library detail card is drawn for, or `None`.
+    library_pending: Option<usize>,
+    /// A console log line for the last action, for the shell to emit, or empty.
+    log: [u8; MESSAGE_MAX],
+    /// How much of `log` the log uses.
+    log_len: usize,
     /// The Library's scroll position, snapped to a row stride.
     scroll: ScrollState,
     /// A transient message (a snackbar), or empty.
@@ -929,6 +1139,9 @@ impl StoreApp {
             staged_total: 0,
             discover: DiscoverStatus::NotListed,
             pending: None,
+            library_pending: None,
+            log: [0; MESSAGE_MAX],
+            log_len: 0,
             scroll: ScrollState::new(0, LIBRARY_VIEWPORT_H, 0),
             message: [0; MESSAGE_MAX],
             message_len: 0,
@@ -1010,6 +1223,28 @@ impl StoreApp {
         self.message_len = 0;
     }
 
+    /// Sets the console log line for the last action, for the shell to emit.
+    ///
+    /// WHY a separate buffer from the snackbar: the snackbar is drawn on the
+    /// screen and clears on the next destination switch, while the console
+    /// line is the acceptance/journey marker a QEMU run greps. The shell
+    /// emits it once via [`take_log`] and clears it, so it is not a per-frame
+    /// print. The app itself stays `#![no_std]` and does not log here, keeping
+    /// the pure logic host-testable with no logging side effects.
+    pub fn set_log(&mut self, text: &[u8]) {
+        self.log_len = copy_trunc(&mut self.log, text);
+    }
+
+    /// Takes the pending console log line, clearing it, or `None` if there is none.
+    pub fn take_log(&mut self) -> Option<&[u8]> {
+        if self.log_len == 0 {
+            return None;
+        }
+        let line = &self.log[..self.log_len];
+        self.log_len = 0;
+        Some(line)
+    }
+
     /// Moves to a destination.
     ///
     /// WHY switching clears the message, the scroll, and the pending
@@ -1025,6 +1260,7 @@ impl StoreApp {
         self.destination = destination;
         self.clear_message();
         self.pending = None;
+        self.library_pending = None;
         self.scroll = ScrollState::new(self.scroll.content_h, self.scroll.viewport_h, 0);
         changed
     }
@@ -1246,6 +1482,216 @@ impl StoreApp {
         self.pending.take().is_some()
     }
 
+    /// Opens the Library detail card for an installed row.
+    ///
+    /// WHY no verification gate here: the Library shows rows the platform
+    /// registry already reports as installed, so the row is an installed
+    /// package by definition; the platform's own refusal (system package,
+    /// in use, version) is the answer this card surfaces, exactly as the
+    /// install card surfaces the installer's answer. The tap only opens the
+    /// card; the action runs on a second, explicit tap on its button.
+    pub fn open_library_confirm(&mut self, index: usize) -> bool {
+        if index >= self.package_count {
+            return false;
+        }
+        self.library_pending = Some(index);
+        true
+    }
+
+    /// Closes the Library detail card without acting.
+    pub fn cancel_library_confirm(&mut self) -> bool {
+        self.library_pending.take().is_some()
+    }
+
+    /// Whether the installed row at `index` has a newer verified staged build.
+    pub fn library_row_has_update(&self, index: usize) -> bool {
+        let Some(row) = self.package(index) else {
+            return false;
+        };
+        newer_staged_index(&self.staged, self.staged_count, row.id(), row.version())
+            .is_some()
+    }
+
+    /// The Library detail card's layout: the card and its controls.
+    ///
+    /// WHY one derivation for the tap and the paint: the card is drawn by
+    /// `render_library_card` and answered by `handle_tap`, and a control a
+    /// person sees is the control that answers. Up to three stacked buttons
+    /// (Uninstall, an optional Update-to-newer, Cancel) are laid out bottom-up
+    /// with a gap between them, each at least the touch target. `has_update`
+    /// selects two or three buttons; the card height fits the count.
+    pub fn library_confirm_layout_for(
+        screen_w: usize,
+        screen_h: usize,
+        has_update: bool,
+    ) -> (Rect, Rect, Rect, Option<Rect>) {
+        let pad = spacing::LG.min(screen_w / 2);
+        let theme = &THEME;
+        let body = body_rect_for(screen_w, screen_h);
+        let button_h = theme.touch.min_target;
+        let inner_pad = theme.spacing.lg;
+        let gap = theme.spacing.md;
+        let button_count = if has_update { 3 } else { 2 };
+        let content_h = inner_pad * 2
+            + typography::BODY_LINE_PX * 2
+            + typography::CAPTION_LINE_PX
+            + theme.spacing.sm
+            + gap * (button_count - 1)
+            + button_h * button_count;
+        let card_h = content_h.min(body.h);
+        let card = Rect::new(body.x, body.y, body.w, card_h);
+        let w = card.w.saturating_sub(pad * 2);
+        let x = card.x + pad;
+        // Bottom-up: Cancel lowest, Uninstall above it, Update above that.
+        let bottom = card.y + card.h - inner_pad;
+        let cancel_y = bottom.saturating_sub(button_h);
+        let uninstall_y = cancel_y.saturating_sub(gap + button_h);
+        let update_y = uninstall_y.saturating_sub(gap + button_h);
+        let cancel = Rect::new(x, cancel_y, w, button_h);
+        let uninstall = Rect::new(x, uninstall_y, w, button_h);
+        let update = if has_update {
+            Some(Rect::new(x, update_y, w, button_h))
+        } else {
+            None
+        };
+        (card, cancel, uninstall, update)
+    }
+
+    /// The layout for the currently open Library card, from its own row.
+    pub fn library_card_layout(&self, index: usize) -> (Rect, Rect, Rect, Option<Rect>) {
+        Self::library_confirm_layout_for(
+            LOGICAL_WIDTH,
+            LOGICAL_HEIGHT,
+            self.library_row_has_update(index),
+        )
+    }
+
+    /// The Library's first row at the reference size: the count line plus gap.
+    ///
+    /// WHY a shared derivation with the paint: `render_library` draws rows
+    /// below the count line, and the tap must measure the same gap.
+    pub fn library_row_start_for(&self, screen_w: usize) -> usize {
+        let body = body_rect_for(screen_w, LOGICAL_HEIGHT);
+        body.y + count_line_h() + ROW_GAP
+    }
+
+    /// Uninstalls the installed row the Library detail card is drawn for.
+    ///
+    /// WHY the consent is `true`: the card button tap is the person's
+    /// explicit decision, the same consent event the install card's button
+    /// is. The kernel re-checks the capability, the consent, the id, the
+    /// registry and the live-process/dependency rules, and this app shows
+    /// the answer it is given. The row is never removed optimistically:
+    /// after the answer the registry is re-read, so the redraw shows the
+    /// platform's actual state (a refusal leaves the row installed).
+    pub fn confirm_uninstall(&mut self) -> bool {
+        let Some(index) = self.library_pending else {
+            return false;
+        };
+        let Some(row) = self.package(index) else {
+            self.library_pending = None;
+            return false;
+        };
+        let mut id_buf = [0u8; MAX_ID_LEN];
+        let id_len = row.id().len().min(MAX_ID_LEN);
+        id_buf[..id_len].copy_from_slice(&row.id()[..id_len]);
+        let id: &[u8] = &id_buf[..id_len];
+        self.library_pending = None;
+        let id_str = match core::str::from_utf8(id) {
+            Ok(s) => s,
+            Err(_) => {
+                self.set_message(b"Uninstall refused: the package identifier is not usable text.");
+                self.set_log(b"[AGENT_STORE] Uninstall REFUSED_BAD_ID");
+                return true;
+            }
+        };
+        let outcome = interos_std::package_uninstall(id_str, true);
+        // Re-read the registry so the redraw reflects the platform, not a
+        // local guess.
+        self.refresh_packages();
+        let report = match outcome {
+            Ok(()) => PackageActionReport::Succeeded,
+            Err(code) => map_package_code(code),
+        };
+        let mut scratch = [0u8; MESSAGE_MAX];
+        let n = build_action_message(b"Uninstall", id, report, &mut scratch);
+        self.set_message(&scratch[..n]);
+        let log_n = build_action_log(b"Uninstall", id, report, &mut scratch);
+        self.set_log(&scratch[..log_n]);
+        true
+    }
+
+    /// Updates the installed row to the newest verified staged build of it.
+    ///
+    /// WHY it uses the staged file name (minus `.rapp`) as the syscall
+    /// identifier: the install syscall reads `/packages/<id>.rapp`, so the
+    /// identifier must be the file name the listing reported, exactly as
+    /// `confirm_install` does. The row is matched to the installed package
+    /// by its verified id and only offered when it is strictly newer and
+    /// verified (`newer_staged_index`); a downgrade or an equal build is
+    /// never offered as an update, and the kernel's monotonic version and
+    /// signer checks remain the final authority.
+    pub fn confirm_update(&mut self) -> bool {
+        let Some(index) = self.library_pending else {
+            return false;
+        };
+        let Some(row) = self.package(index) else {
+            self.library_pending = None;
+            return false;
+        };
+        let mut id_buf = [0u8; MAX_ID_LEN];
+        let id_len = row.id().len().min(MAX_ID_LEN);
+        id_buf[..id_len].copy_from_slice(&row.id()[..id_len]);
+        let mut ver_buf = [0u8; MAX_VERSION_LEN];
+        let ver_len = row.version().len().min(MAX_VERSION_LEN);
+        ver_buf[..ver_len].copy_from_slice(&row.version()[..ver_len]);
+        let id = &id_buf[..id_len];
+        let installed_version = &ver_buf[..ver_len];
+        let staged_idx = match newer_staged_index(
+            &self.staged,
+            self.staged_count,
+            id,
+            installed_version,
+        ) {
+            Some(i) => i,
+            None => {
+                self.library_pending = None;
+                self.set_message(
+                    b"No update available: the platform has no newer verified build of this package.",
+                );
+                self.set_log(b"[AGENT_STORE] Update REFUSED_NO_NEWER");
+                return false;
+            }
+        };
+        let staged = &self.staged[staged_idx];
+        let name = &staged.name[..staged.name_len as usize];
+        let file_id_len = name.len().saturating_sub(5);
+        let mut file_id_buf = [0u8; MAX_STAGED_NAME_LEN];
+        file_id_buf[..file_id_len].copy_from_slice(&name[..file_id_len]);
+        self.library_pending = None;
+        let outcome = match core::str::from_utf8(&file_id_buf[..file_id_len]) {
+            Ok(s) => interos_std::package_install(s, true),
+            Err(_) => {
+                self.set_message(b"Update refused: the staged file name is not usable text.");
+                self.set_log(b"[AGENT_STORE] Update REFUSED_BAD_ID");
+                return true;
+            }
+        };
+        // Re-read both listings so the redraw reflects the platform.
+        self.refresh_discover();
+        self.refresh_packages();
+        let report = match outcome {
+            Ok(()) => PackageActionReport::Succeeded,
+            Err(code) => map_package_code(code),
+        };
+        let mut scratch = [0u8; MESSAGE_MAX];
+        let n = build_action_message(b"Update", id, report, &mut scratch);
+        self.set_message(&scratch[..n]);
+        let log_n = build_action_log(b"Update", id, report, &mut scratch);
+        self.set_log(&scratch[..log_n]);
+        true
+    }
+
     /// Installs the staged row the confirmation card is drawn for.
     ///
     /// WHY the consent is passed as `true` here and nowhere else: the
@@ -1392,6 +1838,47 @@ impl StoreApp {
             }
             return changed;
         }
+        // Library: a tap on a row opens its detail card, and while the card
+        // is open its controls are the only answers. It mirrors the Discover
+        // install card's pattern (one decision, closed by its own controls)
+        // but acts on the installed registry rather than a staged file.
+        if self.destination == Destination::Library {
+            if let Some(index) = self.library_pending {
+                let (_card, cancel, uninstall, update) = self.library_card_layout(index);
+                let in_uninstall = uninstall.contains(x as usize, y as usize);
+                let in_cancel = cancel.contains(x as usize, y as usize);
+                let in_update = update.map_or(false, |r| r.contains(x as usize, y as usize));
+                if in_uninstall {
+                    return self.confirm_uninstall();
+                }
+                if in_update {
+                    return self.confirm_update();
+                }
+                if in_cancel {
+                    return self.cancel_library_confirm();
+                }
+                return false;
+            }
+            // Not on a card: a tap on a Library row opens its detail card.
+            let body = body_rect_for(LOGICAL_WIDTH, LOGICAL_HEIGHT);
+            if !body.contains(x as usize, y as usize) {
+                return false;
+            }
+            let row_start = self.library_row_start_for(LOGICAL_WIDTH);
+            if (y as usize) < row_start {
+                return false;
+            }
+            let first = self.scroll.offset / ROW_STRIDE;
+            let rel = y as usize - row_start;
+            let index = first + rel / ROW_STRIDE;
+            if index >= self.package_count {
+                return false;
+            }
+            if rel % ROW_STRIDE > ROW_HEIGHT {
+                return false;
+            }
+            return self.open_library_confirm(index);
+        }
         if self.destination != Destination::Discover {
             return false;
         }
@@ -1504,7 +1991,7 @@ impl StoreApp {
         // scroll: the card is the screen's one decision, and a scroll
         // behind it would move the rows the decision is about. The card
         // is closed by its own controls, not by a swipe.
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.library_pending.is_some() {
             return false;
         }
         let body = body_rect_for(LOGICAL_WIDTH, LOGICAL_HEIGHT);
@@ -1638,6 +2125,10 @@ impl StoreApp {
                 return;
             }
             RegistryStatus::Listed => {}
+        }
+        if let Some(index) = self.library_pending {
+            self.render_library_card(surface, body, index);
+            return;
         }
         if self.package_count == 0 {
             render_notice(
@@ -1913,6 +2404,90 @@ impl StoreApp {
         }
         button(surface, theme, cancel, b"Cancel", typography::BODY_SCALE, ButtonKind::Secondary);
         button(surface, theme, confirm, b"Install", typography::BODY_SCALE, ButtonKind::Primary);
+    }
+
+    /// Paints the Library detail card for an installed row, replacing the list.
+    ///
+    /// WHY it names the honest gap: the card shows the identifier, the
+    /// installed version, and -- when a newer verified staged build exists --
+    /// an update button, and states that manifest dependencies and permissions
+    /// are not exposed to apps; it never invents a list the platform does not
+    /// hand the app. The control rects are the same ones `handle_tap` hits.
+    fn render_library_card(&self, surface: &mut Surface, body: Rect, index: usize) {
+        let theme = &THEME;
+        let Some(row) = self.package(index) else {
+            return;
+        };
+        let has_update = self.library_row_has_update(index);
+        let (card_rect, cancel, uninstall, update) =
+            Self::library_confirm_layout_for(surface.width(), surface.height(), has_update);
+        let _ = body;
+        card(surface, theme, card_rect, Elevation::Raised);
+        let pad = theme.spacing.lg;
+        let mut y = card_rect.y + pad;
+        draw_text(
+            surface,
+            card_rect.x + pad,
+            y,
+            typography::BODY_SCALE,
+            b"Package",
+            theme.on_surface,
+            true,
+        );
+        y = y.saturating_add(typography::BODY_LINE_PX + theme.spacing.sm);
+        draw_text(
+            surface,
+            card_rect.x + pad,
+            y,
+            typography::BODY_SCALE,
+            row.id(),
+            theme.on_surface,
+            false,
+        );
+        y = y.saturating_add(typography::BODY_LINE_PX);
+        if !row.version().is_empty() {
+            draw_text(
+                surface,
+                card_rect.x + pad,
+                y,
+                typography::CAPTION_SCALE,
+                row.version(),
+                theme.on_surface_variant,
+                false,
+            );
+            y = y.saturating_add(typography::CAPTION_LINE_PX + theme.spacing.sm);
+        }
+        draw_text(
+            surface,
+            card_rect.x + pad,
+            y,
+            typography::CAPTION_SCALE,
+            LIBRARY_DETAIL_INFO,
+            theme.on_surface_variant,
+            false,
+        );
+        button(surface, theme, cancel, b"Cancel", typography::BODY_SCALE, ButtonKind::Secondary);
+        button(surface, theme, uninstall, b"Uninstall", typography::BODY_SCALE, ButtonKind::Primary);
+        if let Some(up) = update {
+            let mut label = [0u8; 64];
+            let mut n = 0usize;
+            push_bytes(&mut label, &mut n, b"Update to ");
+            if let Some(staged_idx) =
+                newer_staged_index(&self.staged, self.staged_count, row.id(), row.version())
+            {
+                if let Some(staged) = self.staged.get(staged_idx) {
+                    push_bytes(&mut label, &mut n, staged.version());
+                }
+            }
+            button(
+                surface,
+                theme,
+                up,
+                &label[..n],
+                typography::BODY_SCALE,
+                ButtonKind::Primary,
+            );
+        }
     }
 }
 
@@ -2614,5 +3189,225 @@ mod tests {
                 "{dest:?} painted nothing but the page"
             );
         }
+    }
+
+    /// Builds a staged row with the given name/id/version/verified.
+    fn staged_row(name: &[u8], id: &[u8], version: &[u8], verified: bool) -> StagedRow {
+        let mut row = StagedRow::empty();
+        let n = name.len().min(MAX_STAGED_NAME_LEN);
+        row.name[..n].copy_from_slice(&name[..n]);
+        row.name_len = n as u8;
+        let n = id.len().min(MAX_ID_LEN);
+        row.id[..n].copy_from_slice(&id[..n]);
+        row.id_len = n as u8;
+        let n = version.len().min(MAX_VERSION_LEN);
+        row.version[..n].copy_from_slice(&version[..n]);
+        row.version_len = n as u8;
+        row.verified = verified;
+        row
+    }
+
+    #[test]
+    fn version_parse_and_compare_are_numeric_and_refuse_malformed() {
+        assert_eq!(parse_version(b"1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_version(b"0.0.0"), Some((0, 0, 0)));
+        assert_eq!(parse_version(b"1.10.0"), Some((1, 10, 0)));
+        // Malformed: wrong component count, empty component, non-digit.
+        assert_eq!(parse_version(b"1.2"), None);
+        assert_eq!(parse_version(b"1.2.3.4"), None);
+        assert_eq!(parse_version(b"1..3"), None);
+        assert_eq!(parse_version(b"1.2.x"), None);
+        assert_eq!(parse_version(b""), None);
+        // Numeric, not lexical: 1.10.0 > 1.9.0 even though "10" < "9" as text.
+        assert_eq!(compare_versions(b"1.10.0", b"1.9.0"), Some(core::cmp::Ordering::Greater));
+        assert_eq!(compare_versions(b"1.2.3", b"1.2.3"), Some(core::cmp::Ordering::Equal));
+        assert_eq!(compare_versions(b"1.2.2", b"1.2.3"), Some(core::cmp::Ordering::Less));
+        // A malformed side never compares equal/greater.
+        assert_eq!(compare_versions(b"1.2.x", b"1.2.3"), None);
+        assert_eq!(compare_versions(b"1.2.3", b"bad"), None);
+    }
+
+    #[test]
+    fn package_code_mapping_keeps_the_platform_answer() {
+        assert_eq!(map_package_code(0), PackageActionReport::Succeeded);
+        assert_eq!(map_package_code(-1), PackageActionReport::PermissionDenied);
+        assert_eq!(map_package_code(-8), PackageActionReport::NotFound);
+        assert_eq!(map_package_code(-11), PackageActionReport::IntegrityViolation);
+        assert_eq!(map_package_code(-12), PackageActionReport::DeviceError);
+        assert_eq!(map_package_code(-30), PackageActionReport::InUse);
+        // Unmapped codes are reported verbatim, not reclassified.
+        assert_eq!(map_package_code(-99), PackageActionReport::Failed(-99));
+        assert_eq!(map_package_code(-7), PackageActionReport::Failed(-7));
+    }
+
+    #[test]
+    fn newer_staged_index_requires_verified_same_id_and_strictly_newer() {
+        let staged = [
+            staged_row(b"org.interos.alpha.1.3.0.rapp", b"org.interos.alpha", b"1.3.0", true),
+            staged_row(b"org.interos.alpha.1.2.3.rapp", b"org.interos.alpha", b"1.2.3", true),
+            staged_row(b"org.interos.alpha.9.9.9.rapp", b"org.interos.alpha", b"9.9.9", false),
+            staged_row(b"org.interos.beta.2.0.0.rapp", b"org.interos.beta", b"2.0.0", true),
+        ];
+        // Newer verified build of the same id -> Some(0).
+        assert_eq!(
+            newer_staged_index(&staged, 4, b"org.interos.alpha", b"1.2.3"),
+            Some(0)
+        );
+        // Equal version is not an update.
+        assert_eq!(
+            newer_staged_index(&staged, 4, b"org.interos.alpha", b"1.3.0"),
+            None
+        );
+        // Older is not an update.
+        assert_eq!(
+            newer_staged_index(&staged, 4, b"org.interos.alpha", b"9.9.9"),
+            None
+        );
+        // A different package is not an update for alpha, but beta's newer
+        // verified build is found when querying beta (index 3).
+        assert_eq!(
+            newer_staged_index(&staged, 4, b"org.interos.beta", b"1.0.0"),
+            Some(3)
+        );
+        // With only the unverified build present, there is no update.
+        let only_unverified = [staged_row(
+            b"org.interos.alpha.9.9.9.rapp",
+            b"org.interos.alpha",
+            b"9.9.9",
+            false,
+        )];
+        assert_eq!(
+            newer_staged_index(&only_unverified, 1, b"org.interos.alpha", b"1.2.3"),
+            None
+        );
+    }
+
+    #[test]
+    fn action_message_and_log_name_the_package_and_outcome() {
+        let mut buf = [0u8; MESSAGE_MAX];
+        let id = b"org.interos.alpha";
+        let n = build_action_message(
+            b"Uninstall",
+            id,
+            PackageActionReport::Succeeded,
+            &mut buf,
+        );
+        let msg = &buf[..n];
+        assert!(msg.windows(id.len()).any(|w| w == id), "message names the id");
+        assert!(msg.starts_with(b"Uninstall"), "message names the verb");
+
+        let n = build_action_log(
+            b"Update",
+            id,
+            PackageActionReport::Succeeded,
+            &mut buf,
+        );
+        let log = &buf[..n];
+        assert!(log.starts_with(b"[AGENT_STORE] Update "), "log is tagged");
+        assert!(log.windows(id.len()).any(|w| w == id), "log names the id");
+        assert!(log.windows(b"OK".len()).any(|w| w == b"OK"), "log carries OK");
+
+        // A refused code appears verbatim in the log and the message.
+        let n = build_action_log(
+            b"Uninstall",
+            id,
+            PackageActionReport::Failed(-12),
+            &mut buf,
+        );
+        let log = &buf[..n];
+        assert!(log.windows(b"code=12".len()).any(|w| w == b"code=12"), "log carries the raw code");
+        let n = build_action_message(
+            b"Uninstall",
+            id,
+            PackageActionReport::Failed(-12),
+            &mut buf,
+        );
+        assert!(
+            &buf[..n].windows(b"12".len()).any(|w| w == b"12"),
+            "message carries the raw code"
+        );
+    }
+
+    #[test]
+    fn library_layout_is_non_overlapping_touch_targeted() {
+        let theme = &THEME;
+        for has_update in [false, true] {
+            let (card, cancel, uninstall, update) =
+                StoreApp::library_confirm_layout_for(LOGICAL_WIDTH, LOGICAL_HEIGHT, has_update);
+            let count = if has_update { 3 } else { 2 };
+            let buttons: [Rect; 3] = match update {
+                Some(u) => [cancel, uninstall, u],
+                None => [cancel, uninstall, Rect::new(0, 0, 0, 0)],
+            };
+            for i in 0..count {
+                let b = buttons[i];
+                assert_eq!(b.h, theme.touch.min_target, "every control is a touch target");
+                assert!(b.x >= card.x && b.x + b.w <= card.x + card.w, "inside card horizontally");
+                assert!(b.y >= card.y && b.y + b.h <= card.y + card.h, "inside card vertically");
+                for j in (i + 1)..count {
+                    let o = buttons[j];
+                    let overlap = !(b.x + b.w <= o.x
+                        || o.x + o.w <= b.x
+                        || b.y + b.h <= o.y
+                        || o.y + o.h <= b.y);
+                    assert!(!overlap, "controls overlap (has_update={has_update})");
+                }
+            }
+            assert_eq!(update.is_some(), has_update, "update button tracks has_update");
+        }
+    }
+
+    #[test]
+    fn library_tap_opens_the_card_and_cancel_closes_it() {
+        let mut app = StoreApp::new();
+        app.load_from_payload(ROW_ALPHA);
+        app.select_destination(Destination::Library);
+        assert_eq!(app.package_count(), 1);
+        assert!(!app.library_row_has_update(0), "no staged build in a fresh app");
+
+        let row_start = app.library_row_start_for(LOGICAL_WIDTH);
+        // Tap the first row's vertical middle, well inside the body.
+        let tap_y = (row_start + ROW_HEIGHT / 2) as u32;
+        assert!(app.handle_tap((LOGICAL_WIDTH / 2) as u32, tap_y), "row tap opens the card");
+        assert_eq!(app.library_pending, Some(0));
+
+        // Tapping a gap between rows does not open a card.
+        app.cancel_library_confirm();
+        assert_eq!(app.library_pending, None);
+        let gap_y = (row_start + ROW_HEIGHT + ROW_GAP / 2) as u32;
+        assert!(!app.handle_tap((LOGICAL_WIDTH / 2) as u32, gap_y), "gap tap is not a row");
+        assert_eq!(app.library_pending, None);
+
+        // Tapping below the last row does not open a card.
+        let body = body_rect_for(LOGICAL_WIDTH, LOGICAL_HEIGHT);
+        let below_y = (body.y + body.h - 1) as u32;
+        assert!(!app.handle_tap((LOGICAL_WIDTH / 2) as u32, below_y), "below-list tap is not a row");
+        assert_eq!(app.library_pending, None);
+
+        // Open again and cancel via the card's Cancel control.
+        assert!(app.handle_tap((LOGICAL_WIDTH / 2) as u32, tap_y));
+        assert_eq!(app.library_pending, Some(0));
+        let (_card, cancel, _uninstall, _update) = app.library_card_layout(0);
+        let cx = (cancel.x + cancel.w / 2) as u32;
+        let cy = (cancel.y + cancel.h / 2) as u32;
+        assert!(app.handle_tap(cx, cy), "Cancel closes the card");
+        assert_eq!(app.library_pending, None);
+    }
+
+    #[test]
+    fn library_card_renders_without_panicking() {
+        let mut app = StoreApp::new();
+        app.load_from_payload(ROW_ALPHA);
+        app.select_destination(Destination::Library);
+        assert!(app.open_library_confirm(0));
+        let mut pixels = [0u32; 360 * 320];
+        {
+            let mut surface = Surface::new(&mut pixels, 360, 320).expect("canvas fits");
+            app.render(&mut surface);
+        }
+        assert!(
+            pixels.iter().any(|p| *p != THEME.surface),
+            "the open Library card painted something other than the page"
+        );
     }
 }

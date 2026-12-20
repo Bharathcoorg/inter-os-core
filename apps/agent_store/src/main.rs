@@ -197,6 +197,14 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                     }
+                    // Emit the action's console line (if any) so a QEMU run
+                    // can assert the platform's answer, e.g. the uninstall
+                    // outcome. `take_log` clears it so it is not reprinted.
+                    if let Some(line) = app.take_log() {
+                        if let Ok(text) = core::str::from_utf8(line) {
+                            std::log(text).ok();
+                        }
+                    }
                     dirty = true;
                 }
             }
