@@ -105,7 +105,7 @@
       "device_path": "/storage/models/embeddinggemma-300m-q8.gguf",
       "admission": "admitted",
       "refusal_reason": "",
-      "notes": "The previous-generation text embedding model. It is not EmbeddingGemma 2 and must never be presented as that model."
+      "notes": "The previous-generation text embedding model. It is not EmbeddingGemma 2 and must never be presented as that model. This platform has now run end-to-end semantic retrieval from these bytes in the QEMU guest: the launcher's global search was asked 'a handle for hardware access' -- a question sharing no word with the provisioned document -- the device's own engine embedded the corpus (2 documents, 2 chunks, 144658 ms on the guest clock), the retrieval service reported 2 hits, and the shell re-ranked and painted 2 rows over 32 entries. The run is the recorded acceptance journey tests/test_qemu_launcher_retrieval_acceptance.py; its transcript is a local artifact (target/verify/launcher_retrieval_journey_serial.log) that is not part of this repository. That is an emulated-device measurement (x86_64 under TCG), not hardware, and one recorded run is not a general guarantee."
     },
     {
       "id": "kokoro-82m",
