@@ -361,9 +361,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     // 10d. Virtual Filesystem (VFS) Initialization & Package Runtime
     serial_println!("\n--- [Initializing Virtual Filesystem & Package Runtime] ---");
-    // Persistent storage is now ready; recovery/update journals are restored before userspace starts.
+    // Persistent storage is now ready; the recovery journal is restored before
+    // userspace starts. The update module's reference seam is test-only; the
+    // shipping OTA path keeps its own durable state (kernel::ota).
     kernel::recovery::init();
-    kernel::update::init();
 
     kernel::fs::init();
 

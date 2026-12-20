@@ -7,9 +7,24 @@
 //! publisher signature over a canonical metadata record. Installation policy
 //! is monotonic and fail-closed; actual flash/slot I/O belongs to the platform
 //! boot/update backend.
+//!
+//! # The VerifiedUpdate seam is reference-only
+//!
+//! `VerifiedUpdate`, `UpdateBackend`, `VerifiedBootPolicy` and the
+//! `UPDATE_ACTIVATION` / `UPDATE_VERIFIED_BOOT` statics are gated
+//! `#[cfg(test)]`: they are a design reference and the anchor for the
+//! journal-kind contract tests, not a production path. The shipping OTA path
+//! is [`crate::ota`] + `crates/interos-ota`, which enforces a durable
+//! monotonic version floor, boot-policy version acceptance,
+//! device-policy-driven hybrid PQ verification, and trial/rollback/attestation
+//! with a single source of truth. `VerifiedUpdate::install` was never called
+//! by production code; leaving a second, ungated rollback-floor mechanism in
+//! the binary is a trap for the next contributor, so the seam is gated out of
+//! every non-test build.
 
 use crate::crypto::{ed25519, Sha256, SHA256_DIGEST_LENGTH};
 use crate::storage::persistent;
+#[cfg(test)]
 use spin::Mutex;
 
 pub const UPDATE_FORMAT_VERSION: u16 = 1;
@@ -91,6 +106,9 @@ impl ActivationRecord {
         out[10]=self.boot_attempts;
         out
     }
+    // WHY gated #[cfg(test)]: the only callers are the test-only journal
+    // restore below and the unit tests; a production build has no consumer.
+    #[cfg(test)]
     fn decode(bytes:&[u8]) -> Option<Self> {
         if bytes.len()<11 || bytes[0]>1 || (bytes[1]!=255 && bytes[1]>1) { return None; }
         Some(Self {
@@ -236,9 +254,11 @@ impl ActivationRecord {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub struct VerifiedBootPolicy { pub minimum_version: u64 }
 
 /// Byte length of the persisted rollback floor: one little-endian `u64`.
+#[cfg(test)]
 const VERIFIED_BOOT_FLOOR_LEN: usize = 8;
 
 /// Journal kind owning the persisted rollback floor.
@@ -249,6 +269,7 @@ const VERIFIED_BOOT_FLOOR_LEN: usize = 8;
 /// gone at the next boot: a device with an installed update publisher key lost
 /// its rollback floor, and a device that advanced the floor lost its update
 /// publisher key. The trust store keeps kind 9 and the floor moves here.
+#[cfg(test)]
 const VERIFIED_BOOT_FLOOR_JOURNAL_KIND: u8 = 12;
 
 /// The kind the rollback floor used before it had one of its own.
@@ -257,6 +278,7 @@ const VERIFIED_BOOT_FLOOR_JOURNAL_KIND: u8 = 12;
 /// must not lose that floor because the floor moved. The legacy record is
 /// accepted only when it decodes as a floor; a kind-9 record that is the
 /// update publisher trust store is not a floor and is not an error.
+#[cfg(test)]
 const LEGACY_VERIFIED_BOOT_FLOOR_JOURNAL_KIND: u8 = 9;
 
 /// Decodes a persisted rollback floor of `len` bytes held in `buf`.
@@ -271,11 +293,13 @@ const LEGACY_VERIFIED_BOOT_FLOOR_JOURNAL_KIND: u8 = 9;
 /// record as a `u64` would fabricate a version out of uninitialised bytes, and
 /// the floor is a security decision in both directions -- too low reopens the
 /// rollback this exists to prevent, too high bricks the device.
+#[cfg(test)]
 fn decode_verified_boot_floor(buf: &[u8], len: usize) -> Option<u64> {
     if len != VERIFIED_BOOT_FLOOR_LEN || len > buf.len() { return None; }
     Some(u64::from_le_bytes(buf[..VERIFIED_BOOT_FLOOR_LEN].try_into().ok()?))
 }
 
+#[cfg(test)]
 impl VerifiedBootPolicy {
     pub const fn new(minimum_version: u64) -> Self { Self { minimum_version } }
     pub fn accept_version(&self, version: u64) -> Result<(), UpdateError> {
@@ -1153,6 +1177,7 @@ mod tests {
 /// Platform boundary for writing and activating a verified system image.
 /// The kernel owns verification policy; board-specific code owns the actual
 /// inactive-slot media operations.
+#[cfg(test)]
 pub trait UpdateBackend {
     fn write_inactive_slot(&mut self, slot: UpdateSlot, payload: &[u8]) -> Result<(), UpdateError>;
     fn verify_slot(&mut self, slot: UpdateSlot, manifest: &UpdateManifest) -> Result<(), UpdateError>;
@@ -1160,7 +1185,9 @@ pub trait UpdateBackend {
 }
 
 #[allow(dead_code)]
+#[cfg(test)]
 pub struct VerifiedUpdate<'a, B: UpdateBackend> { backend: &'a mut B }
+#[cfg(test)]
 impl<'a, B: UpdateBackend> VerifiedUpdate<'a, B> {
     pub fn install_with_boot_policy(
         backend:&'a mut B,
@@ -1234,6 +1261,7 @@ impl<'a, B: UpdateBackend> VerifiedUpdate<'a, B> {
     }
 }
 
+#[cfg(test)]
 pub static UPDATE_ACTIVATION: Mutex<ActivationRecord> = Mutex::new(ActivationRecord::new(UpdateSlot::A, 0));
 
 /// The boot-time verified-boot policy, restored from journal kind 12 by [`init`].
@@ -1242,14 +1270,20 @@ pub static UPDATE_ACTIVATION: Mutex<ActivationRecord> = Mutex::new(ActivationRec
 /// floor has to be in force *before* any update path can run, which is exactly
 /// what a caller-supplied policy cannot guarantee. A caller that forgot to
 /// restore one would boot with no floor at all.
+#[cfg(test)]
 pub static UPDATE_VERIFIED_BOOT: Mutex<VerifiedBootPolicy> = Mutex::new(VerifiedBootPolicy::new(0));
 
 /// Journal kind owning [`ActivationRecord`].
+#[cfg(test)]
 const ACTIVATION_JOURNAL_KIND: u8 = 8;
 
 /// Restores the update subsystem's journalled state.
 ///
-/// Callers are `main`, between recovery and the filesystem.
+/// WHY gated `#[cfg(test)]`: the statics it restores are reference-only (see
+/// the module docs above); the shipping OTA path (`crate::ota`) keeps its own
+/// durable state and never consumed this restore. It remains so the seam's
+/// tests exercise journal restore exactly as designed.
+#[cfg(test)]
 pub fn init() {
     let mut activation = UPDATE_ACTIVATION.lock();
     // WHY the slice below is in bounds: `load_latest_kind` refuses a record
