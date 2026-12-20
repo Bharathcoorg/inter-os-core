@@ -530,6 +530,9 @@ fn cmd_select(args: &Args) -> Result<(), String> {
         // inside it, and the package's own fields are checked before the image
         // is handed to the boot path.
         let trusted = expected_publisher_key(args)?;
+        if trusted.is_none() {
+            println!("WARNING: no --publisher-key given; this only checks the package is signed by whatever key it names (a self-signed package would also pass). Host reference with NO trust anchor - not an authenticity verdict.");
+        }
         let manifest = verify_package(&bytes, args.board, args.architecture, 0, |key, signature, signed| {
             match trusted {
                 Some(expected) => key == &expected && signature_verifies(key, signature, signed),

@@ -364,11 +364,14 @@ def main():
 
         # Wait for boot animation to finish and unlock to HomeScreen
         lock_ready = reader.wait_for("Boot presentation complete; lock screen is now guest-owned", timeout=20.0)
+        home_rendered = False
         if lock_ready:
             time.sleep(0.5)
             reader.send(b"SWIPE 360 1350 360 300 5\n")
-            _ = reader.wait_for("Home surface rendered", timeout=15.0)
+            home_rendered = reader.wait_for("Home surface rendered", timeout=15.0)
             time.sleep(0.5)
+        if not home_rendered:
+            print(f"[WARN] unlock-to-Home not confirmed (lock_ready={lock_ready}, home_rendered={home_rendered})")
 
         # Read the authoritative service registry after the launcher is up. A
         # service that was merely slow to reach its first heartbeat must have
@@ -414,6 +417,7 @@ def main():
             ("Authenticated Embedded Images", r"Authenticated Boot: verified SHA-256 and ET_EXEC headers"),
             ("PID1 Userspace Service Manager", r"PID1 userspace service manager spawned|userspace init started in Ring 3"),
             ("Launcher / UI Canvas Online", r"render_full complete|home screen canvas initialized|Step 5: Initial presentation complete"),
+            ("Unlock to Home (swipe)", r"Home surface rendered"),
         ]
 
         all_passed = True
