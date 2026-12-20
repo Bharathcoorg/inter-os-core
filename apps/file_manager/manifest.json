@@ -19,7 +19,10 @@
     "CAP_STORAGE_RAW",
     "CAP_AI_INFERENCE",
     "CAP_SEARCH_SERVICE",
-    "CAP_SURFACE_CREATE"
+    "CAP_SURFACE_CREATE",
+    "CAP_CONTENT_INDEX",
+    "CAP_CONTENT_INTENT",
+    "CAP_REALTIME_CLOCK"
   ],
   "min_sdk_version": "0.1.0"
 }

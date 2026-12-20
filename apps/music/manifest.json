@@ -20,7 +20,8 @@
     "CAP_IPC_SEND",
     "CAP_SEARCH_SERVICE",
     "CAP_SURFACE_CREATE",
-    "CAP_TIMER"
+    "CAP_TIMER",
+    "CAP_REALTIME_CLOCK"
   ],
   "intents": {
     "mime": [

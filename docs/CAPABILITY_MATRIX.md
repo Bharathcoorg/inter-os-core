@@ -120,31 +120,35 @@ application. Each was checked against the source named beside it.
 | --- | --- | --- | --- | --- | --- |
 | `agent_manager` | yes | 17 | 18 | 0 | `voice.service` |
 | `agent_store` | yes | 5 | 4 | 0 | none |
-| `browser` | yes | 14 | 15 | 0 | `crypto.entropy` |
-| `calculator` | yes | 9 | 9 | 0 | none |
+| `browser` | yes | 15 | 15 | 0 | `crypto.entropy` |
+| `calculator` | yes | 10 | 9 | 0 | none |
 | `calendar` | yes | 11 | 12 | 0 | `crypto.entropy` |
-| `camera` | yes | 8 | 8 | 0 | none |
+| `camera` | yes | 9 | 8 | 0 | none |
 | `compositor` | yes | 6 | 6 | 0 | none |
-| `dialer` | yes | 12 | 12 | 0 | none |
-| `file_manager` | yes | 11 | 11 | 0 | none |
-| `gallery` | yes | 9 | 9 | 0 | none |
-| `launcher` | yes | 14 | 14 | 0 | none |
-| `messages` | yes | 12 | 13 | 0 | `crypto.entropy` |
-| `music` | yes | 12 | 12 | 0 | none |
-| `notes` | yes | 11 | 11 | 0 | none |
-| `settings` | yes | 15 | 15 | 0 | none |
-| `vault` | yes | 7 | 7 | 0 | none |
-| `video_player` | yes | 8 | 8 | 0 | none |
+| `dialer` | yes | 15 | 13 | 0 | none |
+| `file_manager` | yes | 14 | 13 | 0 | none |
+| `gallery` | yes | 10 | 9 | 0 | none |
+| `launcher` | yes | 19 | 16 | 0 | user/notification objects (no ladder id) |
+| `messages` | yes | 13 | 13 | 0 | `crypto.entropy` |
+| `music` | yes | 13 | 12 | 0 | none |
+| `notes` | yes | 11 | 10 | 0 | none |
+| `settings` | yes | 17 | 15 | 0 | active-account user object (no ladder id) |
+| `vault` | yes | 8 | 7 | 0 | none |
+| `video_player` | yes | 9 | 9 | 0 | none |
 | `webview_demo` | yes | 5 | 4 | 0 | none |
 
-Every application declares every capability it exercises that a manifest can
-name. The "Used but undeclared" column is zero for every application, and
-`tests/test_app_capability_declaration_contract.py` fails if an application
-exercises a declarable capability that its own `manifest.json` does not
-declare. The last column names the capabilities an application exercises
-that no signed manifest may name: the kernel mints those to the audited
-built-in clients that need them, and the same contract fails if the kernel
-does not mint them to that application.
+Every capability an application exercises that a manifest can name AND the
+kernel grants is declared in that application's own `manifest.json`, and the
+"Used but undeclared" column is zero for every application; the declaration
+contract fails if an application exercises a declarable capability its manifest
+does not declare. This matrix records exercised capabilities from its own
+evidence tables, so it is not a substitute for a source scan: where the built-in
+spawn table does not fund a capability the code calls (a grant gap, not a
+declaration gap), the app still fails closed and the divergence is tracked as
+an owner decision rather than silently declared here. The last column names the
+capabilities an application exercises that no signed manifest may name: the
+kernel mints those to the audited built-in clients that need them, and the same
+contract fails if the kernel does not mint them to that application.
 
 ## `agent_manager`
 
@@ -216,7 +220,7 @@ declaration is visible below rather than implied.
 
 ## `browser`
 
-**Declared** (`apps/browser/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_NETWORK_SOCKET`, `CAP_NETWORK_SEND`, `CAP_NETWORK_RECEIVE`, `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`, `CAP_PROCESS_SPAWN`, `CAP_SURFACE_CREATE`, `CAP_SYSTEM_CONTROL`, `CAP_TIMER`
+**Declared** (`apps/browser/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_NETWORK_SOCKET`, `CAP_NETWORK_SEND`, `CAP_NETWORK_RECEIVE`, `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`, `CAP_PROCESS_SPAWN`, `CAP_SURFACE_CREATE`, `CAP_SYSTEM_CONTROL`, `CAP_TIMER`, `CAP_REALTIME_CLOCK`
 
 **Exercised at runtime**:
 
@@ -242,6 +246,7 @@ declaration is visible below rather than implied.
 | `content_index_list` | `content.index_read` | `apps/browser/src/main.rs:6577` |
 | `intent_dispatch` | `content.intent_dispatch` | `apps/browser/src/main.rs:6688` |
 | `intent_pending` | `content.index_read` | `apps/browser/src/main.rs:7190` |
+| `Reading::now` | `rtc.read` | `apps/browser/src/main.rs:166` |
 
 **Declared but not exercised**: none
 
@@ -261,7 +266,7 @@ the answer for being unparseable.
 
 ## `calculator`
 
-**Declared** (`apps/calculator/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`
+**Declared** (`apps/calculator/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`, `CAP_REALTIME_CLOCK`
 
 **Exercised at runtime**:
 
@@ -275,6 +280,7 @@ the answer for being unparseable.
 | `event_poll` | `event.poll` | `apps/calculator/src/main.rs:2236` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/calculator/src/main.rs:2302` |
 | `input_event_poll` | `event.poll` | `apps/calculator/src/main.rs:2317` |
+| `Reading::now` | `rtc.read` | `apps/calculator/src/main.rs:78` |
 
 **Declared but not exercised**: none
 
@@ -315,7 +321,7 @@ the answer for being unparseable.
 
 ## `camera`
 
-**Declared** (`apps/camera/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_HARDWARE_IO`, `CAP_SYSTEM_CONTROL`, `CAP_SURFACE_CREATE`
+**Declared** (`apps/camera/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_HARDWARE_IO`, `CAP_SYSTEM_CONTROL`, `CAP_SURFACE_CREATE`, `CAP_REALTIME_CLOCK`
 
 **Exercised at runtime**:
 
@@ -332,6 +338,7 @@ the answer for being unparseable.
 | `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/camera/src/main.rs:2385` |
 | `event_poll` | `event.poll` | `apps/camera/src/main.rs:2389` |
 | `input_event_poll` | `event.poll` | `apps/camera/src/main.rs:2445` |
+| `Reading::now` | `rtc.read` | `apps/camera/src/main.rs:35` |
 
 **Declared but not exercised**: none
 
@@ -365,7 +372,7 @@ the answer for being unparseable.
 
 ## `dialer`
 
-**Declared** (`apps/dialer/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_PROCESS_SPAWN`, `CAP_SYSTEM_CONTROL`, `CAP_AUDIO_STREAM`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`
+**Declared** (`apps/dialer/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_PROCESS_SPAWN`, `CAP_SYSTEM_CONTROL`, `CAP_AUDIO_STREAM`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`, `CAP_CONTENT_INDEX`, `CAP_SYSTEM_CONTROL_AUDIO`, `CAP_REALTIME_CLOCK`
 
 **Exercised at runtime**:
 
@@ -383,6 +390,10 @@ the answer for being unparseable.
 | `event_poll` | `event.poll` | `apps/dialer/src/main.rs:6554` |
 | `input_event_poll` | `event.poll` | `apps/dialer/src/main.rs:6648` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/dialer/src/main.rs:6689` |
+| `content_index_find_path` | `content.index_read` | `apps/dialer/src/main.rs:1203` |
+| `content_index_search_mime` | `content.index_read` | `apps/dialer/src/main.rs:1380` |
+| `audio_play_tone` | `system.control` | `apps/dialer/src/main.rs:1242` |
+| `Reading::now` | `rtc.read` | `apps/dialer/src/main.rs:3457` |
 
 **Declared but not exercised**: none
 
@@ -394,7 +405,7 @@ the answer for being unparseable.
 
 ## `file_manager`
 
-**Declared** (`apps/file_manager/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_TIMER`, `CAP_IPC_SEND`, `CAP_STORAGE_RAW`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`
+**Declared** (`apps/file_manager/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_TIMER`, `CAP_IPC_SEND`, `CAP_STORAGE_RAW`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`, `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`, `CAP_REALTIME_CLOCK`
 
 **Exercised at runtime**:
 
@@ -410,6 +421,11 @@ the answer for being unparseable.
 | `surface_create` | `framebuffer.direct`, `surface.create` | `apps/file_manager/src/main.rs:5242` |
 | `event_poll` | `event.poll` | `apps/file_manager/src/main.rs:5285` |
 | `input_event_poll` | `event.poll` | `apps/file_manager/src/main.rs:5311` |
+| `content_index_list` | `content.index_read` | `apps/file_manager/src/main.rs:648` |
+| `content_index_search_name` | `content.index_read` | `apps/file_manager/src/main.rs:1031` |
+| `intent_list` | `content.index_read` | `apps/file_manager/src/lib.rs:677` |
+| `intent_dispatch` | `content.intent_dispatch` | `apps/file_manager/src/main.rs:1758` |
+| `Reading::now` | `rtc.read` | `apps/file_manager/src/main.rs:3038` |
 
 **Declared but not exercised**: none
 
@@ -421,7 +437,7 @@ the answer for being unparseable.
 
 ## `gallery`
 
-**Declared** (`apps/gallery/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`, `CAP_SURFACE_CREATE`, `CAP_TIMER`
+**Declared** (`apps/gallery/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`, `CAP_SURFACE_CREATE`, `CAP_TIMER`, `CAP_REALTIME_CLOCK`
 
 **Exercised at runtime**:
 
@@ -442,6 +458,7 @@ the answer for being unparseable.
 | `content_index_refresh` | `content.index_read` | `apps/gallery/src/main.rs:1646` |
 | `content_index_list` | `content.index_read` | `apps/gallery/src/main.rs:1769` |
 | `intent_list` | `content.index_read` | `apps/gallery/src/main.rs:5252` |
+| `Reading::now` | `rtc.read` | `apps/gallery/src/main.rs:4979` |
 
 **Declared but not exercised**: none
 
@@ -453,7 +470,7 @@ the answer for being unparseable.
 
 ## `launcher`
 
-**Declared** (`apps/launcher/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_TIMER`, `CAP_IPC_SEND`, `CAP_PROCESS_SPAWN`, `CAP_STORAGE_RAW`, `CAP_SHM_CONSUMER`, `CAP_SYSTEM_CONTROL`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`
+**Declared** (`apps/launcher/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_TIMER`, `CAP_IPC_SEND`, `CAP_PROCESS_SPAWN`, `CAP_STORAGE_RAW`, `CAP_SHM_CONSUMER`, `CAP_SYSTEM_CONTROL`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`, `CAP_IPC_RECEIVE`, `CAP_SURFACE_CAPTURE`, `CAP_REALTIME_CLOCK`, `CAP_SYSTEM_CONTROL_AUDIO`, `CAP_SYSTEM_CONTROL_POWER`
 
 **Exercised at runtime**:
 
@@ -474,18 +491,25 @@ the answer for being unparseable.
 | `input_event_poll` | `event.poll` | `apps/launcher/src/main.rs:4436` |
 | `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/launcher/src/search.rs:904` |
 | `shm_pipe_receive` | `shm.consumer` | `apps/launcher/src/search.rs:962` |
+| `receive_any` | `ipc.receive` | `apps/launcher/src/search.rs:710` |
+| `surface_capture` | `surface.capture` | `apps/launcher/src/screens/activity.rs:100` |
+| `Reading::now` | `rtc.read` | `apps/launcher/src/main.rs:1422` |
+| `audio_query_volume` | `system.control` | `apps/launcher/src/main.rs:3771` |
+| `audio_set_volume` | `system.control` | `apps/launcher/src/main.rs:3787` |
+| `audio_haptic_click` | `system.control` | `apps/launcher/src/main.rs:5619` |
+| `device_power` | `system.control` | `apps/launcher/src/main.rs:4283` |
 
 **Declared but not exercised**: none
 
 **Exercised but not declared**: none
 
-**Exercised but not declarable**: none
+**Exercised but not declarable**: none in the manifest ladder, but the launcher also exercises object-scoped system.control on the user-control (OWNER/GUEST) and notification-control objects. Those object scopes carry no ladder id and the kernel mints them directly (`kernel/src/services.rs:360-383`); no signed manifest may name them, and the generic CAP_SYSTEM_CONTROL the manifest declares binds object 0, which authorizes none of these object-scoped checks.
 
 **`no_std` / `no_main`**: yes (`apps/launcher/src/icons.rs`, `apps/launcher/src/layout.rs`)
 
 ## `messages`
 
-**Declared** (`apps/messages/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_PROCESS_SPAWN`, `CAP_STORAGE_RAW`, `CAP_SYSTEM_CONTROL`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`
+**Declared** (`apps/messages/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_IPC_SEND`, `CAP_PROCESS_SPAWN`, `CAP_STORAGE_RAW`, `CAP_SYSTEM_CONTROL`, `CAP_AI_INFERENCE`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`, `CAP_REALTIME_CLOCK`
 
 **Exercised at runtime**:
 
@@ -503,6 +527,7 @@ the answer for being unparseable.
 | `event_poll` | `event.poll` | `apps/messages/src/main.rs:5444` |
 | `input_event_poll` | `event.poll` | `apps/messages/src/main.rs:5473` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/messages/src/main.rs:5539` |
+| `Reading::now` | `rtc.read` | `apps/messages/src/main.rs:2665` |
 
 **Declared but not exercised**: none
 
@@ -514,7 +539,7 @@ the answer for being unparseable.
 
 ## `music`
 
-**Declared** (`apps/music/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_AUDIO_STREAM`, `CAP_CONTENT_INDEX`, `CAP_AI_INFERENCE`, `CAP_IPC_SEND`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`, `CAP_TIMER`
+**Declared** (`apps/music/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_AUDIO_STREAM`, `CAP_CONTENT_INDEX`, `CAP_AI_INFERENCE`, `CAP_IPC_SEND`, `CAP_SEARCH_SERVICE`, `CAP_SURFACE_CREATE`, `CAP_TIMER`, `CAP_REALTIME_CLOCK`
 
 **Exercised at runtime**:
 
@@ -535,6 +560,7 @@ the answer for being unparseable.
 | `audio_stream_write` | `audio.stream` | `apps/music/src/playback.rs:773` |
 | `content_index_refresh` | `content.index_read` | `apps/music/src/library.rs:282` |
 | `intent_pending` | `content.index_read` | `apps/music/src/main.rs:283` |
+| `Reading::now` | `rtc.read` | `apps/music/src/main.rs:1930` |
 
 **Declared but not exercised**: none
 
@@ -561,7 +587,8 @@ the answer for being unparseable.
 | `input_event_poll` | `event.poll` | `apps/notes/src/main.rs:3327` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3342` |
 | `content_index_refresh` | `content.index_read` | `apps/notes/src/library.rs:171` |
-| `rtc_get_time` | `rtc.read` | `sdk/rust/interos-std/src/lib.rs:1794` |
+| `Reading::now` | `rtc.read` | `apps/notes/src/main.rs:630` |
+| `Reading::now` | `rtc.read` | `apps/notes/src/main.rs:930` |
 
 **Declared but not exercised**: none
 
@@ -573,7 +600,7 @@ the answer for being unparseable.
 
 ## `settings`
 
-**Declared** (`apps/settings/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_CONTENT_INDEX`, `CAP_AI_INFERENCE`, `CAP_IPC_SEND`, `CAP_PROCESS_SPAWN`, `CAP_REALTIME_CLOCK`, `CAP_SEARCH_SERVICE`, `CAP_STORAGE_RAW`, `CAP_SURFACE_CREATE`, `CAP_SYSTEM_CONTROL`, `CAP_TIMER`
+**Declared** (`apps/settings/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_CONTENT_INDEX`, `CAP_AI_INFERENCE`, `CAP_IPC_SEND`, `CAP_PROCESS_SPAWN`, `CAP_REALTIME_CLOCK`, `CAP_SEARCH_SERVICE`, `CAP_STORAGE_RAW`, `CAP_SURFACE_CREATE`, `CAP_SYSTEM_CONTROL`, `CAP_TIMER`, `CAP_SYSTEM_CONTROL_POWER`, `CAP_SYSTEM_CONTROL_SENSOR`
 
 **Exercised at runtime**:
 
@@ -596,18 +623,20 @@ the answer for being unparseable.
 | `content_index_find_path` | `content.index_read` | `apps/settings/src/main.rs:1959` |
 | `intent_list` | `content.index_read` | `apps/settings/src/main.rs:4035` |
 | `intent_resolve` | `content.index_read` | `apps/settings/src/main.rs:4077` |
+| `battery_query` | `system.control` | `apps/settings/src/main.rs:899` |
+| `sensor_read` | `system.control` | `apps/settings/src/main.rs:1033` |
 
 **Declared but not exercised**: none
 
 **Exercised but not declared**: none
 
-**Exercised but not declarable**: none
+**Exercised but not declarable**: none in the manifest ladder, but settings also exercises object-scoped system.control on the user-control object of the active account (user_unlock and user_get_lock_state at `apps/settings/src/main.rs:1693`, `:1638`, `:1680`, `:1698`), which the kernel mints to the active uid only (`kernel/src/task/user.rs:1455-1462`); no ladder id exists for that object and no signed manifest may name it.
 
 **`no_std` / `no_main`**: yes (`apps/settings/src/lib.rs`, `apps/settings/src/main.rs`)
 
 ## `vault`
 
-**Declared** (`apps/vault/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_STORAGE_RAW`, `CAP_SURFACE_CREATE`
+**Declared** (`apps/vault/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_STORAGE_RAW`, `CAP_SURFACE_CREATE`, `CAP_REALTIME_CLOCK`
 
 **Exercised at runtime**:
 
@@ -624,6 +653,7 @@ the answer for being unparseable.
 | `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/vault/src/main.rs:2666` |
 | `event_poll` | `event.poll` | `apps/vault/src/main.rs:2697` |
 | `input_event_poll` | `event.poll` | `apps/vault/src/main.rs:2717` |
+| `Reading::now` | `rtc.read` | `apps/vault/src/main.rs:1788` |
 
 **Declared but not exercised**: none
 
@@ -635,7 +665,7 @@ the answer for being unparseable.
 
 ## `video_player`
 
-**Declared** (`apps/video_player/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_AUDIO_STREAM`, `CAP_SURFACE_CREATE`, `CAP_TIMER`
+**Declared** (`apps/video_player/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_AUDIO_STREAM`, `CAP_SURFACE_CREATE`, `CAP_TIMER`, `CAP_CONTENT_INDEX`
 
 **Exercised at runtime**:
 
@@ -651,6 +681,7 @@ the answer for being unparseable.
 | `event_poll` | `event.poll` | `apps/video_player/src/main.rs:4955` |
 | `input_event_poll` | `event.poll` | `apps/video_player/src/main.rs:4968` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/video_player/src/main.rs:4976` |
+| `intent_pending` | `content.index_read` | `apps/video_player/src/main.rs:2810` |
 
 **Declared but not exercised**: none
 
@@ -752,6 +783,9 @@ the container alone would not see them.
   authority and nothing wider: microphone capture stays behind the separate
   `audio.capture` gate that no application can hold.
 
+- **`launcher`** exercises object-scoped system.control on the user-control (OWNER/GUEST) and notification-control objects, which carry no ladder id and are minted by the kernel directly (`kernel/src/services.rs:360-383`); no signed manifest may name those object scopes.
+- **`settings`** exercises object-scoped system.control on the active account's user-control object (`kernel/src/task/user.rs:1455-1462`), which carries no ladder id and is minted directly; no signed manifest may name it.
+
 ### Declared but not exercised
 
 These are declarations of authority the current code paths do not reach.
@@ -761,6 +795,8 @@ implied.
 
 - **`agent_store`** declares `CAP_FILESYSTEM_READ` and never exercises it: the package-registry syscall checks no capability in the kernel, and the declaration holds the authority the SDK documents for that read.
 - **`webview_demo`** declares `CAP_FILESYSTEM_READ` and never exercises it.
+
+Both are deliberately KEPT rather than removed. Removing them silently would leave the SDK asserting a container contract that nobody carries (`sys_package_registry` documents a FileSystemRead requirement the kernel does not enforce, `sdk/rust/interos-std/src/lib.rs:1148`) while the kernel still mints the capability to the built-in host (`kernel/src/task/user.rs`, the agent_store and webview_demo spawn tables). agent_store's copy becomes used through `fs_list` in the concurrent Agent Store batch; webview_demo's stays unused. Removal is a separate decision to take together with the B-2 `sys_package_registry` gate, not a silent manifest edit.
 
 The webview bridge (`webview.bridge`, id 36) is the other authority a
 manifest cannot describe: the kernel mints it to the built-in webview host

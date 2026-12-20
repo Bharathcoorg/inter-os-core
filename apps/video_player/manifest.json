@@ -16,7 +16,8 @@
     "CAP_FILESYSTEM_WRITE",
     "CAP_AUDIO_STREAM",
     "CAP_SURFACE_CREATE",
-    "CAP_TIMER"
+    "CAP_TIMER",
+    "CAP_CONTENT_INDEX"
   ],
   "intents": {
     "mime": [

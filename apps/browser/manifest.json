@@ -22,7 +22,8 @@
     "CAP_PROCESS_SPAWN",
     "CAP_SURFACE_CREATE",
     "CAP_SYSTEM_CONTROL",
-    "CAP_TIMER"
+    "CAP_TIMER",
+    "CAP_REALTIME_CLOCK"
   ],
   "intents": {
     "scheme": [

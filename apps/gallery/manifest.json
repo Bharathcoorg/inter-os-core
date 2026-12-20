@@ -17,7 +17,8 @@
     "CAP_CONTENT_INDEX",
     "CAP_CONTENT_INTENT",
     "CAP_SURFACE_CREATE",
-    "CAP_TIMER"
+    "CAP_TIMER",
+    "CAP_REALTIME_CLOCK"
   ],
   "intents": {
     "mime": [

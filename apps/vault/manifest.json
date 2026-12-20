@@ -15,7 +15,8 @@
     "CAP_FILESYSTEM_READ",
     "CAP_FILESYSTEM_WRITE",
     "CAP_STORAGE_RAW",
-    "CAP_SURFACE_CREATE"
+    "CAP_SURFACE_CREATE",
+    "CAP_REALTIME_CLOCK"
   ],
   "min_sdk_version": "0.1.0"
 }

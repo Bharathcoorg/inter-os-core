@@ -23,7 +23,9 @@
     "CAP_STORAGE_RAW",
     "CAP_SURFACE_CREATE",
     "CAP_SYSTEM_CONTROL",
-    "CAP_TIMER"
+    "CAP_TIMER",
+    "CAP_SYSTEM_CONTROL_POWER",
+    "CAP_SYSTEM_CONTROL_SENSOR"
   ],
   "intents": {
     "action": [
