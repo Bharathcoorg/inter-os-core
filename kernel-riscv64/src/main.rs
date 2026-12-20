@@ -72,7 +72,12 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
 
     // 2b. Initialize Dynamic Heap & Bochs Display Scanout
     allocator::init_heap();
-    println!("[BOOT] RISC-V 32 MiB Dynamic Heap Allocator initialized.");
+    // Print from the allocator constant so this line cannot drift from the
+    // real heap size (allocator.rs HEAP_SIZE).
+    println!(
+        "[BOOT] RISC-V {} MiB Dynamic Heap Allocator initialized.",
+        allocator::HEAP_SIZE / (1024 * 1024)
+    );
 
     // 2b-1. Parse the bootloader-provided Flattened Device Tree (DTB) so board
     // topology (memory / UART / PLIC / CLINT / timebase) comes from the DTB
@@ -208,6 +213,10 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
         assert_eq!(cap_tf.regs[10] as isize, -13, "Uncredentialed syscall must fail closed with -EACCES");
     }
     println!("[TEST] RISC-V Zero Ambient Authority: Syscalls 8, 9, 10, 11, 62, 71 fail closed (-EACCES) (VERIFIED).");
+
+    // 4b-2. Capability raw-ABI alignment self-test (canonical x86_64 numbering)
+    capability::run_raw_abi_selftest();
+    println!("[TEST] RISC-V Capability Raw-ABI Alignment: canonical raws resolve to the same authority, RISC-V-absent types fail closed (VERIFIED).");
 
     // 4c. Test Task Scheduler Lifecycle & Removal Consistency
     task::test_task_lifecycle();
@@ -673,6 +682,9 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
 
     // MMU Ownership Reclamation Errors & Quarantine Verification
     mmu::test_mmu_ownership_reclamation_errors();
+
+    // Anonymous Heap Region (mem_map backing) Verification
+    mmu::test_anonymous_heap_region();
 
     // Service Supervisor Lifecycle & Recovery Verification
     services::test_service_supervisor_lifecycle_hardening();

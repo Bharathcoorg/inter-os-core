@@ -66,12 +66,21 @@ pub const SYS_FS_SYNC: usize = 125;
 pub const SYS_FS_UNLINK: usize = 133;
 pub const SYS_FS_MKDIR: usize = 161;
 pub const SYS_FS_READ_AT: usize = 164;
-/// Cross-architecture MMU memory lending/transfer syscall numbers.
-/// Hardware MMU page table lending is currently implemented for x86_64;
-/// returns -38 (-ENOSYS) on RISC-V 64 until stage 2 RISC-V hardware bring-up.
+/// Cross-architecture MMU memory lending/transfer syscall numbers. Sv39
+/// page-table lending is implemented for RISC-V 64 in the SYS_MEM_LEND /
+/// SYS_MEM_RETURN / SYS_MEM_TRANSFER arms below.
 pub const SYS_MEM_LEND: usize = 173;
 pub const SYS_MEM_RETURN: usize = 174;
 pub const SYS_MEM_TRANSFER: usize = 175;
+/// Anonymous user heap mapping syscalls backing the SDK global allocator
+/// (`interos-std::mem_map` / `mem_unmap`). Without them every heap
+/// allocation in userspace fails. Ported from the aarch64 template onto
+/// the Sv39 MMU.
+pub const SYS_MEM_MAP: usize = 151;
+pub const SYS_MEM_UNMAP: usize = 152;
+/// Task identity query (SDK `task_identity_query`): the authentication
+/// gate used by keystore, search IPC and agent admin authorization.
+pub const SYS_TASK_IDENTITY_QUERY: usize = 167;
 
 pub const USER_SPACE_MIN: usize = 0x0000_1000;
 pub const USER_SPACE_MAX: usize = 0x7FFF_FFFF; // Below 2GB Kernel DRAM
@@ -187,6 +196,31 @@ const PACKAGE_REGISTRY_LINES: &str = concat!(
     "org.interos.webview_demo|webview_demo|1.0.0|active|/apps/webview_demo.elf|WebView|WEBV|Utility\n",
     "org.interos.agent_store|agent_store|1.0.0|active|/apps/agent_store.elf|Agent Store|AST|Tools\n"
 );
+
+/// Maps a task name to its stable package id (aarch64 template parity).
+/// Task names come from kernel-side image tables (see `images.rs`), so the
+/// mapping is authoritative; unknown names fall through unchanged.
+fn package_id_for_task_name(name: &str) -> &str {
+    match name {
+        "app_settings" | "settings" => "org.interos.settings",
+        "app_calculator" | "calculator" => "org.interos.calculator",
+        "app_file_manager" | "file_manager" => "org.interos.file_manager",
+        "app_calendar" | "calendar" => "org.interos.calendar",
+        "app_music" | "music" | "music_player" => "org.interos.music",
+        "app_vault" | "vault" => "org.interos.vault",
+        "app_notes" | "notes" => "org.interos.notes",
+        "app_gallery" | "gallery" => "org.interos.gallery",
+        "app_dialer" | "dialer" => "org.interos.dialer",
+        "app_camera" | "camera" => "org.interos.camera",
+        "app_messages" | "messages" => "org.interos.messages",
+        "app_browser" | "browser" => "org.interos.browser",
+        "app_agent_manager" | "agent_manager" | "agentmanager" => "org.interos.agentmanager",
+        "app_video_player" | "video_player" => "org.interos.video_player",
+        "app_webview_demo" | "webview_demo" => "org.interos.webview_demo",
+        "app_agent_store" | "agent_store" => "org.interos.agent_store",
+        other => other,
+    }
+}
 
 fn has_system_supervisor_cap(caps: &CapabilityTable) -> bool {
     caps.check(CapabilityType::SystemResource, Rights::ADMIN).is_ok()
@@ -1628,6 +1662,148 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
             }
         }
         SYS_TELEPHONY_QUERY => -38,
+        // 151: MemMap — anonymous user heap mapping backing the SDK global
+        // allocator. Same capability gate discipline as the aarch64 template:
+        // a MemoryHeap capability (READ or WRITE) is required, else -EACCES.
+        SYS_MEM_MAP => {
+            let (caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return { tf.regs[10] = err as usize; },
+            };
+            if caps
+                .check(CapabilityType::MemoryHeap, Rights::WRITE)
+                .is_err()
+                && caps
+                    .check(CapabilityType::MemoryHeap, Rights::READ)
+                    .is_err()
+            {
+                return { tf.regs[10] = (-13i64) as usize; };
+            }
+            let addr = a0;
+            let len = a1 as usize;
+            let prot = a2 as u32;
+            let write = (prot & 0x2) != 0; // PROT_WRITE
+            let exec = (prot & 0x4) != 0; // PROT_EXEC
+            // Template parity (aarch64 SYS_MEM_MAP, x86_64 sys_mem_map): the
+            // flags argument is not consulted. The backing primitive maps
+            // anonymous private RAM only; a nonzero requested_addr is still
+            // validated as a fixed placement inside the anonymous window with
+            // an overlap check, so unsupported flag combinations can never
+            // alias an existing mapping or escape the window.
+            let _flags = a3;
+            let mut sched = SCHEDULER.lock();
+            let Some(current_pos) = sched.tasks.iter().position(|t| t.id == caller_pid) else {
+                return { tf.regs[10] = (-13i64) as usize; };
+            };
+            let Some(aspace) = sched.tasks[current_pos].address_space.as_mut() else {
+                return { tf.regs[10] = (-12i64) as usize; };
+            };
+            match aspace.map_anonymous_region(addr, len, write, exec) {
+                Ok(va) => va as i64,
+                Err(e) => e,
+            }
+        }
+        // 152: MemUnmap — releases an anonymous region mapped via MemMap.
+        SYS_MEM_UNMAP => {
+            let (caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return { tf.regs[10] = err as usize; },
+            };
+            if caps
+                .check(CapabilityType::MemoryHeap, Rights::WRITE)
+                .is_err()
+                && caps
+                    .check(CapabilityType::MemoryHeap, Rights::READ)
+                    .is_err()
+            {
+                return { tf.regs[10] = (-13i64) as usize; };
+            }
+            let mut sched = SCHEDULER.lock();
+            let Some(current_pos) = sched.tasks.iter().position(|t| t.id == caller_pid) else {
+                return { tf.regs[10] = (-13i64) as usize; };
+            };
+            let Some(aspace) = sched.tasks[current_pos].address_space.as_mut() else {
+                return { tf.regs[10] = (-22i64) as usize; };
+            };
+            match aspace.unmap_region(a0, a1 as usize) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        // 167: TaskIdentityQuery — SDK `task_identity_query(task_id, out_ptr, out_len)`.
+        // Writes the 112-byte `TaskIdentityInfo` record from
+        // sdk/rust/interos-std/src/lib.rs:
+        //   @0 task_id u64, @8 user_id u32, @12 is_system, @13 is_application,
+        //   @14 name_len, @15 pkg_len, @16 name[16], @32 package_id[32],
+        //   @64 code_digest[32], @96 principal_id u64, @104 parent_id u64.
+        // target_id == 0 means "self". Cross-task queries are gated (x86_64
+        // canonical semantics): a task may read itself or its spawning parent;
+        // anything else requires a kernel service or SystemResource. The
+        // x86_64 AgentTask clause is absent because the RISC-V enum has no
+        // AgentTask type this batch. code_digest and principal_id are
+        // reported as zero: the RISC-V task table tracks neither.
+        SYS_TASK_IDENTITY_QUERY => {
+            const TASK_IDENTITY_INFO_LEN: usize = 112;
+            let target_arg = a0 as u32;
+            let out_ptr = a1;
+            let out_len = a2 as usize;
+            if out_ptr == 0 || out_len < TASK_IDENTITY_INFO_LEN {
+                return { tf.regs[10] = (-22i64) as usize; };
+            }
+            let (tid, name, parent) = {
+                let sched = SCHEDULER.lock();
+                let curr = sched.current_task_idx;
+                if curr >= sched.tasks.len() {
+                    return { tf.regs[10] = (-13i64) as usize; };
+                }
+                let caller = &sched.tasks[curr];
+                let target_id = if target_arg == 0 { caller.id } else { target_arg };
+                let authorized = target_id == caller.id
+                    || target_id == caller.parent_id
+                    || caller.is_service
+                    || caller
+                        .cap_table
+                        .check(CapabilityType::SystemResource, Rights::READ)
+                        .is_ok();
+                if !authorized {
+                    return { tf.regs[10] = (-13i64) as usize; };
+                }
+                let Some(target) = sched.tasks.iter().find(|t| t.id == target_id) else {
+                    return { tf.regs[10] = (-3i64) as usize; };
+                };
+                if matches!(
+                    target.state,
+                    crate::task::TaskState::Terminated
+                        | crate::task::TaskState::Exited
+                        | crate::task::TaskState::Reaping
+                        | crate::task::TaskState::ReapFailed
+                ) {
+                    return { tf.regs[10] = (-13i64) as usize; };
+                }
+                (target.id, target.name, target.parent_id)
+            };
+            let pkg = package_id_for_task_name(name);
+            let is_app = name.starts_with("app_");
+            let mut buf = [0u8; TASK_IDENTITY_INFO_LEN];
+            buf[0..8].copy_from_slice(&(tid as u64).to_le_bytes());
+            buf[8..12].copy_from_slice(&1u32.to_le_bytes()); // user_id: RISC-V has no user system
+            buf[12] = if !is_app { 1 } else { 0 }; // is_system
+            buf[13] = if is_app { 1 } else { 0 }; // is_application
+            let nbytes = name.as_bytes();
+            let nlen = nbytes.len().min(16);
+            let pbytes = pkg.as_bytes();
+            let plen = pbytes.len().min(32);
+            buf[14] = nlen as u8;
+            buf[15] = plen as u8;
+            buf[16..16 + nlen].copy_from_slice(&nbytes[..nlen]);
+            buf[32..32 + plen].copy_from_slice(&pbytes[..plen]);
+            // code_digest @64..96 and principal_id @96..104 stay zero.
+            buf[104..112].copy_from_slice(&(parent as u64).to_le_bytes());
+            if let Err(err) = copy_to_user(out_ptr, &buf) {
+                return { tf.regs[10] = err as usize; };
+            }
+            0
+        }
         SYS_MEM_LEND => {
             let Ok(borrower_pid) = u32::try_from(a0) else { return { tf.regs[10] = (-22i64) as usize; }; };
             let lender_vaddr = a1;
@@ -2008,6 +2184,15 @@ mod tests {
     #[test]
     fn mkdir_syscall_number_matches_sdk_abi() {
         assert_eq!(SYS_FS_MKDIR, 161);
+    }
+
+    #[test]
+    fn mem_and_identity_syscall_numbers_match_sdk_abi() {
+        // sdk/rust/interos-std/src/lib.rs: MemMap = 151, MemUnmap = 152,
+        // TaskIdentityQuery = 167.
+        assert_eq!(SYS_MEM_MAP, 151);
+        assert_eq!(SYS_MEM_UNMAP, 152);
+        assert_eq!(SYS_TASK_IDENTITY_QUERY, 167);
     }
 
     #[test]

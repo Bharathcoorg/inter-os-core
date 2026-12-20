@@ -56,6 +56,24 @@ pub enum CapabilityType {
 }
 
 impl CapabilityType {
+    /// Resolves the canonical raw capability number used by userspace (the
+    /// `sdk/rust/interos-std` `cap_type` constants, x86_64 numbering) to the
+    /// RISC-V capability type carrying the same authority.
+    ///
+    /// ALIGNMENT CONTRACT with the x86_64 canonical table
+    /// (`kernel/src/capability/mod.rs`):
+    /// - every raw below resolves to the RISC-V type that carries the same
+    ///   authority as the x86_64 type at that raw. Four RISC-V types carry
+    ///   arch-local names for the same slot: 11 (x86_64 `StorageRawBlock`),
+    ///   18 (x86_64 `SystemControl`), 28 (x86_64 `AudioStream`),
+    ///   43 (x86_64 `OtaManagement`);
+    /// - every other raw — including the x86_64 types the RISC-V enum does
+    ///   not have (e.g. 31 `InferenceService`, 32 `SearchService`,
+    ///   33 `AgentTask`, 34 `VoiceService`) — returns `None` so callers
+    ///   (CapLookup, CapHandleLookup) fail closed instead of answering from
+    ///   an unrelated type. Raw 33 previously resolved to `DisplayServer`
+    ///   here: a userspace AgentTask lookup would have been answered from
+    ///   the DisplayServer authority.
     pub fn from_raw(val: u64) -> Option<Self> {
         match val {
             1 => Some(CapabilityType::SerialOutput),
@@ -65,14 +83,14 @@ impl CapabilityType {
             6 => Some(CapabilityType::IpcReceive),
             9 => Some(CapabilityType::FileSystemRead),
             10 => Some(CapabilityType::FileSystemWrite),
-            11 => Some(CapabilityType::StorageBlockRead),
+            11 => Some(CapabilityType::StorageBlockRead), // x86_64: StorageRawBlock
             17 => Some(CapabilityType::EventPoll),
-            18 => Some(CapabilityType::SystemResource),
-            28 => Some(CapabilityType::AudioStreamDirect),
+            18 => Some(CapabilityType::SystemResource),    // x86_64: SystemControl
+            28 => Some(CapabilityType::AudioStreamDirect), // x86_64: AudioStream
             29 => Some(CapabilityType::MemoryHeap),
-            33 => Some(CapabilityType::DisplayServer),
             38 => Some(CapabilityType::CryptoEntropyRead),
-            _ => None,
+            43 => Some(CapabilityType::OtaUpdateManagement), // x86_64: OtaManagement
+            _ => None, // fail closed: unknown or RISC-V-absent canonical raw
         }
     }
 }
@@ -226,5 +244,68 @@ mod object_identity_tests {
         assert!(caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, 7));
         assert!(!caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, (1u64 << 32) | 7));
         assert!(!caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, u64::MAX));
+    }
+}
+
+/// Boot-time self-test for the raw-ABI alignment contract (see `from_raw`).
+/// Pure static-table verification; called from the kernel boot sequence so a
+/// mis-aligned or mis-resolving table fails the boot loudly instead of
+/// silently answering userspace capability lookups from the wrong type.
+pub fn run_raw_abi_selftest() {
+    // Canonical raws that map to a RISC-V type with the same authority.
+    assert_eq!(CapabilityType::from_raw(1), Some(CapabilityType::SerialOutput));
+    assert_eq!(CapabilityType::from_raw(2), Some(CapabilityType::FrameBufferDirect));
+    assert_eq!(CapabilityType::from_raw(3), Some(CapabilityType::TimerTickRead));
+    assert_eq!(CapabilityType::from_raw(5), Some(CapabilityType::IpcSend));
+    assert_eq!(CapabilityType::from_raw(6), Some(CapabilityType::IpcReceive));
+    assert_eq!(CapabilityType::from_raw(9), Some(CapabilityType::FileSystemRead));
+    assert_eq!(CapabilityType::from_raw(10), Some(CapabilityType::FileSystemWrite));
+    assert_eq!(CapabilityType::from_raw(11), Some(CapabilityType::StorageBlockRead));
+    assert_eq!(CapabilityType::from_raw(17), Some(CapabilityType::EventPoll));
+    assert_eq!(CapabilityType::from_raw(18), Some(CapabilityType::SystemResource));
+    assert_eq!(CapabilityType::from_raw(28), Some(CapabilityType::AudioStreamDirect));
+    assert_eq!(CapabilityType::from_raw(29), Some(CapabilityType::MemoryHeap));
+    assert_eq!(CapabilityType::from_raw(38), Some(CapabilityType::CryptoEntropyRead));
+    assert_eq!(CapabilityType::from_raw(43), Some(CapabilityType::OtaUpdateManagement));
+
+    // Canonical raws whose x86_64 type the RISC-V enum does not have must
+    // fail closed — never resolve to an unrelated RISC-V type. Raw 33 is the
+    // regression case: it used to resolve to DisplayServer here.
+    for raw in [
+        4u64, 7, 8, 12, 13, 14, 15, 16, 24, 25, 26, 27, 30, 31, 32, 33, 34, 35, 36, 37, 39, 40,
+        41, 42, 44,
+    ] {
+        assert_eq!(CapabilityType::from_raw(raw), None, "raw {} must fail closed", raw);
+    }
+    assert_eq!(CapabilityType::from_raw(0), None);
+    assert_eq!(CapabilityType::from_raw(45), None);
+    assert_eq!(CapabilityType::from_raw(u64::MAX), None);
+}
+
+#[cfg(test)]
+mod raw_abi_alignment_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_raws_resolve_to_the_same_authority_as_x86() {
+        run_raw_abi_selftest();
+    }
+
+    #[test]
+    fn agent_task_raw_fails_closed_instead_of_resolving_to_display_server() {
+        // Regression: raw 33 (x86_64 AgentTask) used to resolve to
+        // DisplayServer on RISC-V, so a userspace AgentTask capability
+        // lookup was answered from the DisplayServer authority.
+        assert_eq!(CapabilityType::from_raw(33), None);
+    }
+
+    #[test]
+    fn riscv_absent_canonical_raws_fail_closed() {
+        // InferenceService, SearchService, VoiceService, AudioCapture and
+        // the remaining x86_64 types the RISC-V enum does not carry must
+        // never resolve; CapLookup/CapHandleLookup turn None into EINVAL.
+        for raw in [31u64, 32, 34, 35, 36, 37] {
+            assert_eq!(CapabilityType::from_raw(raw), None, "raw {} must fail closed", raw);
+        }
     }
 }

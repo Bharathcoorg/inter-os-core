@@ -233,6 +233,18 @@ pub unsafe fn switch_satp(satp: usize) {
 pub const USER_SPACE_MIN: usize = 0x0000_1000;
 pub const USER_SPACE_MAX: usize = 0x7FFF_FFFF;
 
+/// Lower bound of the anonymous user heap window used by
+/// [`UserAddressSpace::map_anonymous_region`] (the SDK `mem_map` backing).
+/// Matches the start of [`UserAddressSpace::find_free_user_span`] and sits
+/// above the low ELF segment and user-stack region
+/// (`ELF_USER_STACK_TOP`).
+pub const ANON_USER_HEAP_START: usize = 0x2000_0000;
+
+/// Exclusive upper bound of the anonymous user heap window: below the 1 GiB
+/// supervisor MMIO gigapage at 0x4000_0000, keeping the same margin as
+/// [`UserAddressSpace::find_free_user_span`].
+pub const ANON_USER_HEAP_END: usize = 0x3F00_0000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FrameOwnership {
@@ -1078,6 +1090,110 @@ impl UserAddressSpace {
         Err("No free user virtual address span found")
     }
 
+    /// Maps `len` bytes of zeroed private anonymous RAM into user space
+    /// (W^X enforced). Backs the SDK global allocator's chunk mapping
+    /// (`mem_map` syscall); without it every heap allocation in userspace
+    /// fails. Returns the base user vaddr.
+    ///
+    /// A fixed `requested_addr` must be page-aligned, lie inside the
+    /// anonymous heap window ([`ANON_USER_HEAP_START`],
+    /// [`ANON_USER_HEAP_END`]) and must not overlap existing mappings.
+    /// `requested_addr == 0` lets the kernel pick a free span, reserving one
+    /// guard page above the region. At most 4096 pages (16 MiB) per call.
+    pub fn map_anonymous_region(
+        &mut self,
+        requested_addr: usize,
+        len: usize,
+        is_write: bool,
+        is_exec: bool,
+    ) -> Result<usize, i64> {
+        if len == 0 || (is_write && is_exec) {
+            return Err(-22); // -EINVAL / W^X violation
+        }
+        let page_count = match len.checked_add(PAGE_SIZE - 1) {
+            Some(rounded) => rounded / PAGE_SIZE,
+            None => return Err(-22),
+        };
+        if page_count == 0 || page_count > 4096 {
+            return Err(-12); // -ENOMEM: bound single-call regions at 16 MiB
+        }
+
+        let base_vaddr = if requested_addr != 0 {
+            if (requested_addr & (PAGE_SIZE - 1)) != 0
+                || requested_addr < ANON_USER_HEAP_START
+                || requested_addr.saturating_add(page_count * PAGE_SIZE) >= ANON_USER_HEAP_END
+            {
+                return Err(-22);
+            }
+            let end = requested_addr + page_count * PAGE_SIZE;
+            let overlaps = self
+                .mappings
+                .iter()
+                .any(|m| requested_addr < m.vaddr + PAGE_SIZE && end > m.vaddr);
+            if overlaps {
+                return Err(-12);
+            }
+            requested_addr
+        } else {
+            // Reserve one guard page above the region; find_free_user_span
+            // returns a 2 MiB-aligned, non-overlapping span inside the window.
+            match self.find_free_user_span(page_count + 1) {
+                Ok(va) => va,
+                Err(_) => return Err(-12),
+            }
+        };
+
+        let mut mapped = 0usize;
+        while mapped < page_count {
+            let vaddr = base_vaddr + mapped * PAGE_SIZE;
+            let Some(paddr) = allocate_frame_with_ownership(FrameOwnership::PrivateOwned) else {
+                for i in 0..mapped {
+                    let _ = self.unmap_user_page(base_vaddr + i * PAGE_SIZE, true);
+                }
+                return Err(-12);
+            };
+            // Anonymous RAM must start zeroed: a recycled frame may still
+            // hold another task's bytes.
+            unsafe {
+                core::ptr::write_bytes(paddr as *mut u8, 0, PAGE_SIZE);
+            }
+            if self.map_user_page(vaddr, paddr, is_write, is_exec).is_err() {
+                let _ = recycle_frame(paddr);
+                for i in 0..mapped {
+                    let _ = self.unmap_user_page(base_vaddr + i * PAGE_SIZE, true);
+                }
+                return Err(-12);
+            }
+            mapped += 1;
+        }
+        Ok(base_vaddr)
+    }
+
+    /// Unmaps `len` bytes starting at `vaddr` and recycles the released
+    /// private frames. Tolerates partial success (aarch64 template
+    /// semantics); unmapping zero pages is -EINVAL.
+    pub fn unmap_region(&mut self, vaddr: usize, len: usize) -> Result<(), i64> {
+        if (vaddr & (PAGE_SIZE - 1)) != 0 || len == 0 {
+            return Err(-22);
+        }
+        let page_count = match len.checked_add(PAGE_SIZE - 1) {
+            Some(rounded) => rounded / PAGE_SIZE,
+            None => return Err(-22),
+        };
+        let mut unmapped = 0usize;
+        for i in 0..page_count {
+            let va = vaddr.saturating_add(i * PAGE_SIZE);
+            if self.unmap_user_page(va, true).is_ok() {
+                unmapped += 1;
+            }
+        }
+        if unmapped == 0 {
+            Err(-22)
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn update_leaf_flags(&mut self, vaddr: usize, is_write: bool) -> Result<(), &'static str> {
         let root = unsafe { &mut *(self.root_paddr as *mut PageTable) };
         let vpn2 = (vaddr >> 30) & 0x1FF;
@@ -1783,6 +1899,67 @@ pub fn test_mmu_ownership_reclamation_errors() {
     }
 
     crate::println!("[TEST] MMU Ownership Reclamation Errors & Quarantine Protection VERIFIED.");
+}
+
+/// Boot-time verification of the anonymous heap primitive backing the SDK
+/// global allocator (`mem_map`/`mem_unmap` syscalls): argument and W^X
+/// rejection without state change, window placement, zero-filled anonymous
+/// RAM, non-overlapping chunk placement, and full frame reclamation on
+/// unmap + destroy.
+pub fn test_anonymous_heap_region() {
+    let baseline_frames = active_allocated_frames();
+    let mut aspace = UserAddressSpace::new().expect("anon heap test aspace");
+
+    // 1. Pure validation: rejected requests must not touch mappings.
+    assert_eq!(aspace.map_anonymous_region(0, 0, true, false), Err(-22), "len=0 must be rejected");
+    assert_eq!(aspace.map_anonymous_region(0, PAGE_SIZE, true, true), Err(-22), "W^X violation must be rejected");
+    assert_eq!(aspace.map_anonymous_region(0, 4097 * PAGE_SIZE, true, false), Err(-12), "over-cap region must be rejected");
+    assert_eq!(aspace.map_anonymous_region(USER_SPACE_MIN, PAGE_SIZE, true, false), Err(-22), "below-window fixed address must be rejected");
+    assert_eq!(aspace.map_anonymous_region(ANON_USER_HEAP_START + 1, PAGE_SIZE, true, false), Err(-22), "misaligned fixed address must be rejected");
+    assert!(aspace.mappings.is_empty(), "rejected maps must not touch mappings");
+
+    // 2. Auto-placed 64 KiB chunk inside the window, zero-filled.
+    let chunk1 = aspace.map_anonymous_region(0, 64 * 1024, true, false).expect("auto anonymous map");
+    assert!(
+        chunk1 >= ANON_USER_HEAP_START && chunk1 + 64 * 1024 <= ANON_USER_HEAP_END,
+        "chunk must lie inside the anonymous window"
+    );
+    let (paddr1, writable1) = aspace.translate(chunk1).expect("chunk1 must translate");
+    assert!(writable1, "writable request must produce a writable mapping");
+    assert_eq!(paddr1 & 0xFFF, 0, "translate must return the page base");
+    unsafe {
+        let mut buf = [0xAAu8; PAGE_SIZE];
+        core::ptr::copy_nonoverlapping(paddr1 as *const u8, buf.as_mut_ptr(), PAGE_SIZE);
+        assert!(buf.iter().all(|&b| b == 0), "anonymous pages must be zero-filled");
+    }
+
+    // 3. A second chunk must not overlap the first; a fixed request that
+    //    would overlap must fail closed.
+    let chunk2 = aspace.map_anonymous_region(0, 64 * 1024, true, false).expect("second anonymous map");
+    assert!(
+        chunk2 >= chunk1 + 64 * 1024 || chunk1 >= chunk2 + 64 * 1024,
+        "chunks must not overlap"
+    );
+    assert_eq!(aspace.map_anonymous_region(chunk1, 4096, true, false), Err(-12), "overlapping fixed request must be rejected");
+
+    // 4. Kernel-side write through the mapped frame is visible (frames live
+    //    in the identity-mapped kernel DRAM window).
+    unsafe {
+        core::ptr::write_volatile(paddr1 as *mut u8, 0x5A);
+        let mut check = [0u8; 1];
+        core::ptr::copy_nonoverlapping(paddr1 as *const u8, check.as_mut_ptr(), 1);
+        assert_eq!(check[0], 0x5A, "frame write must be visible");
+    }
+
+    // 5. Unmap recycles the frames; destroy restores the baseline.
+    assert_eq!(aspace.unmap_region(chunk1, 64 * 1024), Ok(()));
+    assert!(aspace.translate(chunk1).is_none(), "unmapped VA must not translate");
+    assert_eq!(aspace.unmap_region(chunk1, 64 * 1024), Err(-22), "double unmap must fail");
+    assert_eq!(aspace.unmap_region(chunk2, 64 * 1024), Ok(()));
+    assert_eq!(aspace.destroy_fallible(), Ok(()));
+    assert_eq!(active_allocated_frames(), baseline_frames, "anonymous heap test must not leak frames");
+
+    crate::println!("[TEST] RISC-V Anonymous Heap Region (mem_map backing): window placement, zero-fill, W^X & frame reclamation VERIFIED.");
 }
 
 /// Validates a user virtual address range `[addr, addr + len)` directly against an Sv39
