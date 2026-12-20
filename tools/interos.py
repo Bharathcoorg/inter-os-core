@@ -2704,6 +2704,11 @@ def cmd_run(args):
 # =============================================================================
 def cmd_contracts(args):
     """Run fast static system-contract checks without building the kernel."""
+    # WHY this note: `contracts` reads and unit-tests source only; it never
+    # boots a guest. A green contracts run is not runtime evidence. The release
+    # checklist must pair it with `runtime-smoke` (or `test --target qemu`).
+    log("NOTE: contracts is STATIC ONLY (no QEMU boot). For a real boot gate "
+        "run: python tools/interos.py runtime-smoke (or: test --target qemu).")
     # WHY the licence gate is on this list too: `contracts` is the fast static
     # check the contribution rules ask for before anything is built, and whether a
     # source file carries the AGPL notice, whether a tracked file is declared in
@@ -2725,6 +2730,41 @@ def cmd_contracts(args):
             log_error(f"System contract checks failed ({test_name}).")
             overall_rc = result.returncode
     return overall_rc
+
+
+# =============================================================================
+# COMMAND: runtime-smoke
+# =============================================================================
+RUNTIME_SMOKE_TARGETS = {
+    "x86_64": ("x86_64 boot verification", "tests/verify_x86_boot.py"),
+}
+
+
+def cmd_runtime_smoke(args):
+    """Quick QEMU boot gate for the release checklist.
+
+    This is a REAL boot (unlike `contracts`, which is static only) and reports
+    the verifier's own exit code unchanged: 0 pass, 1 fail, 2 blocked (missing
+    prerequisite is never a passing boot). A separate subcommand rather than a
+    new `test --target` because that battery runs many suites and takes minutes
+    to hours; this is the one-minute "does the image boot at all" gate the
+    release checklist needs between `contracts` and the full suites.
+    """
+    target = (getattr(args, "target", None) or "x86_64").lower()
+    if target not in RUNTIME_SMOKE_TARGETS:
+        log_error(f"Unknown runtime-smoke target: {target}. "
+                  f"Valid: {', '.join(sorted(RUNTIME_SMOKE_TARGETS))}")
+        return 1
+    label, script = RUNTIME_SMOKE_TARGETS[target]
+    log("runtime-smoke: this is a REAL QEMU boot (unlike `contracts`, static only).")
+    rc = _run_test_script(label, script)
+    if rc == 0:
+        log_success(f"runtime-smoke: {label} PASS (exit 0)")
+    elif rc == 2:
+        log_error(f"runtime-smoke: {label} BLOCKED (exit 2)")
+    else:
+        log_error(f"runtime-smoke: {label} FAIL (exit {rc})")
+    return rc
 
 
 # =============================================================================
@@ -3571,6 +3611,13 @@ def main():
     # contracts
     p_contracts = subparsers.add_parser("contracts", help="Run fast static system contract checks")
     p_contracts.set_defaults(func=cmd_contracts)
+
+    # runtime-smoke: real QEMU boot gate for the release checklist
+    p_smoke = subparsers.add_parser(
+        "runtime-smoke",
+        help="Quick QEMU boot gate: real boot via tests/verify_x86_boot.py, reports exit code")
+    p_smoke.add_argument("--target", default="x86_64", help="Arch to smoke-boot (default x86_64)")
+    p_smoke.set_defaults(func=cmd_runtime_smoke)
 
     # reality
     p_real = subparsers.add_parser("reality", help="Report implementation and hardware verification reality")

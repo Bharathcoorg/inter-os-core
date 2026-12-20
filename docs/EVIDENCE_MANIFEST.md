@@ -1,0 +1,34 @@
+# Runtime Evidence Manifest
+
+Runtime logs live under `target/verify/` and are gitignored, so a fresh clone
+does not inherit them. This manifest records the commit, date, command and
+result line for the evidence that existed, so the release checklist can see
+what was actually demonstrated and how to reproduce it. Reproduce by re-running
+the command at the recorded commit. Nothing here claims more than the recorded
+run showed; a missing prerequisite is reported BLOCKED (exit 2), never as a
+pass.
+
+Platform truth: rows are filled only from runs actually executed in this
+repository. Logs are recorded by their PASS/FAIL line as printed by the tool.
+
+| Date (UTC) | Commit | Command | Result | Log (gitignored path) |
+|---|---|---|---|---|
+| 2026-12-20 | e8f8fc0f | `python tests/run_all_contracts.py` | 2033/2033 passed, 0 failed; runner floor OK; 2061 accounted (169 framework suites + 28 script contracts) | `target/verify/contracts-run.txt` |
+| 2026-12-20 | 19f07695 | `python tests/run_all_contracts.py` | 2033/2033 passed, 0 failed; runner floor OK; 2061 accounted (gate test 17/17) — K4 + audit-#3 tooling tree | — |
+| 2026-12-20 | 19f07695 | `cargo test --manifest-path kernel/Cargo.toml` | 1385 passed, 0 failed, 1 ignored (incl. 2 new K4 WASM accounting/delta tests) | — |
+| 2026-12-20 | 19f07695 | `cargo check --workspace` | exit 0 (pre-existing `ota-qemu-tool` dead_code warning only) | — |
+| 2026-12-20 | 19f07695 | `cargo test -p ota-qemu-tool` | 3 passed, 0 failed | — |
+
+## Boot gate (real QEMU)
+
+`python tools/interos.py runtime-smoke` runs a real boot via
+`tests/verify_x86_boot.py` and reports its exit code unchanged (0 pass,
+1 fail, 2 blocked). A row below is added only after a genuine boot at the
+recorded commit.
+
+## Reproducing
+
+- `python tools/interos.py runtime-smoke` — quick boot gate (default x86_64).
+- `python tools/interos.py test --target qemu` — full runtime battery.
+- `python tests/run_all_contracts.py` — full contract suite (static + runtime
+  suites; runtime suites are skipped by default and have their own verifiers).
