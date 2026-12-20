@@ -130,6 +130,18 @@ struct RappTransfer {
 
 static RAPP_TRANSFER: Mutex<Option<RappTransfer>> = Mutex::new(None);
 
+/// A package arriving for the store's stage path: verified, written into the
+/// kernel-owned `/packages` namespace, and left for the device's own install
+/// decision.
+///
+/// WHY a second transfer rather than a flag on `RAPP_TRANSFER`: the install
+/// path and the stage path commit into different places (registry plus
+/// blob store, versus the VFS package namespace alone), and a flag would make
+/// two different transactions share one in-memory state machine. The transfer
+/// shape is the same `RappTransfer`, so nothing about the console protocol is
+/// duplicated.
+static RAPP_STAGE_TRANSFER: Mutex<Option<RappTransfer>> = Mutex::new(None);
+
 /// A trust anchor arriving over more console lines than one line can hold.
 ///
 /// WHY a bitmap rather than a running offset: the console is a queue, so the same
@@ -1028,6 +1040,135 @@ fn handle_rapp_command(s: &str) -> bool {
             state.received[offset + i] = true;
         }
         serial_println!("[RAPP_HOST] CHUNK offset={} len={}", offset, chunk_len);
+        return true;
+    }
+
+    // Stage-on-host, decide-on-device: the supply half of the Agent Store.
+    //
+    // WHY the verbs exist at all: syscall 27 `PackageInstall` reads
+    // `/packages/{id}.rapp`, and nothing on the guest ever puts a `.rapp`
+    // there -- `/packages` is write-denied to every application, and the
+    // VFS's own writer for the namespace was built for exactly this caller
+    // and had none. This path is the missing supply: the owner's host hands
+    // a signed `.rapp` over the same console that provisions trust roots,
+    // the kernel verifies it against the owner's own trust store and writes
+    // it into the kernel-owned namespace, and the device -- the store
+    // app, with the person in front of it -- makes the install decision
+    // through the existing, already-trust-gated install syscall.
+    //
+    // WHY the artifact is inert after staging: `RAPP_STAGE_COMMIT` writes
+    // bytes into `/packages` and touches nothing else. No registry entry,
+    // no blob-store put, no intent registration. A staged file is a file a
+    // person may look at; it becomes a package only when syscall 27
+    // re-verifies the same bytes from the VFS and the registry activates
+    // them. Staging therefore cannot install a package, activate an
+    // override, or downgrade a protection: the only door from "file on
+    // disk" to "running package" is still the transaction the kernel
+    // already pins.
+    //
+    // WHY the bound is the install bound and not the verification bound:
+    // the verification path (`verify_package`) reads up to 16 MiB while the
+    // install path refuses anything over `MAX_BLOB_SIZE`. If staging
+    // admitted the wider bound, the store could show a row that verifies
+    // fine and then fails the install -- a screen that promises what the
+    // platform will refuse. The install bound removes the mismatch from
+    // the device's view.
+    if verb.eq_ignore_ascii_case("RAPP_STAGE") {
+        let Some(id) = parts.next() else { return true; };
+        let Some(len) = parts.next().and_then(|v| v.parse::<usize>().ok()) else { return true; };
+        if id.is_empty() || id.len() > crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN
+            || id.contains('/') || id.contains('\\') || id.contains("..")
+            || len == 0 || len > crate::package::store::MAX_BLOB_SIZE
+        {
+            serial_println!("[RAPP_STAGE] REJECT invalid package dimensions");
+            return true;
+        }
+        *RAPP_STAGE_TRANSFER.lock() = Some(RappTransfer {
+            package_id: String::from(id),
+            expected_len: len,
+            bytes: alloc::vec![0u8; len],
+            received: alloc::vec![false; len],
+        });
+        serial_println!("[RAPP_STAGE] READY package={} bytes={}", id, len);
+        return true;
+    }
+
+    if verb.eq_ignore_ascii_case("RAPP_STAGE_CHUNK") {
+        let Some(offset) = parts.next().and_then(|v| v.parse::<usize>().ok()) else { return true; };
+        let Some(hex) = parts.next() else { return true; };
+        if hex.len() == 0 || hex.len() > 48 || hex.len() % 2 != 0 {
+            serial_println!("[RAPP_STAGE] REJECT chunk");
+            return true;
+        }
+        let mut transfer = RAPP_STAGE_TRANSFER.lock();
+        let Some(ref mut state) = *transfer else {
+            serial_println!("[RAPP_STAGE] REJECT no transfer");
+            return true;
+        };
+        let chunk_len = hex.len() / 2;
+        if offset.checked_add(chunk_len).map(|end| end <= state.expected_len) != Some(true) {
+            serial_println!("[RAPP_STAGE] REJECT chunk bounds");
+            return true;
+        }
+        let raw = hex.as_bytes();
+        for i in 0..chunk_len {
+            let hi = hex_nibble(raw[i * 2]);
+            let lo = hex_nibble(raw[i * 2 + 1]);
+            let Some(hi) = hi else { serial_println!("[RAPP_STAGE] REJECT hex"); return true; };
+            let Some(lo) = lo else { serial_println!("[RAPP_STAGE] REJECT hex"); return true; };
+            state.bytes[offset + i] = (hi << 4) | lo;
+            state.received[offset + i] = true;
+        }
+        serial_println!("[RAPP_STAGE] CHUNK offset={} len={}", offset, chunk_len);
+        return true;
+    }
+
+    if verb.eq_ignore_ascii_case("RAPP_STAGE_COMMIT") {
+        let mut transfer = RAPP_STAGE_TRANSFER.lock();
+        let Some(state) = transfer.take() else {
+            serial_println!("[RAPP_STAGE] REJECT no transfer");
+            return true;
+        };
+        if state.received.iter().any(|v| !*v) {
+            serial_println!("[RAPP_STAGE] REJECT incomplete transfer");
+            return true;
+        }
+        // The same chain the install path runs, in the install path's order,
+        // so the byte a person is asked to install is a byte the kernel has
+        // already decided to be installable: signature, digest, publisher
+        // trust, revocation, the identifier the host named, and the
+        // platform-publisher gate for the capabilities the manifest
+        // declares. A package that names a capability 11/12/13/14/18/22/27/41
+        // refuses here as "requires a platform publisher", distinctly, the
+        // same way syscall 27 refuses it later.
+        let verified = match crate::package::parse_rapp(&state.bytes) {
+            Ok(manifest) if manifest.package_id == state.package_id => manifest,
+            Ok(_) => { serial_println!("[RAPP_STAGE] REJECT package id mismatch"); return true; }
+            Err(err) => { serial_println!("[RAPP_STAGE] REJECT verification failed: {:?}", err); return true; }
+        };
+        if crate::syscall::authorize_manifest_for_install(&verified).is_err() {
+            serial_println!("[RAPP_STAGE] REJECT manifest requires a platform publisher");
+            return true;
+        }
+        let staged = {
+            let mut vfs = crate::fs::VFS.lock();
+            vfs.install_package_blob(&verified.package_id, &state.bytes)
+        };
+        match staged {
+            Ok(_) => serial_println!(
+                "[RAPP_STAGE] STAGED id={} version={}.{}.{} bytes={}",
+                verified.package_id, verified.version.0, verified.version.1, verified.version.2,
+                state.bytes.len()
+            ),
+            Err(_) => {
+                // The write failed and the artifact is not on the device:
+                // the namespace either refused it or the persistence
+                // transaction restored the previous bytes. Nothing partial
+                // is left, and nothing below ran, so there is nothing to
+                // roll back -- the failure is the state.
+                serial_println!("[RAPP_STAGE] REJECT package namespace write failed");
+            }
+        }
         return true;
     }
 

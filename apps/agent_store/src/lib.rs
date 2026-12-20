@@ -3,37 +3,43 @@
 
 #![no_std]
 
-//! The Agent Store's presentation layer (first slice).
+//! The Agent Store's presentation layer.
 //!
-//! WHAT THIS SLICE IS: a native list of what the device already holds.
-//! The Library destination reads syscall 76, `package_registry`, through
+//! WHAT THIS SLICE IS: the device's own package decision. The Library
+//! destination reads syscall 76, `package_registry`, through
 //! `interos_std::package_registry`, and shows the active rows the platform
-//! reported. That is the whole of the data this app has, so that is the
-//! whole of what it draws.
+//! reported. The Discover destination lists the signed `.rapp` packages the
+//! owner's host staged into the kernel-owned `/packages` namespace -- each
+//! row comes from `fs_list("/packages")`, is checked against the registry
+//! the app already read, and is verified with `verify_package` before it is
+//! drawn -- and lets the person decide, per package, whether to install it.
+//! The install itself is the platform's transaction: `package_install`
+//! (syscall 27) re-reads the bytes from `/packages`, re-verifies them, and
+//! activates them through the registry, rolling back on any failure. This
+//! app draws the list, the confirmation card, and the platform's answer;
+//! it writes nothing of its own.
 //!
-//! WHAT THIS SLICE IS NOT: it does not install, remove, or package
-//! anything. There is no installable-package catalogue service on the
-//! device, there is no on-device packaging service, and there is no
-//! recorded execution history. Rather than draw a plausible-looking
-//! catalogue for a backend that does not exist, the other three
-//! destinations say, in words, what is missing. See
-//! [`unavailable_sentence`].
+//! WHAT THIS SLICE IS NOT: it does not create packages and it keeps no
+//! history. There is no on-device packaging service and no recorded
+//! execution history, so those destinations say, in words, what is missing
+//! rather than draw a plausible-looking list for a backend that does not
+//! exist. See [`unavailable_sentence`].
 //!
 //! WHY the parsing lives here and not in `main.rs`: the parsing is a
-//! decision (which rows are malformed, which are merely not active, how
-//! many were valid beyond the bound), and a decision buried in the shell
-//! can only be exercised on the device. Split here, every rule below is
-//! reachable from a host test with a byte string -- the same shape
+//! decision (which rows are malformed, which are merely already installed,
+//! how many were valid beyond the bound), and a decision buried in the
+//! shell can only be exercised on the device. Split here, every rule below
+//! is reachable from a host test with a byte string -- the same shape
 //! `agent_manager::PackageRegistry::parse_payload` uses for the same
 //! syscall.
 //!
 //! WHY nothing here allocates: the app is `#![no_std]` Ring 3 with no
-//! heap in its render or event paths. The package list is a fixed array
-//! the caller owns; a reply longer than the array is counted, not
-//! grown to fit, and the count line says how many were not shown.
+//! heap in its render or event paths. Both lists are fixed arrays the
+//! caller owns; a reply longer than the array is counted, not grown to
+//! fit, and the count line says how many were not shown.
 
 use interos_std::design::components::{
-    card, list_row, BottomNavBar, Elevation, ListRow, NavItem, Snackbar,
+    button, card, list_row, BottomNavBar, ButtonKind, Elevation, ListRow, NavItem, Snackbar,
 };
 use interos_std::design::draw_target::Surface;
 use interos_std::design::font;
@@ -112,7 +118,11 @@ const NOTICE_MAX_LINES: usize = 12;
 const COUNT_LINE_MAX: usize = 64;
 
 /// How long a transient message (a snackbar) may be.
-const MESSAGE_MAX: usize = 96;
+///
+/// WHY 128 and not less: the install answers name the package, and the
+/// kernel's error code, and a message that cut either would report a
+/// different failure than the one that happened.
+const MESSAGE_MAX: usize = 128;
 
 // -----------------------------------------------------------------------------
 // The destinations
@@ -126,8 +136,8 @@ const MESSAGE_MAX: usize = 96;
 /// not have to remember that 2 means Create.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Destination {
-    /// Browse for packages to install. There is no catalogue service
-    /// on the device yet, so this destination says so.
+    /// Browse the signed packages the owner's host has staged, and decide
+    /// which to install.
     Discover = 0,
     /// The packages the platform registry reports as installed.
     Library = 1,
@@ -192,14 +202,17 @@ impl Destination {
 // The honest sentences
 // -----------------------------------------------------------------------------
 
-/// Discover, honestly: there is no catalogue service to browse.
+/// Discover, honestly: what this screen lists, and where the packages
+/// come from.
 ///
-/// WHY the sentence names the missing service rather than saying
-/// "nothing here yet": a screen that says nothing is a screen a reader
-/// assumes is broken or empty by accident. This one names the fact a
-/// person can act on -- packages arrive through host tooling, not from
-/// this screen -- and it invents no list to fill the space it leaves.
-pub const DISCOVER_SENTENCE: &[u8] = b"No package repository is on this device yet. There is no installable-package catalogue service to browse, and packages arrive through host tooling rather than from this screen.";
+/// WHY the sentence names the supply channel: the screen shows a real
+/// list -- the signed packages the owner's host staged into the kernel's
+/// package namespace, verified one by one before they are drawn -- and
+/// the person decides per package. What the screen cannot show is a
+/// repository: the host is the only inbound channel, packages arrive
+/// through host tooling, and this app invents no row that is not a
+/// staged file the platform named and verified.
+pub const DISCOVER_SENTENCE: &[u8] = b"Discover lists the signed packages your host has staged for this device, verified before install. The host is the only inbound channel; packages arrive through host tooling, and this screen lets you decide which to install.";
 
 /// Create, honestly: there is no on-device packaging service.
 pub const CREATE_SENTENCE: &[u8] = b"This platform cannot package an app on-device yet. There is no on-device packaging service, so an app cannot be built or signed here.";
@@ -222,19 +235,27 @@ pub const LIBRARY_NOT_QUERIED_SENTENCE: &[u8] = b"No package query has run yet. 
 /// a refusal into a fact about the device.
 pub const REGISTRY_REFUSED_SENTENCE: &[u8] = b"The package registry could not be read, so the installed packages are unknown. No list is shown.";
 
-/// The honest sentence for a destination that has no backend yet, or
-/// `None` for the Library, which has one.
+/// Discover, when the staged listing could not be read.
 ///
-/// WHY one function for three sentences: the rule "a destination with
-/// no backend says what is missing, and shows no list" is one rule,
-/// and the three destinations are its three applications. A test can
-/// then ask the rule itself, for every destination, instead of
-/// re-deriving it from three screens.
+/// WHY the refusal and the empty list are different screens: a
+/// namespace that refused has not said that the host staged nothing.
+/// The list is what the platform said it held, and when the platform
+/// has not said, the screen says so.
+pub const DISCOVER_REFUSED_SENTENCE: &[u8] = b"The package namespace could not be read, so the staged packages are unknown. No list is shown.";
+
+/// The honest sentence for a destination that has no backend yet, or
+/// `None` for the destinations that have one (Library and Discover).
+///
+/// WHY one function for the sentences: the rule "a destination with
+/// no backend says what is missing, and shows no list" is one rule, and
+/// Create and Activity are its two applications. A test can then ask the
+/// rule itself, for every destination, instead of re-deriving it from
+/// two screens.
 pub const fn unavailable_sentence(destination: Destination) -> Option<&'static [u8]> {
     match destination {
-        Destination::Discover => Some(DISCOVER_SENTENCE),
         Destination::Create => Some(CREATE_SENTENCE),
         Destination::Activity => Some(ACTIVITY_SENTENCE),
+        Destination::Discover => None,
         Destination::Library => None,
     }
 }
@@ -372,6 +393,266 @@ impl PackageRow {
     pub fn icon(&self) -> &[u8] {
         &self.icon[..self.icon_len as usize]
     }
+}
+
+// -----------------------------------------------------------------------------
+// One staged package, as the host put it in the package namespace
+// -----------------------------------------------------------------------------
+
+/// The longest staged-artifact name a row keeps, in bytes.
+///
+/// WHY 80: a staged file is named `{id}.rapp`, the platform's package
+/// identifier is at most 32 bytes, and the extension adds five. Eighty
+/// covers the platform's own shape with headroom for a longer host-side
+/// name, and a row whose name does not fit is skipped and counted, never
+/// cut in half and shown as a different package.
+pub const MAX_STAGED_NAME_LEN: usize = 80;
+
+/// The longest file size a row keeps, in digits.
+pub const MAX_SIZE_DIGITS: usize = 8;
+
+/// One staged package candidate, as the listing and the verification
+/// summary reported it.
+///
+/// The fields are the device's own, not a catalogue's: the name
+/// `fs_list` reported, the byte length `fs_list` reported, the
+/// identifier and version `verify_package` reported for the file, and the
+/// state of that verification. Nothing about a staged row can come from
+/// anywhere else: a row with no verified summary is a row the app does
+/// not draw as installable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StagedRow {
+    /// The file name as the directory listing reported it.
+    pub name: [u8; MAX_STAGED_NAME_LEN],
+    /// How much of `name` the name uses.
+    pub name_len: u8,
+    /// The file length in bytes, as the listing reported it.
+    pub size: u32,
+    /// The package identifier the verification summary reported.
+    pub id: [u8; MAX_ID_LEN],
+    /// How much of `id` the identifier uses.
+    pub id_len: u8,
+    /// The version string the verification summary reported.
+    pub version: [u8; MAX_VERSION_LEN],
+    /// How much of `version` the version uses.
+    pub version_len: u8,
+    /// Whether the platform verified the file.
+    pub verified: bool,
+}
+
+impl StagedRow {
+    /// An empty row.
+    pub const fn empty() -> Self {
+        Self {
+            name: [0; MAX_STAGED_NAME_LEN],
+            name_len: 0,
+            size: 0,
+            id: [0; MAX_ID_LEN],
+            id_len: 0,
+            version: [0; MAX_VERSION_LEN],
+            version_len: 0,
+            verified: false,
+        }
+    }
+
+    /// The file name as listed.
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
+
+    /// The identifier the verification reported.
+    pub fn id(&self) -> &[u8] {
+        &self.id[..self.id_len as usize]
+    }
+
+    /// The version string the verification reported.
+    pub fn version(&self) -> &[u8] {
+        &self.version[..self.version_len as usize]
+    }
+
+    /// The install path the platform reads the file from: the package
+    /// namespace, named by the file name the listing reported.
+    pub fn path(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
+
+    /// The name the row answers a tap under: the file name, verified or
+    /// not -- a tap on an unverified row is a tap on a file, and the app
+    /// reports that rather than pretending the file is something else.
+    pub fn tap_id(&self) -> &[u8] {
+        self.name()
+    }
+}
+
+/// Whether the platform answered the staged-package listing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DiscoverStatus {
+    /// No listing has run yet, so nothing is known.
+    NotListed,
+    /// The platform answered; the rows are what it said, verified.
+    Listed,
+    /// The platform refused the listing; nothing is known.
+    Refused,
+}
+
+/// What one parse of a directory listing kept, counted, and dropped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StagedParseOutcome {
+    /// How many `.rapp` rows landed in the caller's array.
+    pub shown: usize,
+    /// How many `.rapp` rows the listing held, including the ones past
+    /// the array's bound.
+    pub total: usize,
+    /// How many listed entries were not staged packages: non-`.rapp`
+    /// names, names that are not safe to name, names that do not fit a
+    /// row, and entries whose size the platform reported as missing.
+    pub skipped: usize,
+}
+
+/// Parses a `fs_list` reply for the package namespace into a bounded
+/// array of staged rows.
+///
+/// THE PATTERN: the listing is the platform's own line format --
+/// `name|size|type` per line -- and this parser is the store's reading
+/// of that format: a row is a file whose name ends in `.rapp` and whose
+/// name the platform may name. Everything else is counted, not shown.
+///
+/// WHY the name is checked twice: `fs_list` reports what is in the
+/// directory, and the directory is the kernel's -- but a row the app
+/// would hand to `verify_package` as a path is an argument to the
+/// kernel, and an argument with a slash, a backslash or a dot-dot in it
+/// is not a file name this app will argue about. The install syscall
+/// performs the same check on the identifier it is handed; the row
+/// check performs it on the file name it is going to hand over. A row
+/// that fails the check is counted, never shown.
+pub fn parse_staged_listing(
+    payload: &[u8],
+    out: &mut [StagedRow; MAX_PACKAGES],
+) -> StagedParseOutcome {
+    let mut outcome = StagedParseOutcome { shown: 0, total: 0, skipped: 0 };
+    for slot in out.iter_mut() {
+        *slot = StagedRow::empty();
+    }
+
+    for raw_line in payload.split(|&b| b == b'\n') {
+        let line = match raw_line.last() {
+            Some(b'\r') => &raw_line[..raw_line.len() - 1],
+            _ => raw_line,
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.splitn(3, |&b| b == b'|');
+        let name = match fields.next() {
+            Some(name) => name,
+            None => {
+                outcome.skipped += 1;
+                continue;
+            }
+        };
+        let size = match fields.next() {
+            Some(size) if size.len() > 0 && size.len() <= MAX_SIZE_DIGITS => {
+                let mut value = 0u32;
+                for digit in size {
+                    let Some(d) = digit.checked_sub(b'0') else {
+                        break;
+                    };
+                    if d > 9 {
+                        break;
+                    }
+                    value = match value.checked_mul(10).and_then(|v| v.checked_add(d as u32)) {
+                        Some(value) => value,
+                        None => break,
+                    };
+                }
+                if size.iter().all(|&c| c.is_ascii_digit()) {
+                    value
+                } else {
+                    // A size the platform reported in a shape the app
+                    // cannot read is a missing size: the row is counted,
+                    // not guessed at.
+                    outcome.skipped += 1;
+                    continue;
+                }
+            }
+            _ => {
+                outcome.skipped += 1;
+                continue;
+            }
+        };
+        let kind = fields.next().unwrap_or(b"");
+
+        // A row is a file. A directory entry in the namespace is not a
+        // package this app would name, and a device node is not one
+        // either.
+        if kind != b"file" {
+            outcome.skipped += 1;
+            continue;
+        }
+        // The package namespace is flat, so a safe name is a name with
+        // no path characters in it at all, ending in the platform's
+        // package extension, and no `..` that would resolve outside the
+        // namespace when the install path names it.
+        if !name.ends_with(b".rapp")
+            || name.contains(&b'/')
+            || name.contains(&b'\\')
+            || (name.len() >= 2 && name.windows(2).any(|w| w == b".."))
+            || name.len() > MAX_STAGED_NAME_LEN
+        {
+            outcome.skipped += 1;
+            continue;
+        }
+
+        outcome.total += 1;
+        if outcome.shown >= MAX_PACKAGES {
+            continue;
+        }
+        let row = &mut out[outcome.shown];
+        row.name_len = copy_trunc(&mut row.name, name) as u8;
+        row.size = size;
+        outcome.shown += 1;
+    }
+    outcome
+}
+
+/// Parses one `verify_package` summary line into the fields a staged
+/// row keeps.
+///
+/// THE FORMAT: `package_id|major.minor.patch|payload_len`, the same
+/// pipe shape `package_registry` uses, and the same reading rule --
+/// every field in order, and a line that ends before the last field is
+/// a line the app does not draw. The payload length is not kept: the
+/// row shows the file size the listing reported, and a summary whose
+/// payload length contradicted the file would be a summary the platform
+/// has already refused as an integrity violation.
+pub fn parse_verify_summary(line: &[u8], out: &mut StagedRow) -> bool {
+    let line = match line.last() {
+        Some(b'\n') | Some(b'\r') => &line[..line.len() - 1],
+        _ => line,
+    };
+    if line.is_empty() {
+        return false;
+    }
+    let mut fields = line.splitn(3, |&b| b == b'|');
+    let id = match fields.next() {
+        Some(id) if !id.is_empty() && id.len() <= MAX_ID_LEN => id,
+        _ => return false,
+    };
+    let version = match fields.next() {
+        Some(version) if !version.is_empty() && version.len() <= MAX_VERSION_LEN => version,
+        _ => return false,
+    };
+    let payload = match fields.next() {
+        Some(payload) => payload,
+        None => return false,
+    };
+    if !payload.iter().all(|&c| c.is_ascii_digit()) {
+        return false;
+    }
+    out.id_len = copy_trunc(&mut out.id, id) as u8;
+    out.version_len = copy_trunc(&mut out.version, version) as u8;
+    out.verified = true;
+    true
 }
 
 /// Copies `src` into `dst`, truncated at `dst`'s edge, and returns how
@@ -590,25 +871,37 @@ fn push_bytes(out: &mut [u8], at: &mut usize, bytes: &[u8]) {
 // -----------------------------------------------------------------------------
 
 /// The Agent Store's state: where the person is, what the registry
-/// said, and the one transient message the screen can show.
+/// said, what the host staged, and the one transient message the screen
+/// can show.
 ///
 /// Every field is a value the caller owns. The package list is the
-/// fixed array `parse_package_registry` filled; `total_valid` is the
-/// count it reported past that array's bound, kept so the count line
-/// can say how many packages there are in total, not only how many
-/// fit.
+/// fixed array `parse_package_registry` filled; the staged list is the
+/// fixed array `parse_staged_listing` filled and `load_discover_from_listing`
+/// verified. `total_valid` is the count the registry parse reported
+/// past its array's bound, kept so the count line can say how many
+/// packages there are in total, not only how many fit.
 #[derive(Clone, Copy)]
 pub struct StoreApp {
     /// The destination on screen.
     destination: Destination,
-    /// The rows the last parse kept, in reply order.
+    /// The rows the last registry parse kept, in reply order.
     packages: [PackageRow; MAX_PACKAGES],
     /// How many of `packages` hold a row.
     package_count: usize,
-    /// How many valid rows the reply held, shown or not.
+    /// How many valid rows the registry reply held, shown or not.
     total_valid: usize,
-    /// Whether the platform answered the last query.
+    /// Whether the platform answered the last registry query.
     registry: RegistryStatus,
+    /// The staged rows the last Discover refresh kept.
+    staged: [StagedRow; MAX_PACKAGES],
+    /// How many of `staged` hold a row.
+    staged_count: usize,
+    /// How many staged rows the listing held, shown or not.
+    staged_total: usize,
+    /// Whether the platform answered the last staged listing.
+    discover: DiscoverStatus,
+    /// The row the confirmation card is drawn for, or `None`.
+    pending: Option<usize>,
     /// The Library's scroll position, snapped to a row stride.
     scroll: ScrollState,
     /// A transient message (a snackbar), or empty.
@@ -618,11 +911,12 @@ pub struct StoreApp {
 }
 
 impl StoreApp {
-    /// A fresh store: on Discover, no query run, no list, no message.
+    /// A fresh store: on Discover, no listing run, no list, no message.
     ///
     /// WHY Discover first: it is the destination the bar offers first,
-    /// and the first screen says the truest thing the app knows -- that
-    /// there is nowhere to browse yet -- before it lists anything.
+    /// and its first screen says the truest thing the app knows -- that
+    /// the list it shows is the host's staged packages, verified --
+    /// before it lists anything else.
     pub const fn new() -> Self {
         Self {
             destination: Destination::Discover,
@@ -630,6 +924,11 @@ impl StoreApp {
             package_count: 0,
             total_valid: 0,
             registry: RegistryStatus::NotQueried,
+            staged: [StagedRow::empty(); MAX_PACKAGES],
+            staged_count: 0,
+            staged_total: 0,
+            discover: DiscoverStatus::NotListed,
+            pending: None,
             scroll: ScrollState::new(0, LIBRARY_VIEWPORT_H, 0),
             message: [0; MESSAGE_MAX],
             message_len: 0,
@@ -671,6 +970,26 @@ impl StoreApp {
         self.packages[..self.package_count].get(index)
     }
 
+    /// Whether the platform answered the last staged listing, and how.
+    pub const fn discover_status(&self) -> DiscoverStatus {
+        self.discover
+    }
+
+    /// How many staged rows Discover holds.
+    pub const fn staged_count(&self) -> usize {
+        self.staged_count
+    }
+
+    /// The held staged rows, in the order the listing reported them.
+    pub fn staged_rows(&self) -> &[StagedRow] {
+        &self.staged[..self.staged_count]
+    }
+
+    /// The held staged row at a position, if there is one.
+    pub fn staged_row(&self, index: usize) -> Option<&StagedRow> {
+        self.staged[..self.staged_count].get(index)
+    }
+
     /// The transient message, or empty when there is none.
     pub fn message(&self) -> &[u8] {
         &self.message[..self.message_len]
@@ -693,16 +1012,19 @@ impl StoreApp {
 
     /// Moves to a destination.
     ///
-    /// WHY switching clears the message and the scroll: a snackbar
-    /// about the Library's registry is not a fact about Discover, and
-    /// a scroll position is a position in a list the person has just
-    /// left. Carrying either across would show state measured against
-    /// a screen that is no longer on display. Returns whether the
-    /// destination changed, which is what a caller repaints on.
+    /// WHY switching clears the message, the scroll, and the pending
+    /// decision: a snackbar about the Library's registry is not a fact
+    /// about Discover, a scroll position is a position in a list the
+    /// person has just left, and a confirmation card open over the
+    /// staged list is a decision about that list -- carrying any of the
+    /// three across would show state measured against a screen that is
+    /// no longer on display. Returns whether the destination changed,
+    /// which is what a caller repaints on.
     pub fn select_destination(&mut self, destination: Destination) -> bool {
         let changed = destination != self.destination;
         self.destination = destination;
         self.clear_message();
+        self.pending = None;
         self.scroll = ScrollState::new(self.scroll.content_h, self.scroll.viewport_h, 0);
         changed
     }
@@ -731,6 +1053,246 @@ impl StoreApp {
         let content_h = count_line_h() + ROW_GAP + outcome.shown * ROW_STRIDE;
         self.scroll = ScrollState::new(content_h, LIBRARY_VIEWPORT_H, 0);
         outcome
+    }
+
+    /// Replaces the held staged list with one parse of a directory
+    /// listing, and returns how many rows it kept.
+    ///
+    /// This is the seam the shell's syscall call and the host tests
+    /// share: `load_discover_from_listing` hands it the kernel's bytes,
+    /// a test hands it a fixture, and both are read by the same rules.
+    /// The verification summaries are not this function's concern: a
+    /// row holds no verified fields until `load_discover_verification`
+    /// or a test fills them, and a row without them is drawn as
+    /// unverified, never as verified.
+    pub fn load_discover_from_listing(&mut self, payload: &[u8]) -> StagedParseOutcome {
+        let outcome = parse_staged_listing(payload, &mut self.staged);
+        self.staged_count = outcome.shown;
+        self.staged_total = outcome.total;
+        self.discover = DiscoverStatus::Listed;
+        for row in &mut self.staged[..outcome.shown] {
+            row.id_len = 0;
+            row.version_len = 0;
+            row.verified = false;
+        }
+        let content_h = COUNT_LINE_MAX + ROW_GAP + outcome.shown * ROW_STRIDE;
+        self.scroll = ScrollState::new(content_h, LIBRARY_VIEWPORT_H, 0);
+        outcome
+    }
+
+    /// Applies one verification summary to the staged row the file name
+    /// names, or declines it.
+    ///
+    /// WHY the row is found by file name and not by position: the
+    /// listing and the summaries arrive through two different syscalls,
+    /// and the only name both of them carry is the file name. A summary
+    /// whose name matches no held row is not an error to report -- the
+    /// listing the app drew already said what the namespace held, and a
+    /// summary for a name it does not hold is the platform's, not the
+    /// app's, to reconcile.
+    pub fn load_discover_verification(&mut self, path: &[u8], summary: &[u8]) -> bool {
+        if self.discover != DiscoverStatus::Listed {
+            return false;
+        }
+        // The listing reports the file name; the verification summary is
+        // asked for the path, so the name is compared against the path
+        // with the namespace's own prefix.
+        let name = match path.strip_prefix(b"/packages/") {
+            Some(name) => name,
+            None => return false,
+        };
+        for slot in 0..self.staged_count {
+            if self.staged[slot].name() == name {
+                return parse_verify_summary(summary, &mut self.staged[slot]);
+            }
+        }
+        false
+    }
+
+    /// Verifies every held staged row through the platform and keeps the
+    /// answers.
+    ///
+    /// WHY the whole list and not the visible rows: a row scrolled out
+    /// of view is still a row the person could scroll to, and a list
+    /// whose off-screen rows are unverified is a list that re-queries
+    /// the kernel on every scroll. The loop is bounded by the held
+    /// count, which is bounded by the array, so it is one the event
+    /// loop can run between frames without growing anything.
+    ///
+    /// WHY a refusal of one row is kept on the row and not on the
+    /// screen: a file that does not verify is a file, and drawing it as
+    /// unverified -- with the kernel's own refusal as the reason -- is
+    /// the state. Hiding the row would make the namespace say it held
+    /// one fewer package than it holds, and softening the refusal would
+    /// turn the kernel's answer into a promise.
+    pub fn load_discover_verifications(&mut self) {
+        if self.discover != DiscoverStatus::Listed {
+            return;
+        }
+        for slot in 0..self.staged_count {
+            let mut path = [0u8; MAX_STAGED_NAME_LEN + 10];
+            let mut n = 0usize;
+            push_bytes(&mut path, &mut n, b"/packages/");
+            push_bytes(&mut path, &mut n, self.staged[slot].name());
+            let mut summary = [0u8; 256];
+            let path_str = match core::str::from_utf8(&path[..n]) {
+                Ok(s) => s,
+                Err(_) => {
+                    self.staged[slot].verified = false;
+                    continue;
+                }
+            };
+            match interos_std::verify_package(path_str, &mut summary) {
+                Ok(len) => {
+                    let _ = self.load_discover_verification(&path[..n], &summary[..len.min(summary.len())]);
+                }
+                Err(_) => {
+                    self.staged[slot].verified = false;
+                }
+            }
+        }
+    }
+
+    /// Asks the platform for the package registry, the staged listing,
+    /// and the verification of every staged row, in that order.
+    ///
+    /// WHY the registry first: the staged list is drawn against the
+    /// active registry -- a package the registry already reports active
+    /// is not a package this screen offers to install -- and a registry
+    /// refusal must not be read as "nothing is installed", which is the
+    /// Library's own sentence to carry.
+    pub fn refresh_discover(&mut self) {
+        self.refresh_packages();
+        self.refresh_discover_listing();
+    }
+
+    /// Completes the Discover refresh after the registry query has run:
+    /// lists the staged namespace and verifies every row it held.
+    ///
+    /// WHY the listing half is its own method: the registry query is
+    /// the Library's own syscall, and the shell logs its answer at
+    /// boot. This method is the listing half, so each side asks what
+    /// it is the one to ask, and the shell's log lines describe what
+    /// the shell asked while the destination's sentences describe
+    /// what the platform answered.
+    pub fn refresh_discover_listing(&mut self) {
+        let mut buf = [0u8; 4096];
+        match interos_std::fs_list("/packages", &mut buf) {
+            Ok(n) => {
+                self.load_discover_from_listing(&buf[..n.min(buf.len())]);
+            }
+            Err(_) => {
+                self.discover = DiscoverStatus::Refused;
+                self.staged_count = 0;
+                self.staged_total = 0;
+                self.set_message(DISCOVER_REFUSED_SENTENCE);
+                return;
+            }
+        }
+        self.load_discover_verifications();
+    }
+
+    /// The row the confirmation card is drawn for, if any.
+    pub const fn pending_row(&self) -> Option<usize> {
+        self.pending
+    }
+
+    /// Whether the staged row at `index` is already active in the
+    /// registry the app last read, so the screen does not offer to
+    /// install what the platform already holds.
+    ///
+    /// WHY the match is on the verified identifier and not the file
+    /// name: the registry's identifier is the package id without its
+    /// `.rapp` extension, and the file name is the identifier with it.
+    /// A match on the file name could never hold, and an unverified row
+    /// has no identifier to match against at all -- so an unverified row
+    /// is never "active", and the screen still offers the decision for a
+    /// file the registry has not named.
+    pub fn staged_is_active(&self, index: usize) -> bool {
+        let Some(row) = self.staged.get(index) else {
+            return false;
+        };
+        if !row.verified {
+            return false;
+        }
+        self.packages[..self.package_count]
+            .iter()
+            .any(|p| p.id() == row.id())
+    }
+
+    /// Opens the confirmation card for the staged row under a tap.
+    ///
+    /// WHY the row must be verified first: the card names the
+    /// identifier and the version, and both come from the platform's
+    /// verification. A row the platform has not verified carries no
+    /// identifier to name, and a tap on it is reported as the file the
+    /// platform refused, not as a package the app is about to install.
+    pub fn open_confirm(&mut self, index: usize) -> bool {
+        let Some(row) = self.staged.get(index) else {
+            return false;
+        };
+        if !row.verified {
+            self.set_message(
+                b"Install refused: the platform has not verified this file. The list shows what it verified.",
+            );
+            return false;
+        }
+        self.pending = Some(index);
+        true
+    }
+
+    /// Closes the confirmation card without installing.
+    pub fn cancel_confirm(&mut self) -> bool {
+        self.pending.take().is_some()
+    }
+
+    /// Installs the staged row the confirmation card is drawn for.
+    ///
+    /// WHY the consent is passed as `true` here and nowhere else: the
+    /// consent event is the person's own tap on the card this function
+    /// answers, and the kernel's install path takes that tap as the
+    /// `user_consent` it checks -- the same precedent Agent Manager's
+    /// install button runs on. The kernel does not broker the consent;
+    /// it checks the capability, the consent flag, the bytes, and the
+    /// registry, and this app shows the answer it is given.
+    ///
+    /// WHY the identifier is the file name without its extension: the
+    /// install syscall reads `/packages/{id}.rapp`, so the identifier it
+    /// is handed must be the file name the listing reported with the
+    /// extension the namespace itself adds. The verified identifier is
+    /// what the row shows the person, and for every package the
+    /// platform accepted the two agree; when they disagree the kernel's
+    /// own id-match check is the one that refuses, with its own error.
+    pub fn confirm_install(&mut self) -> bool {
+        let Some(index) = self.pending.take() else {
+            return false;
+        };
+        let Some(row) = self.staged.get(index) else {
+            return false;
+        };
+        if !row.verified {
+            self.set_message(b"Install refused: the platform has not verified this file.");
+            return false;
+        }
+        let name = row.name();
+        let id_len = name.len().saturating_sub(5);
+        let id = &name[..id_len];
+        let Ok(id_str) = core::str::from_utf8(id) else {
+            self.set_message(b"Install refused: the file name is not a usable package identifier.");
+            return false;
+        };
+        let ok = interos_std::package_install(id_str, true).is_ok();
+        // Whatever the answer, the device's state has moved: the list
+        // the app draws is the registry's and the namespace's, and both
+        // may have changed. A refusal re-reads the list it came from; a
+        // success draws the package in the Library.
+        self.refresh_discover();
+        if ok {
+            self.set_message(b"Install finished. The package is now active in the platform registry.");
+        } else {
+            self.set_message(b"Install refused by the platform. The staged file is unchanged and can be retried.");
+        }
+        true
     }
 
     /// Asks the platform for the package registry and loads the reply.
@@ -779,8 +1341,34 @@ impl StoreApp {
         n
     }
 
+    /// Whether whole valid staged rows were left past the bound.
+    pub const fn staged_truncated(&self) -> bool {
+        self.staged_total > self.staged_count
+    }
+
+    /// Discover's count line: how many staged packages there are, and
+    /// -- when the bound cut the list -- how many of them are shown.
+    /// The same honest rule as the Library's count line, applied to the
+    /// staged list.
+    pub fn write_discover_count_line(&self, out: &mut [u8]) -> usize {
+        let mut n = 0usize;
+        n += format_u32(self.staged_count as u32, &mut out[n..]);
+        if self.staged_truncated() {
+            push_bytes(out, &mut n, b" of ");
+            n += format_u32(self.staged_total as u32, &mut out[n..]);
+            push_bytes(out, &mut n, b" staged packages shown");
+        } else if self.staged_total == 1 {
+            push_bytes(out, &mut n, b" staged package");
+        } else {
+            push_bytes(out, &mut n, b" staged packages");
+        }
+        n
+    }
+
     /// Answers a tap: a press on the navigation bar moves to the
-    /// destination under it. Returns whether anything changed.
+    /// destination under it, a press on a staged row opens the
+    /// confirmation card for it, and the confirmation card's own
+    /// controls answer the decision. Returns whether anything changed.
     ///
     /// The hit test is the bar's own (`BottomNavBar::hit_test`) at the
     /// reference size the shell always runs, so the plate a person
@@ -792,19 +1380,133 @@ impl StoreApp {
             &items,
             self.destination.index(),
         );
-        match bar.hit_test(x as usize, y as usize) {
-            Some(index) => self.select_index(index),
-            None => false,
+        if let Some(index) = bar.hit_test(x as usize, y as usize) {
+            // The bar answers its own row even when the confirmation
+            // card is open: the card is the body's content, and the bar
+            // is the bar. Leaving the body while a decision is pending
+            // cancels the card, because the tap that left it was a
+            // decision to look elsewhere.
+            let changed = self.select_index(index);
+            if changed {
+                self.pending = None;
+            }
+            return changed;
         }
+        if self.destination != Destination::Discover {
+            return false;
+        }
+        if let Some(_index) = self.pending {
+            // The card is open: its controls are the only answers, and
+            // a tap anywhere else on the screen is a tap the card does
+            // not have, so it declines -- a confirm that needed
+            // pressing twice would be a confirm that is not one.
+            let (_, cancel, confirm) = Self::confirm_layout_for(LOGICAL_WIDTH, LOGICAL_HEIGHT);
+            let in_confirm = confirm.contains(x as usize, y as usize);
+            let in_cancel = cancel.contains(x as usize, y as usize);
+            if in_confirm {
+                return self.confirm_install();
+            }
+            if in_cancel {
+                return self.cancel_confirm();
+            }
+            return false;
+        }
+        // A row tap: the row the finger is over, if the row is one the
+        // app holds and the body holds it at the scrolled offset. The
+        // rows sit below the supply sentence, so the offset the render
+        // uses -- the sentence's height plus the count-line and the gap --
+        // is the same offset the tap measures, and the row the finger is
+        // over is the row the screen draws.
+        let body = body_rect_for(LOGICAL_WIDTH, LOGICAL_HEIGHT);
+        if !body.contains(x as usize, y as usize) {
+            return false;
+        }
+        let row_start = self.discover_row_start_for(LOGICAL_WIDTH);
+        if (y as usize) < row_start {
+            return false;
+        }
+        let first = self.scroll.offset / ROW_STRIDE;
+        let rel = y as usize - row_start;
+        let row = rel / ROW_STRIDE;
+        let index = first + row;
+        if index >= self.staged_count {
+            return false;
+        }
+        // The row must actually reach the tap: a gap between two rows
+        // is not a row.
+        if rel % ROW_STRIDE > ROW_HEIGHT {
+            return false;
+        }
+        self.open_confirm(index)
     }
 
-    /// Answers a drag over the Library body by scrolling it.
+    /// The Discover count line, when the body is listing: the supply
+    /// sentence's height plus the count-line height and gap, which is
+    /// the gap the rows start below.
+    ///
+    /// WHY a shared derivation for the tap and the paint: the render
+    /// draws the rows below the sentence and the count line, and the
+    /// tap handler must measure the same gap to find the row under the
+    /// finger. One method owns the gap so the two cannot drift.
+    pub fn discover_row_start_for(&self, screen_w: usize) -> usize {
+        let body = body_rect_for(screen_w, LOGICAL_HEIGHT);
+        let sentence_h = discover_supply_height(screen_w);
+        let count_h = if self.staged_total > 1 { count_line_h() + ROW_GAP } else { 0 };
+        body.y + sentence_h + count_h
+    }
+
+    /// The confirmation card's layout at a screen size: the card, and
+    /// the two controls drawn inside it.
+    ///
+    /// WHY one derivation for the tap and the paint: the card is drawn
+    /// by `render_confirm_card` and answered by `handle_tap`, and a
+    /// control a person sees is the control that answers. The card is
+    /// anchored at the body's top, tall enough for the name, the
+    /// identifier, the version line, and the two stacked controls.
+    pub fn confirm_layout_for(screen_w: usize, screen_h: usize) -> (Rect, Rect, Rect) {
+        let pad = spacing::LG.min(screen_w / 2);
+        let theme = &THEME;
+        let body = body_rect_for(screen_w, screen_h);
+        let button_h = theme.touch.min_target;
+        let inner_pad = theme.spacing.lg;
+        let content_h = inner_pad * 2
+            + typography::BODY_LINE_PX * 2
+            + typography::CAPTION_LINE_PX
+            + theme.spacing.sm
+            + button_h * 2
+            + theme.spacing.md;
+        let card_h = content_h.min(body.h);
+        let card = Rect::new(body.x, body.y, body.w, card_h);
+        let w = card.w.saturating_sub(pad * 2);
+        let confirm = Rect::new(
+            card.x + pad,
+            card.y + card.h.saturating_sub(inner_pad + button_h),
+            w,
+            button_h,
+        );
+        let cancel = Rect::new(
+            card.x + pad,
+            card.y + card.h.saturating_sub(inner_pad + button_h * 2 + theme.spacing.md),
+            w,
+            button_h,
+        );
+        (card, cancel, confirm)
+    }
+
+    /// Answers a drag over the body by scrolling it.
     ///
     /// The offset is snapped down to a row stride after the platform
     /// scroll state clamps it, so the first row drawn always starts
     /// flush at the body's top. Returns whether the offset moved,
     /// which is what a caller repaints on.
     pub fn handle_body_drag(&mut self, x: u32, y: u32, dy: i32) -> bool {
+        // A drag that lands while the confirmation card is open is not a
+        // scroll: the card is the screen's one decision, and a scroll
+        // behind it would move the rows the decision is about. The card
+        // is closed by its own controls, not by a swipe.
+        if self.pending.is_some() {
+            return false;
+        }
         let body = body_rect_for(LOGICAL_WIDTH, LOGICAL_HEIGHT);
         if !body.contains(x as usize, y as usize) {
             return false;
@@ -884,6 +1586,13 @@ impl StoreApp {
 
         match self.destination {
             Destination::Library => self.render_library(surface, body),
+            Destination::Discover => {
+                if let Some(index) = self.pending {
+                    self.render_confirm_card(surface, body, index);
+                } else {
+                    self.render_discover(surface, body);
+                }
+            }
             other => {
                 if let Some(sentence) = unavailable_sentence(other) {
                     render_notice(surface, body, b"Not available yet", sentence, theme.warning);
@@ -1021,6 +1730,190 @@ impl StoreApp {
             fade_body_edge(surface, body, false);
         }
     }
+
+    /// Paints the Discover body: the staged packages the host put in
+    /// the package namespace, the honest sentence for the state the
+    /// listing is in, and the confirmation card when one is open.
+    ///
+    /// WHY the sentence is drawn even over a list: the list is the
+    /// host's staged files, and the sentence says so -- a row without
+    /// the sentence would read as a repository the screen owns, and
+    /// the screen does not own one. The sentence is the screen's own
+    /// claim about where the rows came from, and it stays on screen
+    /// for as long as the rows do.
+    fn render_discover(&self, surface: &mut Surface, body: Rect) {
+        let theme = &THEME;
+        match self.discover {
+            DiscoverStatus::NotListed => {
+                render_notice(
+                    surface,
+                    body,
+                    b"Discover",
+                    b"No staged-package listing has run yet. Packages are listed from the kernel's package namespace when this screen loads.",
+                    theme.on_surface_variant,
+                );
+                return;
+            }
+            DiscoverStatus::Refused => {
+                render_notice(
+                    surface,
+                    body,
+                    b"Discover unavailable",
+                    DISCOVER_REFUSED_SENTENCE,
+                    theme.warning,
+                );
+                return;
+            }
+            DiscoverStatus::Listed => {}
+        }
+
+        // The supply sentence, above the list: where these rows come
+        // from, in the screen's own words. It wraps to whatever lines it
+        // needs at the body's width, and the rows start below the last
+        // line. The tap handler measures the same height, so the row the
+        // finger is over is the row the screen draws.
+        let sentence_h = discover_supply_height(LOGICAL_WIDTH);
+        draw_supply_sentence(surface, body);
+
+        if self.staged_count == 0 {
+            // Nothing staged, and the sentence already says where the
+            // rows would come from: the empty state is a fact about the
+            // host, not about the screen.
+            render_notice(
+                surface,
+                Rect::new(body.x, body.y + sentence_h, body.w, body.h.saturating_sub(sentence_h)),
+                b"No staged packages",
+                b"The host has not staged a package for this device. A package the host's tooling stages appears here, verified, before you are asked about it.",
+                theme.on_surface_variant,
+            );
+            return;
+        }
+
+        // The count line, above the rows, when there is more than
+        // the sentence to say about the count: how many staged
+        // packages there are, and -- when the bound cut the list --
+        // how many of them are shown.
+        let count_h = if self.staged_total > 1 { count_line_h() + ROW_GAP } else { 0 };
+        if count_h > 0 {
+            let mut line = [0u8; COUNT_LINE_MAX];
+            let line_len = self.write_discover_count_line(&mut line);
+            draw_text(
+                surface,
+                body.x,
+                body.y + sentence_h,
+                typography::BODY_SCALE,
+                &line[..line_len],
+                theme.on_surface_variant,
+                false,
+            );
+        }
+
+        let first = (self.scroll.offset / ROW_STRIDE).min(self.staged_count);
+        let mut y = self.discover_row_start_for(LOGICAL_WIDTH);
+        let bottom = body.y.saturating_add(body.h);
+        let mut index = first;
+        while index < self.staged_count {
+            if y.saturating_add(ROW_HEIGHT) > bottom {
+                break;
+            }
+            let row = &self.staged[index];
+            // The title is the package identifier when the platform
+            // verified it, and the file name when it did not: a row the
+            // platform has not verified is a file, and drawing it under
+            // an identifier it does not carry would be the screen
+            // naming the thing itself.
+            let title = if row.verified { row.id() } else { row.name() };
+            let mut widget = ListRow::new(title);
+            if row.verified {
+                if !row.version().is_empty() {
+                    widget = widget.with_subtitle(&row.version());
+                }
+                if self.staged_is_active(index) {
+                    widget = widget.with_trailing(b"active");
+                } else {
+                    widget = widget.with_trailing(b"verified");
+                }
+            } else {
+                widget = widget.with_trailing(b"unverified");
+            }
+            let row_rect = Rect::new(body.x, y, body.w, ROW_HEIGHT);
+            list_row(surface, theme, row_rect, &widget);
+            y = y.saturating_add(ROW_STRIDE);
+            index += 1;
+        }
+        if index < self.staged_count {
+            fade_body_edge(surface, body, true);
+        }
+        if first > 0 {
+            fade_body_edge(surface, body, false);
+        }
+    }
+
+    /// Paints the confirmation card for the staged row the person is
+    /// being asked about: the identifier, the version, and the two
+    /// controls.
+    ///
+    /// WHY the card is the decision and not a banner: installing a
+    /// package is a change the platform makes on the person's behalf,
+    /// and the person's answer is a tap the card owns. A banner that
+    /// installed would be a consent the person never pressed.
+    fn render_confirm_card(&self, surface: &mut Surface, body: Rect, index: usize) {
+        let theme = &THEME;
+        let Some(row) = self.staged_row(index) else {
+            return;
+        };
+        let (card_rect, cancel, confirm) =
+            Self::confirm_layout_for(surface.width(), surface.height());
+        let _ = body;
+        card(surface, theme, card_rect, Elevation::Raised);
+        let pad = theme.spacing.lg;
+        let mut y = card_rect.y + pad;
+        draw_text(
+            surface,
+            card_rect.x + pad,
+            y,
+            typography::BODY_SCALE,
+            b"Install this package?",
+            theme.on_surface,
+            true,
+        );
+        y = y.saturating_add(typography::BODY_LINE_PX + theme.spacing.sm);
+        if row.verified {
+            draw_text(
+                surface,
+                card_rect.x + pad,
+                y,
+                typography::BODY_SCALE,
+                row.id(),
+                theme.on_surface,
+                false,
+            );
+            y = y.saturating_add(typography::BODY_LINE_PX);
+            if !row.version().is_empty() {
+                draw_text(
+                    surface,
+                    card_rect.x + pad,
+                    y,
+                    typography::CAPTION_SCALE,
+                    row.version(),
+                    theme.on_surface_variant,
+                    false,
+                );
+            }
+        } else {
+            draw_text(
+                surface,
+                card_rect.x + pad,
+                y,
+                typography::BODY_SCALE,
+                row.name(),
+                theme.on_surface,
+                false,
+            );
+        }
+        button(surface, theme, cancel, b"Cancel", typography::BODY_SCALE, ButtonKind::Secondary);
+        button(surface, theme, confirm, b"Install", typography::BODY_SCALE, ButtonKind::Primary);
+    }
 }
 
 /// Fades one horizontal edge of the Library body into the page colour.
@@ -1113,6 +2006,59 @@ pub fn body_rect_for(screen_w: usize, screen_h: usize) -> Rect {
         screen_w.saturating_sub(pad * 2),
         bottom.saturating_sub(BODY_TOP_REF),
     )
+}
+
+/// How many lines the Discover supply sentence takes at the body's
+/// width, at the caption scale.
+///
+/// WHY a shared height and not a re-derivation: the render draws the
+/// sentence and starts the rows below it, and the tap handler must
+/// measure the same gap to find the row under the finger. One function
+/// owns the height so the two cannot drift.
+fn discover_supply_line_count(screen_w: usize) -> usize {
+    let body = body_rect_for(screen_w, LOGICAL_HEIGHT);
+    let mut lines: [&[u8]; NOTICE_MAX_LINES] = [b""; NOTICE_MAX_LINES];
+    font::wrap_text(
+        DISCOVER_SENTENCE,
+        typography::CAPTION_SCALE,
+        body.w,
+        NOTICE_MAX_LINES,
+        &mut lines,
+    )
+}
+
+/// The height the Discover supply sentence occupies at the body's
+/// width, including the gap the rows start below.
+fn discover_supply_height(screen_w: usize) -> usize {
+    let lines = discover_supply_line_count(screen_w);
+    lines * typography::CAPTION_LINE_PX + THEME.spacing.sm
+}
+
+/// Draws the Discover supply sentence, wrapped, at the body's top.
+fn draw_supply_sentence(surface: &mut Surface, body: Rect) {
+    let theme = &THEME;
+    let text_w = body.w;
+    let mut lines: [&[u8]; NOTICE_MAX_LINES] = [b""; NOTICE_MAX_LINES];
+    let line_count = font::wrap_text(
+        DISCOVER_SENTENCE,
+        typography::CAPTION_SCALE,
+        text_w,
+        NOTICE_MAX_LINES,
+        &mut lines,
+    );
+    let mut y = body.y;
+    for line in &lines[..line_count] {
+        draw_text(
+            surface,
+            body.x,
+            y,
+            typography::CAPTION_SCALE,
+            line,
+            theme.on_surface_variant,
+            false,
+        );
+        y = y.saturating_add(typography::CAPTION_LINE_PX);
+    }
 }
 
 /// Draws one run of text into the surface at (`x`, `y`).
@@ -1447,16 +2393,9 @@ mod tests {
     #[test]
     fn every_unavailable_destination_says_what_is_missing_and_invents_no_list() {
         // The exact sentences, pinned: a rewording that softens "no
-        // catalogue service" into "coming soon" would fail here, and
+        // packaging service" into "coming soon" would fail here, and
         // should, because coming soon is a promise this app cannot
         // make on the platform's behalf.
-        assert_eq!(
-            unavailable_sentence(Destination::Discover),
-            Some(
-                b"No package repository is on this device yet. There is no installable-package catalogue service to browse, and packages arrive through host tooling rather than from this screen."
-                    as &[u8]
-            )
-        );
         assert_eq!(
             unavailable_sentence(Destination::Create),
             Some(
@@ -1471,14 +2410,18 @@ mod tests {
                     as &[u8]
             )
         );
-        assert!(!is_available(Destination::Discover));
+        // Discover is available now: it lists the staged namespace,
+        // and its sentence is the screen's own statement of where the
+        // rows come from, not an unavailable notice.
+        assert_eq!(unavailable_sentence(Destination::Discover), None);
         assert!(!is_available(Destination::Create));
         assert!(!is_available(Destination::Activity));
         assert!(is_available(Destination::Library));
+        assert!(is_available(Destination::Discover));
 
-        // Visiting an unavailable destination populates nothing: the
-        // package list is whatever the registry parse loaded, before
-        // and after, and no destination switch fabricates a row.
+        // Visiting any destination populates nothing: the package list
+        // is whatever the registry parse loaded, before and after, and
+        // no destination switch fabricates a row.
         let mut app = StoreApp::new();
         app.load_from_payload(ROW_ALPHA);
         let before = app.package_count();
@@ -1497,6 +2440,7 @@ mod tests {
         fresh.select_destination(Destination::Discover);
         assert_eq!(fresh.package_count(), 0);
         assert!(fresh.packages().is_empty());
+        assert_eq!(fresh.staged_count(), 0, "Discover conjured staged rows");
     }
 
     #[test]
@@ -1520,6 +2464,120 @@ mod tests {
         // A drag in the navigation bar is not a body drag.
         assert!(!app.handle_body_drag(360, (LOGICAL_HEIGHT - 10) as u32, -500));
         assert_eq!(app.scroll_offset(), 0);
+    }
+
+    /// A `fs_list` reply for the package namespace: two staged
+    /// packages, one file the namespace is not the right place for,
+    /// and one entry in a shape the listing does not use.
+    const STAGED_LISTING: &[u8] = b"org.interos.alpha.rapp|1024|file\norg.interos.beta.rapp|2048|file\nnotes.txt|64|file\nweird|12|file\n";
+
+    /// A well-formed `verify_package` summary, in the kernel's own
+    /// shape.
+    const VERIFY_ALPHA: &[u8] = b"org.interos.alpha|1.0.0|1024\n";
+    const VERIFY_BETA: &[u8] = b"org.interos.beta|0.9.0|2048\n";
+
+    #[test]
+    fn the_staged_listing_keeps_only_verified_shaped_packages_and_counts_the_rest() {
+        let mut rows = [StagedRow::empty(); MAX_PACKAGES];
+        let outcome = parse_staged_listing(STAGED_LISTING, &mut rows);
+        // Two `.rapp` files are rows. `notes.txt` is not a package,
+        // and `weird` is not a `.rapp` name: both are counted, not
+        // shown, because the screen would have no verified reason to
+        // draw them.
+        assert_eq!(outcome.shown, 2);
+        assert_eq!(outcome.total, 2);
+        assert_eq!(outcome.skipped, 2);
+        assert_eq!(rows[0].name(), b"org.interos.alpha.rapp");
+        assert_eq!(rows[0].size, 1024);
+        assert_eq!(rows[1].name(), b"org.interos.beta.rapp");
+        assert_eq!(rows[1].size, 2048);
+        // A freshly parsed row carries no verified fields: the listing
+        // said what the namespace held, and the verification is a
+        // separate question the app asks separately.
+        assert!(!rows[0].verified);
+        assert_eq!(rows[0].id_len, 0);
+    }
+
+    #[test]
+    fn the_staged_listing_refuses_names_it_would_not_argue_about() {
+        let payload: &[u8] = b"../escape.rapp|10|file\na/b.rapp|10|file\nok.rapp|10|dir\n";
+        let mut rows = [StagedRow::empty(); MAX_PACKAGES];
+        let outcome = parse_staged_listing(payload, &mut rows);
+        // The traversal name, the path-shaped name, and the directory
+        // entry are all counted, none shown: a row the app would hand
+        // to the kernel as a path must be a name the kernel may have.
+        assert_eq!(outcome.shown, 0);
+        assert_eq!(outcome.total, 0);
+        assert_eq!(outcome.skipped, 3);
+    }
+
+    #[test]
+    fn the_verification_summary_fills_the_row_the_name_names() {
+        let mut rows = [StagedRow::empty(); MAX_PACKAGES];
+        parse_staged_listing(STAGED_LISTING, &mut rows);
+        let ok = parse_verify_summary(VERIFY_ALPHA, &mut rows[0]);
+        assert!(ok);
+        assert!(rows[0].verified);
+        assert_eq!(rows[0].id(), b"org.interos.alpha");
+        assert_eq!(rows[0].version(), b"1.0.0");
+        // A summary with a field missing is not a summary: the row is
+        // left unverified rather than drawn with a name the platform
+        // did not report.
+        let ok = parse_verify_summary(b"org.interos.beta|0.9.0", &mut rows[1]);
+        assert!(!ok);
+        assert!(!rows[1].verified);
+        // And a well-formed summary for the second row fills it.
+        let ok = parse_verify_summary(VERIFY_BETA, &mut rows[1]);
+        assert!(ok);
+        assert!(rows[1].verified);
+        assert_eq!(rows[1].id(), b"org.interos.beta");
+        assert_eq!(rows[1].version(), b"0.9.0");
+    }
+
+    #[test]
+    fn the_confirm_flow_opens_only_for_a_verified_row_and_keeps_the_refusal() {
+        let mut app = StoreApp::new();
+        app.load_discover_from_listing(STAGED_LISTING);
+        assert_eq!(app.staged_count(), 2);
+        // Unverified rows refuse the card, with the reason kept as a
+        // message the screen shows.
+        assert!(!app.open_confirm(0));
+        assert_eq!(
+            app.pending_row(),
+            None,
+            "an unverified row opened the confirmation card"
+        );
+        assert!(!app.message().is_empty());
+        // A verified row opens it.
+        let mut summary = [0u8; 256];
+        let len = VERIFY_ALPHA.len();
+        summary[..len].copy_from_slice(VERIFY_ALPHA);
+        let ok = app.load_discover_verification(b"/packages/org.interos.alpha.rapp", &summary[..len]);
+        assert!(ok);
+        assert!(app.open_confirm(0));
+        assert_eq!(app.pending_row(), Some(0));
+        // Leaving the body cancels the card: the tap that left it was
+        // a decision to look elsewhere.
+        assert!(app.select_destination(Destination::Library));
+        assert_eq!(app.pending_row(), None);
+    }
+
+    #[test]
+    fn the_confirm_layout_answers_the_controls_it_draws() {
+        let (card, cancel, confirm) = StoreApp::confirm_layout_for(LOGICAL_WIDTH, LOGICAL_HEIGHT);
+        // The two controls sit inside the card, do not overlap, and
+        // are each at least the platform's minimum touch target.
+        assert!(card.contains(cancel.x, cancel.y));
+        assert!(card.contains(confirm.x, confirm.y));
+        assert!(cancel.contains(cancel.x + cancel.w / 2, cancel.y + cancel.h / 2));
+        assert!(confirm.contains(confirm.x + confirm.w / 2, confirm.y + confirm.h / 2));
+        assert!(cancel.h >= THEME.touch.min_target);
+        assert!(confirm.h >= THEME.touch.min_target);
+        let overlap = cancel.x < confirm.x + confirm.w
+            && confirm.x < cancel.x + cancel.w
+            && cancel.y < confirm.y + confirm.h
+            && confirm.y < cancel.y + cancel.h;
+        assert!(!overlap, "the confirm and cancel controls overlap");
     }
 
     // WHY there is exactly one render test: painting text goes through

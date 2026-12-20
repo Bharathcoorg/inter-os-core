@@ -2115,14 +2115,26 @@ impl Vfs {
         self.persist_data_snapshot()?; self.persist_metadata_snapshot()?; Ok(())
     }
 
-    /// Installs a kernel-owned package blob transactionally into the package namespace.
+    /// Writes a kernel-owned package blob transactionally into the package namespace.
     ///
-    /// The caller must have already performed cryptographic package verification.
+    /// The caller must have already performed cryptographic package
+    /// verification. The live caller is the host stage path
+    /// (`RAPP_STAGE_COMMIT`, `kernel/src/serial.rs`): the owner's host hands
+    /// a signed `.rapp` over the console, the kernel verifies it, and this
+    /// function is the only writer that puts it into the namespace.
+    ///
+    /// WHY a namespace write and not a blob-store put: a staged artifact is
+    /// inert until the device installs it. The kernel-only reach keeps the
+    /// bytes out of every application's `fs_write` (`enforce_app_path`
+    /// refuses writes to this namespace), and the install path
+    /// (`sys_package_install`, syscall 27) re-verifies the same bytes from
+    /// this namespace before the registry activates them -- so staging
+    /// cannot install, and a failed install can never leave a launchable
+    /// partial behind.
     pub fn install_package_blob(&mut self, package_id: &str, content: &[u8]) -> Result<InodeId, FsError> {
         if package_id.is_empty() || package_id.len() > 128 || package_id.contains('/') || package_id.contains('\\') || package_id.contains("..") {
             return Err(FsError::InvalidPath);
         }
-        // Artificial package size limit removed to allow full application binaries.
         let path = alloc::format!("/packages/{}.rapp", package_id);
         let previous = self.lookup(&path).and_then(|id| self.inodes.get(&id).cloned());
         let id = self.create_file(&path, content, false);
@@ -11197,5 +11209,38 @@ mod protected_enforcement_tests {
             Err(FsError::IntegrityViolation)
         );
         crate::storage::verified::reset_root_for_test();
+    }
+
+    /// The stage path's writer is the only one that may put a file into the
+    /// package namespace, and it must do so transactionally: a refused
+    /// artifact leaves the namespace exactly as it found it, and a
+    /// successful one is read back as the bytes the host handed over.
+    #[test]
+    fn install_package_blob_writes_the_namespace_transactionally() {
+        let mut vfs = Vfs::new();
+        vfs.mkdir("/packages");
+
+        // Identifiers the host would not name: shape rejections happen
+        // before any inode is touched.
+        assert!(matches!(vfs.install_package_blob("../escape", b"x"), Err(FsError::InvalidPath)));
+        assert!(matches!(vfs.install_package_blob("a/b", b"x"), Err(FsError::InvalidPath)));
+        assert!(matches!(vfs.install_package_blob("", b"x"), Err(FsError::InvalidPath)));
+
+        let first = b"PKG1 first artifact";
+        vfs.install_package_blob("org.interos.first", first).expect("stage");
+        let mut buf = [0u8; 64];
+        let n = vfs.read_file_by_path("/packages/org.interos.first.rapp", &mut buf).expect("read");
+        assert_eq!(&buf[..n], first);
+
+        // A second staging of the same identifier replaces the bytes: the
+        // namespace holds the newest verified artifact for the id, which is
+        // the only state the store's list can show.
+        let second = b"PKG1 second artifact";
+        vfs.install_package_blob("org.interos.first", second).expect("re-stage");
+        let n = vfs.read_file_by_path("/packages/org.interos.first.rapp", &mut buf).expect("read");
+        assert_eq!(&buf[..n], second);
+
+        // The write lands exactly where the install syscall reads it.
+        assert!(vfs.lookup("/packages/org.interos.first.rapp").is_some());
     }
 }

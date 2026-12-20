@@ -119,7 +119,7 @@ application. Each was checked against the source named beside it.
 | App | Manifest | Declared | Capabilities exercised | Used but undeclared | Used but not declarable |
 | --- | --- | --- | --- | --- | --- |
 | `agent_manager` | yes | 17 | 18 | 0 | `voice.service` |
-| `agent_store` | yes | 5 | 4 | 0 | none |
+| `agent_store` | yes | 6 | 6 | 0 | none |
 | `browser` | yes | 15 | 15 | 0 | `crypto.entropy` |
 | `calculator` | yes | 10 | 9 | 0 | none |
 | `calendar` | yes | 11 | 12 | 0 | `crypto.entropy` |
@@ -187,29 +187,34 @@ contract fails if the kernel does not mint them to that application.
 
 ## `agent_store`
 
-**Declared** (`apps/agent_store/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_SURFACE_CREATE`
+**Declared** (`apps/agent_store/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_FILESYSTEM_WRITE`, `CAP_SURFACE_CREATE`
 
 **Exercised at runtime**:
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `surface_write` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:77` |
-| `log` | `serial.output` | `apps/agent_store/src/main.rs:84` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:97` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:110` |
-| `event_poll` | `event.poll` | `apps/agent_store/src/main.rs:114` |
-| `input_event_poll` | `event.poll` | `apps/agent_store/src/main.rs:125` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:147` |
+| `surface_write` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:79` |
+| `log` | `serial.output` | `apps/agent_store/src/main.rs:86` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:101` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:114` |
+| `event_poll` | `event.poll` | `apps/agent_store/src/main.rs:118` |
+| `input_event_poll` | `event.poll` | `apps/agent_store/src/main.rs:129` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:156` |
+| `package_registry` | `fs.read` | `apps/agent_store/src/lib.rs:1306` |
+| `fs_list` | `fs.read` | `apps/agent_store/src/lib.rs:1180` |
+| `verify_package` | `fs.read` | `apps/agent_store/src/lib.rs:1145` |
+| `package_install` | `fs.read`, `fs.write` | `apps/agent_store/src/lib.rs:1284` |
 
-The app's one other read -- the package registry (`package_registry`,
-`apps/agent_store/src/lib.rs:721`) -- checks no capability in the kernel
-today (`sys_package_registry` takes no cap slot and authorises nothing), so
-it is not an exercised row here, as it is not for the other callers of that
-syscall. `CAP_FILESYSTEM_READ` is declared because the SDK documents the
-registry read as requiring it and the kernel mints it to the app; the
-declaration is visible below rather than implied.
+The package registry (`package_registry`, `apps/agent_store/src/lib.rs:1306`)
+is an exercised row: the syscall 76 arm authorises `FileSystemRead` by type
+(`kernel/src/syscall/mod.rs`, the `76 =>` arm), which is the `fs.read` wire
+above. `fs_list` (85) and `verify_package` (14) check `FileSystemRead` in
+`READ`, and `package_install` (27) checks `FileSystemWrite` in `WRITE` and
+`FileSystemRead` in `READ`. So `CAP_FILESYSTEM_READ` is exercised, not
+merely declared, and `CAP_FILESYSTEM_WRITE` is exercised by the install
+path. The declaration is visible here rather than implied.
 
-**Declared but not exercised**: `CAP_FILESYSTEM_READ`
+**Declared but not exercised**: none
 
 **Exercised but not declared**: none
 
@@ -769,9 +774,13 @@ They are not ambient authority -- the container claims more than it uses,
 not less -- and they are listed so that the claim is visible rather than
 implied.
 
-- **`agent_store`** declares `CAP_FILESYSTEM_READ` and never exercises it: the package-registry syscall checks no capability in the kernel, and the declaration holds the authority the SDK documents for that read.
-
-`agent_store`'s declaration is deliberately KEPT rather than removed. Removing it silently would leave the SDK asserting a container contract that nobody carries (`sys_package_registry` documents a FileSystemRead requirement the kernel does not enforce, `sdk/rust/interos-std/src/lib.rs:1148`) while the kernel still mints the capability to the built-in host (`kernel/src/task/user.rs`, the agent_store spawn table). Its copy becomes used through `fs_list` in the concurrent Agent Store batch. Removal is a separate decision to take together with the B-2 `sys_package_registry` gate, not a silent manifest edit.
+`agent_store`'s `CAP_FILESYSTEM_READ` copy is now used through `fs_list`,
+`verify_package` and the package-registry read (this increment), so it
+leaves this list; the `CAP_FILESYSTEM_WRITE` copy added for the install
+decision is exercised by `package_install`. The declaration remains kept
+rather than removed, and removal stays a separate decision to take
+together with the B-2 `sys_package_registry` gate, not a silent manifest
+edit.
 
 ### Applications with no manifest
 

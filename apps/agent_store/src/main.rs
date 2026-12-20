@@ -13,12 +13,14 @@
 //! binary over a testable library, per-pixel work kept in chunks the
 //! surface service accepts.
 //!
-//! WHAT THIS SLICE DOES NOT DO: it installs nothing, removes nothing,
-//! and packages nothing. The Library lists the active packages the
-//! platform registry reports; Discover, Create, and Activity have no
-//! on-device backend in this slice and say so on screen (see
-//! `agent_store::unavailable_sentence`). There is no install authority
-//! in the manifest for exactly that reason.
+//! WHAT THIS SLICE DOES NOT DO: it does not create packages and it
+//! keeps no history. Discover lists the signed packages the owner's
+//! host staged into the kernel's package namespace, verifies them, and
+//! lets the person decide per package; the install itself is the
+//! platform's own transaction (the kernel re-verifies the bytes and
+//! activates them through the registry, rolling back on any failure).
+//! Create and Activity have no on-device backend and say so on screen
+//! (see `agent_store::unavailable_sentence`).
 
 #![no_std]
 #![no_main]
@@ -84,15 +86,17 @@ pub extern "C" fn _start() -> ! {
     std::log("[AGENT_STORE (Ring 3)] Agent Store online.").ok();
 
     let mut app = StoreApp::new();
-    // The one query this slice makes, taken before the first frame so
-    // the Library never paints a list it has not asked for. A refusal
-    // is kept as a refusal by `refresh_packages` and shown as such.
+    // The queries this app makes at boot, taken before the first frame
+    // so neither destination paints a list it has not asked for: the
+    // registry, for the Library, and the staged namespace, for
+    // Discover. A refusal is kept as a refusal and shown as such.
     let listed = app.refresh_packages();
     if listed {
         std::log("[AGENT_STORE] Package registry listed.").ok();
     } else {
         std::log("[AGENT_STORE] Package registry unavailable; Library will say so.").ok();
     }
+    app.refresh_discover_listing();
 
     let surface = match std::surface_create(W as u32, H as u32, 200) {
         Ok(surface) => surface,
@@ -133,9 +137,14 @@ pub extern "C" fn _start() -> ! {
                 || input.kind == 10
             {
                 // The same gesture kinds Agent Manager answers: a
-                // drag that lands on the Library body scrolls it;
-                // anything else in this family is the platform's
-                // navigation gesture, and the app leaves.
+                // drag that lands on a scrollable body scrolls it --
+                // the Library lists its packages, Discover its staged
+                // rows -- and anything else in this family is the
+                // platform's navigation gesture, and the app leaves.
+                // The presentation layer answers the drag only when its
+                // own body holds the finger and no confirmation card
+                // is open, so the bar's slots and the card's controls
+                // are never scrolled away from under a press.
                 if (input.kind == 4 || input.kind == 10)
                     && app.handle_body_drag(input.x, input.y, input.dy)
                 {
@@ -161,24 +170,31 @@ pub extern "C" fn _start() -> ! {
                     let _ = std::surface_destroy(surface);
                     std::exit_with_code(0);
                 }
+                let destination_before = app.destination();
                 if app.handle_tap(input.x, input.y) {
-                    // WHY a line per destination and not one interpolated
-                    // line: `std::log` takes a `&str` and the shell allocates
-                    // nothing, so the four names are four fixed strings the
-                    // presentation layer already owns as `title`. The line is
-                    // the acceptance matrix's touch marker for this app.
-                    match app.destination() {
-                        Destination::Discover => {
-                            std::log("[AGENT_STORE] Tab switched to Discover.").ok();
-                        }
-                        Destination::Library => {
-                            std::log("[AGENT_STORE] Tab switched to Library.").ok();
-                        }
-                        Destination::Create => {
-                            std::log("[AGENT_STORE] Tab switched to Create.").ok();
-                        }
-                        Destination::Activity => {
-                            std::log("[AGENT_STORE] Tab switched to Activity.").ok();
+                    // WHY a line only when the destination moved and
+                    // not one per tap: `std::log` takes a `&str` and the
+                    // shell allocates nothing, so the four names are
+                    // four fixed strings the presentation layer already
+                    // owns as `title`. A tap that opened a
+                    // confirmation card or answered one moved no tab,
+                    // and logging "tab switched" over it would report a
+                    // move the person did not make. The line is the
+                    // acceptance matrix's touch marker for this app.
+                    if app.destination() != destination_before {
+                        match app.destination() {
+                            Destination::Discover => {
+                                std::log("[AGENT_STORE] Tab switched to Discover.").ok();
+                            }
+                            Destination::Library => {
+                                std::log("[AGENT_STORE] Tab switched to Library.").ok();
+                            }
+                            Destination::Create => {
+                                std::log("[AGENT_STORE] Tab switched to Create.").ok();
+                            }
+                            Destination::Activity => {
+                                std::log("[AGENT_STORE] Tab switched to Activity.").ok();
+                            }
                         }
                     }
                     dirty = true;

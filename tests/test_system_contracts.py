@@ -171,7 +171,7 @@ class SystemContractTests(unittest.TestCase):
         store = (ROOT / "kernel/src/package/store.rs").read_text(encoding="utf-8")
         syscall = (ROOT / "kernel/src/syscall/mod.rs").read_text(encoding="utf-8")
         sdk = (ROOT / "sdk/rust/interos-std/src/lib.rs").read_text(encoding="utf-8")
-        for command in ("RAPP_BEGIN", "RAPP_CHUNK", "RAPP_COMMIT", "RAPP_TRUST", "RAPP_LAUNCH", "RAPP_UNINSTALL"):
+        for command in ("RAPP_BEGIN", "RAPP_CHUNK", "RAPP_COMMIT", "RAPP_STAGE", "RAPP_STAGE_CHUNK", "RAPP_STAGE_COMMIT", "RAPP_TRUST", "RAPP_LAUNCH", "RAPP_UNINSTALL"):
             self.assertIn(command, serial)
         for route in ("/api/rapp/install", "/api/rapp/trust", "/api/rapp/launch", "/api/rapp/uninstall"):
             self.assertIn(route, studio)
@@ -181,6 +181,13 @@ class SystemContractTests(unittest.TestCase):
         self.assertIn("parse_rapp(&state.bytes)", serial)
         self.assertIn("stage_verified", serial)
         self.assertIn("activate(&verified.package_id)", serial)
+        # The stage path is supply, not install: it verifies through the
+        # same chain the install path uses, then writes into the
+        # kernel-owned package namespace and stops. A stage commit that
+        # activated a registry entry would have installed a package the
+        # device's person never decided on.
+        self.assertIn("RAPP_STAGE_COMMIT", serial)
+        self.assertIn("install_package_blob", serial)
 
     def test_qemu_phone_input_contract_is_canonical(self):
         contract = json.loads((ROOT / "platform/x86_64/qemu-phone.json").read_text(encoding="utf-8"))

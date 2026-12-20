@@ -2739,16 +2739,37 @@ pub extern "C" fn app_agent_store_trampoline() -> ! {
     user_process_entry()
 }
 
-/// Spawns the Agent Store: a native list of what the device already holds.
+/// Spawns the Agent Store: the device's own package-decision app.
 ///
-/// WHY these four capabilities and no others: the app's whole job is to list
-/// the active packages the platform registry reports and draw them. It reads
-/// the registry (`FileSystemRead`), draws a surface (`FrameBufferDirect`),
-/// answers touch and navigation (`EventPoll`), and logs (`SerialOutput`). It
-/// installs nothing, sends no IPC, touches no hardware port, writes no file,
-/// and runs no model -- so it holds no authority over the device beyond
-/// reading the registry and drawing. A store that could install would be a
-/// different app with a different, consent-gated grant.
+/// WHY these five capabilities and no others: the app's job is to list
+/// what the platform holds (the registry, `FileSystemRead`), to list what
+/// the owner's host has staged into the kernel-owned package namespace
+/// (`fs_list`, `FileSystemRead`), to verify a staged artifact before the
+/// person is asked about it (`verify_package`, `FileSystemRead`), to draw
+/// a surface (`FrameBufferDirect`), to answer touch and navigation
+/// (`EventPoll`), and to log (`SerialOutput`). Its one write is the
+/// install decision itself: the `FileSystemWrite` grant is what the
+/// platform's install transaction checks, and the consent for that write
+/// is the person's own tap on the confirmation card the app drew -- a
+/// caller-declared consent event, the same precedent the kernel's other
+/// install path already runs on (Agent Manager's `install_selected` passes
+/// the person's tap as `user_consent`). Kernel-brokered consent -- a
+/// permission-manager gate that mints the write only after a platform
+/// consent event -- is a separate, larger increment and is not claimed
+/// here.
+///
+/// WHY the write is this wide and not narrower: the install syscall
+/// (27) checks `FileSystemWrite` by type; it does not check
+/// `PackageInstall` (41), which gates the APK candidate path and which a
+/// `.rapp` manifest may not name -- a manifest declaring it would be
+/// refused by the platform-publisher gate on the store's own container
+/// build. Hardening the install syscall to require a narrower
+/// install-only authority is a kernel behaviour change with its own pins,
+/// tracked as a follow-up decision, not folded in silently. What the
+/// grant does NOT buy: a way to write into `/packages` (the app path
+/// sandbox refuses writes to that namespace), a way to stage bytes
+/// (only the host's own console path can), or a way to install without
+/// the kernel re-verifying the bytes it was handed.
 pub fn spawn_app_agent_store(id_security: TaskId) -> TaskId {
     let mut caps = CapabilityTable::new(8);
     caps.insert(Capability {
@@ -2773,6 +2794,12 @@ pub fn spawn_app_agent_store(id_security: TaskId) -> TaskId {
         id: CapabilityId(2953),
         cap_type: CapabilityType::FileSystemRead,
         rights: Rights::READ,
+        object_id: 0,
+    }).ok();
+    caps.insert(Capability {
+        id: CapabilityId(2954),
+        cap_type: CapabilityType::FileSystemWrite,
+        rights: Rights::WRITE,
         object_id: 0,
     }).ok();
 
