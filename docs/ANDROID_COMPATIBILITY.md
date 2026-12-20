@@ -135,7 +135,11 @@ then presents an incomplete application as complete.
 
 ## 4. Dalvik and Java-semantics boundary
 
-The VM implements a bounded DEX 035/038 interpreter rather than ART. Its
+The VM implements a bounded DEX interpreter rather than ART: the full 035
+opcode set, and the 035/037/038/039 containers parse, but the opcodes the
+038/039 format versions added (0xFA..0xFF -- invoke-polymorphic,
+invoke-custom, const-method-handle, const-method-type) are refused by the
+bytecode audit before launch and by the VM as a second line of defense. Its
 principal bounds include a 4,096-instruction cooperative slice, a cumulative
 1,000,000-instruction VM budget, a bounded object heap, and checked
 register/frame access.
