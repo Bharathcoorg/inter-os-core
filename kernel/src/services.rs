@@ -1053,13 +1053,6 @@ pub fn task_id(id: ServiceId) -> Option<TaskId> {
     SERVICE_RECORDS.try_lock()?[id as usize].map(|r| r.task)
 }
 
-/// Records a service heartbeat. Service workers call this before yielding so
-/// the supervisor can distinguish a live worker from a dead/stopped task.
-#[allow(dead_code)]
-pub(crate) fn heartbeat(id: ServiceId) {
-    SERVICE_HEARTBEATS[id as usize].store(crate::interrupts::get_system_ticks(), Ordering::Release);
-}
-
 /// Reports whether the task a record names is still a live worker.
 ///
 /// WHY a contended read counts as alive: the task table is behind the

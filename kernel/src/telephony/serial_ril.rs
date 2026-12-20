@@ -12,12 +12,9 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use spin::Mutex;
 
 /// Standard maximum size of a single AT response line or command.
 pub const MAX_AT_LINE_LEN: usize = 256;
-/// Capacity of the inbound serial character ring buffer.
-pub const RX_BUFFER_CAPACITY: usize = 1024;
 /// Capacity of the outbound command queue.
 pub const TX_QUEUE_CAPACITY: usize = 8;
 pub const URC_QUEUE_CAPACITY: usize = 32;
@@ -38,12 +35,13 @@ pub enum UrcEvent {
 }
 
 /// Asynchronous streaming Serial RIL controller.
+///
+/// WHY no global instance: no production path consumes this driver -- the
+/// telephony syscalls speak to `CELLULAR_MODEM`, and no physical baseband UART
+/// is bound on this platform -- so it remains the tested AT framer/URC engine
+/// exercised by `test_serial_ril`, not a wired singleton.
 #[allow(dead_code)]
 pub struct SerialRilDriver {
-    /// Inbound raw character buffer accumulator
-    rx_buf: [u8; RX_BUFFER_CAPACITY],
-    rx_head: usize,
-    rx_tail: usize,
     /// Current line being assembled
     current_line: [u8; MAX_AT_LINE_LEN],
     current_line_len: usize,
@@ -63,9 +61,6 @@ impl SerialRilDriver {
     /// Creates a new serial RIL driver instance.
     pub const fn new() -> Self {
         Self {
-            rx_buf: [0u8; RX_BUFFER_CAPACITY],
-            rx_head: 0,
-            rx_tail: 0,
             current_line: [0u8; MAX_AT_LINE_LEN],
             current_line_len: 0,
             pending_urcs: Vec::new(),
@@ -239,9 +234,6 @@ impl SerialRilDriver {
         self.pending_urcs.len()
     }
 }
-
-/// Global static instance of the Serial RIL driver.
-pub static SERIAL_RIL: Mutex<SerialRilDriver> = Mutex::new(SerialRilDriver::new());
 
 /// Executes self-test verifying the streaming Serial RIL parser and URC detection.
 pub fn test_serial_ril() {

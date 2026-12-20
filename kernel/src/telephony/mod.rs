@@ -12,7 +12,7 @@ pub mod serial_ril;
 
 pub use sim::{SimStatus, SovereignEsim};
 pub use modem::{CallState, CellularModem, ModemRadioState, SignalQuality, SmsRecord};
-pub use serial_ril::{SERIAL_RIL, SerialRilDriver, UrcEvent, test_serial_ril};
+pub use serial_ril::{SerialRilDriver, UrcEvent, test_serial_ril};
 
 use spin::Mutex;
 use crate::serial_println;
