@@ -1494,6 +1494,15 @@ impl StoreApp {
         if index >= self.package_count {
             return false;
         }
+        // Log the row the card opened for, so a QEMU journey can assert the
+        // tap landed on a real row (and which one) before acting on it.
+        let mut scratch = [0u8; MESSAGE_MAX];
+        let mut n = 0usize;
+        push_bytes(&mut scratch, &mut n, b"[AGENT_STORE] Library card: ");
+        if let Some(row) = self.package(index) {
+            push_bytes(&mut scratch, &mut n, row.id());
+        }
+        self.set_log(&scratch[..n]);
         self.library_pending = Some(index);
         true
     }
