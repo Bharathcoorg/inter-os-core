@@ -157,3 +157,23 @@ In accordance with the [Platform Reality Contract](PLATFORM_REALITY_CONTRACT.md)
 - **Built**: Artifact was produced successfully by the build graph.
 - **QEMU-Verified**: Subsystem was booted and confirmed working inside the guest virtual machine.
 - **Hardware-Verified**: Reserved exclusively for physical hardware with verified peripheral drivers. Physical touchscreen or cellular operation is **not** implied by QEMU verification.
+
+---
+
+## 10. Browser Network Paths & TLS Trust Anchors
+
+The native browser (`apps/browser`) reaches the network by exactly two paths, and the scheme alone decides which one a hop takes (`apps/browser/src/main.rs`, the navigation hop):
+
+- **`https://` dials the origin directly.** The hop's host is resolved by the system DNS service — an IPv4 literal is dialled as written, and a name that resolves to nothing is refused and never dialled at the gateway — and the connection is wrapped in the guest's real TLS 1.3 client (`interos_std::tls`, RFC 8446; `apps/browser/src/http.rs`). Certificates are judged against the device's own trust store, a failed handshake fails closed, and no plaintext is sent.
+- **`http://` goes plaintext through the Device Studio gateway.** The hop is dialled at the QEMU slirp gateway `10.0.2.2:4300` — the host-side Studio server (`emulator/server.py`) — with the origin named inside a proxy-form request. This path carries no TLS and makes no trust claim.
+
+### The trust-anchor reality
+
+The TLS trust store (`kernel/src/crypto/tls_trust.rs`) **boots empty on every device**, and that is a design decision, not a gap:
+
+- The OS ships no trust anchor, and no application can add one. The store is reachable only from the serial console — the operator's channel — and from nowhere else.
+- The install verbs (`TLS_TRUST_BEGIN` / `TLS_TRUST_CHUNK` / `TLS_TRUST_COMMIT` / `TLS_TRUST_REVOKE`, and the single-line `TLS_TRUST`) are compiled in only with the kernel's `debug-control-plane` feature (`kernel/src/serial.rs`), which `interos build demo` never enables (`tools/interos.py`, opt-in via `INTEROS_DEBUG_CONTROL_PLANE=1`). A demo image therefore carries **no way to install an anchor at all**. The read-only `TLS_TRUST_LIST` diagnostic is unaffected and answers in every build.
+- Anchors live in RAM and a reboot withdraws them. Boot says so once, to the serial console only (`[TLS_TRUST] No trust anchor is installed on this device...` — `kernel/src/main.rs` calling `tls_trust::report_at_boot()`); the phone screen never showed it, so the browser's start page now carries the device's state as a quiet line of its own while the store answers empty.
+- With the store empty, every `https://` chain fails closed: the browser reports **No trust anchor** — a property of the device, not of the site opened — and sends no plaintext. The browser holds the read-only `tls.trust.read` grant (minted per built-in app in `kernel/src/task/user.rs`); an empty store is a real answer from the kernel, distinct from a refused read, which the browser reports as its own failure.
+
+Consequently, on a demo image the start page's quick links (`https://interos.tech`, `https://github.com`) cannot verify, and the honest screen for them is the device's trust state rather than a certificate fault at the site.

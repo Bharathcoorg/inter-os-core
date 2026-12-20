@@ -1080,6 +1080,41 @@ fn fetch_over_tls(
     outcome
 }
 
+/// What the device's TLS trust-anchor store answered when the browser asked it.
+///
+/// WHY the refusal is named apart from the empty store: an empty store is a
+/// real answer -- the operator has installed nothing, so no chain can verify
+/// on this device -- while a refusal leaves the device's holdings unknown. A
+/// screen that folded the second into the first would send a person to
+/// install an anchor that is already there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrustAnchorState {
+    /// The store has not been asked in a state that shows the answer.
+    Unknown,
+    /// The store answered and holds no anchor: https cannot verify here.
+    Empty,
+    /// The store holds at least one anchor.
+    Installed,
+    /// The kernel refused the read, or the store did not match the client's
+    /// table: the device's holdings are unknown, which is not the same as none.
+    Unreadable,
+}
+
+/// Asks the device what its trust store holds, for the start page's quiet line.
+///
+/// WHY this reads the kernel and not the last verifier: the verifier a
+/// connection built holds the anchors that connection was allowed to read,
+/// and a start page with no connection yet has no verifier to ask. The read
+/// is the one the fetch path already makes -- the same `tls.trust.read` grant
+/// this app holds -- so no new authority is taken and no fetch path changes.
+fn device_trust_state() -> TrustAnchorState {
+    match tls::load_device_trust_anchors() {
+        Ok(roots) if roots.is_empty() => TrustAnchorState::Empty,
+        Ok(_) => TrustAnchorState::Installed,
+        Err(_) => TrustAnchorState::Unreadable,
+    }
+}
+
 /// Fetches an HTTP response over TCP.
 ///
 /// WHY TCP and not UDP: the Device Studio gateway speaks HTTP over TCP.
@@ -2178,6 +2213,69 @@ const fn home_card(i: usize) -> Rect {
 
 const _: () = assert!(home_card(0).x + home_card(0).w <= W);
 
+/// The quiet line the start page carries while the device holds no TLS trust
+/// anchor.
+///
+/// WHY these words: they are the device's own fact in the kernel's wording --
+/// `kernel/src/crypto/tls_trust.rs` prints "No trust anchor is installed on
+/// this device; every HTTPS certificate is untrusted until the operator
+/// installs one" to the console at boot, and the screen that never showed it
+/// now says it where the person will see it. The line promises no install
+/// path of its own: putting an anchor on the device is the operator's act on
+/// the device, and a demo image carries no console verb that does it.
+const HOME_TRUST_NOTICE: &[u8] = b"This device holds no trust anchors, so https pages cannot be verified until an operator installs one.";
+
+/// The rung the notice is set at: the caption, one step under the section
+/// headings, so the line reads as a footnote to the page and not as a second
+/// heading.
+const HOME_NOTICE_RUNG: usize = type_scale::CAPTION;
+
+/// One line box of the notice, how many lines it may take, the lane it is
+/// wrapped to, and the block it occupies.
+const HOME_NOTICE_LINE: usize = font::line_height(HOME_NOTICE_RUNG);
+const HOME_NOTICE_LINES: usize = 2;
+
+/// WHY the lane is the panel less the gutter: the notice is set at the same
+/// [`chrome::SIDE_GUTTER`] as the section headings and the cards above it, so
+/// its left edge is the edge the page is already lined on.
+const HOME_NOTICE_LANE: usize = W - 2 * chrome::SIDE_GUTTER;
+const HOME_NOTICE_H: usize = HOME_NOTICE_LINES * HOME_NOTICE_LINE;
+
+const _: () = assert!(HOME_NOTICE_LANE == 672);
+const _: () = assert!(HOME_NOTICE_LINE >= 16);
+
+// WHY the gate: the notice stands under the worst-case stack -- four cards --
+// and must finish above the navigation bar the start page is drawn behind.
+const _: () = assert!(
+    HOME_CARD_Y0 + 4 * HOME_CARD_H + 3 * HOME_CARD_GAP + spacing::GRID_16 + HOME_NOTICE_H <= NAV_BAR_Y0,
+    "the start page's device-state notice reaches into the navigation bar",
+);
+
+/// The row the start page's device-state notice stands on: one grid step
+/// under the last card the "Your pages" stack draws, or under the
+/// empty-state card when the stack has none.
+///
+/// WHY it follows the stack: the notice is a footer to that list, and a line
+/// pinned to a remembered row would float away from the cards it belongs with
+/// the moment a bookmark came or went.
+fn home_notice_y(app: &BrowserApp) -> usize {
+    let bottom = if home_row(app, 0).is_none() {
+        home_card(0).y + HOME_CARD_H
+    } else {
+        // WHY the walk takes the last card rather than the count: the card
+        // loop paints every row the log answers with, gaps and all, so the
+        // footer belongs under the last one painted, not under a count.
+        let mut last = 0;
+        for i in 0..4 {
+            if home_row(app, i).is_some() {
+                last = i;
+            }
+        }
+        home_card(last).y + HOME_CARD_H
+    };
+    bottom + spacing::GRID_16
+}
+
 /// The mark a quick-link tile wears inside its own plate.
 ///
 /// WHY the tile's monogram comes from `chrome`'s table at the platform's body
@@ -2692,7 +2790,8 @@ The peer's certificate was rejected or the cryptographic handshake failed. \
 The browser failed closed to protect your data.";
 const BODY_TLS_NO_TRUST_ANCHOR: &[u8] = b"The TLS 1.3 secure connection could not be established. \
 This browser holds no trust anchor for a certificate chain, so it cannot accept \
-the peer's certificate. The browser failed closed: no plaintext was sent.";
+the peer's certificate. The browser failed closed: no plaintext was sent. \
+This is a property of the device, not of the site: no address would verify here.";
 const BODY_TLS_NAME_REFUSED: &[u8] = b"The host name in the address was refused before the secure \
 connection was opened, so no certificate could be checked against it. The browser \
 failed closed: no plaintext was sent.";
@@ -8573,6 +8672,15 @@ struct Frame {
     clock: [u8; 5],
     /// Whether that answer came at all, and so whether the lane is inked.
     clock_ok: bool,
+    /// The start page's quiet device-state line, wrapped once for the frame.
+    ///
+    /// WHY the wrap lives in the frame: the renderer answers one pixel at a
+    /// time, and a line re-wrapped per pixel would re-measure the string for
+    /// every pixel of the block it covers -- the same reason the body's lines
+    /// are cut here rather than where they are inked.
+    notice: [&'static [u8]; HOME_NOTICE_LINES],
+    notice_n: usize,
+    notice_y: usize,
 }
 
 impl Frame {
@@ -8603,6 +8711,9 @@ impl Frame {
             is_home: app.status == PageStatus::Blank,
             clock: [b' '; 5],
             clock_ok: false,
+            notice: [&b""[..]; HOME_NOTICE_LINES],
+            notice_n: 0,
+            notice_y: 0,
         };
 
         // WHY the clock is read once for the frame and carried in it: the
@@ -8614,6 +8725,40 @@ impl Frame {
         if let Some(now) = std::rtc::Reading::now() {
             f.clock = now.clock_text();
             f.clock_ok = true;
+        }
+
+        // WHY the trust store is asked here, once per frame: the renderer
+        // answers one pixel at a time, and the start page's quiet line is a
+        // fact about the device that an operator can change from the console
+        // at any moment. Asking where the frame is built -- the place the
+        // clock is read for the same reason -- keeps the line as fresh as the
+        // screen it is drawn on, at one read per repaint instead of one per
+        // pixel. WHY only the start page asks: the line is painted there and
+        // nowhere else, and every other screen would pay the read for a fact
+        // it never shows.
+        let trust = if app.status == PageStatus::Blank {
+            device_trust_state()
+        } else {
+            TrustAnchorState::Unknown
+        };
+        // WHY a refused or mismatched store draws nothing here: "I was not
+        // told" is not "there is nothing". The fetch path names a refused
+        // read as its own failure (`ConnectionFailure::TlsTrustStoreRefused`);
+        // the start page's quiet line stays quiet rather than claim a fact
+        // the device did not confirm.
+        if trust == TrustAnchorState::Empty {
+            let mut lines: [&'static [u8]; HOME_NOTICE_LINES] = [&b""[..]; HOME_NOTICE_LINES];
+            f.notice_n = font::wrap_text(
+                HOME_TRUST_NOTICE,
+                HOME_NOTICE_RUNG,
+                HOME_NOTICE_LANE,
+                HOME_NOTICE_LINES,
+                &mut lines,
+            );
+            for i in 0..f.notice_n {
+                f.notice[i] = lines[i];
+            }
+            f.notice_y = home_notice_y(app);
         }
 
         let src: &[u8] = if app.address_len > 0 {
@@ -9706,7 +9851,7 @@ fn toolbar_pixel(x: usize, y: usize, app: &BrowserApp, f: &Frame) -> u32 {
 // -----------------------------------------------------------------------------
 // Start Page (New Tab)
 // -----------------------------------------------------------------------------
-fn home_page_pixel(x: usize, y: usize, app: &BrowserApp) -> u32 {
+fn home_page_pixel(x: usize, y: usize, app: &BrowserApp, f: &Frame) -> u32 {
     // 1. Sovereign Brand Hero Section (the band the ladder measures)
     if y >= HERO_BAND_Y0 && y < HERO_BAND_Y1 {
         // App icon squircle, and the ring inked at its own centre.
@@ -9839,6 +9984,42 @@ fn home_page_pixel(x: usize, y: usize, app: &BrowserApp) -> u32 {
             true,
         ) {
             return px;
+        }
+        return THEME.surface;
+    }
+
+    // The device's trust state, as one quiet line under the card stack.
+    //
+    // WHY the line is here and not only on the error screen: a device that
+    // holds no trust anchor fails every https chain it is shown, and the
+    // error screen is where that is discovered, one spent connection at a
+    // time. The fact is the device's, not the site's, so the start page says
+    // it before a tap learns it -- in the words the kernel's own boot report
+    // uses (`kernel/src/crypto/tls_trust.rs`).
+    //
+    // WHY it is painted before the cards: the empty-state branch below
+    // returns once it has painted its card, so a section placed after the
+    // stack would never be reached on a start page with nothing saved.
+    //
+    // WHY it is quiet: one line at the caption rung in the muted ink, with no
+    // plate and no badge -- a fact about the device, not an error the person
+    // caused, and not a control. It stands one grid step under whatever the
+    // stack drew, so it can never cover a card.
+    if f.notice_n > 0 && y >= f.notice_y && y < f.notice_y + HOME_NOTICE_H {
+        for i in 0..f.notice_n {
+            if let Some(px) = text_px(
+                x,
+                y,
+                chrome::SIDE_GUTTER,
+                f.notice_y + i * HOME_NOTICE_LINE,
+                HOME_NOTICE_RUNG,
+                f.notice[i],
+                THEME.on_surface_variant,
+                THEME.surface,
+                false,
+            ) {
+                return px;
+            }
         }
         return THEME.surface;
     }
@@ -12876,7 +13057,7 @@ fn get_browser_pixel_content(x: usize, y: usize, app: &BrowserApp, f: &Frame) ->
 
     // Content Viewport (y 116..1350)
     if f.is_home {
-        home_page_pixel(x, y, app)
+        home_page_pixel(x, y, app, f)
     } else {
         web_page_pixel(x, y, app, f)
     }
