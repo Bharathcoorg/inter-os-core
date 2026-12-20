@@ -28,7 +28,7 @@
 //! |------|-------------|-------------|
 //! | block device | [`storage::persistent::bind_block_device`] | the ATA driver on x86, SDHCI/eMMC or virtio-blk on AArch64, virtio-blk on RISC-V |
 //! | serial console | [`console::install_console`] | 16550/COM1 on x86, PL011 on AArch64, SBI DBCN on RISC-V |
-//! | kernel image extent | [`storage::boot_guard::install_image_extent_source`] | the ELF program headers on x86, the linker bounds on AArch64, TBD on RISC-V |
+//! | kernel image extent | [`storage::boot_guard::install_image_extent_source`] | the ELF program headers on x86, the linker bounds on AArch64 and RISC-V |
 //!
 //! Those three are the whole cost of moving the journal off x86. That is the
 //! point: a subsystem whose entire architecture surface is three seams can be

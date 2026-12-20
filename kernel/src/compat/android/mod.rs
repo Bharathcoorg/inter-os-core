@@ -4,20 +4,19 @@
 //! Android Compatibility Runtime & Zone 4 Isolation
 //!
 //! Provides APK parsing, security auditing, intent/Binder mediation, sandbox metadata,
-//! and a bounded Dalvik interpreter for the implemented opcode/API subset. This module
-//! holds the kernel-side pieces of that path -- spawning an Android application as an
-//! isolated ring-3 process, the W^X enforcement on any native library, and the JNI
-//! pointer validation that a ring-3 caller must not bypass.
+//! and the kernel-side isolation primitives of the Android application path: W^X
+//! enforcement on any native library, JNI pointer validation that a ring-3 caller
+//! must not bypass, and the capability checks an Android application's execution
+//! runs under.
 //!
-//! It is not a full Android framework/ART port, and the bounded interpreter itself
-//! lives in `crates/interos-acr` where the Ring-3 application process runs
-//! (`userspace/system-service`: `run_acr` / `run_acr_app_runtime`).
-//! This module does not yet provide a separate Ring-3 Android app process: the
-//! Android application's opcode subset is interpreted by one ACR service, and what
-//! this module adds on the kernel side is the isolation and the capability checks
-//! that service's process runs under -- not a second, independent Android process
-//! per application.
-//! This module does not execute Dalvik bytecode itself.
+//! It is not a full Android framework/ART port, and this module does not execute
+//! Dalvik bytecode itself: the bounded interpreter lives in `crates/interos-acr`,
+//! and every Android application's opcode subset is interpreted by one ACR service
+//! (`userspace/system-service`: `run_acr` / `run_acr_app_runtime`). This module
+//! does not provide a separate Ring-3 process per application -- there is no
+//! second, independent Android process per app; the isolation and capability
+//! enforcement it adds on the kernel side are what that single service's process
+//! runs under.
 pub use interos_android_shared;
 pub mod apk;
 pub mod binder;

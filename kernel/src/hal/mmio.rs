@@ -41,9 +41,10 @@
 //! non-cacheable) are the mapping's responsibility, established by the kernel
 //! memory manager before `from_mapped` is called.
 //!
-//! The module is `no_std`, allocation-free, and host-unit-testable against a
-//! fake `&'static mut [u8]` bus (see `tests`); it is not wired into any physical
-//! driver yet.
+//! Status: host-test/reference only. The module is `no_std`, allocation-free,
+//! and exercised by its host unit tests against a fake `&'static mut [u8]` bus
+//! (see `tests`). No production driver uses it: a repo-wide search finds
+//! `MmioBlock`/`MmioReg` referenced only inside this module.
 
 use core::cell::Cell;
 use core::marker::PhantomData;
