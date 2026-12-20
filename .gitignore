@@ -96,6 +96,13 @@ records/
 disposable-storage/
 emulator/data/vfs/data/storage/
 
+# Physical device bring-up plans and target-specific notes: they name exact
+# handsets and SoC targets, which are maintainer-local engineering records
+# rather than deliverables of this public repository. Local copies are kept
+# on disk and deliberately never committed.
+docs/hardware/
+docs/PHYSICAL_HARDWARE_FLASHING.md
+
 # Temporary screenshots & frame dumps
 *.png
 emulator/live_frame*.png

@@ -70,7 +70,7 @@ See [Platform Reality Contract](docs/PLATFORM_REALITY_CONTRACT.md) and run `pyth
 | **Universal Device Studio** | Present | **QEMU-verified** | `emulator/server.py`; Web-based emulator control console (`http://localhost:4300`) with persistent binary frame streaming (`/api/screen/binary_stream`), zero-overhead `ImageData` caching, live telemetry deck, and 1:1 touch/gesture pipeline |
 | **Unified Developer CLI (`interos`)** | Present | **Unit-tested** | `tools/interos.py`; `doctor`, `build`, `test`, `package`, `sign`, `verify`, `install`, `run` |
 | **A/B System Updates & Rollback** | Present | **Unit-tested** | `kernel/src/update.rs`, `kernel/src/recovery.rs`; monotonic versions, boot health counter |
-| **Physical Hardware Deployment** | Unavailable | **Source-only** | `docs/PHYSICAL_HARDWARE_FLASHING.md`; Unverified on physical silicon; the build produces a QEMU disk image |
+| **Physical Hardware Deployment** | Unavailable | **Source-only** | Unverified on physical silicon; the build produces a QEMU disk image. Physical bring-up notes are maintained outside this public repository |
 
 ---
 
@@ -88,7 +88,7 @@ Every figure below is produced by a command in this repository, against the cano
 | **AI inference** | **On-device in the guest.** `aid` and the Agent Manager are inside the disk image above; the multi-megabyte GGUF weights are not — they are staged into `/data/models` on the device, and the guest's generative route runs the model's own graph over that file with no host bridge on the route. Exercised in QEMU, in a recorded run whose numbers are kept in the published model catalogue (`models/registry.json`): the phone's own Agent Manager asked for the prompt "Hi" and the service produced six tokens whose answer commits to the host reference answer for that prompt (sha256 `2d6f0231…f16f5f9`), the first token after 41 061 ms and the six after 215 138 ms, reading 4 957 358 060 bytes across 12 762 tensors. The run's own transcript is a local artifact (`target/verify/e2b_guest/final_run.log`) that is not part of this repository, so the run has not been reproduced in this window. That run was enabled by the install request's own trust decision, not by the streamed-execution admission probe, and the catalogue entry stays `artifact-only` because that probe was not part of it — one recorded run is not a general guarantee: no other prompt was exercised, and no physical phone has run these bytes. The development-host measurements of the same graph are host-backed and are labelled as such where they appear | [docs/SYSTEM_SERVICES.md](docs/SYSTEM_SERVICES.md) |
 | **Authority model** | **Zero ambient authority**: hardware, VFS, IPC and keystore access each require an explicit `CapHandle` | `kernel/src/capability/` |
 | **Text anti-aliasing** | **Grayscale coverage AA.** The outline face samples 8-bit coverage and maps it through `perceptual_alpha`; the bitmap fallback draws from a 16-level (4-bit) ramp. The platform has no subpixel rendering | `sdk/rust/interos-std/src/design/outline_text.rs`, `sdk/rust/interos-std/src/font.rs` |
-| **Physical hardware** | **Unverified.** No InterOS build has booted on silicon, and the keystore reports `is_hardware_backed() == false` | [docs/PHYSICAL_HARDWARE_FLASHING.md](docs/PHYSICAL_HARDWARE_FLASHING.md) |
+| **Physical hardware** | **Unverified.** No InterOS build has booted on silicon, and the keystore reports `is_hardware_backed() == false` | No measurement exists; nothing has run on physical silicon |
 
 ---
 
@@ -293,7 +293,7 @@ python tools/interos.py stop
 | **AArch64** | `kernel-aarch64` | `aarch64-unknown-none` | QEMU `virt` (Cortex-A53) | Boot-verified in QEMU `virt` from the flat arm64 Image (device tree, RAM, interrupt controller); physical hardware source-only |
 | **RISC-V 64** | `kernel-riscv64` | `riscv64gc-unknown-none-elf` | QEMU `virt` (RV64) | Boot-verified in QEMU `virt` (U-mode syscall round trip); physical hardware source-only |
 
-For experimental bring-up and image documentation, see [docs/PHYSICAL_HARDWARE_FLASHING.md](docs/PHYSICAL_HARDWARE_FLASHING.md).
+Physical bring-up planning is maintained outside this public repository; nothing in it has run on silicon.
 
 ### Reliability & Platform Specifications
 - [Platform Reality Contract](docs/PLATFORM_REALITY_CONTRACT.md) — canonical implementation vs. verification terminology.
@@ -313,10 +313,6 @@ For experimental bring-up and image documentation, see [docs/PHYSICAL_HARDWARE_F
 - [Recovery and Secure Updates](docs/RECOVERY_AND_UPDATES.md) — authenticated A/B transactions and rollback.
 - [Diagnostics and Performance](docs/DIAGNOSTICS_AND_PERFORMANCE.md) — bounded diagnostics and telemetry.
 - [Developer Guide](docs/DEVELOPER_GUIDE.md) — comprehensive CLI and workflow manual.
-
-### Physical Bring-Up (source-only; nothing here has run on silicon)
-- [Physical Bring-Up Blockers](docs/hardware/PHYSICAL_BRINGUP_BLOCKERS.md) — the engineering blockers between the QEMU baseline and a device.
-- [SM8250 First Boot Plan](docs/hardware/SM8250_FIRST_BOOT_PLAN.md) — the non-destructive tethered bring-up procedure for OnePlus 8 Pro.
 
 ---
 

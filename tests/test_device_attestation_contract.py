@@ -39,8 +39,9 @@ DELIBERATE SCOPE: this file says nothing about whether a particular device
 really has the bootloader state a report claims. It holds the shape of the
 report and the rules for how a value enters it. The evidence that does not
 exist yet -- a firmware reader, a real root of trust, a real rollback index
--- is named in `docs/hardware/PHYSICAL_BRINGUP_BLOCKERS.md`, and a report
-that says "unavailable" until that evidence exists is the correct report.
+-- is named in the project's physical bring-up blocker register, which is
+maintainer-local and not distributed with this repository, and a report that
+says "unavailable" until that evidence exists is the correct report.
 """
 
 import re

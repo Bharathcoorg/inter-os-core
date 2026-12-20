@@ -9,6 +9,14 @@ WHY: Hardware bring-up documentation must never overstate QEMU prototypes as
 physical silicon readiness, cite nonexistent kernel paths, or pin stale
 commits/test counts. Every claim must be grounded in actual files on disk and
 tagged with an explicit evidence class.
+
+WHY discovery is a directory glob and not a fixed file list: the physical
+target bring-up documents are maintainer-local by repository policy (they are
+gitignored; see .gitignore), so a clean checkout ships none of them and a
+fixed list would fail on files the repository deliberately does not carry.
+Where the documents do exist -- the maintainer's working copy -- every one is
+validated, and the can-fail test below proves the validator still has teeth on
+a checkout that holds none.
 """
 
 import os
@@ -17,10 +25,24 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-BRINGUP_DOCS = [
-    os.path.join(ROOT, "docs", "hardware", "PHYSICAL_BRINGUP_BLOCKERS.md"),
-    os.path.join(ROOT, "docs", "hardware", "SM8250_FIRST_BOOT_PLAN.md"),
+# WHY a directory glob: any bring-up document placed under docs/hardware/ is
+# validated, so a new local plan cannot escape the truthfulness contract by
+# having a name this test does not know.
+BRINGUP_DOC_DIRS = [
+    os.path.join(ROOT, "docs", "hardware"),
 ]
+
+
+def discover_bringup_docs():
+    """Returns the bring-up documents that exist on disk, in sorted order."""
+    docs = []
+    for directory in BRINGUP_DOC_DIRS:
+        if not os.path.isdir(directory):
+            continue
+        for name in sorted(os.listdir(directory)):
+            if name.endswith(".md"):
+                docs.append(os.path.join(directory, name))
+    return docs
 
 EVIDENCE_CLASSES = (
     "plan defined",
@@ -113,9 +135,13 @@ def validate_bringup_doc(text: str, doc_name: str, repo_root: str = ROOT) -> lis
 
 
 class BringupChecklistContractTests(unittest.TestCase):
-    def test_bringup_docs_exist_and_pass_truthfulness_contract(self) -> None:
-        for path in BRINGUP_DOCS:
-            self.assertTrue(os.path.isfile(path), f"Missing bring-up doc: {path}")
+    def test_present_bringup_docs_pass_truthfulness_contract(self) -> None:
+        # WHY conditional on discovery: on a clean checkout the documents are
+        # absent by policy and there is nothing to validate; on the
+        # maintainer's machine every document found is held to the full
+        # truthfulness contract. The can-fail test below keeps the validator
+        # honest where no document is present.
+        for path in discover_bringup_docs():
             with open(path, "r", encoding="utf-8") as fh:
                 content = fh.read()
             violations = validate_bringup_doc(content, os.path.basename(path))
