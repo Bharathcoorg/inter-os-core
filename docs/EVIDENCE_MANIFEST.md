@@ -21,6 +21,7 @@ repository. Logs are recorded by their PASS/FAIL line as printed by the tool.
 | 2026-12-20 | ca20cea1 | `cargo test -p agent_store` | 23 passed, 0 failed (7 new: version parse/compare, code mapping, newer-staged rules, message/log content, layout invariants, tap open/cancel, card render) | — |
 | 2026-12-20 | ca20cea1 | `cargo build -p agent_store --target x86_64-unknown-none` | exit 0 | — |
 | 2026-12-20 | ca20cea1 | `python tests/run_all_contracts.py` | 2033/2033 passed, 0 failed; runner floor OK; 2061 accounted (C5 tree) | — |
+| 2026-12-20 | ca20cea1 | `python tests/test_interactive_lifecycle.py` | PASS (exit 0) — op 18 Agent Store: launched by host bridge, "Switch to the Library tab" verified, exited on home; full lifecycle PASSED | `target/test_agent_store_library_tab.ppm` |
 
 ## Boot gate (real QEMU)
 
