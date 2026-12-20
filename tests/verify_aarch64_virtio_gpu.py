@@ -8,6 +8,8 @@ InterOS Core — AArch64 Graphical & Interactive QEMU Acceptance
 Boots AArch64 in QEMU `-M virt` with real VirtIO-GPU PCI (`virtio-gpu-pci`)
 and VirtIO-Input PCI (`virtio-keyboard-pci`, `virtio-tablet-pci`) attached,
 verifies VirtIO-GPU 2D scanout initialization + VirtIO-Input eventq binding,
+awaits the guest's presentation-complete signal (the same signal
+tests/verify_aarch64_interactive.py waits for before its screendumps), then
 captures a live QEMU `screendump` to confirm non-blank scanout output, and
 injects pointer + keyboard events over the QEMU monitor without guest faults.
 """
@@ -34,6 +36,19 @@ REQUIRED_SIGNALS = [
     "[PID1] All system services running after bootstrap.",
     "[PID1] Service registry observed; userspace lifecycle loop active.",
 ]
+
+# The launcher emits these only AFTER render_view() has flipped the lock-screen
+# frame to scanout (render_band -> surface_flip_display -> log), so a screendump
+# taken after one of them appears cannot race the launcher's first rich frame.
+# These are the same strings tests/verify_aarch64_interactive.py waits for
+# before its lock-screen screendump ("Boot presentation complete; lock screen
+# is now guest-owned", fallback "Lock surface rendered.").
+PRESENTATION_SIGNALS = [
+    "Boot presentation complete; lock screen is now guest-owned",
+    "Lock surface rendered.",
+]
+
+PRESENTATION_TIMEOUT_SEC = 45.0
 
 
 def find_qemu_aarch64():
@@ -113,6 +128,38 @@ def inspect_ppm(path: Path) -> tuple[int, int, int, int]:
             non_zero += 1
         colors.add(rgb)
     return width, height, non_zero, len(colors)
+
+
+def wait_for_presentation(
+    captured_lines: list[str],
+    reader_queue: queue.Queue,
+    proc: subprocess.Popen,
+    timeout_sec: float = PRESENTATION_TIMEOUT_SEC,
+):
+    """Block until the guest reports presentation-complete on the serial log.
+
+    Mirrors tests/verify_aarch64_interactive.py: it waits for
+    "Boot presentation complete; lock screen is now guest-owned" (fallback
+    "Lock surface rendered.") before taking its lock-screen screendump. The
+    launcher logs these only after the frame has been flipped to scanout, so
+    this removes the race between the PID1 bootstrap signal and the
+    launcher's first rich frame. Returns the matching serial line, or None
+    if the guest exited or the timeout elapsed without the signal.
+    """
+    deadline = time.time() + timeout_sec
+    while True:
+        for line in captured_lines:
+            if any(sig in line for sig in PRESENTATION_SIGNALS):
+                return line
+        if time.time() >= deadline:
+            return None
+        try:
+            line = reader_queue.get(timeout=0.2)
+        except queue.Empty:
+            if proc.poll() is not None and reader_queue.empty():
+                return None
+            continue
+        captured_lines.append(line.rstrip())
 
 
 def main() -> int:
@@ -210,7 +257,25 @@ def main() -> int:
                     print(f"  {l}", file=sys.stderr)
                 return 1
 
-            print("[*] VirtIO-GPU + VirtIO-Input + PID1 signals observed; connecting QEMU monitor...")
+            print("[*] VirtIO-GPU + VirtIO-Input + PID1 signals observed.")
+            print(
+                f"[*] Awaiting guest presentation-complete signal "
+                f"({int(PRESENTATION_TIMEOUT_SEC)}s budget) before scanout capture..."
+            )
+            presentation_line = wait_for_presentation(captured_lines, reader_queue, proc)
+            if presentation_line is None:
+                print(
+                    "[ERROR] Guest never reported presentation-complete; capturing now "
+                    "would race the launcher's first rich frame. Refusing to pass on an "
+                    "unpresented scanout.",
+                    file=sys.stderr,
+                )
+                for l in captured_lines[-25:]:
+                    print(f"  {l}", file=sys.stderr)
+                return 1
+            print(f"[*] Presentation-complete observed: {presentation_line.strip()}")
+
+            print("[*] Connecting QEMU monitor...")
             mon_sock = socket.create_connection(("127.0.0.1", mon_port), timeout=5.0)
             try:
                 time.sleep(0.3)
