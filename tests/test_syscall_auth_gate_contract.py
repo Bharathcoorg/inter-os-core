@@ -273,5 +273,16 @@ def test_riscv64_plic_uses_sifive_claim_complete_and_threshold_layout():
     assert "* 4" not in claim and "* 4" not in complete and "* 4" not in threshold
 
 
+def test_riscv64_ota_is_explicitly_not_implemented():
+    # O5: the riscv64 kernel ships no OTA management syscalls/module. Assert the
+    # absence so it cannot silently regress into claiming OTA support.
+    import os
+    riscv_dir = ROOT / "kernel-riscv64" / "src"
+    assert not (riscv_dir / "ota.rs").exists(), "riscv64 should not ship an OTA module"
+    riscv_syscall = (ROOT / "kernel-riscv64/src/syscall.rs").read_text(encoding="utf-8", errors="replace")
+    for name in ("OtaGetState", "OtaStagePackage", "OtaConfirmTrial", "OtaRollbackSlot"):
+        assert name not in riscv_syscall, f"riscv64 unexpectedly exposes OTA syscall {name}"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

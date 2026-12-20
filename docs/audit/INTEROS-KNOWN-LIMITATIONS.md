@@ -73,7 +73,7 @@ These are investigation targets, not assertions that defects exist.
 - **O7:** recovery unsigned (journal kind 7, HMAC only) — documented, acceptable for QEMU software trust.
 - **K4:** global budgets telemetry-only; WASM memory-quota result discarded — propagate deferred
   pending per-frame free-lifecycle confirmation.
-- **K5:** panic-path serial sink lock unverified — trace pending.
+- **K5 RESOLVED:** the panic path is non-blocking — serial `_print_internal` uses `SERIAL1.try_lock` + a bounded spin (drops the line on contention) and the panic handler uses `try_lock` for SCHEDULER/heap (kernel/src/serial.rs:271-293, kernel/src/main.rs:754-764). No blocking lock in panic.
 - **C5:** Agent Store lacks surfaced uninstall/update/dependencies/permissions (kernel-side exists) — app actions pending.
 - **C7:** Whisper full graph off, no GGUF artifact — honest; provision artifact before enabling.
 - **C8:** aarch64 Device Studio `mouse_move` dropped / `mouse_button` as fixed-position touch — disclosed.

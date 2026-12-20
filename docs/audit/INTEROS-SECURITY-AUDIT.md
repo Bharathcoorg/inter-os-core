@@ -61,7 +61,7 @@ Security-critical changes stay under independent review (Part 2.3).
 
 - **K4** budgets telemetry-only; WASM memory-quota result discarded (`wasm/vm.rs:618`)
   — propagate deferred until per-frame free lifecycle is confirmed (avoid regression).
-- **K5** panic-path serial sink lock unverified (trace; AGENTS.md try_lock satisfied in main.rs).
+- **K5 RESOLVED** (non-blocking): serial `_print_internal` uses `SERIAL1.try_lock` + bounded spin (drops on contention); panic uses `try_lock` for SCHEDULER/heap (serial.rs:271-293, main.rs:754-764).
 - **O1** no asymmetric signature on the booting payload (BIOS/MBR) — Gate A blocker,
   honest "NOT IMPLEMENTED"; fix needs external bootloader + out-of-band anchor.
 - **O2** OTA metadata unkeyed SHA-256 (forgeable under full-disk write) — keyed MAC pending.

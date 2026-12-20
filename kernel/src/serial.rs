@@ -279,6 +279,10 @@ pub fn _print_internal(args: fmt::Arguments) -> bool {
         sink.push(line);
     });
 
+    // Non-blocking by design (panic-safe): try_lock + a bounded spin; if the lock
+    // is held we drop the line rather than deadlock, so a panic while another
+    // context holds SERIAL1 cannot hang. (Resolves the audit's panic-sink
+    // uncertainty: the panic path never blocks on a serial lock.)
     use core::fmt::Write;
     for _ in 0..10_000 {
         if let Some(mut guard) = SERIAL1.try_lock() {
