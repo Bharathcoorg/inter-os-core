@@ -90,6 +90,21 @@ SUITE_TIMEOUT_OVERRIDES = {
     "tests/test_inference_decode_read_efficiency_contract.py": 3600,
 }
 
+# WHY this table exists: script contracts run as a bare `python <file>` under a
+# single default budget (INTEROS_SCRIPT_TIMEOUT, 90 s), and one script contract
+# is a full QEMU journey battery whose typical run is 25-45 minutes with a
+# measured worst case of 1.5-2 hours. The 90 s default is a guaranteed kill for
+# that suite -- and on Windows the killed script orphans its QEMU grandchild,
+# so every timed-out run also leaves a VM running. The per-suite lookup at the
+# script execution site gives that battery a budget above its worst case
+# (7200 s = 2 h, the top of the observed spread; a run past it is wedged, not
+# slow) without raising the default for every other script: a default that long
+# would let an ordinary script hang that long before it is reported, which is
+# the same reasoning that keeps the framework overrides above per-suite.
+SCRIPT_TIMEOUT_OVERRIDES = {
+    "tests/test_interactive_lifecycle.py": 7200,
+}
+
 # WHAT THIS TABLE IS: the collected-case floor of every framework suite, per
 # suite, as measured by this runner's own JUnit accounting on the bytes of
 # commit 4ef7707a (three consecutive runs, identical numbers each time -- see
@@ -870,8 +885,9 @@ def run_contracts(target_files=None):
             file_reports[p] = (False, "FAILED: 0 assertions or verifiable test execution defined")
             continue
 
+        script_budget = SCRIPT_TIMEOUT_OVERRIDES.get(p, script_timeout)
         try:
-            r = subprocess.run([sys.executable, p], capture_output=True, text=True, timeout=script_timeout)
+            r = subprocess.run([sys.executable, p], capture_output=True, text=True, timeout=script_budget)
             if r.returncode != 0:
                 failures.append(p)
                 file_reports[p] = (False, f"FAILED (exit code {r.returncode})")
@@ -885,8 +901,8 @@ def run_contracts(target_files=None):
                 file_reports[p] = (True, "Ran 1 script contract")
         except subprocess.TimeoutExpired:
             failures.append(p)
-            file_reports[p] = (False, f"FAILED (timed out after {script_timeout}s)")
-            print(f"FAIL: {p} (timed out after {script_timeout}s)")
+            file_reports[p] = (False, f"FAILED (timed out after {script_budget}s)")
+            print(f"FAIL: {p} (timed out after {script_budget}s)")
 
     # 3. Print overall status per file in order, with the collected/skipped
     #    split named per suite so the printed report can be checked against the

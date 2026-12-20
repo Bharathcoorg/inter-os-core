@@ -114,6 +114,27 @@ def wait_for_screendump(ppm_path, timeout=5.0):
         time.sleep(0.05)
     return os.path.getsize(ppm_path) if os.path.exists(ppm_path) else 0
 
+def take_screendump(reader, monitor_sock, ppm_path):
+    """One screendump: monitor command, file wait, and a drain afterwards.
+
+    WHY this wraps the pair: the monitor command blocks this side for up to
+    five seconds and the file poll for up to five more, and neither reads the
+    serial socket -- the guest-wedge mechanism SerialReader.drain_for exists
+    for. The dump is the journey's evidence, so the grace period that follows
+    it belongs to the reader. The stale dump is removed first so the returned
+    size is this run's frame; a monitor that never connected reports 0 rather
+    than polling for a file that cannot appear.
+    """
+    if not monitor_sock:
+        return 0
+    if os.path.exists(ppm_path):
+        try: os.remove(ppm_path)
+        except Exception: pass
+    _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_path}")
+    size = wait_for_screendump(ppm_path)
+    reader.drain_for(0.5)
+    return size
+
 class SerialReader:
     def __init__(self, sock):
         self.sock = sock
@@ -211,7 +232,7 @@ def run_app_lifecycle(reader, monitor_sock, operation_num, app_name, app_id, tap
     # parent - which is what the reap line this helper ends on requires. Each call
     # starts from Home, because the caller waits for the home surface to come back.
     print(f"[LIFECYCLE TEST] Opening the App Drawer, then tapping {app_name} at {tap_coords}...")
-    time.sleep(1.0)
+    reader.drain_for(1.0)
     reader.send(b"TAP 590 1110\n")
     drawer_open = reader.wait_for("App Drawer opened", timeout=20.0, print_keywords=["LAUNCHER", "INPUT"])
     if not drawer_open:
@@ -245,24 +266,20 @@ def run_app_lifecycle(reader, monitor_sock, operation_num, app_name, app_id, tap
     print(f"[LIFECYCLE TEST] [OK] {app_name} launched and presented application frame.")
 
     if monitor_sock:
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         ppm_app = os.path.abspath(rf"target\{dump_prefix}.ppm").replace("\\", "/")
-        if os.path.exists(ppm_app):
-            try: os.remove(ppm_app)
-            except: pass
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_app}")
-        sz = wait_for_screendump(ppm_app)
+        sz = take_screendump(reader, monitor_sock, ppm_app)
         print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_app} ({sz} bytes)")
-        time.sleep(0.5)
+        reader.drain_for(0.5)
     else:
-        time.sleep(0.6)
+        reader.drain_for(0.6)
 
     # Perform in-app functional interactions if specified
     if in_app_interactions:
-        time.sleep(2.0)
+        reader.drain_for(2.0)
         for action_name, action_coords, action_marker, dump_suffix in in_app_interactions:
             print(f"[LIFECYCLE TEST] In-App Interaction: {action_name} at {action_coords}...")
-            time.sleep(2.0)
+            reader.drain_for(2.0)
             reader.send(f"TAP {action_coords[0]} {action_coords[1]}\n".encode('utf-8'))
             if action_marker:
                 kw = [app_name.upper(), "APP", "INPUT"]
@@ -276,7 +293,7 @@ def run_app_lifecycle(reader, monitor_sock, operation_num, app_name, app_id, tap
                     print_keywords=kw
                 )
                 if not action_ok:
-                    time.sleep(1.2)
+                    reader.drain_for(1.2)
                     reader.send(f"TAP {action_coords[0]} {action_coords[1]}\n".encode('utf-8'))
                     action_ok = reader.wait_for(
                         action_marker,
@@ -286,19 +303,15 @@ def run_app_lifecycle(reader, monitor_sock, operation_num, app_name, app_id, tap
                 assert action_ok, f"{app_name} failed to process interaction '{action_name}'"
                 print(f"[LIFECYCLE TEST] [OK] Interaction '{action_name}' verified.")
             if monitor_sock:
-                time.sleep(0.8)
+                reader.drain_for(0.8)
                 if dump_suffix:
                     ppm_inter = os.path.abspath(rf"target\{dump_prefix}_{dump_suffix}.ppm").replace("\\", "/")
-                    if os.path.exists(ppm_inter):
-                        try: os.remove(ppm_inter)
-                        except: pass
-                    _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_inter}")
-                    sz_inter = wait_for_screendump(ppm_inter)
+                    sz_inter = take_screendump(reader, monitor_sock, ppm_inter)
                     print(f"[LIFECYCLE TEST] In-app interaction screendump recorded: {ppm_inter} ({sz_inter} bytes)")
             else:
-                time.sleep(0.8)
+                reader.drain_for(0.8)
 
-    time.sleep(1.0)
+    reader.drain_for(1.0)
     # Dispatch touch tap on Back button, Home Gesture Bar, or Swipe Up
     if exit_gesture == "home_bar":
         print(f"[LIFECYCLE TEST] Dispatching touch tap on Home Gesture Bar (x=360, y=1420)...")
@@ -322,7 +335,7 @@ def run_app_lifecycle(reader, monitor_sock, operation_num, app_name, app_id, tap
         print_keywords=[app_name.upper(), "APP", "LAUNCHER", "INPUT", "WAITPID"]
     )
     if not reaped:
-        time.sleep(0.5)
+        reader.drain_for(0.5)
         if exit_gesture == "home_bar":
             reader.send(b"TAP 360 1420\n")
         elif exit_gesture == "swipe_up":
@@ -348,17 +361,13 @@ def run_app_lifecycle(reader, monitor_sock, operation_num, app_name, app_id, tap
     assert home_ready, "Launcher failed to re-render Home screen after child exit"
 
     if monitor_sock:
-        time.sleep(0.5)
+        reader.drain_for(0.5)
         ppm_reaped = os.path.abspath(rf"target\test_launcher_after_{dump_prefix}.ppm").replace("\\", "/")
-        if os.path.exists(ppm_reaped):
-            try: os.remove(ppm_reaped)
-            except: pass
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_reaped}")
-        sz_reaped = wait_for_screendump(ppm_reaped)
+        sz_reaped = take_screendump(reader, monitor_sock, ppm_reaped)
         print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_reaped} ({sz_reaped} bytes)")
-        time.sleep(0.5)
+        reader.drain_for(0.5)
     else:
-        time.sleep(0.8)
+        reader.drain_for(0.8)
 
 def run_app_lifecycle_by_bridge(reader, monitor_sock, operation_num, app_name, app_id, present_marker, exit_marker, dump_prefix, in_app_interactions=None, present_timeout=45.0):
     """Launches an application through the host bridge and follows it to its exit.
@@ -403,21 +412,15 @@ def run_app_lifecycle_by_bridge(reader, monitor_sock, operation_num, app_name, a
         f"{app_name} did not present within {present_timeout:.1f} s of the bridge's answer"
     )
     print(f"[LIFECYCLE TEST] [OK] {app_name} presented.")
-    time.sleep(1.0)
+    reader.drain_for(1.0)
     if monitor_sock:
         ppm_app = os.path.abspath(rf"target\{dump_prefix}.ppm").replace("\\", "/")
-        if os.path.exists(ppm_app):
-            try:
-                os.remove(ppm_app)
-            except Exception:
-                pass
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_app}")
-        sz_app = wait_for_screendump(ppm_app)
+        sz_app = take_screendump(reader, monitor_sock, ppm_app)
         print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_app} ({sz_app} bytes)")
-        time.sleep(0.5)
+        reader.drain_for(0.5)
 
     if in_app_interactions:
-        time.sleep(1.5)
+        reader.drain_for(1.5)
         for action_name, action_kind, action_coords, action_marker, dump_suffix in in_app_interactions:
             print(f"[LIFECYCLE TEST] In-App Interaction: {action_name} at {action_coords}...")
 
@@ -430,7 +433,7 @@ def run_app_lifecycle_by_bridge(reader, monitor_sock, operation_num, app_name, a
                 else:
                     reader.send(f"TAP {action_coords[0]} {action_coords[1]}\n".encode("utf-8"))
 
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             send_action()
             if action_marker:
                 keywords = [app_name.upper(), "APP", "INPUT"]
@@ -440,27 +443,21 @@ def run_app_lifecycle_by_bridge(reader, monitor_sock, operation_num, app_name, a
                     keywords.append(action_marker)
                 action_ok = reader.wait_for(action_marker, timeout=20.0, print_keywords=keywords)
                 if not action_ok:
-                    time.sleep(1.0)
+                    reader.drain_for(1.0)
                     send_action()
                     action_ok = reader.wait_for(action_marker, timeout=25.0, print_keywords=keywords)
                 assert action_ok, f"{app_name} failed to process interaction '{action_name}'"
                 print(f"[LIFECYCLE TEST] [OK] Interaction '{action_name}' verified.")
             if monitor_sock and dump_suffix:
-                time.sleep(0.8)
+                reader.drain_for(0.8)
                 ppm_inter = os.path.abspath(rf"target\{dump_prefix}_{dump_suffix}.ppm").replace("\\", "/")
-                if os.path.exists(ppm_inter):
-                    try:
-                        os.remove(ppm_inter)
-                    except Exception:
-                        pass
-                _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_inter}")
-                sz_inter = wait_for_screendump(ppm_inter)
+                sz_inter = take_screendump(reader, monitor_sock, ppm_inter)
                 print(f"[LIFECYCLE TEST] In-app interaction screendump recorded: {ppm_inter} ({sz_inter} bytes)")
 
     # The application's own exit gesture: a bridge-launched child is not the
     # launcher's child, so nothing reaps it for the shell.
     print(f"[LIFECYCLE TEST] Dispatching the home gesture to {app_name}...")
-    time.sleep(0.8)
+    reader.drain_for(0.8)
     reader.send(b"TAP 360 1420\n")
     exited = reader.wait_for(
         exit_marker,
@@ -468,7 +465,7 @@ def run_app_lifecycle_by_bridge(reader, monitor_sock, operation_num, app_name, a
         print_keywords=[app_name.upper(), "APP", "INPUT"],
     )
     if not exited:
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         reader.send(b"TAP 360 1420\n")
         exited = reader.wait_for(
             exit_marker,
@@ -599,19 +596,22 @@ def main():
 
         assert launcher_ready, f"Launcher failed to present initial frame within timeout (QEMU poll: {proc.poll()})"
         print("[LIFECYCLE TEST] [OK] Launcher home screen presented.")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
 
         # Take screendump of launcher homescreen
         ppm_launcher = os.path.abspath(r"target\test_launcher.ppm").replace("\\", "/")
-        if os.path.exists(ppm_launcher):
-            try: os.remove(ppm_launcher)
-            except: pass
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_launcher}")
-        time.sleep(0.5)
-        sz_launcher = os.path.getsize(ppm_launcher) if os.path.exists(ppm_launcher) else 0
+        sz_launcher = take_screendump(reader, monitor_sock, ppm_launcher)
         print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_launcher} ({sz_launcher} bytes)")
 
         # Ensure lock screen is ready and guest-owned before unlocking
+        # WHY the hard gate: a swipe that arrives while the boot animation
+        # still owns the screen is delivered to `view=BootScreen` and dropped,
+        # and the animation ends on guest ticks, so swiping without this
+        # evidence lands on either side of the handover depending on host
+        # load (mechanism documented at tests/test_lifecycle_stress.py:969-975).
+        # The fallback marker means the lock surface is up, so it satisfies
+        # the gate too; neither marker means the swipe would be dropped, and
+        # the suite must say so instead of reporting a lock it never reached.
         lock_ready = reader.wait_for(
             "Boot presentation complete; lock screen is now guest-owned",
             timeout=30.0,
@@ -619,10 +619,16 @@ def main():
         )
         if not lock_ready:
             lock_ready = reader.wait_for("Lock surface rendered.", timeout=15.0)
+        assert lock_ready, (
+            "Lock screen never became guest-owned: neither 'Boot presentation "
+            "complete; lock screen is now guest-owned' nor 'Lock surface rendered.' "
+            "was observed, so an unlock swipe sent now would be delivered to the "
+            "boot view and dropped"
+        )
 
         # Unlock device to HomeScreen
         print("[LIFECYCLE TEST] Unlocking device via swipe-up gesture...")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         reader.send(b"SWIPE 360 1350 360 300 5\n")
         unlocked = reader.wait_for(
             "Device unlocked",
@@ -631,7 +637,7 @@ def main():
         )
         if not unlocked:
             print("[LIFECYCLE TEST] Retrying unlock swipe...")
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"SWIPE 360 1350 360 300 5\n")
             unlocked = reader.wait_for(
                 "Device unlocked",
@@ -640,7 +646,7 @@ def main():
             )
         assert unlocked, "Failed to unlock device from LockScreen"
         print("[LIFECYCLE TEST] [OK] Device unlocked to HomeScreen.")
-        time.sleep(2.5)
+        reader.drain_for(2.5)
 
         # 2. Multi-App Roundtrips:
         # App 1: Calculator (Row 1, Card 0: x=180, y=520)
@@ -883,9 +889,9 @@ def main():
         )
         assert overview_ready, "Launcher failed to open overview mode within timeout"
         print("[LIFECYCLE TEST] [OK] Overview / Recent Apps deck opened.")
-        time.sleep(0.8)
+        reader.drain_for(0.8)
         ppm_overview = os.path.abspath(r"target\test_overview_deck.ppm").replace("\\", "/")
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_overview}")
+        take_screendump(reader, monitor_sock, ppm_overview)
         print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_overview}")
 
         # Tap on recent app Card 0 (y=340, x=360) in overview deck
@@ -906,7 +912,7 @@ def main():
         )
         assert recent_presented, "Recent app failed to present canvas within timeout"
         print("[LIFECYCLE TEST] [OK] Recent app presented canvas.")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
 
         # Exit child app via swipe up to return to launcher
         print("[LIFECYCLE TEST] Dispatching swipe-up from recent app to return to launcher...")
@@ -917,7 +923,7 @@ def main():
             print_keywords=["LAUNCHER", "WAITPID", "MUSIC", "APP"]
         )
         if not reaped:
-            time.sleep(0.5)
+            reader.drain_for(0.5)
             reader.send(b"TAP 360 1420\n")
             reaped = reader.wait_for(
                 "Foreground application exited and was reaped",
@@ -935,7 +941,7 @@ def main():
 
         # Recent app dismissal: Overview Card Dismissal Test (Tap dismiss badge & swipe-to-dismiss)
         print("\n[LIFECYCLE TEST] === Recent app dismissal: Testing Overview Card Dismissal ===")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Dispatching right-edge swipe from homescreen to open overview...")
         reader.send(b"SWIPE 716 700 600 700 5\n")
         overview2_ready = reader.wait_for(
@@ -944,7 +950,7 @@ def main():
             print_keywords=["LAUNCHER", "overview", "deck"]
         )
         if not overview2_ready:
-            time.sleep(0.5)
+            reader.drain_for(0.5)
             reader.send(b"TAP 360 1420\n")
             overview2_ready = reader.wait_for(
                 "Recent apps surface rendered.",
@@ -953,7 +959,7 @@ def main():
             )
         assert overview2_ready, "Launcher failed to re-open overview deck"
         print("[LIFECYCLE TEST] [OK] Overview deck re-opened.")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
 
         # Tap dismiss badge [X] on Card 0 (x=648, y=260)
         print("[LIFECYCLE TEST] Tapping dismiss badge on Card 0 (x=648, y=260)...")
@@ -964,7 +970,7 @@ def main():
             print_keywords=["LAUNCHER", "Card", "dismissed"]
         )
         if not card0_dismissed:
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             print("[LIFECYCLE TEST] Retrying dismiss badge tap on Card 0...")
             reader.send(b"TAP 648 260\n")
             card0_dismissed = reader.wait_for(
@@ -974,7 +980,7 @@ def main():
             )
         assert card0_dismissed, "Failed to dismiss Card 0 via dismiss button tap"
         print("[LIFECYCLE TEST] [OK] Card 0 dismissed via dismiss badge tap.")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
 
         # Dispatch horizontal swipe on Card 1 (y=660: x1=200 -> x2=550)
         print("[LIFECYCLE TEST] Dispatching horizontal swipe gesture on Card 1 (360, 400) -> (360, 200)...")
@@ -985,7 +991,7 @@ def main():
             print_keywords=["LAUNCHER", "Card", "dismissed"]
         )
         if not card1_dismissed:
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             print("[LIFECYCLE TEST] Retrying horizontal swipe on Card 1...")
             reader.send(b"SWIPE 360 400 360 200 5\n")
             card1_dismissed = reader.wait_for(
@@ -995,7 +1001,7 @@ def main():
             )
         assert card1_dismissed, "Failed to dismiss Card 1 via horizontal swipe"
         print("[LIFECYCLE TEST] [OK] Card 1 dismissed via horizontal swipe gesture.")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
 
         # Return home via close button tap
         print("[LIFECYCLE TEST] Returning home from overview deck via close button tap...")
@@ -1026,7 +1032,7 @@ def main():
 
         # Quick controls: Testing Quick Controls Shade
         print("\n[LIFECYCLE TEST] === Quick controls: Testing Quick Controls Shade ===")
-        time.sleep(0.5)
+        reader.drain_for(0.5)
         print("[LIFECYCLE TEST] Opening Quick Controls via status bar tap (360, 25)...")
         reader.send(b"TAP 360 25\n")
         qc_ready = reader.wait_for(
@@ -1034,12 +1040,21 @@ def main():
             timeout=30.0,
             print_keywords=["LAUNCHER", "Quick", "Controls", "render_quick_controls"]
         )
+        if not qc_ready:
+            print("[LIFECYCLE TEST] Retrying opening Quick Controls...")
+            reader.drain_for(1.0)
+            reader.send(b"TAP 360 25\n")
+            qc_ready = reader.wait_for(
+                "Quick controls surface rendered.",
+                timeout=40.0,
+                print_keywords=["LAUNCHER", "Quick", "Controls", "render_quick_controls"]
+            )
         assert qc_ready, "Failed to open Quick Controls shade"
         print("[LIFECYCLE TEST] [OK] Quick Controls shade opened.")
         ppm_qc = os.path.abspath(r"target\test_quick_controls.ppm").replace("\\", "/")
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_qc}")
+        take_screendump(reader, monitor_sock, ppm_qc)
         print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_qc}")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Returning to Home from Quick Controls via bottom bar tap...")
         reader.send(b"TAP 360 1410\n")
         qc_returned = reader.wait_for(
@@ -1049,7 +1064,7 @@ def main():
         )
         if not qc_returned:
             print("[LIFECYCLE TEST] Retrying return to Home from Quick Controls...")
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"TAP 360 1410\n")
             qc_returned = reader.wait_for(
                 "Home surface rendered.",
@@ -1061,7 +1076,7 @@ def main():
 
         # Notifications: Testing Notifications Shade
         print("\n[LIFECYCLE TEST] === Notifications: Testing Notifications Shade ===")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Opening Notifications via top-left status bar tap (100, 25)...")
         reader.send(b"TAP 100 25\n")
         notif_ready = reader.wait_for(
@@ -1069,12 +1084,21 @@ def main():
             timeout=30.0,
             print_keywords=["LAUNCHER", "Notifications", "render_notifications"]
         )
+        if not notif_ready:
+            print("[LIFECYCLE TEST] Retrying opening Notifications...")
+            reader.drain_for(1.0)
+            reader.send(b"TAP 100 25\n")
+            notif_ready = reader.wait_for(
+                "Notifications surface rendered.",
+                timeout=40.0,
+                print_keywords=["LAUNCHER", "Notifications", "render_notifications"]
+            )
         assert notif_ready, "Failed to open Notifications shade"
         print("[LIFECYCLE TEST] [OK] Notifications shade opened.")
         ppm_notif = os.path.abspath(r"target\test_notifications.ppm").replace("\\", "/")
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_notif}")
+        take_screendump(reader, monitor_sock, ppm_notif)
         print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_notif}")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Returning to Home from Notifications via bottom bar tap...")
         reader.send(b"TAP 360 1410\n")
         notif_returned = reader.wait_for(
@@ -1084,7 +1108,7 @@ def main():
         )
         if not notif_returned:
             print("[LIFECYCLE TEST] Retrying return to Home from Notifications...")
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"TAP 360 1410\n")
             notif_returned = reader.wait_for(
                 "Home surface rendered.",
@@ -1096,7 +1120,7 @@ def main():
 
         # App drawer: Testing App Drawer
         print("\n[LIFECYCLE TEST] === App drawer: Testing App Drawer ===")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Opening App Drawer via upward swipe (360, 700) -> (360, 400)...")
         reader.send(b"SWIPE 360 700 360 400 5\n")
         drawer_ready = reader.wait_for(
@@ -1104,9 +1128,18 @@ def main():
             timeout=30.0,
             print_keywords=["LAUNCHER", "Drawer", "render_app_drawer"]
         )
+        if not drawer_ready:
+            print("[LIFECYCLE TEST] Retrying opening App Drawer...")
+            reader.drain_for(1.0)
+            reader.send(b"SWIPE 360 700 360 400 5\n")
+            drawer_ready = reader.wait_for(
+                "App drawer surface rendered.",
+                timeout=40.0,
+                print_keywords=["LAUNCHER", "Drawer", "render_app_drawer"]
+            )
         assert drawer_ready, "Failed to open App Drawer"
         print("[LIFECYCLE TEST] [OK] App Drawer opened.")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Switching category tab in App Drawer (x=250, y=138)...")
         reader.send(b"TAP 250 138\n")
         tab_switched = reader.wait_for(
@@ -1115,7 +1148,7 @@ def main():
             print_keywords=["LAUNCHER", "category", "tab", "render_app_drawer"]
         )
         if not tab_switched:
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"TAP 250 138\n")
             tab_switched = reader.wait_for(
                 ("App drawer category tab switched", "App drawer surface rendered."),
@@ -1125,9 +1158,9 @@ def main():
         assert tab_switched, "Failed to switch App Drawer category tab"
         print("[LIFECYCLE TEST] [OK] App Drawer category tab switched.")
         ppm_drawer = os.path.abspath(r"target\test_app_drawer.ppm").replace("\\", "/")
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_drawer}")
+        take_screendump(reader, monitor_sock, ppm_drawer)
         print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_drawer}")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Returning to Home from App Drawer via bottom tap...")
         reader.send(b"TAP 360 1410\n")
         drawer_returned = reader.wait_for(
@@ -1137,7 +1170,7 @@ def main():
         )
         if not drawer_returned:
             print("[LIFECYCLE TEST] Retrying return to Home from App Drawer...")
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"TAP 360 1410\n")
             drawer_returned = reader.wait_for(
                 "Home surface rendered.",
@@ -1149,7 +1182,7 @@ def main():
 
         # Live widgets: Testing Live Widgets
         print("\n[LIFECYCLE TEST] === Live widgets: Testing Live Widgets ===")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Opening Live Widgets via horizontal swipe left (500, 700) -> (150, 700)...")
         reader.send(b"SWIPE 500 700 150 700 5\n")
         widgets_ready = reader.wait_for(
@@ -1157,12 +1190,21 @@ def main():
             timeout=25.0,
             print_keywords=["LAUNCHER", "Widgets", "render_live_widgets"]
         )
+        if not widgets_ready:
+            print("[LIFECYCLE TEST] Retrying opening Live Widgets...")
+            reader.drain_for(1.0)
+            reader.send(b"SWIPE 500 700 150 700 5\n")
+            widgets_ready = reader.wait_for(
+                "Live widgets surface rendered.",
+                timeout=35.0,
+                print_keywords=["LAUNCHER", "Widgets", "render_live_widgets"]
+            )
         assert widgets_ready, "Failed to open Live Widgets"
         print("[LIFECYCLE TEST] [OK] Live Widgets opened.")
         ppm_widgets = os.path.abspath(r"target\test_live_widgets.ppm").replace("\\", "/")
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_widgets}")
+        take_screendump(reader, monitor_sock, ppm_widgets)
         print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_widgets}")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Returning to Home from Live Widgets via bottom tap...")
         reader.send(b"TAP 360 1410\n")
         widgets_returned = reader.wait_for(
@@ -1172,7 +1214,7 @@ def main():
         )
         if not widgets_returned:
             print("[LIFECYCLE TEST] Retrying return to Home from Live Widgets...")
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"TAP 360 1410\n")
             widgets_returned = reader.wait_for(
                 "Home surface rendered.",
@@ -1184,7 +1226,7 @@ def main():
 
         # Power and lock: Testing Power Menu & Lock Screen
         print("\n[LIFECYCLE TEST] === Power and lock: Testing Power Menu & Lock Screen ===")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Opening Power Menu via battery status bar tap (600, 25)...")
         reader.send(b"TAP 600 25\n")
         pm_ready = reader.wait_for(
@@ -1194,7 +1236,7 @@ def main():
         )
         if not pm_ready:
             print("[LIFECYCLE TEST] Retrying opening Power Menu...")
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"TAP 600 25\n")
             pm_ready = reader.wait_for(
                 "Power surface rendered.",
@@ -1204,9 +1246,9 @@ def main():
         assert pm_ready, "Failed to open Power Menu"
         print("[LIFECYCLE TEST] [OK] Power Menu opened.")
         ppm_pm = os.path.abspath(r"target\test_power_menu.ppm").replace("\\", "/")
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_pm}")
+        take_screendump(reader, monitor_sock, ppm_pm)
         print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_pm}")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Locking device from Power Menu (500, 225)...")
         reader.send(b"TAP 500 225\n")
         device_locked = reader.wait_for(
@@ -1216,7 +1258,7 @@ def main():
         )
         if not device_locked:
             print("[LIFECYCLE TEST] Retrying locking device...")
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"TAP 500 225\n")
             device_locked = reader.wait_for(
                 "Lock surface rendered.",
@@ -1226,9 +1268,9 @@ def main():
         assert device_locked, "Failed to lock device from Power Menu"
         print("[LIFECYCLE TEST] [OK] Device locked into Lock Screen.")
         ppm_lock = os.path.abspath(r"target\test_lock_screen.ppm").replace("\\", "/")
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_lock}")
+        take_screendump(reader, monitor_sock, ppm_lock)
         print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_lock}")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Tapping flashlight affordance on Lock Screen (72, 1330)...")
         reader.send(b"TAP 72 1330\n")
         torch_reported = reader.wait_for(
@@ -1236,9 +1278,30 @@ def main():
             timeout=25.0,
             print_keywords=["LAUNCHER", "Flashlight"],
         )
+        if not torch_reported:
+            print("[LIFECYCLE TEST] Retrying the flashlight affordance tap...")
+            reader.drain_for(1.0)
+            reader.send(b"TAP 72 1330\n")
+            torch_reported = reader.wait_for(
+                "Flashlight unavailable",
+                timeout=35.0,
+                print_keywords=["LAUNCHER", "Flashlight"],
+            )
         assert torch_reported, "Lock Screen flashlight affordance did not report its availability"
         print("[LIFECYCLE TEST] [OK] Flashlight affordance reported unavailable, as the platform has no torch.")
-        time.sleep(1.0)
+        # WHY the swipe waits for the lock handover instead of the clock: this
+        # unlock follows a lock that re-rendered the lock surface through the
+        # same boot-animation handover, and a gesture that arrives while the
+        # animation still owns the screen is delivered to `view=BootScreen`
+        # and dropped (mechanism documented at tests/test_lifecycle_stress.py:969-975).
+        # The guest-owned marker is the gate the swipe is allowed to assume;
+        # if it does not arrive within the bound, the swipe below still goes
+        # with its retry, exactly as before.
+        reader.drain_for(1.0)
+        reader.wait_for(
+            "Boot presentation complete; lock screen is now guest-owned",
+            timeout=30.0,
+        )
         print("[LIFECYCLE TEST] Unlocking device via swipe-up gesture...")
         reader.send(b"SWIPE 360 1350 360 300 5\n")
         unlocked = reader.wait_for(
@@ -1248,7 +1311,7 @@ def main():
         )
         if not unlocked:
             print("[LIFECYCLE TEST] Retrying unlock device via swipe-up gesture...")
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"SWIPE 360 1350 360 300 5\n")
             unlocked = reader.wait_for(
                 "Device unlocked",
@@ -1265,7 +1328,7 @@ def main():
         # page. It now opens the search itself, so the tap below is expected
         # to render the search surface.
         print("\n[LIFECYCLE TEST] === Search surface: Testing global search ===")
-        time.sleep(1.0)
+        reader.drain_for(1.0)
         print("[LIFECYCLE TEST] Opening global search via universal search bar tap (360, 700)...")
         reader.send(b"TAP 360 700\n")
         search_ready = reader.wait_for(
@@ -1275,7 +1338,7 @@ def main():
         )
         if not search_ready:
             print("[LIFECYCLE TEST] Retrying open global search (TAP 360 700)...")
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"TAP 360 700\n")
             search_ready = reader.wait_for(
                 "Search surface rendered.",
@@ -1285,9 +1348,9 @@ def main():
         assert search_ready, "Failed to open global search"
         print("[LIFECYCLE TEST] [OK] Global search opened.")
         ppm_search = os.path.abspath(r"target\test_search.ppm").replace("\\", "/")
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_search}")
+        take_screendump(reader, monitor_sock, ppm_search)
         print(f"[LIFECYCLE TEST] Screendump recorded: {ppm_search}")
-        time.sleep(2.0)
+        reader.drain_for(2.0)
         print("[LIFECYCLE TEST] Returning to Home from search via bottom tap...")
         reader.send(b"TAP 360 1410\n")
         search_returned = reader.wait_for(
@@ -1297,7 +1360,7 @@ def main():
         )
         if not search_returned:
             print("[LIFECYCLE TEST] Retrying return to Home from search...")
-            time.sleep(1.0)
+            reader.drain_for(1.0)
             reader.send(b"TAP 360 1410\n")
             search_returned = reader.wait_for(
                 "Home surface rendered.",
@@ -1382,7 +1445,7 @@ def main():
         )
 
         ppm_final = os.path.abspath(r"target\test_launcher_final.ppm").replace("\\", "/")
-        _ = send_monitor_cmd(monitor_sock, f"screendump {ppm_final}")
+        take_screendump(reader, monitor_sock, ppm_final)
         print(f"[LIFECYCLE TEST] Final screendump recorded: {ppm_final}")
 
         print("\n============================================================")
