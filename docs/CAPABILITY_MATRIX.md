@@ -135,7 +135,6 @@ application. Each was checked against the source named beside it.
 | `settings` | yes | 17 | 15 | 0 | active-account user object (no ladder id) |
 | `vault` | yes | 8 | 7 | 0 | none |
 | `video_player` | yes | 9 | 9 | 0 | none |
-| `webview_demo` | yes | 5 | 4 | 0 | none |
 
 Every capability an application exercises that a manifest can name AND the
 kernel grants is declared in that application's own `manifest.json`, and the
@@ -691,29 +690,6 @@ the answer for being unparseable.
 
 **`no_std` / `no_main`**: yes (`apps/video_player/src/lib.rs`, `apps/video_player/src/main.rs`)
 
-## `webview_demo`
-
-**Declared** (`apps/webview_demo/manifest.json`): `CAP_LOGGING`, `CAP_FRAMEBUFFER`, `CAP_EVENT_POLL`, `CAP_FILESYSTEM_READ`, `CAP_SURFACE_CREATE`
-
-**Exercised at runtime**:
-
-| SDK entry point | Capability checked by the kernel | Evidence |
-| --- | --- | --- |
-| `log` | `serial.output` | `apps/webview_demo/src/main.rs:48` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/webview_demo/src/main.rs:64` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/webview_demo/src/main.rs:76` |
-| `event_poll` | `event.poll` | `apps/webview_demo/src/main.rs:103` |
-| `input_event_poll` | `event.poll` | `apps/webview_demo/src/main.rs:110` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/webview_demo/src/main.rs:49` |
-
-**Declared but not exercised**: `CAP_FILESYSTEM_READ`
-
-**Exercised but not declared**: none
-
-**Exercised but not declarable**: none
-
-**`no_std` / `no_main`**: yes (`apps/webview_demo/src/lib.rs`, `apps/webview_demo/src/main.rs`)
-
 ## Service Authority
 
 The applications above are the ring of clients the kernel serves. The
@@ -794,19 +770,12 @@ not less -- and they are listed so that the claim is visible rather than
 implied.
 
 - **`agent_store`** declares `CAP_FILESYSTEM_READ` and never exercises it: the package-registry syscall checks no capability in the kernel, and the declaration holds the authority the SDK documents for that read.
-- **`webview_demo`** declares `CAP_FILESYSTEM_READ` and never exercises it.
 
-Both are deliberately KEPT rather than removed. Removing them silently would leave the SDK asserting a container contract that nobody carries (`sys_package_registry` documents a FileSystemRead requirement the kernel does not enforce, `sdk/rust/interos-std/src/lib.rs:1148`) while the kernel still mints the capability to the built-in host (`kernel/src/task/user.rs`, the agent_store and webview_demo spawn tables). agent_store's copy becomes used through `fs_list` in the concurrent Agent Store batch; webview_demo's stays unused. Removal is a separate decision to take together with the B-2 `sys_package_registry` gate, not a silent manifest edit.
-
-The webview bridge (`webview.bridge`, id 36) is the other authority a
-manifest cannot describe: the kernel mints it to the built-in webview host
-(`kernel/src/task/user.rs`, `spawn_app_webview_demo`) because it binds native
-callbacks into an untrusted script context, and the demonstrator does not
-call it yet.
+`agent_store`'s declaration is deliberately KEPT rather than removed. Removing it silently would leave the SDK asserting a container contract that nobody carries (`sys_package_registry` documents a FileSystemRead requirement the kernel does not enforce, `sdk/rust/interos-std/src/lib.rs:1148`) while the kernel still mints the capability to the built-in host (`kernel/src/task/user.rs`, the agent_store spawn table). Its copy becomes used through `fs_list` in the concurrent Agent Store batch. Removal is a separate decision to take together with the B-2 `sys_package_registry` gate, not a silent manifest edit.
 
 ### Applications with no manifest
 
-None. All 18 applications declare a `manifest.json`, and
+None. All 17 applications declare a `manifest.json`, and
 `tests/test_app_capability_declaration_contract.py` fails if one of them
 loses it.
 

@@ -59,7 +59,7 @@ function Invoke-Build {
     # with "ELF must be ET_EXEC". tools/build_userspace.ps1 passes -no-pie and
     # asserts ET_EXEC after every binary.
     #
-    # WHY it is conditional: rebuilding unconditionally rewrites all 36 binaries
+    # WHY it is conditional: rebuilding unconditionally rewrites all 35 binaries
     # on every run, which changes the kernel's embedded inputs and forces a full
     # kernel recompile. That defeats the no-op rebuild property a second
     # consecutive build is supposed to have. The guard below skips the rebuild
@@ -78,7 +78,7 @@ function Invoke-Build {
         "audiod", "camerad", "sensord", "compositor", "launcher", "settings",
         "dialer", "vault", "camera", "calculator", "browser",
         "messages", "calendar", "music", "file_manager", "gallery",
-        "notes", "agent_manager", "agent_store", "video_player", "webview_demo",
+        "notes", "agent_manager", "agent_store", "video_player",
         "aid", "searchd", "agentd", "acrd", "acr-app-runtime",
         "keystored", "updated", "voiced"
     )

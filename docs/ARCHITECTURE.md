@@ -17,10 +17,9 @@ InterOS Core is a research prototype of a smartphone operating system written in
 ```text
 +-------------------------------------------------------------------------+
 |                  InterOS Native Smartphone Applications                 |
-|   18 Apps: Launcher, Settings, Messages, Dialer, Camera, Gallery,       |
+|   17 Apps: Launcher, Settings, Messages, Dialer, Camera, Gallery,       |
 |   Files, Calculator, Vault, Calendar, Browser, Music, Notes,            |
-|   Video Player, Agent Manager, Agent Store, Compositor,                 |
-|   Webview Demo                                                          |
+|   Video Player, Agent Manager, Agent Store, Compositor                  |
 +-------------------------------------------------------------------------+
 |                Userspace System Services & SDK                          |
 |           (x86_64 Ring 3  |  AArch64 EL0  |  RISC-V U-Mode)              |

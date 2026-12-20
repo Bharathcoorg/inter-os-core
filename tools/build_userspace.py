@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
 """
-Build, verify and strip all 36 Ring-3 userspace and app binaries across
+Build, verify and strip all 35 Ring-3 userspace and app binaries across
 supported CPU target architectures (x86_64, aarch64, riscv64).
 
 Entry base: 0x00400000 (fixed static relocation)
@@ -50,7 +50,7 @@ APPS = [
     "compositor", "launcher", "settings", "dialer", "vault",
     "camera", "calculator", "browser", "messages", "calendar",
     "music", "file_manager", "gallery", "agent_manager", "agent_store",
-    "notes", "video_player", "webview_demo"
+    "notes", "video_player"
 ]
 
 STATIC_FLAGS = [
@@ -237,7 +237,7 @@ def build_for_arch(arch: str):
     for svc in SERVICES:
         build_binary("interos-system-service", svc, triple, out_dir, strip_tool, machine)
 
-    # 3. UI apps (18 apps)
+    # 3. UI apps (17 apps)
     for app in APPS:
         build_binary(app, app, triple, out_dir, strip_tool, machine)
 

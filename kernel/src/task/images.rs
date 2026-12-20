@@ -40,7 +40,6 @@ pub static APP_NOTES_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DI
 pub static APP_AGENT_MANAGER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/agent_manager"));
 pub static APP_AGENT_STORE_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/agent_store"));
 pub static APP_VIDEO_PLAYER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/video_player"));
-pub static APP_WEBVIEW_DEMO_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/webview_demo"));
 pub static AID_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/aid"));
 pub static KEYSTORED_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/keystored"));
 pub static UPDATED_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/x86_64-unknown-none/debug/updated"));
@@ -107,7 +106,6 @@ pub static ALL_USER_IMAGES: &[UserImage] = &[
     UserImage { name: "agent_manager", elf: APP_AGENT_MANAGER_ELF },
     UserImage { name: "agent_store", elf: APP_AGENT_STORE_ELF },
     UserImage { name: "video_player", elf: APP_VIDEO_PLAYER_ELF },
-    UserImage { name: "webview_demo", elf: APP_WEBVIEW_DEMO_ELF },
     UserImage { name: "aid", elf: AID_ELF },
     UserImage { name: "keystored", elf: KEYSTORED_ELF },
     UserImage { name: "updated", elf: UPDATED_ELF },

@@ -174,7 +174,6 @@ const PACKAGE_LIST_LINES: &str = concat!(
     "org.interos.browser|browser|/apps/browser.elf\n",
     "org.interos.agentmanager|agentmanager|/apps/agentmanager.elf\n",
     "org.interos.video_player|video_player|/apps/video.elf\n",
-    "org.interos.webview_demo|webview_demo|/apps/webview_demo.elf\n",
     "org.interos.agent_store|agent_store|/apps/agent_store.elf\n"
 );
 
@@ -193,7 +192,6 @@ const PACKAGE_REGISTRY_LINES: &str = concat!(
     "org.interos.browser|browser|1.0.0|active|/apps/browser.elf|Browser|WEB|Utility\n",
     "org.interos.agentmanager|agentmanager|1.0.0|active|/apps/agentmanager.elf|Agents|AI|System\n",
     "org.interos.video_player|video_player|1.0.0|active|/apps/video.elf|Video|VID|Media\n",
-    "org.interos.webview_demo|webview_demo|1.0.0|active|/apps/webview_demo.elf|WebView|WEBV|Utility\n",
     "org.interos.agent_store|agent_store|1.0.0|active|/apps/agent_store.elf|Agent Store|AST|Tools\n"
 );
 
@@ -216,7 +214,6 @@ fn package_id_for_task_name(name: &str) -> &str {
         "app_browser" | "browser" => "org.interos.browser",
         "app_agent_manager" | "agent_manager" | "agentmanager" => "org.interos.agentmanager",
         "app_video_player" | "video_player" => "org.interos.video_player",
-        "app_webview_demo" | "webview_demo" => "org.interos.webview_demo",
         "app_agent_store" | "agent_store" => "org.interos.agent_store",
         other => other,
     }
@@ -1214,7 +1211,6 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                                             | "agentmanager"
                                             | "agent_manager"
                                             | "video_player"
-                                            | "webview_demo"
                                             | "launcher"
                                     ) {
                                         let _ = caps.mint(crate::capability::CapabilityType::FileSystemWrite, crate::capability::Rights::WRITE, None);

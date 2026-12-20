@@ -82,7 +82,6 @@ jobs:
           echo "  - apps/agent_manager"
           echo "  - apps/agent_store"
           echo "  - apps/video_player"
-          echo "  - apps/webview_demo"
           echo "  - userspace/init"
           echo "  - userspace/system-service"
           echo "  - userspace/update-agent"
@@ -167,7 +166,7 @@ jobs:
       - name: Build Userspace Applications & Init for Image Embedding
         run: |
           cargo build --manifest-path userspace/init/Cargo.toml --target x86_64-unknown-none
-          for app in agent_manager agent_store browser calculator calendar camera compositor dialer file_manager gallery launcher messages music notes settings vault video_player webview_demo; do
+          for app in agent_manager agent_store browser calculator calendar camera compositor dialer file_manager gallery launcher messages music notes settings vault video_player; do
             cargo build --manifest-path "apps/$app/Cargo.toml" --target x86_64-unknown-none
           done
 
@@ -274,7 +273,7 @@ jobs:
       - name: Build Ring-3 Userspace Binaries Required for Microkernel Embedding
         run: |
           cargo build --manifest-path userspace/init/Cargo.toml --target x86_64-unknown-none
-          for app in agent_manager agent_store browser calculator calendar camera compositor dialer file_manager gallery launcher messages music notes settings vault video_player webview_demo; do
+          for app in agent_manager agent_store browser calculator calendar camera compositor dialer file_manager gallery launcher messages music notes settings vault video_player; do
             cargo build --manifest-path "apps/$app/Cargo.toml" --target x86_64-unknown-none
           done
 

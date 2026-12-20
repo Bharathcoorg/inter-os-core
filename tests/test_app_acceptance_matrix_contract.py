@@ -4,7 +4,7 @@
 
 """Pins the acceptance matrix every application under `apps/` has to meet.
 
-WHAT THIS FILE IS FOR: the platform ships eighteen applications, and every
+WHAT THIS FILE IS FOR: the platform ships seventeen applications, and every
 one of them has to answer four questions before the platform may claim it
 works. Does it draw a frame and say so? Does it answer a touch and say so?
 Does it keep what it should across a restart? Does it name the capability it
@@ -79,7 +79,6 @@ EXPECTED_APPS = (
     "settings",
     "vault",
     "video_player",
-    "webview_demo",
 )
 
 # The columns of the matrix table, in the order the document writes them.

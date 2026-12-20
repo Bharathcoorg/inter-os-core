@@ -73,7 +73,6 @@ APPS = [
     ("agent_store", "[AGENT_STORE] Frame presented to scanout."),
     ("notes", "[NOTES] Initial frame presented via hardware scanout."),
     ("video_player", "[VIDEO PLAYER] Video canvas presented to scanout buffer."),
-    ("webview_demo", "[WEBVIEW DEMO] Initial frame presented to hardware scanout."),
 ]
 
 # What an application prints when it got as far as deciding it cannot draw. A

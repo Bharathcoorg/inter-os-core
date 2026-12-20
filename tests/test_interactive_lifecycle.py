@@ -373,13 +373,12 @@ def run_app_lifecycle_by_bridge(reader, monitor_sock, operation_num, app_name, a
     """Launches an application through the host bridge and follows it to its exit.
 
     WHY this path and not the drawer: the drawer's catalogue excludes the
-    launcher itself, the compositor and the webview demo, so fifteen of the
-    eighteen applications have a drawer tile and the webview demo has none.
-    The bridge starts the same binary the launcher would, and it gives these
-    journeys one launch path that does not depend on the drawer's tile
-    geometry. The bridge's child is not the launcher's child, so the journey
-    ends on the application's own exit marker rather than the launcher's reap
-    line.
+    launcher itself and the compositor, so fifteen of the seventeen
+    applications have a drawer tile. The bridge starts the same binary the
+    launcher would, and it gives these journeys one launch path that does not
+    depend on the drawer's tile geometry. The bridge's child is not the
+    launcher's child, so the journey ends on the application's own exit marker
+    rather than the launcher's reap line.
 
     WHY every assertion is the application's own: the bridge's answer says the
     task was started, and only the application says that it painted a frame,
@@ -1370,15 +1369,14 @@ def main():
         assert search_returned, "Failed to return to Home from the search"
         print("[LIFECYCLE TEST] [OK] Returned to Home from the search.")
 
-        # The four applications whose journeys go through the host bridge.
+        # The three applications whose journeys go through the host bridge.
         #
-        # WHY they are launched through the bridge: the webview demo is not in
-        # the drawer's catalogue at all -- the launcher excludes it, itself and
-        # the compositor -- while Agent Manager, Video Player and the Agent
-        # Store do have drawer tiles. The bridge starts the same binary the
-        # launcher would and gives all four journeys one launch path, and the
-        # journey still ends on the application's own exit marker rather than
-        # the launcher's reap line.
+        # WHY they are launched through the bridge: the launcher excludes
+        # itself and the compositor, so Agent Manager, Video Player and the
+        # Agent Store have drawer tiles, but the bridge gives all three
+        # journeys one launch path that does not depend on tile geometry, and
+        # the journey still ends on the application's own exit marker rather
+        # than the launcher's reap line.
         run_app_lifecycle_by_bridge(
             reader=reader,
             monitor_sock=monitor_sock,
@@ -1409,17 +1407,6 @@ def main():
             present_marker="Video canvas presented to scanout buffer.",
             exit_marker="Home gesture recognized. Exiting.",
             dump_prefix="test_video_player",
-        )
-
-        run_app_lifecycle_by_bridge(
-            reader=reader,
-            monitor_sock=monitor_sock,
-            operation_num=17,
-            app_name="Webview Demo",
-            app_id="org.interos.webview_demo",
-            present_marker="Initial frame presented to hardware scanout.",
-            exit_marker="Home gesture pressed. Exiting to launcher.",
-            dump_prefix="test_webview_demo",
         )
 
         # WHY the Agent Store tap is at (200, 1408) and not the slot centre:

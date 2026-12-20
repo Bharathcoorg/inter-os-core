@@ -597,7 +597,6 @@ fn icon_color(kind: Option<launcher::icons::IconKind>, index: usize, theme: &The
         Some(IconKind::Messages) => 0xFF30D158,
         Some(IconKind::Camera) => 0xFF2C2C2E,
         Some(IconKind::Browser) => 0xFF007AFF,
-        Some(IconKind::WebviewDemo) => 0xFF30B0C7,
         Some(IconKind::Files) => 0xFF0A84FF,
         Some(IconKind::Gallery) => 0xFF32ADE6,
         Some(IconKind::Settings) => 0xFF8E8E93,

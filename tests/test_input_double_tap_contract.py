@@ -48,7 +48,6 @@ INPUT_APPS = (
     "settings",
     "vault",
     "video_player",
-    "webview_demo",
 )
 
 # The one application that owns a double tap of its own: the full-screen

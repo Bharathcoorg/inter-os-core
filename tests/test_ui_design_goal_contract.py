@@ -121,8 +121,8 @@ def test_every_app_paints_the_canonical_logical_surface():
     about -- and `test_the_design_goals_hold_the_values_the_apps_are_measured_
     against` pins those two constants to 720 and 1440, so accepting the
     reference does not loosen the bound. The literal-only form of this assertion
-    is what made webview_demo's own 720/1440 look like a fixed point when the
-    app was painting a band inside a surface it had invented.
+    is what used to make an app's own 720/1440 look like a fixed point when it
+    was painting a band inside a surface it had invented.
     """
     offenders = []
     for app_dir in sorted(APPS.iterdir()):

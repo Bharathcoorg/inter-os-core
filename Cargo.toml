@@ -21,7 +21,6 @@ members = [
     "apps/agent_manager",
     "apps/agent_store",
     "apps/video_player",
-    "apps/webview_demo",
     "crates/interos-android-format",
     "crates/interos-acr",
     "crates/interos-attestation",

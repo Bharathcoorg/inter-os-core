@@ -161,7 +161,8 @@ PINNED_FRAMEWORK_COLLECTED_CASES = {
     "tests/test_apk_trust_revocation_contract.py": 7,
     "tests/test_app_acceptance_matrix_contract.py": 8,
     "tests/test_app_capability_declaration_contract.py": 10,
-    "tests/test_app_launch_bench.py": 25,
+    # webview_demo was removed (18 -> 17 apps); its launch target is gone.
+    "tests/test_app_launch_bench.py": 24,
     "tests/test_app_runtime_constraints_contract.py": 6,
     "tests/test_appmcp_authority_contract.py": 15,
     "tests/test_appmcp_contract.py": 13,
@@ -267,7 +268,8 @@ PINNED_FRAMEWORK_COLLECTED_CASES = {
     "tests/test_rapp_trust_contract.py": 8,
     "tests/test_runner_integrity.py": 17,
     "tests/test_runtime_storage_package_contract.py": 55,
-    "tests/test_sdk_syscall_parity_contract.py": 7,
+    # webview_demo was removed (18 -> 17 apps); its manifest-parity case is gone.
+    "tests/test_sdk_syscall_parity_contract.py": 6,
     "tests/test_serial_debug_production_exclusion.py": 16,
     "tests/test_serial_dispatch_checkpoint_contract.py": 5,
     "tests/test_serial_trust_boundary.py": 4,

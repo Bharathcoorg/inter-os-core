@@ -6,10 +6,8 @@
 
 The TypeScript and Go SDKs are `.rapp` packaging SDKs: neither issues a
 single syscall. The parity they owe the kernel is therefore carried by the
-tables and names they publish, by the syscall numbers they name in their
-prose, and by the one in-tree application that exercises syscalls through
-the Rust reference SDK -- `apps/webview_demo`. This contract pins each of
-those against the kernel's own source:
+tables and names they publish, and by the syscall numbers they name in their
+prose. This contract pins each of those against the kernel's own source:
 
   1. the Rust reference SDK's `SyscallNumber` enum is in exact bijection
      with the kernel's `sys_dispatch` arms (numbers AND handler names), so
@@ -26,26 +24,20 @@ those against the kernel's own source:
      `CapFrameBuffer` for the kernel's `FrameBufferDirect`);
   6. the Go ladder check states the kernel's contiguous bound and carries
      the kernel's extension ids as VALUES;
-  7. `apps/webview_demo`'s manifest declares, for every syscall the app
-     actually exercises, at least one capability the kernel's own handler
-     checks -- derived by following the app's `std::` calls through the
-     reference SDK to the dispatch arm to the handler's capability checks,
-     not from a transcribed table.
 
 WHY the kernel is parsed and not transcribed: a transcribed number passes
 against a kernel that moved. Dispatch arms are read out of `sys_dispatch`
 with brace-depth tracking (the kernel's arm indentation is not uniform),
 handler names from the `// Name:` comment inside each arm's own region,
-capability ids from `CapabilityType::to_raw`, and the demo's chain from
-its source, the reference SDK's function bodies, the dispatch table, and
-the handler bodies -- every hop parsed, none assumed.
+capability ids from `CapabilityType::to_raw`, the reference SDK's function
+bodies, the dispatch table, and the handler bodies -- every hop parsed,
+none assumed.
 
-MUTATION PROOF: `INTEROS_TEST_SDK_RUST_LIB`, `INTEROS_TEST_SDK_TS_DIR`,
-`INTEROS_TEST_SDK_GO_DIR` and `INTEROS_TEST_WEBVIEW_DEMO_DIR` redirect the
-source under test to copies. Every case below has been run against a
-deliberately broken copy and fails on the mutation, while passing against
-the repository. The kernel paths are never redirected: the ground truth is
-the kernel.
+MUTATION PROOF: `INTEROS_TEST_SDK_RUST_LIB`, `INTEROS_TEST_SDK_TS_DIR` and
+`INTEROS_TEST_SDK_GO_DIR` redirect the source under test to copies. Every
+case below has been run against a deliberately broken copy and fails on the
+mutation, while passing against the repository. The kernel paths are never
+redirected: the ground truth is the kernel.
 """
 
 import importlib.util
@@ -67,8 +59,6 @@ RUST_LIB = Path(os.environ.get(
 ))
 TS_DIR = Path(os.environ.get("INTEROS_TEST_SDK_TS_DIR", str(ROOT / "sdk" / "typescript")))
 GO_DIR = Path(os.environ.get("INTEROS_TEST_SDK_GO_DIR", str(ROOT / "sdk" / "go")))
-DEMO_DIR = Path(os.environ.get("INTEROS_TEST_WEBVIEW_DEMO_DIR", str(ROOT / "apps" / "webview_demo")))
-
 KERNEL_SYSCALL = ROOT / "kernel" / "src" / "syscall" / "mod.rs"
 KERNEL_CAP = ROOT / "kernel" / "src" / "capability" / "mod.rs"
 KERNEL_CONSENT = ROOT / "kernel" / "src" / "capability" / "permission.rs"
@@ -469,56 +459,6 @@ class TestSdkSyscallParityContract(unittest.TestCase):
             set(self.extensions),
             "the Go extension ids differ from the kernel's",
         )
-
-    # -- 7. the demo's manifest covers what the kernel checks ---------------
-    def test_webview_demo_manifest_covers_the_capabilities_kernel_checks_for_its_syscalls(self):
-        main_rs = (DEMO_DIR / "src" / "main.rs").read_text(encoding="utf-8")
-        manifest = json.loads((DEMO_DIR / "manifest.json").read_text(encoding="utf-8"))
-        cap_ids = host_capability_ids()
-        declared = set()
-        for perm in manifest["permissions"]:
-            self.assertIn(perm, cap_ids, f"the demo declares {perm}, a name the host ladder does not know")
-            declared.add(cap_ids[perm])
-
-        # Every capability the display-service gate checks, read once from
-        # require_display_service's own body.
-        gate = kernel_handler_body("require_display_service")
-        display_caps = set(re.findall(r"CapabilityType::(\w+)", gate))
-        self.assertTrue(display_caps, "require_display_service names no capability")
-
-        number_of = {name: num for num, name in rust_sdk_syscall_enum().items()}
-        exercised = 0
-        for call in sorted(set(re.findall(r"\bstd::([a-z_0-9]+)\(", main_rs))):
-            try:
-                variant = rust_sdk_function_syscall(call)
-            except (ValueError, AssertionError):
-                continue  # not a syscall wrapper (e.g. a design constant)
-            num = number_of.get(variant)
-            self.assertIsNotNone(num, f"std::{call} names {variant}, which the enum does not define")
-            region = self.regions.get(num)
-            self.assertIsNotNone(region, f"syscall {num} ({variant}) is not dispatched by the kernel")
-            # The capabilities checked: inline in the arm, or in the handler
-            # the arm calls. Both patterns are read from the kernel source.
-            checked = set()
-            scope = region
-            handler = re.search(r"\bsys_([a-z0-9_]+)\(", region)
-            if handler:
-                scope = scope + kernel_handler_body("sys_" + handler.group(1))
-            if re.search(r"\brequire_display_service\(", scope):
-                checked |= display_caps
-            checked |= set(re.findall(r"authorize_capability\(CapabilityType::(\w+)", scope))
-            checked_ids = {self.raw[c] for c in checked}
-            if not checked_ids:
-                continue  # a syscall the kernel checks no capability for
-            exercised += 1
-            self.assertTrue(
-                checked_ids & declared,
-                f"the demo exercises syscall {num} ({variant}), which the kernel "
-                f"authorizes on {sorted(checked)}, and the manifest declares none of them",
-            )
-        # The chain is vacuous if the demo exercises no capability-checked
-        # syscall; it exercises surface, event and log calls today.
-        self.assertGreaterEqual(exercised, 5, "the demo-parity chain went vacuous")
 
 
 if __name__ == "__main__":

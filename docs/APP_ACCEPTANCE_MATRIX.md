@@ -1,6 +1,6 @@
 # Application acceptance matrix
 
-This is the platform's claim about each of the eighteen applications under
+This is the platform's claim about each of the seventeen applications under
 `apps/`, and the claim is enforced rather than asserted. Every row names the
 exact string an application writes when it has drawn a frame, the exact string
 it writes when it answers a touch, what it keeps across a restart, and the
@@ -54,18 +54,15 @@ it rather than restating it.
 | `settings` | `org.interos.settings` | `[SETTINGS APP] Settings UI presented to scanout buffer.` | `[SETTINGS APP] System Space category opened; tab switched.` | `display.text_scale`, `ui.wallpaper.home.document`, and `ota.command` in the shared settings store | `[SETTINGS APP] DVFS profile change refused by the kernel; no governor state was changed.` | `tests/test_interactive_lifecycle.py` operation 3, launched from the drawer |
 | `vault` | `org.interos.vault` | `[VAULT APP] Step 3: Initial frame presented to hardware scanout.` | `[VAULT] Sector card touched. Round-trip re-verified.` | `vault.backup_export` in the shared settings store | `[VAULT APP] Hardware keystore did not export raw key material to Ring 3; no key is claimed.` | `tests/test_interactive_lifecycle.py` operation 5, launched from the drawer |
 | `video_player` | `org.interos.video_player` | `[VIDEO PLAYER] Video canvas presented to scanout buffer.` | `[VIDEO PLAYER] Home gesture recognized. Exiting.` | `none` -- the player reads the videos in the shared storage and writes nothing of its own | `[VIDEO PLAYER] AVI refused: header or codec not decodable.` | `tests/test_interactive_lifecycle.py` operation 16, launched through the host bridge |
-| `webview_demo` | `org.interos.webview_demo` | `[WEBVIEW DEMO] Initial frame presented to hardware scanout.` | `[WEBVIEW_DEMO] Back control pressed. Exiting to launcher.` | `none` -- the demo renders a document it holds in memory and writes nothing | `none` -- the demo refuses by exiting, with `std::exit_with_code(1)` when the surface cannot be created and `std::exit_with_code(2)` when the application cannot be built, and it says nothing on the console either way | `tests/test_interactive_lifecycle.py` operation 17, launched through the host bridge |
 
 ## What this matrix does not claim
 
 - It does not claim that every application is reachable from the drawer's
-  grid. The launcher's catalogue excludes the launcher itself, the compositor
-  and the webview demo, so fifteen of the eighteen applications have a
-  drawer tile and the webview demo has none. The webview demo's journey
-  therefore goes through the host bridge, which starts the same binary the
-  launcher would; Agent Manager and Video Player do have drawer tiles, and
-  their journeys go through the bridge as well, so that the three journeys
-  share one launch path and each ends on its own application's exit marker.
+  grid. The launcher's catalogue excludes the launcher itself and the
+  compositor, so fifteen of the seventeen applications have a drawer tile.
+  Agent Manager and Video Player do have drawer tiles, and their journeys go
+  through the host bridge as well, so that their journeys share one launch
+  path and each ends on its own application's exit marker.
 - It does not claim that an application that persists nothing is broken.
   A calculator's tape that is gone when the task ends is the behaviour of a
   calculator, and the matrix says so rather than inventing a store for it.

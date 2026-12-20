@@ -64,7 +64,6 @@ const EMBEDDED_USER_IMAGES: &[&str] = &[
     "agent_manager",
     "agent_store",
     "video_player",
-    "webview_demo",
     "aid",
     "keystored",
     "updated",

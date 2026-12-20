@@ -226,7 +226,7 @@ During the Native Graphics Implementation phase, four core architectural contrad
    - *Resolution:* Enforced the 48 MiB aggregate ceiling across all three architecture trees (x86_64, AArch64, RISC-V 64). Under memory pressure, the kernel activates jetsam eviction based on background dwell time, preventing kernel heap exhaustion.
 3. **Userspace vs. Kernel Heap Truth Invariants:**  
    - *Previous state:* Ambiguity between zero-heap userspace guarantees and kernel surface buffer allocations.  
-   - *Resolution:* Platform invariants explicitly codified: userspace interactive rendering and event loops in all 18 `#![no_std]` applications remain strictly zero-heap; the kernel KMS compositor manages bounded kernel heap surfaces protected by the 48 MiB ceiling and proactive memory reclamation.
+   - *Resolution:* Platform invariants explicitly codified: userspace interactive rendering and event loops in all 17 `#![no_std]` applications remain strictly zero-heap; the kernel KMS compositor manages bounded kernel heap surfaces protected by the 48 MiB ceiling and proactive memory reclamation.
 4. **Caller Privilege Z-Order Authorization:**  
    - *Previous state:* In `set_surface_geometry_owned`, privilege clamping checked the surface's *current* `z_order` rather than the caller's authenticated identity (`owner`).  
    - *Resolution:* Implemented actor-based privilege verification (`DrmKmsController::is_trusted_system_owner(owner)`). Unprivileged applications are strictly constrained to the application band (`200..=899`), preventing clickjacking overlays and privilege escalation. System overlays (`>= 1000`) and desktop surfaces (`0..=199`) require authenticated system services.
