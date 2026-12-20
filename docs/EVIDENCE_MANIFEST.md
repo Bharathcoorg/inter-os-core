@@ -22,6 +22,7 @@ repository. Logs are recorded by their PASS/FAIL line as printed by the tool.
 | 2026-12-20 | ca20cea1 | `cargo build -p agent_store --target x86_64-unknown-none` | exit 0 | — |
 | 2026-12-20 | ca20cea1 | `python tests/run_all_contracts.py` | 2033/2033 passed, 0 failed; runner floor OK; 2061 accounted (C5 tree) | — |
 | 2026-12-20 | ca20cea1 | `python tests/test_interactive_lifecycle.py` | PASS (exit 0) — op 18 Agent Store: launched by host bridge, "Switch to the Library tab" verified, exited on home; full lifecycle PASSED | `target/test_agent_store_library_tab.ppm` |
+| 2026-12-20 | 4145661e | `python tests/verify_agent_store_uninstall.py` | PASS (exit 0) — first-party uninstall refusal: detected first row (org.interos.settings), card opened, Uninstall surfaced `REFUSED_PERMISSION` (-1) with the id, re-open showed the row still installed (no optimistic removal) | `target/verify_agent_store_uninstall/serial.txt` |
 
 ## Boot gate (real QEMU)
 
