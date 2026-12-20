@@ -200,13 +200,13 @@ contract fails if the kernel does not mint them to that application.
 | `event_poll` | `event.poll` | `apps/agent_store/src/main.rs:118` |
 | `input_event_poll` | `event.poll` | `apps/agent_store/src/main.rs:129` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:156` |
-| `package_registry` | `fs.read` | `apps/agent_store/src/lib.rs:1752` |
-| `fs_list` | `fs.read` | `apps/agent_store/src/lib.rs:1416` |
-| `verify_package` | `fs.read` | `apps/agent_store/src/lib.rs:1381` |
-| `package_install` | `fs.read`, `fs.write` | `apps/agent_store/src/lib.rs:1730` |
-| `package_uninstall` | `fs.write` | `apps/agent_store/src/lib.rs:1608` |
+| `package_registry` | `fs.read` | `apps/agent_store/src/lib.rs:1782` |
+| `fs_list` | `fs.read` | `apps/agent_store/src/lib.rs:1437` |
+| `verify_package` | `fs.read` | `apps/agent_store/src/lib.rs:1402` |
+| `package_install` | `fs.read`, `fs.write` | `apps/agent_store/src/lib.rs:1760` |
+| `package_uninstall` | `fs.write` | `apps/agent_store/src/lib.rs:1638` |
 
-The package registry (`package_registry`, `apps/agent_store/src/lib.rs:1752`)
+The package registry (`package_registry`, `apps/agent_store/src/lib.rs:1782`)
 is an exercised row: the syscall 76 arm authorises `FileSystemRead` by type
 (`kernel/src/syscall/mod.rs`, the `76 =>` arm), which is the `fs.read` wire
 above. `fs_list` (85) and `verify_package` (14) check `FileSystemRead` in
@@ -214,8 +214,8 @@ above. `fs_list` (85) and `verify_package` (14) check `FileSystemRead` in
 `FileSystemRead` in `READ`. So `CAP_FILESYSTEM_READ` is exercised, not
 merely declared, and `CAP_FILESYSTEM_WRITE` is exercised by the install
 path. The Library card's Uninstall action exercises `package_uninstall`
-(120), which checks `FileSystemWrite` in `WRITE` (`lib.rs:1608`), and the
-update path reuses `package_install` (`lib.rs:1673`). The declaration is
+(120), which checks `FileSystemWrite` in `WRITE` (`lib.rs:1638`), and the
+update path reuses `package_install` (`lib.rs:1703`). The declaration is
 visible here rather than implied.
 
 **Declared but not exercised**: none
