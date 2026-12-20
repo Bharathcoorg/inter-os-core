@@ -58,6 +58,12 @@ RUNTIME_DEPENDENT_SKIPPED_FILES = frozenset({
     "tests/test_qemu_embedding_acceptance.py",
     "tests/test_qemu_inference_acceptance.py",
     "tests/test_qemu_launcher_retrieval_acceptance.py",
+    # WHY this journey is on the skip list: it boots a full QEMU guest, drives
+    # the Agent Manager's speech probe by touch, and reads the rendered refusal
+    # off PPM screendumps -- minutes of emulated time and a live emulator, not
+    # a host-side contract. The orchestrator's proof run executes it; the local
+    # battery must not wait on it.
+    "tests/test_qemu_voice_refusal_acceptance.py",
     "tests/test_reboot_recovery.py",
     "tests/test_ring3_fault_containment.py",
     "tests/test_serial_tcp.py",

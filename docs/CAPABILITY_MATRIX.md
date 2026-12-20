@@ -118,7 +118,7 @@ application. Each was checked against the source named beside it.
 
 | App | Manifest | Declared | Capabilities exercised | Used but undeclared | Used but not declarable |
 | --- | --- | --- | --- | --- | --- |
-| `agent_manager` | yes | 17 | 17 | 0 | none |
+| `agent_manager` | yes | 17 | 18 | 0 | `voice.service` |
 | `agent_store` | yes | 5 | 4 | 0 | none |
 | `browser` | yes | 14 | 15 | 0 | `crypto.entropy` |
 | `calculator` | yes | 9 | 9 | 0 | none |
@@ -172,12 +172,13 @@ does not mint them to that application.
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:7366` |
 | `content_index_list` | `content.index_read` | `apps/agent_manager/src/lib.rs:4014` |
 | `intent_list` | `content.index_read` | `apps/agent_manager/src/lib.rs:4042` |
+| `voice_service_handle` | `voice.service` | `apps/agent_manager/src/main.rs:2579` |
 
 **Declared but not exercised**: none
 
 **Exercised but not declared**: none
 
-**Exercised but not declarable**: none
+**Exercised but not declarable**: `voice.service` -- the kernel mints the voice-service invocation grant to this application (`kernel/src/task/user.rs`, `spawn_app_agent_manager`) and no signed manifest may name it (`tests/test_app_capability_declaration_contract.py`, `tests/test_qemu_voice_refusal_acceptance.py`)
 
 **`no_std` / `no_main`**: yes (`apps/agent_manager/src/lib.rs`, `apps/agent_manager/src/main.rs`)
 
@@ -225,22 +226,22 @@ declaration is visible below rather than implied.
 | `tcp_recv` | `network.receive` | `apps/browser/src/http.rs:147` |
 | `tcp_send` | `network.send` | `apps/browser/src/http.rs:171` |
 | `get_random` | `crypto.entropy` | `apps/browser/src/main.rs:845` |
-| `net_socket` | `network.socket` | `apps/browser/src/main.rs:2816` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/browser/src/main.rs:2971` |
-| `settings_set` | `fs.write` | `apps/browser/src/main.rs:3028` |
-| `log` | `serial.output` | `apps/browser/src/main.rs:4070` |
-| `dns_resolve` | `network.receive`, `network.send`, `network.socket` | `apps/browser/src/main.rs:4254` |
-| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13616` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14236` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14246` |
-| `event_poll` | `event.poll` | `apps/browser/src/main.rs:14281` |
-| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:14293` |
-| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:14405` |
-| `content_index_refresh` | `content.index_read` | `apps/browser/src/main.rs:6447` |
-| `content_index_find_path` | `content.index_read` | `apps/browser/src/main.rs:6450` |
-| `content_index_list` | `content.index_read` | `apps/browser/src/main.rs:6478` |
-| `intent_dispatch` | `content.intent_dispatch` | `apps/browser/src/main.rs:6589` |
-| `intent_pending` | `content.index_read` | `apps/browser/src/main.rs:7095` |
+| `net_socket` | `network.socket` | `apps/browser/src/main.rs:2916` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/browser/src/main.rs:3070` |
+| `settings_set` | `fs.write` | `apps/browser/src/main.rs:3127` |
+| `log` | `serial.output` | `apps/browser/src/main.rs:4169` |
+| `dns_resolve` | `network.receive`, `network.send`, `network.socket` | `apps/browser/src/main.rs:4353` |
+| `app_launch` | `process.spawn`, `system.control` | `apps/browser/src/main.rs:13797` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14417` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/browser/src/main.rs:14427` |
+| `event_poll` | `event.poll` | `apps/browser/src/main.rs:14462` |
+| `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:14474` |
+| `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:14586` |
+| `content_index_refresh` | `content.index_read` | `apps/browser/src/main.rs:6546` |
+| `content_index_find_path` | `content.index_read` | `apps/browser/src/main.rs:6549` |
+| `content_index_list` | `content.index_read` | `apps/browser/src/main.rs:6577` |
+| `intent_dispatch` | `content.intent_dispatch` | `apps/browser/src/main.rs:6688` |
+| `intent_pending` | `content.index_read` | `apps/browser/src/main.rs:7190` |
 
 **Declared but not exercised**: none
 
@@ -743,6 +744,13 @@ the container alone would not see them.
 - **`messages`** exercises `crypto.entropy`, which the kernel mints to it and
   which a signed manifest may not name
   (`tests/test_entropy_capability_contract.py`).
+- **`agent_manager`** exercises `voice.service`, which the kernel mints to it
+  and which a signed manifest may not name (`kernel/src/task/user.rs`,
+  `spawn_app_agent_manager`); the QEMU journey
+  `tests/test_qemu_voice_refusal_acceptance.py` proves the refusal path the
+  grant makes reachable. The grant is the voice service's invocation
+  authority and nothing wider: microphone capture stays behind the separate
+  `audio.capture` gate that no application can hold.
 
 ### Declared but not exercised
 

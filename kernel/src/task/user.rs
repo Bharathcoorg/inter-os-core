@@ -2672,6 +2672,37 @@ pub fn spawn_app_agent_manager(id_security: TaskId) -> TaskId {
         rights: Rights::READ,
         object_id: 0,
     }).ok();
+    // WHY the voice grant: this app is the platform's model and speech
+    // surface, and its Runtime tab probes the speech endpoints to report
+    // what the device actually holds. A probe reaches voiced only from a
+    // task that holds the service's invocation grant, and no signed
+    // manifest can name id 34 -- the minter refuses it for every
+    // publisher -- so the kernel mints it here, to this audited built-in
+    // client, and to no other application. The grant is exactly the
+    // authority `authorize_voice_service_sender` asks the kernel for:
+    // INVOKE on object 0, nothing wider.
+    //
+    // WHY this cannot open the microphone: capture through voiced is a
+    // separate gate. A capture-flagged ASR request additionally requires
+    // the sender's own AudioCapture grant (id 35), which no manifest may
+    // name, no spawn site hands out, and no consent path mints (the
+    // microphone consent mints HardwarePortIo 0xCA01, a different type);
+    // without the flag voiced has no input source at all. The speech
+    // runtimes stay fail-closed (STATUS_UNAVAILABLE) until a compliant
+    // artifact and its reference verification land, so the probe can
+    // report the refusal and nothing else.
+    //
+    // WHY the table still fits: fifteen unconditional grants plus the
+    // conditional AgentTask grant below are exactly the sixteen slots
+    // `CapabilityTable::new(16)` holds. A seventeenth unconditional grant
+    // must resize the table, or the AgentTask insert -- last, and
+    // swallowed by `.ok()` -- would fail silently.
+    caps.insert(Capability {
+        id: CapabilityId(2942),
+        cap_type: CapabilityType::VoiceService,
+        rights: Rights::INVOKE,
+        object_id: 0,
+    }).ok();
 
     let identity = crate::task::SecurityIdentity {
         package_id: "org.interos.agentmanager",
@@ -3037,6 +3068,64 @@ mod tests {
                 id
             );
         }
+    }
+
+    #[test]
+    fn the_agent_manager_spawn_mints_voice_service_and_the_ladder_still_refuses_it() {
+        // WHY this test reads the spawn body instead of a live table: the
+        // Agent Manager's capability table is built inside its spawn
+        // function and handed to the scheduler with the process, and a host
+        // test cannot spawn a real task. The spawn body is therefore the
+        // evidence -- the same evidence
+        // tests/test_app_capability_declaration_contract.py reads when it
+        // requires the kernel to mint every capability an app exercises
+        // that no manifest may name -- and the grant's rights and object
+        // scope are pinned here because that contract checks only the
+        // type's presence.
+        let source = include_str!("user.rs");
+        let start = source
+            .find("pub fn spawn_app_agent_manager(")
+            .expect("the Agent Manager spawn function must exist");
+        let end = source[start..]
+            .find("\n}\n")
+            .map(|offset| start + offset)
+            .expect("the Agent Manager spawn function must close");
+        let body = &source[start..end];
+
+        // The mint: the spawn path must hold VoiceService with exactly the
+        // rights and object scope `authorize_voice_service_sender` asks
+        // the kernel for, or voiced's check refuses the probe and the
+        // refusal the QEMU journey asserts never becomes reachable.
+        let voice = body
+            .find("cap_type: CapabilityType::VoiceService,")
+            .expect(
+                "the Agent Manager spawn path must mint VoiceService: without \
+                 it the app's ASR probe fails closed on a missing handle and \
+                 voiced's honest refusal is never reached",
+            );
+        let grant = &body[voice..(voice + 220).min(body.len())];
+        assert!(
+            grant.contains("rights: Rights::INVOKE,"),
+            "the VoiceService mint must carry exactly INVOKE, the right \
+             authorize_voice_service_sender authorizes with"
+        );
+        assert!(
+            grant.contains("object_id: 0,"),
+            "the VoiceService mint must carry object 0, the scope \
+             authorize_voice_service_sender checks"
+        );
+
+        // The ladder is unchanged by the mint: id 34 is kernel-mint-only,
+        // so the minter must still refuse it for every publisher. A
+        // manifest must never become a second route to the voice grant.
+        assert!(
+            capabilities_from_rapp(&[34], 0x1234).is_err(),
+            "id 34 must be refused for an ordinary publisher"
+        );
+        assert!(
+            capabilities_from_rapp_with_trust(&[34], 0x1234, true).is_err(),
+            "id 34 must be refused even for a platform publisher"
+        );
     }
 
     #[test]
