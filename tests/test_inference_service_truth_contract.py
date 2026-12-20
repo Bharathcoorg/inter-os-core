@@ -2592,14 +2592,25 @@ def test_a_file_on_the_device_earns_no_neural_claim_by_existing():
                  "if probed_models.embedding.is_some() { 1 } else { 0 }"):
         assert site not in lib, f"the arm derives a neural label from the probe at {site!r}"
 
-    # Embedding: the probe is an input to a decision, never the decision itself.
+    # Embedding: the selected source -- the catalogue's answer for a request
+    # that named a role, or the probe for one that named none -- is an input to
+    # a decision, never the decision itself. WHY the pin names
+    # `embedding_source` and not the probe: the catalogue-driven selection
+    # replaced the probe as the planner's first input, and a pin that still
+    # demanded the probe would pass on an arm that ignored the selection.
     assert (
-        "plan_embedding_run( probed_models.embedding.is_some(), token_ids.map(|ids| ids.len), strict_neural_required, )"
+        "plan_embedding_run( embedding_source.is_some(), token_ids.map(|ids| ids.len), strict_neural_required, )"
         in flat(arm)
     ), (
-        "the probe no longer feeds the planner, so the branch is being chosen by "
-        "something other than the inputs a reader can check"
+        "the selected source no longer feeds the planner, so the branch is being "
+        "chosen by something other than the inputs a reader can check"
     )
+    # And the no-id path is still the probe: a request that names no role keeps
+    # the fixed slots it has always had.
+    assert (
+        "FramedModelSelection::NoId => probed_models.embedding.map(|(_hdr, path)| path)"
+        in flat(arm)
+    ), "the embedding arm's no-id path stopped being the probe"
 
 
 def test_the_embedding_branch_is_planned_from_inputs_and_proved_on_the_host():
@@ -3597,17 +3608,18 @@ def test_the_embedding_contract_can_fail():
     # The gate's site loop reads the writer, so a live-file check closes it.
     assert "if probed_models.embedding.is_some() { 1 } else { 0 }" not in lib
 
-    # 5. The probe replaced by a constant, so the branch stops being a decision.
+    # 5. The planner input replaced by a constant, so the branch stops being a
+    #    decision from inputs.
     decoupled = mutate_function(
         lib,
         "pub fn handle_ipc_inference_query(",
-        "        probed_models.embedding.is_some(),\n        token_ids.map(|ids| ids.len),",
+        "        embedding_source.is_some(),\n        token_ids.map(|ids| ids.len),",
         "        true,\n        token_ids.map(|ids| ids.len),",
     )
     assert (
-        "plan_embedding_run( probed_models.embedding.is_some(), token_ids.map(|ids| ids.len), strict_neural_required, )"
+        "plan_embedding_run( embedding_source.is_some(), token_ids.map(|ids| ids.len), strict_neural_required, )"
         not in flat(embedding_arm(without_comments(decoupled)))
-    ), "the planner-input pin is satisfied by something other than the probe"
+    ), "the planner-input pin is satisfied by something other than the selected source"
 
     # 6. The planner opens files, so no host test can drive it from inputs.
     reaching = mutate_function(
@@ -4832,6 +4844,182 @@ def test_the_generative_route_comment_describes_the_on_device_run():
         "it is host-backed via development bridge on\n    // this route.",
     )
     assert "host-backed" in generative_arm(restored)
+
+
+# ---------------------------------------------------------------------------
+# The catalogue-driven request-level selection: a framed request's `model_id`
+# carries a semantic role, and the role is resolved through the catalogue the
+# device was built with. Selection is not authority, and a request that names
+# an unservable model is refused by name rather than answered from somewhere
+# else.
+
+
+ROLE_SELECTION_SIGNATURE = "fn framed_model_selection("
+
+
+def _role_selection_faults(lib: str) -> list:
+    """Every way catalogue-driven request-level selection can go wrong.
+
+    The selection reads the role a framed request names and resolves it through
+    the catalogue via the existing role resolution; a request that names no role
+    keeps the fixed probe slots -- the no-id fallback. A refusal names the model
+    it refused and why, because each unservable state has a different next move.
+    """
+    faults = []
+
+    # 1. The selection exists, and it routes through the existing role
+    #    resolution rather than growing a second resolver of its own.
+    selection = tolerant_body(lib, ROLE_SELECTION_SIGNATURE)
+    if not selection:
+        faults.append("the service no longer has a catalogue-driven selection function")
+    else:
+        if "role_resolution_entry(" not in selection:
+            faults.append(
+                "the selection no longer routes through the existing role resolution, "
+                "so a second resolver can drift from the catalogue's own predicate"
+            )
+        if "classify_role_refusal(" not in selection:
+            faults.append("the selection no longer classifies why a role could not be served")
+
+    # 2. The refusal names the entry and the platform's own reason, and it is a
+    #    refusal: unavailable, never a success.
+    notice = tolerant_body(lib, "fn framed_role_refusal_notice<'a>(")
+    clause = tolerant_body(lib, "fn catalogue_entry_clause(")
+    if not notice:
+        faults.append("the refusal lost the sentence a caller reads")
+    else:
+        for phrase in ("OutsideRoleTable", "NoCatalogueEntry", "CatalogueRefused",
+                       "NotAdmitted", "NotInstalled", "Mismatched"):
+            if phrase not in notice:
+                faults.append(f"the refusal no longer has a case of its own for {phrase!r}")
+        for phrase in ("entry.id_str()", "refusal_reason_str()"):
+            if phrase not in notice and phrase not in clause:
+                faults.append(f"the refusal no longer names {phrase!r}")
+        if "STATUS_UNAVAILABLE" not in notice:
+            faults.append("the selection refusal carries no status of its own")
+        if "STATUS_SUCCESS" in notice:
+            faults.append("a request naming an unservable model answers with a success")
+
+    # 3. Both framed arms consult the selection before they consult the probe or
+    #    the plan, after their transport guards, and a request that names no
+    #    role still keeps the probe slots.
+    gen = without_comments(generative_arm(lib))
+    if "framed_model_selection(" not in gen:
+        faults.append("the generative arm no longer reads the selection")
+    elif gen.index("framed_model_selection(") > gen.index("probed_models.generative"):
+        faults.append("the generative arm consults the probe before the selection")
+    if "declared_prompt_overrun(payload)" in gen and "framed_model_selection(" in gen and (
+        gen.index("declared_prompt_overrun(payload)") > gen.index("framed_model_selection(")
+    ):
+        faults.append("the generative arm selects before it refuses a prompt the transport cut")
+    if "FramedModelSelection::NoId => probed_models.generative.map(|(_hdr, path)| path)" not in flat(gen):
+        faults.append("the generative arm's no-id path stopped being the probe")
+
+    embed = without_comments(embedding_arm(lib))
+    if "framed_model_selection(" not in embed:
+        faults.append("the embedding arm no longer reads the selection")
+    elif embed.index("framed_model_selection(") > embed.index("plan_embedding_run("):
+        faults.append("the embedding arm plans before the selection is read")
+    for guard in ("declared_input_overrun(payload)", "strict_neural_request_is_empty(payload)"):
+        if guard in embed and "framed_model_selection(" in embed and (
+            embed.index(guard) > embed.index("framed_model_selection(")
+        ):
+            faults.append(f"the embedding arm selects before it runs its {guard!r} guard")
+    if "FramedModelSelection::NoId => probed_models.embedding.map(|(_hdr, path)| path)" not in flat(embed):
+        faults.append("the embedding arm's no-id path stopped being the probe")
+
+    # 4. Selection is not authority: the resolved path goes into the same route,
+    #    under the same trust gate, admission and ledger the probe's path had.
+    if "run_installed_generation(path, payload, sender_task_id, new_session_id, tx_buf)" not in flat(gen):
+        faults.append("the generative route no longer runs the selected path")
+    if "run_installed_embedding(path, ids.as_slice(), &mut vector)" not in flat(embed):
+        faults.append("the embedding route no longer runs the selected path")
+
+    return faults
+
+
+def test_a_framed_request_naming_an_unservable_model_is_refused_by_name():
+    """A request that names a model the device cannot serve is refused by name.
+
+    The request format carries a semantic role, and the role is resolved through
+    the catalogue the device was built with: an uninstalled entry, a refused
+    entry, an artifact-only entry, a mismatched entry and a role the catalogue
+    does not name are five different facts with five different next moves, and a
+    refusal that collapsed them into "unavailable" would send the caller looking
+    for the wrong repair. A request that names no role keeps the fixed probe
+    slots -- the no-id fallback -- and selection never touches the trust gate,
+    the admission or the ledger behind the chosen path.
+    """
+    faults = _role_selection_faults(lib_source())
+    assert not faults, faults
+
+
+def test_the_role_selection_contract_can_fail():
+    """A contract that cannot fail is a comment.
+
+    Each block puts one fault back into a copy of the source and runs the same
+    detector the gate above runs.
+    """
+    lib = lib_source()
+    assert not _role_selection_faults(lib)
+
+    # 1. The selection grows a resolver of its own instead of routing through
+    #    the existing role resolution.
+    own_resolver = mutate_function(
+        lib,
+        ROLE_SELECTION_SIGNATURE,
+        "role_resolution_entry(entries, id, None)",
+        "entries.iter().position(|entry| entry.role as u32 == id)",
+    )
+    assert any("existing role resolution" in f for f in _role_selection_faults(own_resolver)), (
+        "a selection that resolves roles by itself passed"
+    )
+
+    # 2. The refusal stops naming the entry.
+    unnamed = mutate_function(
+        lib,
+        "fn catalogue_entry_clause(",
+        "notice.word(entry.id_str().as_bytes());",
+        "",
+    )
+    assert any("entry.id_str()" in f for f in _role_selection_faults(unnamed)), (
+        "a refusal that names no entry passed"
+    )
+
+    # 3. The generative arm ignores the selection, so a request naming an
+    #    unservable role is answered from the probe anyway.
+    probe_first = mutate_function(
+        lib,
+        "pub fn handle_ipc_inference_query(",
+        "framed_model_selection(framed_model_id, &catalogue_entries[..count])",
+        "FramedModelSelection::NoId",
+    )
+    assert any("no longer reads the selection" in f for f in _role_selection_faults(probe_first)), (
+        "a generative arm that ignores the selection passed"
+    )
+
+    # 4. The no-id path stops being the probe, so a request that names no role
+    #    loses its fallback.
+    no_fallback = mutate_function(
+        lib,
+        "pub fn handle_ipc_inference_query(",
+        "FramedModelSelection::NoId => probed_models.embedding.map(|(_hdr, path)| path),",
+        "FramedModelSelection::NoId => None,",
+    )
+    assert any("no-id path stopped being the probe" in f for f in _role_selection_faults(no_fallback)), (
+        "an embedding arm that dropped the no-id fallback passed"
+    )
+
+    # 5. The selection refusal claims a success.
+    success = mutate_function(
+        lib,
+        "fn framed_role_refusal_notice<'a>(",
+        "std::ai::STATUS_UNAVAILABLE",
+        "std::ai::STATUS_SUCCESS",
+    )
+    assert any("answers with a success" in f for f in _role_selection_faults(success)), (
+        "a selection refusal claiming success passed"
+    )
 
 
 def load_tests(loader, standard_tests, pattern):

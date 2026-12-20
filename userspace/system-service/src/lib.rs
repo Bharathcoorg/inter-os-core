@@ -10797,6 +10797,302 @@ fn role_resolution_entry(
     })
 }
 
+/// What a framed request's `model_id` asks the device to run.
+///
+/// WHY this exists: the launcher frames generation requests with a semantic
+/// role (`MODEL_ROLE_GENERATIVE_TEXT`) and the Agent Manager frames embeddings
+/// that name no model, and the request format carries a role value only -- no
+/// wire extension could carry a catalogue identifier. The service therefore
+/// reads the role the request states and answers from the catalogue that binds
+/// models to roles. Selection is NOT authority: the trust gate, the admission
+/// and the ledger accounting behind the chosen path are the same ones the
+/// probe's path has always had, and a request that names no role keeps the
+/// fixed probe slots -- the no-id fallback -- exactly as it always has.
+enum FramedModelSelection<'a> {
+    /// The request names no role: the fixed probe slots answer, as they always
+    /// have.
+    NoId,
+    /// The request named a role and the catalogue resolves it to this entry.
+    Resolved { entry: &'a catalogue::ModelEntry },
+    /// The request named something this device cannot serve, and the refusal
+    /// names why.
+    Refused(FramedRoleRefusal<'a>),
+}
+
+/// Why the model a framed request named could not serve it.
+///
+/// WHY the states are distinct: each one has a different next move. An id
+/// outside the role table is a malformed request; a role the catalogue does not
+/// name has no model to install; a refused entry is one the platform will not
+/// run however many bytes are here; an artifact-only entry is one the device
+/// has not promoted to admitted; an uninstalled entry is one this device does
+/// not hold; a mismatched entry is one whose bytes on this device are not the
+/// catalogue's. One "unavailable" would collapse six repairs into one sentence.
+enum FramedRoleRefusal<'a> {
+    /// The id is header-shaped but outside the platform's role table.
+    OutsideRoleTable(u32),
+    /// The catalogue names no entry for this role.
+    NoCatalogueEntry(u32),
+    /// The catalogue's entry for this role is one the platform refuses.
+    CatalogueRefused { role: u32, entry: &'a catalogue::ModelEntry },
+    /// The catalogue's entry for this role is artifact-only: the device has not
+    /// admitted it to run here.
+    NotAdmitted { role: u32, entry: &'a catalogue::ModelEntry },
+    /// The catalogue describes the entry, but this device does not hold it.
+    NotInstalled { role: u32, entry: &'a catalogue::ModelEntry },
+    /// The device holds bytes that are not the ones the catalogue describes.
+    Mismatched { role: u32, entry: &'a catalogue::ModelEntry },
+}
+
+/// The role's name as the SDK spells it, for a refusal sentence.
+fn role_name(role: u32) -> &'static [u8] {
+    match std::ai::ModelRole::from_u32(role) {
+        Some(role) => role.as_str().as_bytes(),
+        None => b"unknown role",
+    }
+}
+
+/// The refusal a role earns when no catalogue entry can serve it, classified
+/// by what the device found for the catalogue's own entry of that role.
+///
+/// WHY the first entry of the role is the one named: this is reached only when
+/// no entry of the role can serve it -- `role_resolution_entry` would have
+/// answered otherwise -- so every entry of the role has failed, and the first
+/// one's state is an honest account of the refusal. The registry record names
+/// every entry's state for a reader that wants the whole picture.
+fn classify_role_refusal(
+    entries: &[catalogue::ModelEntry],
+    role: u32,
+) -> FramedRoleRefusal<'_> {
+    for entry in entries {
+        if entry.role as u32 != role {
+            continue;
+        }
+        return match (entry.admission, entry.state) {
+            (catalogue::ADMISSION_REFUSED, _) => {
+                FramedRoleRefusal::CatalogueRefused { role, entry }
+            }
+            (catalogue::ADMISSION_ARTIFACT_ONLY, _) => {
+                FramedRoleRefusal::NotAdmitted { role, entry }
+            }
+            (catalogue::ADMISSION_ADMITTED, catalogue::STATE_MISMATCHED) => {
+                FramedRoleRefusal::Mismatched { role, entry }
+            }
+            // The admitted states left are the ones the search above could not
+            // have reached: `installed` and `present` would have resolved, and
+            // an admitted entry is never observed as `refused`. `absent` is the
+            // honest name for whatever else the device found.
+            _ => FramedRoleRefusal::NotInstalled { role, entry },
+        };
+    }
+    FramedRoleRefusal::NoCatalogueEntry(role)
+}
+
+/// The catalogue's answer to a framed request's `model_id`.
+///
+/// WHY this is a pure function of the request and the catalogue: the decision
+/// is which file the device runs for the role the request named, and the
+/// decision has to be provable on the host -- the host cannot open the device's
+/// catalogue, so the function that reads it takes the catalogue as an argument
+/// and the arm that owns the I/O feeds it.
+///
+/// WHY `0` is no id: `MODEL_ROLE_UNSPECIFIED` names no role, and a request that
+/// names no role is answered by the fixed probe slots -- the no-id fallback --
+/// rather than refused for having named nothing.
+///
+/// WHY the device's binding file is not consulted here: `role_resolution_entry`
+/// consults the binding only to confirm an entry the catalogue search has
+/// already excluded, so it can never change this answer, and a request names a
+/// role -- not a device default.
+fn framed_model_selection(
+    model_id: Option<u32>,
+    entries: &[catalogue::ModelEntry],
+) -> FramedModelSelection<'_> {
+    let Some(id) = model_id else {
+        return FramedModelSelection::NoId;
+    };
+    if id == std::ai::MODEL_ROLE_UNSPECIFIED {
+        return FramedModelSelection::NoId;
+    }
+    if std::ai::ModelRole::from_u32(id).is_none() {
+        return FramedModelSelection::Refused(FramedRoleRefusal::OutsideRoleTable(id));
+    }
+    match role_resolution_entry(entries, id, None) {
+        Some(index) => FramedModelSelection::Resolved {
+            entry: &entries[index],
+        },
+        None => FramedModelSelection::Refused(classify_role_refusal(entries, id)),
+    }
+}
+
+/// The `model_id` a header-shaped payload carries, or `None` when the payload
+/// is not a framed request on this route.
+///
+/// WHY the shape predicate is a parameter: each route reads its own clauses --
+/// the generative route trusts a header that names no output dimension, while
+/// the embedding route also demands a dimension the SDK could have written. A
+/// reader that used the other route's predicate would disagree with that
+/// route's own parse about which bytes are a request, and the selection would
+/// read an id from a payload the arm treats as prose.
+fn framed_request_model_id(
+    payload: &[u8],
+    shape: impl Fn(&std::ai::AiInferenceRequest) -> bool,
+) -> Option<u32> {
+    let hdr = core::mem::size_of::<std::ai::AiInferenceRequest>();
+    if payload.len() < hdr {
+        return None;
+    }
+    let req = unsafe {
+        core::ptr::read_unaligned(payload.as_ptr() as *const std::ai::AiInferenceRequest)
+    };
+    if shape(&req) {
+        Some(req.model_id)
+    } else {
+        None
+    }
+}
+
+/// Loads the catalogue and asks the device what it holds, with the same
+/// per-device promotion the role-resolution query uses.
+///
+/// WHY the promotion is part of the load: the generative entry is
+/// artifact-only in the static catalogue, and the device admits it only after
+/// measuring that its own copy passes the streamed-execution probe. A selection
+/// that read the catalogue without that promotion would refuse the generative
+/// role on a device that holds and can run the model.
+fn load_observed_catalogue(entries: &mut [catalogue::ModelEntry]) -> usize {
+    let count = catalogue::load_and_observe(entries);
+    let _ = reconcile_streamed_registry_admissions_with(
+        entries,
+        count,
+        verify_streamed_gguf_artifact_at,
+    );
+    count
+}
+
+/// The sentence a caller reads when the model their request named cannot serve
+/// it.
+///
+/// WHY the sentence names the entry and the platform's own reason: the refusal
+/// is about one catalogue entry -- the one the role resolved to, or the one
+/// this device could not hold -- and a caller told only "unavailable" cannot
+/// tell an uninstalled model from a refused one, or know which model the device
+/// meant. WHY `kind` is a parameter: the generative route and the embedding
+/// route answer with the same fact in their own words, as `trust_refusal_notice`
+/// does.
+fn framed_role_refusal_notice<'a>(
+    kind: &[u8],
+    refusal: &FramedRoleRefusal<'_>,
+    buf: &'a mut [u8],
+) -> (u32, &'a [u8]) {
+    let mut notice = Notice::new(buf);
+    notice.word(kind);
+    notice.word(b" refused: ");
+    if let FramedRoleRefusal::OutsideRoleTable(id) = refusal {
+        notice.word(b"the request names model id ");
+        notice.number(*id);
+        notice.word(b", which is outside the platform's role table: it names neither a semantic role nor a model this device knows. No model was run.");
+        return (std::ai::STATUS_UNAVAILABLE, notice.finish());
+    }
+    if let FramedRoleRefusal::NoCatalogueEntry(role) = refusal {
+        notice.word(b"the device's model catalogue names no model for the ");
+        notice.word(role_name(*role));
+        notice.word(b" role, so there is nothing this device can run for it. No model was run.");
+        return (std::ai::STATUS_UNAVAILABLE, notice.finish());
+    }
+    match refusal {
+        FramedRoleRefusal::CatalogueRefused { role, entry } => catalogue_entry_clause(
+            &mut notice,
+            *role,
+            entry,
+            b"is refused by the platform",
+        ),
+        FramedRoleRefusal::NotAdmitted { role, entry } => catalogue_entry_clause(
+            &mut notice,
+            *role,
+            entry,
+            b"is artifact-only and the platform has not admitted it to run here",
+        ),
+        FramedRoleRefusal::NotInstalled { role, entry } => catalogue_entry_clause(
+            &mut notice,
+            *role,
+            entry,
+            b"is described by the catalogue but is not installed on this device",
+        ),
+        FramedRoleRefusal::Mismatched { role, entry } => catalogue_entry_clause(
+            &mut notice,
+            *role,
+            entry,
+            b"is not the bytes this device holds",
+        ),
+        // Both were answered above; the arm returns before this match.
+        FramedRoleRefusal::OutsideRoleTable(_) | FramedRoleRefusal::NoCatalogueEntry(_) => {}
+    }
+    notice.word(b". No model was run.");
+    (std::ai::STATUS_UNAVAILABLE, notice.finish())
+}
+
+/// Writes the "the catalogue's <role> model <id> <clause>: <reason>" fragment
+/// an entry-shaped refusal is built from.
+///
+/// WHY the platform's own words follow the clause: a refused or artifact-only
+/// entry carries the catalogue's reason, and a mismatched entry carries what
+/// this device found wrong with it. An entry with no reason states the clause
+/// and stops; an empty reason is not a gap to fill with a guess.
+fn catalogue_entry_clause(
+    notice: &mut Notice<'_>,
+    role: u32,
+    entry: &catalogue::ModelEntry,
+    clause: &[u8],
+) {
+    notice.word(b"the catalogue's ");
+    notice.word(role_name(role));
+    notice.word(b" model ");
+    notice.word(entry.id_str().as_bytes());
+    notice.word(b" ");
+    notice.word(clause);
+    let reason = entry.refusal_reason_str();
+    if !reason.is_empty() {
+        notice.word(b": ");
+        notice.word(reason.as_bytes());
+    }
+}
+
+/// Answers a generative request whose named model cannot serve it.
+///
+/// WHY a helper and not an inline block: the refusal owns its own notice
+/// window, so the arm's window sites stay the ones the contract gate counts.
+fn answer_generative_selection_refusal(
+    sender_task_id: u64,
+    refusal: &FramedRoleRefusal<'_>,
+    tx_buf: &mut [u8; 1024],
+) {
+    let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+    let (status, notice) = framed_role_refusal_notice(b"Generation", refusal, &mut scratch);
+    if let Ok(text) = core::str::from_utf8(notice) {
+        let _ = std::log(&alloc::format!(
+            "[aid] generative selection refused the request's model: {}",
+            text
+        ));
+    }
+    reply_with_answer(sender_task_id, status, notice, tx_buf);
+}
+
+/// Answers an embedding request whose named model cannot serve it.
+///
+/// WHY the delivery is `emit_embed_notice`: it is the route every other
+/// embedding refusal takes -- the sentence on the console, whole on the answer
+/// channel, and inline only when no channel can be claimed.
+fn answer_embedding_selection_refusal(
+    sender_task_id: u64,
+    refusal: &FramedRoleRefusal<'_>,
+    tx_buf: &mut [u8; 1024],
+) {
+    let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+    let (status, notice) = framed_role_refusal_notice(b"Embedding", refusal, &mut scratch);
+    emit_embed_notice(sender_task_id, status, notice, tx_buf);
+}
+
 /// Dispatches incoming IPC queries for `SERVICE_INFERENCE` (#12) with zero heap allocation.
 pub fn handle_ipc_inference_query(
     sender_task_id: u64,
@@ -10902,6 +11198,12 @@ pub fn handle_ipc_inference_query(
         return;
     }
 
+    // The catalogue window every branch that consults the catalogue shares.
+    // WHY one window and not one per branch: the entry array is the largest
+    // stack object this function carries, and a copy per branch would be copies
+    // the service's stack would have to hold at once.
+    let mut catalogue_entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
+
     // Role resolution queries (MSG_TYPE_ROLE_RESOLVE)
     if msg_type == MSG_TYPE_ROLE_RESOLVE {
         let requested_role = if payload.len() >= 4 {
@@ -10931,13 +11233,7 @@ pub fn handle_ipc_inference_query(
         // does not hold would answer with a model the caller cannot run, so the
         // binding is only consulted to confirm an entry the device already
         // holds -- see `role_resolution_entry`.
-        let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
-        let count = catalogue::load_and_observe(&mut entries);
-        let _ = reconcile_streamed_registry_admissions_with(
-            &mut entries,
-            count,
-            verify_streamed_gguf_artifact_at,
-        );
+        let count = load_observed_catalogue(&mut catalogue_entries);
 
         // WHY the binding id is resolved through the same catalogue search: a
         // binding is a file on the writable partition, so it is untrusted input
@@ -10952,8 +11248,9 @@ pub fn handle_ipc_inference_query(
         } else {
             None
         };
-        if let Some(entry) = role_resolution_entry(&entries[..count], requested_role, binding_id)
-            .map(|index| &entries[index])
+        if let Some(entry) =
+            role_resolution_entry(&catalogue_entries[..count], requested_role, binding_id)
+                .map(|index| &catalogue_entries[index])
         {
             let mut resp = [0u8; 64];
             resp[0..4].copy_from_slice(&STATUS_SUCCESS.to_le_bytes());
@@ -11037,7 +11334,32 @@ pub fn handle_ipc_inference_query(
         }
         let _task_guard = ActiveTaskGuard;
 
-        if let Some((_hdr, path)) = probed_models.generative {
+        // The request's own `model_id`, read by the clauses this route's parse
+        // trusts, decides which file the generation runs on: a role value is
+        // resolved through the catalogue, and a request that names no role keeps
+        // the fixed probe slots -- the no-id fallback. Selection is not
+        // authority: the resolved path goes into the same route, under the same
+        // trust gate, admission and ledger accounting the probe's path has
+        // always had.
+        let framed_model_id = framed_request_model_id(payload, generative_payload_is_header_shaped);
+        let selection = if framed_model_id.is_some_and(|id| id != std::ai::MODEL_ROLE_UNSPECIFIED) {
+            let count = load_observed_catalogue(&mut catalogue_entries);
+            framed_model_selection(framed_model_id, &catalogue_entries[..count])
+        } else {
+            FramedModelSelection::NoId
+        };
+        if let FramedModelSelection::Refused(refusal) = &selection {
+            answer_generative_selection_refusal(sender_task_id, refusal, tx_buf);
+            return;
+        }
+        let generative_path = match &selection {
+            FramedModelSelection::Resolved { entry } => Some(entry.device_path_str()),
+            FramedModelSelection::NoId => probed_models.generative.map(|(_hdr, path)| path),
+            // The refusal above returned; a refused request never reaches the route.
+            FramedModelSelection::Refused(_) => None,
+        };
+
+        if let Some(path) = generative_path {
             if run_installed_generation(path, payload, sender_task_id, new_session_id, tx_buf) {
                 return;
             }
@@ -11304,6 +11626,11 @@ pub fn handle_ipc_inference_query(
     let mut query_text = payload;
     let mut strict_neural_required = false;
     let mut request_flags: u32 = 0;
+    // The `model_id` of the header this arm's own parse trusted, if any: it
+    // carries a semantic role, and the selection below reads it from the one
+    // parse that decided these bytes were a request, so the guard, the parse
+    // and the selection cannot disagree about which bytes are a request.
+    let mut request_model_id: Option<u32> = None;
 
     // Check if the wire payload contains an AiInferenceRequest header (24 bytes)
     // Avoid mistaking raw text queries as AiInferenceRequest:
@@ -11316,6 +11643,7 @@ pub fn handle_ipc_inference_query(
             && ((req.input_len as usize) <= payload.len().saturating_sub(core::mem::size_of::<std::ai::AiInferenceRequest>()));
 
         if is_valid_req {
+            request_model_id = Some(req.model_id);
             request_flags = req.flags;
             if let Some(m_dim) = std::ai::MatryoshkaDim::from_u32(req.target_dim) {
                 target_dim = m_dim.as_usize();
@@ -11379,6 +11707,31 @@ pub fn handle_ipc_inference_query(
         return;
     }
 
+    // The request's own `model_id`, read by the clauses this arm's parse
+    // trusts, decides which file the embedding runs on: a role value is
+    // resolved through the catalogue, and a request that names
+    // no role keeps the fixed probe slots -- the no-id fallback. Selection is
+    // not authority: the resolved path feeds the same plan, trust gate,
+    // admission and ledger accounting the probe's path has always had, and it
+    // sits after the two guards above because a request the transport cut, or a
+    // strict request carrying nothing, is refused for that first.
+    let selection = if request_model_id.is_some_and(|id| id != std::ai::MODEL_ROLE_UNSPECIFIED) {
+        let count = load_observed_catalogue(&mut catalogue_entries);
+        framed_model_selection(request_model_id, &catalogue_entries[..count])
+    } else {
+        FramedModelSelection::NoId
+    };
+    if let FramedModelSelection::Refused(refusal) = &selection {
+        answer_embedding_selection_refusal(sender_task_id, refusal, tx_buf);
+        return;
+    }
+    let embedding_source: Option<&str> = match &selection {
+        FramedModelSelection::Resolved { entry } => Some(entry.device_path_str()),
+        FramedModelSelection::NoId => probed_models.embedding.map(|(_hdr, path)| path),
+        // The refusal above returned; a refused request never reaches the plan.
+        FramedModelSelection::Refused(_) => None,
+    };
+
     // The ids this request carries, if it carries any. Read before the branch is
     // chosen, because the branch is chosen from them: a whole id stream is what
     // lets the installed file run without anything being computed first.
@@ -11403,8 +11756,8 @@ pub fn handle_ipc_inference_query(
     // question than the one it was sent.
     let text_ids = match (token_ids, request_flags & std::ai::FLAG_INPUT_TOKEN_IDS) {
         (Some(_), _) => TextIds::NotAttempted,
-        (None, 0) => match probed_models.embedding {
-            Some((_hdr, path)) => encode_with_installed_file(path, query_text),
+        (None, 0) => match embedding_source {
+            Some(path) => encode_with_installed_file(path, query_text),
             None => TextIds::NotAttempted,
         },
         // The flag was set and the bytes were not a stream: not a text to map, a
@@ -11419,11 +11772,11 @@ pub fn handle_ipc_inference_query(
         .unwrap_or(0);
 
     // Platform Truth Contract: one decision, made from the inputs, that the reply
-    // then reports. `probed_models.embedding.is_some()` is an INPUT to the plan
-    // and never the answer -- a file sitting on the device is not a vector that
-    // came from it.
+    // then reports. `embedding_source.is_some()` is an INPUT to the plan and
+    // never the answer -- a file sitting on the device, whether the selection
+    // resolved it or the probe found it, is not a vector that came from it.
     let plan = plan_embedding_run(
-        probed_models.embedding.is_some(),
+        embedding_source.is_some(),
         token_ids.map(|ids| ids.len),
         strict_neural_required,
     );
@@ -11456,8 +11809,8 @@ pub fn handle_ipc_inference_query(
             // planner can turn this arm into a panic inside the service loop. The
             // ids may come from the caller or from this file's own vocabulary, and
             // those two are told apart by `text_ids`, not by the pair.
-            let (path, ids) = match (probed_models.embedding, token_ids.or(text_ids.ids())) {
-                (Some((_hdr, path)), Some(ids)) => (path, ids),
+            let (path, ids) = match (embedding_source, token_ids.or(text_ids.ids())) {
+                (Some(path), Some(ids)) => (path, ids),
                 _ => {
                     let end_tick = std::cap_lookup(std::cap_type::TIMER_TICK_READ, 0)
                         .ok()
@@ -11837,8 +12190,12 @@ mod tests {
     #[test]
     fn test_handle_ipc_matryoshka_dimension_query() {
         let mut tx_buf = [0u8; 1024];
+        // WHY the unspecified role: this case is about the width the caller
+        // asked for, and a request that names a semantic role is now resolved
+        // through the catalogue before the width is ever read -- a different
+        // path, with its own cases below.
         let req = std::ai::AiInferenceRequest {
-            model_id: 1,
+            model_id: std::ai::MODEL_ROLE_UNSPECIFIED,
             target_dim: 256,
             input_len: 16,
             flags: 1,
@@ -14467,9 +14824,16 @@ mod tests {
     }
 
     /// The same header with a `target_dim` the embedding route would reject.
+    ///
+    /// WHY `model_id` is the unspecified role: these fixtures exist to exercise
+    /// the route's parse, cut guard and prompt handling with no model named, and
+    /// a request whose `model_id` carries a semantic role is now resolved
+    /// through the catalogue -- a different path, with its own cases below. A
+    /// fixture that named a role here would be selecting a model the cases were
+    /// never about.
     fn generative_request_shaped(target_dim: u32, input: &[u8]) -> alloc::vec::Vec<u8> {
         let req = std::ai::AiInferenceRequest {
-            model_id: 2,
+            model_id: std::ai::MODEL_ROLE_UNSPECIFIED,
             target_dim,
             input_len: input.len() as u32,
             flags: 1,
@@ -14608,6 +14972,420 @@ mod tests {
             ReplyDelivery::Channel {
                 notice_type: MSG_TYPE_GENERATE_CHUNK
             }
+        );
+    }
+
+    // The catalogue-driven request-level selection: a framed request's
+    // `model_id` carries a semantic role, and the role is resolved through the
+    // catalogue the device was built with. These cases are the host half of
+    // that contract -- the selection is a pure function of the request and the
+    // catalogue, and the arm's I/O half is pinned by
+    // tests/test_inference_service_truth_contract.py.
+
+    /// One catalogue entry from its JSON fields, with the state the device's
+    /// own observation would have found for it.
+    ///
+    /// WHY the entry is wrapped in a catalogue document: the reader reads a
+    /// catalogue, not an entry -- the `"models"` array is where it starts --
+    /// and a fixture handed to it bare would parse to nothing.
+    fn selection_entry(json: &[u8], state: u8) -> catalogue::ModelEntry {
+        let mut document = br#"{"version":1,"models":["#.to_vec();
+        document.extend_from_slice(json);
+        document.extend_from_slice(b"]}");
+        let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
+        let count = catalogue::parse(&document, &mut entries);
+        assert_eq!(count, 1, "the entry fixture must parse whole");
+        entries[0].state = state;
+        entries[0]
+    }
+
+    /// A request that names no role -- no header, or a header that names the
+    /// unspecified role -- keeps the fixed probe slots, exactly as it always
+    /// has. This is the no-id fallback the selection must not disturb.
+    #[test]
+    fn the_selection_names_the_probe_slots_when_no_role_is_named() {
+        assert!(matches!(
+            framed_model_selection(None, &[]),
+            FramedModelSelection::NoId
+        ));
+        assert!(matches!(
+            framed_model_selection(Some(std::ai::MODEL_ROLE_UNSPECIFIED), &[]),
+            FramedModelSelection::NoId
+        ));
+    }
+
+    /// An id inside the shape the SDK could write but outside the role table
+    /// names neither a semantic role nor a model: it is refused by name rather
+    /// than quietly answered from the probe slots.
+    #[test]
+    fn the_selection_refuses_an_id_outside_the_role_table_by_name() {
+        match framed_model_selection(Some(9), &[]) {
+            FramedModelSelection::Refused(FramedRoleRefusal::OutsideRoleTable(9)) => {}
+            _ => panic!("an id outside the role table must be refused by name"),
+        }
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (status, notice) = framed_role_refusal_notice(
+            b"Generation",
+            &FramedRoleRefusal::OutsideRoleTable(9),
+            &mut scratch,
+        );
+        assert_eq!(status, STATUS_UNAVAILABLE);
+        let text = core::str::from_utf8(notice).expect("the refusal is text");
+        assert!(
+            text.contains("model id 9"),
+            "the refusal does not name the id it refused: {text}"
+        );
+        assert!(
+            text.contains("outside the platform's role table"),
+            "the refusal does not say why the id named nothing: {text}"
+        );
+        assert!(
+            text.contains("No model was run"),
+            "the refusal does not say no model ran: {text}"
+        );
+    }
+
+    /// The role the catalogue serves resolves to that entry's own device path,
+    /// the first such entry in the catalogue's order wins, and a role is never
+    /// served by an entry of another role.
+    #[test]
+    fn the_selection_resolves_the_role_the_catalogue_serves() {
+        let installed = selection_entry(
+            br#"{"id":"embedding-one","display_name":"Embedding One","format":"gguf","architecture":"gemma-embedding2",
+                "digest":"ea905fd08e8061db77a0031cbb5096d459d7cfd2bdd0ad2ba66e483f16719493",
+                "size_bytes":175673856,"role":"embedding","device_path":"/storage/models/embedding-one.gguf",
+                "admission":"admitted","refusal_reason":""}"#,
+            catalogue::STATE_INSTALLED,
+        );
+        match framed_model_selection(Some(std::ai::MODEL_ROLE_EMBEDDING), &[installed]) {
+            FramedModelSelection::Resolved { entry } => {
+                assert_eq!(entry.id_str(), "embedding-one");
+                assert_eq!(
+                    entry.device_path_str(),
+                    "/storage/models/embedding-one.gguf",
+                    "the resolved entry is not the catalogue's own path"
+                );
+            }
+            _ => panic!("the catalogue's installed embedding model must resolve the Embedding role"),
+        }
+
+        // The first entry that serves the role wins, in the catalogue's order.
+        let second = selection_entry(
+            br#"{"id":"embedding-two","display_name":"Embedding Two","format":"gguf","architecture":"gemma-embedding2",
+                "digest":"2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",
+                "size_bytes":309855456,"role":"embedding","device_path":"/storage/models/embedding-two.gguf",
+                "admission":"admitted","refusal_reason":""}"#,
+            catalogue::STATE_INSTALLED,
+        );
+        match framed_model_selection(Some(std::ai::MODEL_ROLE_EMBEDDING), &[installed, second]) {
+            FramedModelSelection::Resolved { entry } => {
+                assert_eq!(entry.id_str(), "embedding-one");
+            }
+            _ => panic!("the first serving entry must win the role"),
+        }
+
+        // An embedding entry does not serve the generative role: the role is
+        // the request's, and the catalogue's binding is the only answer.
+        match framed_model_selection(
+            Some(std::ai::MODEL_ROLE_GENERATIVE_TEXT),
+            &[installed],
+        ) {
+            FramedModelSelection::Refused(FramedRoleRefusal::NoCatalogueEntry(role)) => {
+                assert_eq!(role, std::ai::MODEL_ROLE_GENERATIVE_TEXT);
+            }
+            _ => panic!("an embedding entry must not serve the generative role"),
+        }
+    }
+
+    /// Each way an entry of the named role can fail to serve it is its own
+    /// refusal, classified by what the device found -- because each has a
+    /// different next move.
+    #[test]
+    fn the_selection_refuses_an_unservable_role_model_by_name() {
+        // Refused by the platform, however many bytes are here.
+        let refused = selection_entry(
+            br#"{"id":"whisper-legacy","display_name":"Whisper Legacy","format":"ggml","architecture":"whisper",
+                "digest":"b5ce9d77a3fc4b3b39ccb5643c36777911cc4eb46a66962eadfa3f5f60490d63",
+                "size_bytes":77704715,"role":"speech-recognition","device_path":"/storage/models/whisper.ggml",
+                "admission":"refused","refusal_reason":"legacy GGML binary: no reader exists"}"#,
+            catalogue::STATE_REFUSED,
+        );
+        match framed_model_selection(
+            Some(std::ai::MODEL_ROLE_SPEECH_RECOGNITION),
+            &[refused],
+        ) {
+            FramedModelSelection::Refused(FramedRoleRefusal::CatalogueRefused { role, entry }) => {
+                assert_eq!(role, std::ai::MODEL_ROLE_SPEECH_RECOGNITION);
+                assert_eq!(entry.id_str(), "whisper-legacy");
+            }
+            _ => panic!("a refused entry must be refused by name"),
+        }
+
+        // Artifact-only: the device has not promoted it to admitted.
+        let artifact_only = selection_entry(
+            br#"{"id":"gemma-mobile","display_name":"Gemma Mobile","format":"gguf","architecture":"gemma4",
+                "digest":"0a5bbc20f91f92da96ab4870fa71b356c45b8500a7b8b9c3e0eb48359b72da28",
+                "size_bytes":2186186784,"role":"generative-text","device_path":"/data/models/gemma4-mobile-lite.gguf",
+                "admission":"artifact-only","refusal_reason":"not promoted on this device"}"#,
+            catalogue::STATE_PRESENT,
+        );
+        match framed_model_selection(
+            Some(std::ai::MODEL_ROLE_GENERATIVE_TEXT),
+            &[artifact_only],
+        ) {
+            FramedModelSelection::Refused(FramedRoleRefusal::NotAdmitted { .. }) => {}
+            _ => panic!("an artifact-only entry must be refused as not admitted"),
+        }
+
+        // Admitted, but this device does not hold the file.
+        let absent = selection_entry(
+            br#"{"id":"embedding-absent","display_name":"Embedding Absent","format":"gguf","architecture":"gemma-embedding2",
+                "digest":"ea905fd08e8061db77a0031cbb5096d459d7cfd2bdd0ad2ba66e483f16719493",
+                "size_bytes":175673856,"role":"embedding","device_path":"/storage/models/embedding-absent.gguf",
+                "admission":"admitted","refusal_reason":""}"#,
+            catalogue::STATE_ABSENT,
+        );
+        match framed_model_selection(Some(std::ai::MODEL_ROLE_EMBEDDING), &[absent]) {
+            FramedModelSelection::Refused(FramedRoleRefusal::NotInstalled { .. }) => {}
+            _ => panic!("an admitted entry the device does not hold must be refused as uninstalled"),
+        }
+
+        // Admitted, but the bytes on the device are not the catalogue's.
+        let mismatched = selection_entry(
+            br#"{"id":"embedding-mismatch","display_name":"Embedding Mismatch","format":"gguf","architecture":"gemma-embedding2",
+                "digest":"2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",
+                "size_bytes":309855456,"role":"embedding","device_path":"/storage/models/embedding-mismatch.gguf",
+                "admission":"admitted","refusal_reason":""}"#,
+            catalogue::STATE_MISMATCHED,
+        );
+        match framed_model_selection(Some(std::ai::MODEL_ROLE_EMBEDDING), &[mismatched]) {
+            FramedModelSelection::Refused(FramedRoleRefusal::Mismatched { .. }) => {}
+            _ => panic!("an entry whose bytes are not the catalogue's must be refused as mismatched"),
+        }
+    }
+
+    /// The entry-shaped refusal names the catalogue entry and the platform's
+    /// own reason for it, in the route's own words.
+    #[test]
+    fn the_selection_refusal_names_the_entry_and_the_platforms_reason() {
+        let refused = selection_entry(
+            br#"{"id":"whisper-legacy","display_name":"Whisper Legacy","format":"ggml","architecture":"whisper",
+                "digest":"b5ce9d77a3fc4b3b39ccb5643c36777911cc4eb46a66962eadfa3f5f60490d63",
+                "size_bytes":77704715,"role":"speech-recognition","device_path":"/storage/models/whisper.ggml",
+                "admission":"refused","refusal_reason":"legacy GGML binary: no reader exists"}"#,
+            catalogue::STATE_REFUSED,
+        );
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (status, notice) = framed_role_refusal_notice(
+            b"Embedding",
+            &classify_role_refusal(&[refused], std::ai::MODEL_ROLE_SPEECH_RECOGNITION),
+            &mut scratch,
+        );
+        assert_eq!(status, STATUS_UNAVAILABLE);
+        let text = core::str::from_utf8(notice).expect("the refusal is text");
+        assert!(
+            text.starts_with("Embedding refused: "),
+            "the refusal is not in the embedding route's words: {text}"
+        );
+        assert!(
+            text.contains("whisper-legacy"),
+            "the refusal does not name the entry it refused: {text}"
+        );
+        assert!(
+            text.contains("legacy GGML binary: no reader exists"),
+            "the refusal does not carry the platform's own reason: {text}"
+        );
+        assert!(
+            text.contains("No model was run"),
+            "the refusal does not say no model ran: {text}"
+        );
+
+        // The no-entry refusal names the role the catalogue was asked about.
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (status, notice) = framed_role_refusal_notice(
+            b"Generation",
+            &FramedRoleRefusal::NoCatalogueEntry(std::ai::MODEL_ROLE_GENERATIVE_TEXT),
+            &mut scratch,
+        );
+        assert_eq!(status, STATUS_UNAVAILABLE);
+        let text = core::str::from_utf8(notice).expect("the refusal is text");
+        assert!(
+            text.contains("Generative Text"),
+            "the refusal does not name the role: {text}"
+        );
+        assert!(
+            text.contains("names no model"),
+            "the refusal does not say the catalogue is empty: {text}"
+        );
+    }
+
+    /// The id reader follows the route whose parse it sits beside: the
+    /// generative route reads a header that names no output dimension, and the
+    /// embedding route's clauses are the embedding route's alone.
+    #[test]
+    fn framed_request_model_id_reads_only_what_the_route_trusts() {
+        let req = std::ai::AiInferenceRequest {
+            model_id: std::ai::MODEL_ROLE_GENERATIVE_TEXT,
+            // A dimension the embedding route's clauses reject, so the two
+            // routes' answers to "is this a request?" must differ.
+            target_dim: 1024,
+            input_len: 2,
+            flags: 0,
+            input_offset: 0,
+        };
+        let hdr_len = core::mem::size_of::<std::ai::AiInferenceRequest>();
+        let mut payload = [0u8; 64];
+        payload[..hdr_len].copy_from_slice(unsafe {
+            core::slice::from_raw_parts(&req as *const _ as *const u8, hdr_len)
+        });
+        payload[hdr_len..hdr_len + 2].copy_from_slice(b"hi");
+        assert_eq!(
+            framed_request_model_id(&payload[..hdr_len + 2], generative_payload_is_header_shaped),
+            Some(std::ai::MODEL_ROLE_GENERATIVE_TEXT),
+            "the generative route stopped reading the id its own parse trusts"
+        );
+        assert_eq!(
+            framed_request_model_id(&payload[..hdr_len + 2], payload_is_header_shaped),
+            None,
+            "the embedding route read an id from a header its own clauses reject"
+        );
+        // Prose is not a request, and a payload shorter than the header names
+        // nothing.
+        assert_eq!(
+            framed_request_model_id(
+                b"explain the battery report",
+                generative_payload_is_header_shaped
+            ),
+            None
+        );
+        assert_eq!(
+            framed_request_model_id(&payload[..hdr_len - 1], generative_payload_is_header_shaped),
+            None
+        );
+    }
+
+    /// End to end on the host, where the device holds no catalogue file: a
+    /// framed generation naming the generative role is refused by name, not
+    /// answered from the probe slots, and leaves no session behind.
+    #[test]
+    fn a_framed_generation_naming_an_unservable_role_is_refused_by_name() {
+        let _lock = TEST_CANCEL_LOCK.lock().unwrap();
+        ACTIVE_SESSION_ID.store(0, core::sync::atomic::Ordering::SeqCst);
+        let mut tx_buf = [0u8; 1024];
+        let models = gguf::ProbedModels::empty();
+        let req = std::ai::AiInferenceRequest {
+            model_id: std::ai::MODEL_ROLE_GENERATIVE_TEXT,
+            target_dim: 0,
+            input_len: 2,
+            flags: 0,
+            input_offset: 0,
+        };
+        let hdr_len = core::mem::size_of::<std::ai::AiInferenceRequest>();
+        let mut payload = [0u8; 64];
+        payload[..hdr_len].copy_from_slice(unsafe {
+            core::slice::from_raw_parts(&req as *const _ as *const u8, hdr_len)
+        });
+        payload[hdr_len..hdr_len + 2].copy_from_slice(b"hi");
+        handle_ipc_inference_query(
+            0,
+            MSG_TYPE_GENERATE,
+            &payload[..hdr_len + 2],
+            &models,
+            &mut tx_buf,
+        );
+
+        let resp_hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
+        let resp = unsafe {
+            core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
+        };
+        assert_eq!(
+            resp.status,
+            STATUS_UNAVAILABLE,
+            "a role the device cannot serve was not refused as unavailable"
+        );
+        // The sentence is longer than the mailbox keeps, so the host frame
+        // carries the cut marker; the sentence itself is pinned at the builder,
+        // the same text the channel would carry.
+        let reason = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
+        assert_eq!(reason, UNANSWERED_REASON_CUT);
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (notice_status, sentence) = framed_role_refusal_notice(
+            b"Generation",
+            &FramedRoleRefusal::NoCatalogueEntry(std::ai::MODEL_ROLE_GENERATIVE_TEXT),
+            &mut scratch,
+        );
+        assert_eq!(notice_status, STATUS_UNAVAILABLE);
+        let text = core::str::from_utf8(sentence).expect("the refusal is text");
+        assert!(
+            text.contains("names no model"),
+            "the refusal does not say the catalogue names nothing for the role: {text}"
+        );
+        assert!(
+            text.contains("Generative Text"),
+            "the refusal does not name the role the request asked for: {text}"
+        );
+        // The refusal left no session behind: nothing was registered that the
+        // device can still be asked to cancel.
+        assert_eq!(
+            ACTIVE_SESSION_ID.load(core::sync::atomic::Ordering::SeqCst),
+            0,
+            "a refused request left a session the device can be asked to cancel"
+        );
+    }
+
+    /// The same end to end on the embedding route: the refusal travels the
+    /// route's own notice channel, and names the role and the empty catalogue.
+    #[test]
+    fn a_framed_embedding_naming_an_unservable_role_is_refused_by_name() {
+        let mut tx_buf = [0u8; 1024];
+        let models = gguf::ProbedModels::empty();
+        let req = std::ai::AiInferenceRequest {
+            model_id: std::ai::MODEL_ROLE_EMBEDDING,
+            target_dim: 0,
+            input_len: 7,
+            flags: 0,
+            input_offset: 0,
+        };
+        let hdr_len = core::mem::size_of::<std::ai::AiInferenceRequest>();
+        let mut payload = [0u8; 64];
+        payload[..hdr_len].copy_from_slice(unsafe {
+            core::slice::from_raw_parts(&req as *const _ as *const u8, hdr_len)
+        });
+        payload[hdr_len..hdr_len + 7].copy_from_slice(b"battery");
+        handle_ipc_inference_query(
+            0,
+            MSG_TYPE_EMBED,
+            &payload[..hdr_len + 7],
+            &models,
+            &mut tx_buf,
+        );
+
+        let resp_hdr_len = core::mem::size_of::<std::ai::AiInferenceResponse>();
+        let resp = unsafe {
+            core::ptr::read_unaligned(tx_buf.as_ptr() as *const std::ai::AiInferenceResponse)
+        };
+        assert_eq!(
+            resp.status,
+            STATUS_UNAVAILABLE,
+            "a role the device cannot serve was not refused as unavailable"
+        );
+        let reason = &tx_buf[resp_hdr_len..resp_hdr_len + resp.output_dim as usize];
+        assert_eq!(reason, UNANSWERED_REASON_CUT);
+        let mut scratch = [0u8; NOTICE_WINDOW_BYTES];
+        let (notice_status, sentence) = framed_role_refusal_notice(
+            b"Embedding",
+            &FramedRoleRefusal::NoCatalogueEntry(std::ai::MODEL_ROLE_EMBEDDING),
+            &mut scratch,
+        );
+        assert_eq!(notice_status, STATUS_UNAVAILABLE);
+        let text = core::str::from_utf8(sentence).expect("the refusal is text");
+        assert!(
+            text.contains("names no model"),
+            "the refusal does not say the catalogue names nothing for the role: {text}"
+        );
+        assert!(
+            text.contains("Embedding"),
+            "the refusal does not name the role the request asked for: {text}"
         );
     }
 
@@ -14807,9 +15585,15 @@ mod tests {
     }
 
     /// Builds an embedding request carrying `input` as its input, under `flags`.
+    ///
+    /// WHY `model_id` is the unspecified role: these cases exist to exercise the
+    /// arm's planning, mapping and delivery with no model named, exactly as the
+    /// Agent Manager's own framed requests name none -- a request whose
+    /// `model_id` carries a semantic role is now resolved through the catalogue,
+    /// a different path, with its own cases below.
     fn embedding_request_with(flags: u32, input: &[u8]) -> alloc::vec::Vec<u8> {
         let req = std::ai::AiInferenceRequest {
-            model_id: 1,
+            model_id: std::ai::MODEL_ROLE_UNSPECIFIED,
             target_dim: 768,
             input_len: input.len() as u32,
             flags,
