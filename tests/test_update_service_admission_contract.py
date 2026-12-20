@@ -26,8 +26,10 @@ WHAT IS CHECKED, and what each check is for:
      namespace.
   5. The kernel's admission decision is made once and shared by the staging
      path and the query.
-  6. The architectures that do not implement the OTA management syscalls say
-     so, instead of pretending the query is everywhere.
+  6. Each architecture states its own OTA boundary: the architectures that do
+     not implement the OTA management syscalls say so instead of pretending
+     the query is everywhere, and an architecture that does implement them is
+     pinned to the same admission-once rules the x86 kernel is.
 
 WHY THIS IS A SOURCE CONTRACT AND NOT A RUNTIME ONE: the update service's own
 cases exercise the behaviour against a mock platform, and the kernel's own
@@ -288,34 +290,87 @@ def test_the_kernel_makes_the_admission_decision_once():
     )
 
 
-def test_the_architectures_without_ota_syscalls_say_so():
-    """A query that exists only on one architecture must not claim to be more.
+def test_the_architectures_state_their_ota_boundary():
+    """Each architecture says what its OTA surface is, and no more.
 
     WHY THIS IS CHECKED: the SDK binds the admission query for every
-    architecture, because the SDK is architecture-neutral. The kernels are not:
-    the AArch64 and RISC-V64 kernels implement a different, smaller syscall
-    surface and carry no OTA management syscalls at all. A contract that
-    demanded parity would demand a feature nobody has built; a contract that
-    said nothing would let the SDK's binding read as a promise. This says the
-    truth out loud and pins it.
+    architecture, because the SDK is architecture-neutral. The kernels are not,
+    and their boundaries have moved: the AArch64 kernel now implements the
+    ring-3 OTA path (parity increment #1b) over the architecture-neutral
+    `interos-ota` crate — the admission query, the state read, the publisher
+    query, staging, trial confirmation and rollback — gated on
+    `CapabilityType::OtaUpdateManagement`, which no application holds. The
+    RISC-V64 kernel still carries no OTA management syscalls at all. A contract
+    that said nothing would let the SDK's binding read as a promise on every
+    architecture; this says each truth out loud and pins it, and the
+    architecture that gained the path is held to the same admission-once rules
+    the x86 kernel is held to.
     """
-    for name in ("kernel-aarch64", "kernel-riscv64"):
-        kernel_dir = ROOT / name / "src"
-        must(kernel_dir.exists(), f"{name} must exist")
-        syscall_src = (kernel_dir / "syscall.rs").read_text(encoding="utf-8")
-        must(
-            "OtaStagePackage" not in syscall_src and "OtaPackageAdmitted" not in syscall_src,
-            f"{name} does not implement the OTA management syscalls, so it must "
-            "not claim to; if this fires, the architecture gained an OTA path "
-            "and this contract must be updated to describe it",
-        )
-        must(
-            "189 =>" not in syscall_src,
-            f"{name} must not dispatch the admission query's syscall number "
-            "unless it implements the OTA admission decision",
-        )
+    # The RISC-V64 kernel carries no OTA management syscalls, and must not
+    # claim to.
+    kernel_dir = ROOT / "kernel-riscv64" / "src"
+    must(kernel_dir.exists(), "kernel-riscv64 must exist")
+    syscall_src = (kernel_dir / "syscall.rs").read_text(encoding="utf-8")
+    must(
+        "OtaStagePackage" not in syscall_src and "OtaPackageAdmitted" not in syscall_src,
+        "kernel-riscv64 does not implement the OTA management syscalls, so it "
+        "must not claim to; if this fires, the architecture gained an OTA path "
+        "and this contract must be updated to describe it",
+    )
+    must(
+        "189 =>" not in syscall_src,
+        "kernel-riscv64 must not dispatch the admission query's syscall number "
+        "unless it implements the OTA admission decision",
+    )
 
-    # The x86_64 kernel is the one that owns the OTA path, and it must.
+    # The AArch64 kernel implements the ring-3 OTA path, and it must: the
+    # syscall numbers are the SDK's, the admission arm dispatches, the ring-3
+    # backend exists, and the admission decision is made once and shared by the
+    # staging path and the query — the same rules as x86.
+    kernel_dir = ROOT / "kernel-aarch64" / "src"
+    must(kernel_dir.exists(), "kernel-aarch64 must exist")
+    syscall_src = (kernel_dir / "syscall.rs").read_text(encoding="utf-8")
+    must(
+        "SYS_OTA_STAGE_PACKAGE: u64 = 178" in syscall_src
+        and "SYS_OTA_PACKAGE_ADMITTED: u64 = 189" in syscall_src,
+        "the AArch64 kernel must bind the OTA management syscall numbers the "
+        "SDK uses (OtaStagePackage = 178, OtaPackageAdmitted = 189)",
+    )
+    must(
+        "SYS_OTA_PACKAGE_ADMITTED =>" in syscall_src,
+        "the AArch64 kernel must dispatch the admission query",
+    )
+    ota = (kernel_dir / "ota.rs").read_text(encoding="utf-8")
+    must(
+        "pub fn ring3_package_admitted" in ota,
+        "the AArch64 kernel must own the ring-3 admission query",
+    )
+    must(
+        "fn admit_package(" in ota,
+        "the AArch64 kernel must make the admission decision in one place",
+    )
+    for fn_name in ("stage_verified_package_on_device", "package_admitted_on_device"):
+        idx = ota.find(f"fn {fn_name}")
+        assert idx != -1, f"fn {fn_name} not found"
+        body = ota[idx:ota.find("\n}\n", idx)]
+        must(
+            "admit_package(" in body,
+            f"AArch64 {fn_name} must use the shared admission decision",
+        )
+    query_idx = ota.find("fn package_admitted_on_device")
+    query = ota[query_idx:ota.find("\n}\n", query_idx)]
+    must(
+        "write_slot" not in query,
+        "the AArch64 admission query must not write to the media: a question "
+        "must not change what is on the media",
+    )
+    must(
+        "CapabilityType::OtaUpdateManagement" in syscall_src,
+        "the AArch64 OTA syscalls must be gated on the OTA management "
+        "capability: zero ambient authority",
+    )
+
+    # The x86_64 kernel owns the full path, and it must.
     ota = read(KERNEL_OTA)
     must(
         "pub fn ring3_package_admitted" in ota,
@@ -352,8 +407,8 @@ def main():
     test_the_kernel_makes_the_admission_decision_once()
     print("  [PASS] The kernel makes the admission decision once")
 
-    test_the_architectures_without_ota_syscalls_say_so()
-    print("  [PASS] The architectures without OTA syscalls say so")
+    test_the_architectures_state_their_ota_boundary()
+    print("  [PASS] The architectures state their OTA boundary")
 
     print("OTA update-service admission contract: PASS")
 

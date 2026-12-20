@@ -64,6 +64,21 @@ const DEFAULT_BOARD: u32 = BOARD_X86_QEMU_PHONE;
 /// The architecture this tool writes packages for.
 const DEFAULT_ARCHITECTURE: u32 = ARCH_X86_64;
 
+/// Whether a `--board`/`--arch` pair names the qemu-virt AArch64 device.
+///
+/// WHY THE GEOMETRY FOLLOWS THE BOARD: the qemu-virt AArch64 board carries its
+/// OTA region at the crate's named `qemu_virt_ota_region` geometry, on the one
+/// virtio-blk data disk that also carries the kernel-core journal. A caller who
+/// names that board should not also have to know the base LBA and slot size —
+/// and must not be able to: a geometry the caller carries from somewhere else
+/// is a second copy of the numbers, and a disagreement between the two is an
+/// update written over the wrong sectors. Explicit `--base`/`--slot-sectors`
+/// still win, for geometries that are genuinely per-caller.
+fn names_qemu_virt_aarch64(board: u32, architecture: u32) -> bool {
+    board == interos_ota::package::BOARD_QEMU_VIRT_AARCH64
+        && architecture == interos_ota::package::ARCH_AARCH64
+}
+
 /// A raw disk file presented to the OTA store as a block device.
 struct FileBlockDevice {
     file: File,
@@ -209,6 +224,8 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
     let mut disk = None;
     let mut base = DEFAULT_BASE_LBA;
     let mut slot_sectors = DEFAULT_SLOT_SECTORS;
+    let mut base_explicit = false;
+    let mut slot_sectors_explicit = false;
     let mut crash_after_writes = None;
     let mut sign_seed = None;
     let mut publisher_key = None;
@@ -231,6 +248,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                     .ok_or("--base needs a number")?
                     .parse()
                     .map_err(|_| "--base needs a number")?;
+                base_explicit = true;
             }
             "--slot-sectors" => {
                 slot_sectors = argv
@@ -238,6 +256,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                     .ok_or("--slot-sectors needs a number")?
                     .parse()
                     .map_err(|_| "--slot-sectors needs a number")?;
+                slot_sectors_explicit = true;
             }
             "--crash-after-writes" => {
                 crash_after_writes = Some(
@@ -274,6 +293,18 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                 out = Some(PathBuf::from(argv.next().ok_or("--out needs a path")?));
             }
             other => rest.push(other.to_string()),
+        }
+    }
+    // The geometry follows the board when the caller named the qemu-virt
+    // AArch64 device; each of `--base`/`--slot-sectors` overrides only itself,
+    // so a partial override cannot silently keep the x86 default for the other.
+    if names_qemu_virt_aarch64(board, architecture) {
+        let layout = interos_ota::store::Layout::qemu_virt_ota_region();
+        if !base_explicit {
+            base = layout.meta_a_lba;
+        }
+        if !slot_sectors_explicit {
+            slot_sectors = layout.slot_payload_sectors;
         }
     }
     Ok(Args {
@@ -871,13 +902,17 @@ fn build_signed_package(
 fn usage() {
     eprintln!(
         "usage:\n  \
-         ota-qemu-tool status  --disk <img> [--base <lba>] [--slot-sectors <n>]\n  \
+         ota-qemu-tool status  --disk <img> [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n  \
          ota-qemu-tool pubkey  --sign-seed <hex>\n  \
          ota-qemu-tool package --out <path> <image> <version> --sign-seed <hex> [--pq-seed <hex>] [--board <n>] [--arch <n>]\n  \
          ota-qemu-tool stage   --disk <img> <image> <version> --sign-seed <hex> [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n  \
          ota-qemu-tool select  --disk <img> [extract-to] [--publisher-key <hex>] [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n  \
-         ota-qemu-tool boot-ok --disk <img> [--base <lba>] [--slot-sectors <n>]\n  \
-         ota-qemu-tool boot-fail --disk <img> [--base <lba>] [--slot-sectors <n>]"
+         ota-qemu-tool boot-ok --disk <img> [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n  \
+         ota-qemu-tool boot-fail --disk <img> [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n\
+         \n\
+         --board 2 --arch 2 names the qemu-virt AArch64 device; with no explicit\n\
+         --base/--slot-sectors the region geometry comes from the crate's named\n\
+         qemu_virt_ota_region (base LBA 40960, 16 MiB slots) on that device's data disk."
     );
 }
 
@@ -925,6 +960,70 @@ mod tests {
 
     fn image() -> Vec<u8> {
         (0..8192u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// The qemu-virt AArch64 board derives the crate's named region geometry,
+    /// explicit arguments win, and the x86 board keeps the x86 defaults.
+    #[test]
+    fn the_qemu_virt_board_derives_the_crate_s_named_geometry() {
+        let args = parse_args(vec![
+            "--disk".to_string(),
+            "d.img".to_string(),
+            "--board".to_string(),
+            "2".to_string(),
+            "--arch".to_string(),
+            "2".to_string(),
+        ])
+        .expect("the qemu-virt arguments parse");
+        assert_eq!(
+            layout_for(&args),
+            interos_ota::store::Layout::qemu_virt_ota_region(),
+            "the qemu-virt board must derive the crate's named geometry"
+        );
+
+        // Explicit geometry wins over the derivation; overriding only one of
+        // the two keeps the derived value for the other.
+        let args = parse_args(vec![
+            "--disk".to_string(),
+            "d.img".to_string(),
+            "--board".to_string(),
+            "2".to_string(),
+            "--arch".to_string(),
+            "2".to_string(),
+            "--base".to_string(),
+            "2048".to_string(),
+        ])
+        .expect("the partial override parses");
+        assert_eq!(args.base, 2048);
+        assert_eq!(
+            args.slot_sectors,
+            interos_ota::store::Layout::qemu_virt_ota_region().slot_payload_sectors
+        );
+
+        let mut argv = vec![
+            "--disk".to_string(),
+            "d.img".to_string(),
+            "--board".to_string(),
+            "2".to_string(),
+            "--arch".to_string(),
+            "2".to_string(),
+            "--base".to_string(),
+            "2048".to_string(),
+        ];
+        argv.push("--slot-sectors".to_string());
+        argv.push("64".to_string());
+        let args = parse_args(argv).expect("the explicit arguments parse");
+        assert_eq!(args.base, 2048);
+        assert_eq!(args.slot_sectors, 64);
+
+        // The x86 board keeps the x86 defaults.
+        let args = parse_args(vec!["--disk".to_string(), "d.img".to_string()])
+            .expect("the default arguments parse");
+        assert_eq!(args.base, interos_ota::store::X86_PHONE_OTA_BASE_LBA);
+        assert_eq!(
+            args.slot_sectors,
+            interos_ota::store::X86_PHONE_OTA_SLOT_SECTORS
+        );
     }
 
     /// Reads an envelope's header fields and its entries back out of bytes.

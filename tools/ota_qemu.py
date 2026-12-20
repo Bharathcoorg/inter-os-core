@@ -54,6 +54,18 @@ LAUNCHER_MARKER = "[LAUNCHER] Step 5"
 OTA_BASE_LBA = 2048
 OTA_SLOT_SECTORS = 48 * 1024
 
+# The wire identifiers of the qemu-virt AArch64 board and architecture
+# (`crates/interos-ota/src/package.rs`: `BOARD_QEMU_VIRT_AARCH64 = 2`,
+# `ARCH_AARCH64 = 2`; `crates/interos-ota/src/tests.rs` pins both values).
+#
+# WHY THE GEOMETRY IS *NOT* RESTATED HERE: `ota-qemu-tool` derives the region
+# geometry from the board identifier (the crate's named `qemu_virt_ota_region`),
+# so a caller that names the board never carries base/slot literals of its own.
+# A second copy of the geometry in Python would be a second chance to stage a
+# slot somewhere the kernel does not look.
+QEMU_VIRT_AARCH64_BOARD = 2
+QEMU_VIRT_AARCH64_ARCH = 2
+
 
 class OtaError(RuntimeError):
     """An OTA host helper operation failed."""
@@ -288,18 +300,8 @@ def _parse_slot_line(slot_name: str, line: str) -> ReferenceSlotState | None:
     )
 
 
-def read_reference_state(
-    disk: Path,
-    base_lba: int = OTA_BASE_LBA,
-    slot_sectors: int = OTA_SLOT_SECTORS,
-) -> ReferenceOtaState:
-    """Host reference: reads durable A/B metadata without making any boot decision."""
-    result = run_tool(
-        "status",
-        "--disk", str(disk),
-        "--base", str(base_lba),
-        "--slot-sectors", str(slot_sectors),
-    )
+def _reference_state_from_output(result: subprocess.CompletedProcess) -> ReferenceOtaState:
+    """Parses `ota-qemu-tool status` output into a reference state."""
     values = parse_tool_output(result.stdout)
     slot_a_line = ""
     slot_b_line = ""
@@ -315,6 +317,29 @@ def read_reference_state(
         slot_b=_parse_slot_line("B", slot_b_line),
         raw=values,
     )
+
+
+def read_reference_state(
+    disk: Path,
+    base_lba: int = OTA_BASE_LBA,
+    slot_sectors: int = OTA_SLOT_SECTORS,
+    board: int | None = None,
+    arch: int | None = None,
+) -> ReferenceOtaState:
+    """Host reference: reads durable A/B metadata without making any boot decision.
+
+    WHEN BOTH `board` AND `arch` ARE GIVEN the tool derives the region geometry
+    from them (the qemu-virt boards name their own geometry in the crate), and
+    no `--base`/`--slot-sectors` is passed; otherwise the x86 geometry defaults
+    are passed as before.
+    """
+    args = ["status", "--disk", str(disk)]
+    if board is not None and arch is not None:
+        args += ["--board", str(board), "--arch", str(arch)]
+    else:
+        args += ["--base", str(base_lba), "--slot-sectors", str(slot_sectors)]
+    result = run_tool(*args)
+    return _reference_state_from_output(result)
 
 
 def publisher_key(seed_hex: str) -> str:
@@ -342,6 +367,13 @@ def stage_image(
 
     Never selects which slot boots; writes the signed package and updates
     durable A/B metadata on `disk` via `ota-qemu-tool stage`.
+
+    WHEN BOTH `board` AND `arch` ARE GIVEN the tool derives the region geometry
+    from them (the qemu-virt boards name their own geometry in the crate), and
+    the x86 geometry defaults are deliberately NOT passed — passing them
+    alongside the board would defeat the derivation and stage the package at
+    the wrong sectors. Without a board, the x86 geometry defaults are passed as
+    before.
     """
     args = [
         "stage",
@@ -349,15 +381,17 @@ def stage_image(
         str(image),
         str(version),
         "--sign-seed", seed_hex,
-        "--base", str(base_lba),
-        "--slot-sectors", str(slot_sectors),
     ]
     if crash_after_writes is not None:
         args.extend(["--crash-after-writes", str(crash_after_writes)])
-    if board is not None:
-        args.extend(["--board", str(board)])
-    if arch is not None:
-        args.extend(["--arch", str(arch)])
+    if board is not None and arch is not None:
+        args.extend(["--board", str(board), "--arch", str(arch)])
+    else:
+        args.extend(["--base", str(base_lba), "--slot-sectors", str(slot_sectors)])
+        if board is not None:
+            args.extend(["--board", str(board)])
+        if arch is not None:
+            args.extend(["--arch", str(arch)])
     return run_tool(*args, expect_success=crash_after_writes is None)
 
 
@@ -746,19 +780,43 @@ def boot_guest(
     )
 
 
+def _extract_board_arch(argv: list[str]) -> tuple[int | None, int | None, list[str]]:
+    """Pulls optional --board/--arch flags out of a command's arguments."""
+    board: int | None = None
+    arch: int | None = None
+    rest: list[str] = []
+    it = iter(argv)
+    for arg in it:
+        if arg == "--board":
+            board = int(next(it))
+        elif arg == "--arch":
+            arch = int(next(it))
+        else:
+            rest.append(arg)
+    return board, arch, rest
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print(
             "usage:\n"
-            "  ota_qemu.py status <ota_disk>\n"
-            "  ota_qemu.py stage <ota_disk> <image> <version> <seed_hex>\n"
-            "  ota_qemu.py boot <boot_image> [--ota-disk <disk>] [--data-disk <disk>]",
+            "  ota_qemu.py status <ota_disk> [--board <n> --arch <n>]\n"
+            "  ota_qemu.py stage <ota_disk> <image> <version> <seed_hex> [--board <n> --arch <n>]\n"
+            "  ota_qemu.py boot <boot_image> [--ota-disk <disk>] [--data-disk <disk>]\n"
+            "\n"
+            "  --board 2 --arch 2 names the qemu-virt AArch64 device; the region\n"
+            "  geometry is then derived by ota-qemu-tool from the crate's named\n"
+            "  qemu_virt_ota_region, and no geometry argument is passed.",
             file=sys.stderr,
         )
         return 2
     command = sys.argv[1]
     if command == "status":
-        state = read_reference_state(Path(sys.argv[2]))
+        board, arch, rest = _extract_board_arch(sys.argv[2:])
+        if not rest:
+            print("usage: ota_qemu.py status <ota_disk> [--board <n> --arch <n>]", file=sys.stderr)
+            return 2
+        state = read_reference_state(Path(rest[0]), board=board, arch=arch)
         print(f"generation={state.generation} active_slot={state.active_slot}")
         if state.slot_a:
             print(f"slot_A={state.slot_a}")
@@ -766,10 +824,16 @@ def main() -> int:
             print(f"slot_B={state.slot_b}")
         return 0
     if command == "stage":
-        if len(sys.argv) < 6:
-            print("usage: ota_qemu.py stage <ota_disk> <image> <version> <seed_hex>", file=sys.stderr)
+        board, arch, rest = _extract_board_arch(sys.argv[2:])
+        if len(rest) < 4:
+            print(
+                "usage: ota_qemu.py stage <ota_disk> <image> <version> <seed_hex> [--board <n> --arch <n>]",
+                file=sys.stderr,
+            )
             return 2
-        res = stage_image(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), sys.argv[5])
+        res = stage_image(
+            Path(rest[0]), Path(rest[1]), int(rest[2]), rest[3], board=board, arch=arch
+        )
         print(res.stdout.strip())
         return res.returncode
     if command == "boot":

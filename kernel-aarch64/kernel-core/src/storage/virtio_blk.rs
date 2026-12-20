@@ -91,7 +91,16 @@ const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 /// Upper bound on completion polling, so a dead transport answers `Timeout`
 /// instead of hanging the boot.
-pub const POLL_LIMIT: u32 = 4_000_000;
+///
+/// WHY THIS IS 2_000_000_000 AND NOT 4_000_000: measured under QEMU TCG on a
+/// freshly written host data file, one journal sector write took 53M-1.0B poll
+/// iterations (host file writeback latency, not a dead transport). The old 4M
+/// bound expired mid-write on roughly half of fresh-disk boots; the driver then
+/// failed closed (`probed = false`), the journal selftest failed and every later
+/// OTA read answered `NoDevice`. 2B iterations is ~15 s at that measured rate:
+/// long enough for the slowest observed write (1.0B, ~7.8 s), still bounded
+/// well below u32 overflow so a dead transport still answers `Timeout`.
+pub const POLL_LIMIT: u32 = 2_000_000_000;
 
 /// Legacy devices lay the used ring at `align_up(avail_end, QUEUE_ALIGN)`.
 /// The available ring ends at 292 or 294 bytes depending on which side of the

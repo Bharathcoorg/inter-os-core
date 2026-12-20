@@ -136,6 +136,25 @@ pub const SYS_MEM_LEND: u64 = 173;
 pub const SYS_MEM_RETURN: u64 = 174;
 pub const SYS_MEM_TRANSFER: u64 = 175;
 
+/// Ring-3 OTA management syscall numbers. These are the SAME numbers the x86_64
+/// kernel dispatches and the architecture-neutral SDK binds
+/// (`sdk/rust/interos-std/src/lib.rs`): `OtaGetState = 176`,
+/// `OtaCheckPublisher = 177`, `OtaStagePackage = 178`, `OtaConfirmTrial = 179`,
+/// `OtaRollbackSlot = 180`, `OtaPackageAdmitted = 189`.
+///
+/// Every one of them is gated on `CapabilityType::OtaUpdateManagement`, which
+/// this kernel mints to no application: the authority that replaces the running
+/// image is held by the update service alone, and on AArch64 that service does
+/// not exist yet (its daemon embedding is follow-up work). Zero ambient
+/// authority: a caller without the capability is refused before anything else
+/// happens.
+pub const SYS_OTA_GET_STATE: u64 = 176;
+pub const SYS_OTA_CHECK_PUBLISHER: u64 = 177;
+pub const SYS_OTA_STAGE_PACKAGE: u64 = 178;
+pub const SYS_OTA_CONFIRM_TRIAL: u64 = 179;
+pub const SYS_OTA_ROLLBACK_SLOT: u64 = 180;
+pub const SYS_OTA_PACKAGE_ADMITTED: u64 = 189;
+
 fn validate_user_range(addr: u64, len: usize, write: bool) -> Result<(), i64> {
     let _ = addr.checked_add(len as u64).ok_or(-14i64)?;
     let ttbr0_from_task = {
@@ -542,6 +561,41 @@ fn map_audio_error(err: crate::audio::AudioError) -> i64 {
         crate::audio::AudioError::HardwareDisabled => -19,
         crate::audio::AudioError::FocusDenied | crate::audio::AudioError::DeviceBusy => -16,
         crate::audio::AudioError::BufferOverflow => -11,
+    }
+}
+
+/// Maps a ring-3 OTA layer error onto this kernel's errno vocabulary.
+///
+/// WHY THE CODES ARE THIS KERNEL'S AND NOT x86's: the SDK binds the OTA syscall
+/// numbers architecture-neutrally and treats any negative return as an error,
+/// so the number space is free; this dispatcher answers in the errno style the
+/// rest of this file uses (-13 EACCES, -22 EINVAL, ...), and a caller that
+/// needs the taxonomy reads the distinction, not the number. The x86 kernel's
+/// `SyscallResult` codes (-1 PermissionDenied, -11 IntegrityViolation, ...) are
+/// its own; a future cross-architecture daemon will see per-architecture codes
+/// and must not assume one numbering.
+///
+/// The mapping, decision by decision:
+///   * `NoDevice` -> -19 ENODEV: the path does not exist on this device.
+///   * `NotCommitted` -> -2 ENOENT: the media holds no committed state yet.
+///   * package refusals (invalid / untrusted / too old / the post-quantum
+///     fail-closed refusal) -> -77 EBADMSG: the package's integrity or trust
+///     could not be established.
+///   * state conflicts (trial in progress, no rollback target) -> -22 EINVAL,
+///     mirroring x86's `InvalidArguments` for the same two decisions.
+///   * `PersistenceFailed` -> -5 EIO: a durable read or write did not reach
+///     the media.
+fn map_ring3_ota_error(err: crate::ota::Ring3OtaError) -> i64 {
+    use crate::ota::Ring3OtaError;
+    match err {
+        Ring3OtaError::NoDevice => -19,
+        Ring3OtaError::NotCommitted => -2,
+        Ring3OtaError::InvalidPackage
+        | Ring3OtaError::UntrustedPublisher
+        | Ring3OtaError::VersionTooOld
+        | Ring3OtaError::PqEnvelopeUnsupported => -77,
+        Ring3OtaError::NoTrialSlot | Ring3OtaError::NoRollbackTarget => -22,
+        Ring3OtaError::PersistenceFailed => -5,
     }
 }
 
@@ -2716,6 +2770,184 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
             }
 
             receiver_vaddr as i64
+        }
+        SYS_OTA_GET_STATE => {
+            // OtaGetState: a0 = out_ptr, a1 = out_len (>= 512).
+            // Reads the durable A/B metadata record off the journal-bound
+            // device's qemu-virt OTA region. Read-only: the question is what
+            // the media holds, and asking does not change it.
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::OtaUpdateManagement, Rights::READ)
+                .is_err()
+            {
+                return -13; // -EACCES: zero ambient authority
+            }
+            let out_len = a1 as usize;
+            if a0 == 0 || out_len < interos_ota::state::META_RECORD_SIZE {
+                return -22; // -EINVAL
+            }
+            let record = match crate::ota::ring3_read_ota_state() {
+                Ok(record) => record,
+                Err(err) => return map_ring3_ota_error(err),
+            };
+            let encoded = record.encode();
+            if copy_to_user(a0, &encoded).is_err() {
+                return -14; // -EFAULT
+            }
+            encoded.len() as i64
+        }
+        SYS_OTA_CHECK_PUBLISHER => {
+            // OtaCheckPublisher: a0 = pubkey_ptr, a1 = pubkey_len (32).
+            // Answers whether this device trusts an Ed25519 update publisher.
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::OtaUpdateManagement, Rights::READ)
+                .is_err()
+            {
+                return -13; // -EACCES
+            }
+            if a1 != 32 {
+                return -22; // -EINVAL: a publisher key is 32 bytes
+            }
+            let mut pubkey = [0u8; 32];
+            if copy_from_user(&mut pubkey, a0, 32).is_err() {
+                return -14; // -EFAULT
+            }
+            i64::from(crate::ota::ring3_check_publisher(&pubkey))
+        }
+        SYS_OTA_STAGE_PACKAGE => {
+            // OtaStagePackage: a0 = pkg_ptr, a1 = pkg_len, a2 = expected_board,
+            // a3 = expected_arch, a4 = out_info_ptr.
+            // Verifies the package and writes it ONLY to the inactive slot.
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::OtaUpdateManagement, Rights::WRITE)
+                .is_err()
+            {
+                return -13; // -EACCES
+            }
+            let len = match usize::try_from(a1) {
+                Ok(len) if len != 0 && len <= crate::ota::MAX_RING3_OTA_PACKAGE_BYTES => len,
+                _ => return -22, // -EINVAL
+            };
+            let board = match u32::try_from(a2) {
+                Ok(board) => board,
+                Err(_) => return -22,
+            };
+            let arch = match u32::try_from(a3) {
+                Ok(arch) => arch,
+                Err(_) => return -22,
+            };
+            // Bind OTA board & architecture strictly to device-owned
+            // configuration, never trusting caller-supplied claims. Reject
+            // non-zero caller claims that disagree.
+            if (board != 0 && board != crate::ota::DEVICE_BOARD_ID)
+                || (arch != 0 && arch != crate::ota::DEVICE_ARCH_ID)
+            {
+                return -77; // -EBADMSG: the caller claims a device this is not
+            }
+            let mut pkg = alloc::vec![0u8; len];
+            if copy_from_user(&mut pkg, a0, len).is_err() {
+                return -14; // -EFAULT
+            }
+            let (slot, version) = match crate::ota::ring3_stage_verified_package(&pkg) {
+                Ok(pair) => pair,
+                Err(err) => return map_ring3_ota_error(err),
+            };
+            if a4 != 0 {
+                let mut info = [0u8; 8];
+                info[0..4].copy_from_slice(&(slot.index() as u32).to_le_bytes());
+                info[4..8].copy_from_slice(&version.to_le_bytes());
+                if copy_to_user(a4, &info).is_err() {
+                    return -14; // -EFAULT
+                }
+            }
+            slot.index() as i64
+        }
+        SYS_OTA_CONFIRM_TRIAL => {
+            // OtaConfirmTrial: confirms an active `Testing` trial slot as
+            // `Valid` after its payload has been re-verified against the
+            // digest the media names. Returns 1 when a trial was promoted.
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::OtaUpdateManagement, Rights::WRITE)
+                .is_err()
+            {
+                return -13; // -EACCES
+            }
+            match crate::ota::ring3_confirm_trial_boot() {
+                Ok(confirmed) => i64::from(confirmed),
+                Err(err) => map_ring3_ota_error(err),
+            }
+        }
+        SYS_OTA_ROLLBACK_SLOT => {
+            // OtaRollbackSlot: rolls back from the active slot to the
+            // alternate `Valid` slot when the anti-rollback floor permits.
+            // Returns the new active slot index.
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::OtaUpdateManagement, Rights::WRITE)
+                .is_err()
+            {
+                return -13; // -EACCES
+            }
+            match crate::ota::ring3_rollback_slot() {
+                Ok(slot) => slot.index() as i64,
+                Err(err) => map_ring3_ota_error(err),
+            }
+        }
+        SYS_OTA_PACKAGE_ADMITTED => {
+            // OtaPackageAdmitted: a0 = pkg_ptr, a1 = pkg_len.
+            // Returns the package version when the device would admit it, and
+            // 0 when the device's own policy refuses it.
+            //
+            // WHY A REFUSAL IS A VERDICT AND NOT AN ERROR: the question is
+            // whether the device would admit this package, and "no" is an
+            // answer. An error is reserved for a question that could not be
+            // answered at all, which is what a failure to reach the durable
+            // state is. And why the staging path is not used for the answer:
+            // staging writes to the media, and a question must not change what
+            // is on the media.
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::OtaUpdateManagement, Rights::READ)
+                .is_err()
+            {
+                return -13; // -EACCES
+            }
+            let len = match usize::try_from(a1) {
+                Ok(len) if len != 0 && len <= crate::ota::MAX_RING3_OTA_PACKAGE_BYTES => len,
+                _ => return -22, // -EINVAL
+            };
+            let mut pkg = alloc::vec![0u8; len];
+            if copy_from_user(&mut pkg, a0, len).is_err() {
+                return -14; // -EFAULT
+            }
+            match crate::ota::ring3_package_admitted(&pkg) {
+                Ok(version) => version as i64,
+                Err(crate::ota::Ring3OtaError::PersistenceFailed) => -5,
+                Err(crate::ota::Ring3OtaError::NoDevice) => -19,
+                Err(_) => 0, // the device refuses: a verdict, not an error
+            }
         }
         SYS_WINDOW_LIST => {
             let (_caller_pid, caps) = match get_caller_identity_and_caps() {

@@ -14,6 +14,21 @@ use crate::capability::{CapabilityTable, CapabilityType, Rights};
 use crate::crypto::{constant_time_eq_32, sha256, verify_ed25519_signature};
 use alloc::vec::Vec;
 
+// Imports for the ring-3 OTA layer at the bottom of this file (the
+// `interos-ota`-backed path). They are kept apart from the `INTR_OTA` engine's
+// imports above so a reader can tell the two layers apart at a glance; the
+// names that collide with the engine's own (`OtaStore`, `SlotStatus`) are not
+// imported bare here and are written fully qualified inside the ring-3 code.
+use interos_ota::package::{PackageManifest, PACKAGE_IMAGE_OFFSET};
+use interos_ota::state::{MetadataRecord, OtaState, Slot};
+use interos_ota::store::{
+    BlockDevice as OtaBlockDevice, BlockDeviceOtaStore, BlockError, Layout,
+    // WHY aliased: this file's own `INTR_OTA` engine declares a trait of the
+    // same name. The alias only names the import; the trait's methods resolve
+    // on the store either way.
+    OtaStore as InterosOtaStore,
+};
+
 /// OTA Package Header Magic: "INTR_OTA"
 pub const OTA_MAGIC: [u8; 8] = *b"INTR_OTA";
 
@@ -492,6 +507,634 @@ impl<S: OtaStore> OtaManager<S> {
     }
 }
 
+// ============================================================================
+// RING-3 OTA PATH — the `interos-ota`-backed layer (parity increment #1b)
+// ============================================================================
+//
+// WHAT THIS LAYER IS: the AArch64 half of the ring-3 OTA surface the x86 kernel
+// exposes (`kernel/src/ota.rs`): the durable A/B state read, the read-only
+// admission query, the staging / trial-confirmation / rollback path, and the
+// publisher trust query, all built on the architecture-neutral
+// `interos_ota` crate — the same state machine, slot store, package format and
+// policy the x86 kernel and the host tool (`crates/ota-qemu-tool`) run. A
+// package the host stages and a package this kernel admits are therefore checked
+// by one set of rules, not two that can drift.
+//
+// WHAT THIS LAYER IS NOT: it is not the `INTR_OTA` `OtaManager` engine above.
+// The two are separate: the engine keeps its own header format, its own slot
+// table and its own boot self-test (`main.rs` section 26, which pins the
+// anti-rollback and watchdog behaviour over a `MemoryOtaStore`), and retiring
+// it in favour of this layer is a deliberate later change, not this one. This
+// layer touches the durable qemu-virt OTA region on the virtio-blk data device
+// the kernel-core journal is bound to — a region proven non-overlapping with
+// the journal tail (`crates/interos-ota/src/store.rs`,
+// `QEMU_VIRT_OTA_BASE_LBA`), so an OTA write can never reach a journal record.
+//
+// THE HONEST BOUNDARY, stated once: a kernel that starts after the boot
+// decision cannot own it. This layer reports and shapes what the media holds
+// and answers the device's admission questions; the guest boot-stage slot
+// selection that would make a staged slot actually boot on AArch64 is
+// follow-up work, and nothing here may be described as boot selection.
+
+/// The device's own OTA board identity (not caller-configurable).
+///
+/// The qemu-virt AArch64 board: one virtio-blk data disk carrying the
+/// kernel-core journal and this kernel's OTA region. A package for this device
+/// names this board together with [`DEVICE_ARCH_ID`].
+pub const DEVICE_BOARD_ID: u32 = interos_ota::package::BOARD_QEMU_VIRT_AARCH64;
+
+/// The device's own OTA target architecture identity (not caller-configurable).
+pub const DEVICE_ARCH_ID: u32 = interos_ota::package::ARCH_AARCH64;
+
+/// The largest package the ring-3 syscalls accept, in bytes.
+///
+/// WHY THE SAME BOUND AS x86: the SDK binds the OTA syscall numbers
+/// architecture-neutrally, and a caller should not have to know which kernel it
+/// is on to pass the same maximum. The bound is a syscall-argument bound, not a
+/// media bound: the slot store refuses a package that does not fit the slot
+/// (`SlotContentTooLarge`), which on this board is 16 MiB.
+pub const MAX_RING3_OTA_PACKAGE_BYTES: usize = 16 * 1024 * 1024 + 512;
+
+/// Narrow error returned by kernel-mediated Ring-3 OTA operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ring3OtaError {
+    /// No block device is bound, so the media cannot be read or written.
+    NoDevice,
+    /// The media holds no committed A/B state (a fresh device).
+    NotCommitted,
+    /// The package is not a package this device can attribute or accept.
+    InvalidPackage,
+    /// The package's publisher signature verifies, but this device does not
+    /// trust that publisher for updates.
+    UntrustedPublisher,
+    /// The package's version is below the anti-rollback floor the durable
+    /// state records, or is not newer than every version the device accepted.
+    VersionTooOld,
+    /// The active slot is on a trial; staging another candidate would retire
+    /// the only rollback slot until the trial is resolved.
+    NoTrialSlot,
+    /// No alternate slot meets the version floor, so there is nothing to roll
+    /// back to.
+    NoRollbackTarget,
+    /// A durable read or write did not reach the media.
+    PersistenceFailed,
+    /// The package presents a post-quantum claim — a trailing signature
+    /// envelope, or the device holds a post-quantum update root — and this
+    /// kernel build cannot verify the post-quantum half on the constrained
+    /// calling stack.
+    ///
+    /// WHY THIS IS A DISTINCT REFUSAL AND NOT A FALLBACK: the ML-DSA verifier
+    /// needs far more stack than a kernel task's 16 KiB stack provides (the x86
+    /// kernel's own measurement of the verifier's peak stack is documented in
+    /// `kernel/src/crypto/signature_envelope.rs`), so running it from a syscall
+    /// would overflow the stack. The device therefore fails closed: a package
+    /// whose acceptance depends on a post-quantum signature is refused, and the
+    /// classical signature is never accepted as a substitute for the half that
+    /// is missing. Accepting hybrid packages on AArch64 needs the verifier to
+    /// run on a deep stack; that execution path is follow-up work.
+    PqEnvelopeUnsupported,
+}
+
+impl Ring3OtaError {
+    /// The refusal, in a stable greppable token.
+    ///
+    /// WHY THE TOKENS ARE STABLE: the boot self-test and the QEMU verifiers
+    /// read these off the serial console; a token that changes with a rename
+    /// would silently turn a pinned assertion into a miss.
+    pub fn reason_token(&self) -> &'static str {
+        match self {
+            Ring3OtaError::NoDevice => "no_device",
+            Ring3OtaError::NotCommitted => "not_committed",
+            Ring3OtaError::InvalidPackage => "invalid_package",
+            Ring3OtaError::UntrustedPublisher => "untrusted_publisher",
+            Ring3OtaError::VersionTooOld => "version_too_old",
+            Ring3OtaError::NoTrialSlot => "no_trial_slot",
+            Ring3OtaError::NoRollbackTarget => "no_rollback_target",
+            Ring3OtaError::PersistenceFailed => "persistence_failed",
+            Ring3OtaError::PqEnvelopeUnsupported => "pq_verification_unavailable",
+        }
+    }
+}
+
+/// The number of Ed25519 update publisher keys this registry holds.
+pub const MAX_UPDATE_KEYS: usize = 4;
+
+/// The number of post-quantum update trust roots this registry holds.
+pub const MAX_UPDATE_PQ_ROOTS: usize = 4;
+
+/// One post-quantum update trust root: the key identifier it is filed under and
+/// the signature-scheme identifier it was installed for.
+///
+/// WHY THE PUBLIC KEY BYTES ARE NOT STORED HERE: the only decision this registry
+/// feeds on AArch64 today is "does this device hold a post-quantum update
+/// root" — the fail-closed branch of [`admit_package`]. The root's bytes are
+/// needed only to verify a post-quantum signature, and this build does not run
+/// that verification (see [`Ring3OtaError::PqEnvelopeUnsupported`]); when hybrid
+/// acceptance lands, the root store grows the public key with it.
+#[derive(Debug, Clone, Copy)]
+pub struct PqUpdateRootRef {
+    /// The key identifier the root is filed under (`SHA-256` of the public key,
+    /// the same identifier a hybrid envelope names).
+    pub key_id: [u8; 32],
+    /// The signature-scheme identifier the root was installed for, in the
+    /// envelope's algorithm identifier space (2 = ML-DSA-65).
+    pub algorithm_id: u16,
+}
+
+/// The device's update trust registry: the Ed25519 publisher keys this device
+/// trusts for updates, and the post-quantum update roots it holds.
+///
+/// WHY THIS IS SMALL AND RAM-ONLY IN THIS SLICE: the x86 registry is journal-
+/// backed and carries revocation state (`kernel/src/package/revocation.rs`).
+/// This AArch64 registry holds only what the ring-3 path decides on — publisher
+/// trust and the presence of a post-quantum root — and it lives in RAM, so a
+/// reboot withdraws what was provisioned. Durable provisioning (a journal kind
+/// and an operator channel) is follow-up work; until it lands, nothing may
+/// claim an AArch64 trust root survives a power cycle.
+#[derive(Debug)]
+pub struct OtaUpdateTrust {
+    update_keys: [Option<[u8; 32]>; MAX_UPDATE_KEYS],
+    pq_roots: [Option<PqUpdateRootRef>; MAX_UPDATE_PQ_ROOTS],
+}
+
+impl OtaUpdateTrust {
+    /// An empty registry: no publisher trusted, no post-quantum root held.
+    pub const fn new() -> Self {
+        Self {
+            update_keys: [None, None, None, None],
+            pq_roots: [None, None, None, None],
+        }
+    }
+
+    /// Whether `key` is a trusted Ed25519 update publisher.
+    pub fn is_update_key_trusted(&self, key: &[u8; 32]) -> bool {
+        self.update_keys
+            .iter()
+            .flatten()
+            .any(|trusted| constant_time_eq_32(trusted, key))
+    }
+
+    /// Whether the device holds at least one post-quantum update root.
+    pub fn has_update_pq_roots(&self) -> bool {
+        self.pq_roots.iter().flatten().next().is_some()
+    }
+
+    /// The number of post-quantum update roots held.
+    pub fn update_pq_root_count(&self) -> usize {
+        self.pq_roots.iter().flatten().count()
+    }
+
+    /// Installs an Ed25519 update publisher key. Returns `false` when the
+    /// registry is full or the key is already installed.
+    pub fn provision_update_key(&mut self, key: &[u8; 32]) -> bool {
+        if self.is_update_key_trusted(key) {
+            return false;
+        }
+        for slot in self.update_keys.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(*key);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Installs a post-quantum update trust root. Returns `false` when the
+    /// registry is full or a root with the same identifier is already installed.
+    pub fn provision_update_pq_root(
+        &mut self,
+        key_id: &[u8; 32],
+        algorithm_id: u16,
+    ) -> bool {
+        for root in self.pq_roots.iter().flatten() {
+            if constant_time_eq_32(&root.key_id, key_id) {
+                return false;
+            }
+        }
+        for slot in self.pq_roots.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(PqUpdateRootRef {
+                    key_id: *key_id,
+                    algorithm_id,
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Withdraws every key and root. Used by the boot self-test so the
+    /// registry's state is a known quantity within one boot.
+    pub fn clear(&mut self) {
+        self.update_keys = [None, None, None, None];
+        self.pq_roots = [None, None, None, None];
+    }
+}
+
+/// The device's update trust registry.
+pub static OTA_UPDATE_TRUST: spin::Mutex<OtaUpdateTrust> =
+    spin::Mutex::new(OtaUpdateTrust::new());
+
+/// The journal-bound block device, presented to the OTA store through the
+/// crate's narrow block contract.
+///
+/// WHY AN ADAPTER AND NOT THE CRATE'S TRAIT DIRECTLY: `interos_ota` is
+/// `no_std` and dependency-free on purpose, so it declares its own four sector
+/// operations rather than depending on the kernel-core storage tree. The
+/// kernel-core `BlockDevice` and the crate's `BlockDevice` are the same shape
+/// over the same 512-byte sectors; this adapter is where the two meet, and it
+/// maps the error vocabularies so a journal-side `DeviceFault` never reaches
+/// the store wearing a different name.
+struct Ring3Device<'a> {
+    inner: &'a mut (dyn interos_kernel_core::storage::BlockDevice + Send),
+}
+
+fn map_ring3_block_error(
+    err: interos_kernel_core::storage::BlockDeviceError,
+) -> BlockError {
+    match err {
+        interos_kernel_core::storage::BlockDeviceError::DeviceNotFound => {
+            BlockError::DeviceNotFound
+        }
+        interos_kernel_core::storage::BlockDeviceError::LbaOutOfRange => {
+            BlockError::LbaOutOfRange
+        }
+        interos_kernel_core::storage::BlockDeviceError::WriteError => {
+            BlockError::WriteError
+        }
+        _ => BlockError::ReadError,
+    }
+}
+
+impl OtaBlockDevice for Ring3Device<'_> {
+    fn read_sector(
+        &mut self,
+        lba: u32,
+        buf: &mut [u8; interos_ota::state::SECTOR_SIZE],
+    ) -> Result<(), BlockError> {
+        self.inner.read_sector(lba, buf).map_err(map_ring3_block_error)
+    }
+
+    fn write_sector(
+        &mut self,
+        lba: u32,
+        buf: &[u8; interos_ota::state::SECTOR_SIZE],
+    ) -> Result<(), BlockError> {
+        self.inner
+            .write_sector(lba, buf)
+            .map_err(map_ring3_block_error)
+    }
+
+    fn sector_count(&self) -> u32 {
+        self.inner.sector_count()
+    }
+
+    fn flush(&mut self) -> Result<(), BlockError> {
+        // WHY the default is carried through: the virtio-blk transport this
+        // device binds completes a write in the command's status, exactly as
+        // the SDHCI binding documents (`storage.rs`), and reports no separate
+        // cache flush. Inventing one here would tell the store its bytes
+        // reached media through a step that never ran.
+        self.inner.flush().map_err(map_ring3_block_error)
+    }
+}
+
+/// Maps a store-level error onto the ring-3 vocabulary.
+///
+/// WHY `DeviceNotFound` IS ITS OWN ANSWER: "no device is bound" and "the device
+/// failed mid-operation" are different facts for a caller — the first says the
+/// path does not exist on this device, the second says it exists and did not
+/// work — and folding them together would let a missing device look like I/O
+/// trouble worth retrying.
+fn map_ring3_store_error(err: interos_ota::state::OtaError) -> Ring3OtaError {
+    match err {
+        interos_ota::state::OtaError::DeviceNotFound => Ring3OtaError::NoDevice,
+        _ => Ring3OtaError::PersistenceFailed,
+    }
+}
+
+/// Runs `f` against the journal-bound device over the qemu-virt OTA region.
+///
+/// WHY THE DEVICE IS TAKEN OUT AND PUT BACK: the same shape as the x86
+/// staging path (`kernel/src/ota.rs`, `with_staging_device`) — the binding is
+/// emptied for the duration of one operation so no journal commit can interleave
+/// a write with the OTA operation, and restored unconditionally afterwards.
+fn with_ring3_device<T>(
+    f: impl FnOnce(Ring3Device<'_>, Layout) -> Result<T, Ring3OtaError>,
+) -> Result<T, Ring3OtaError> {
+    let layout = Layout::qemu_virt_ota_region();
+    match interos_kernel_core::storage::persistent::with_exclusive_block_device(|drive| {
+        f(Ring3Device { inner: drive }, layout)
+    }) {
+        Some(result) => result,
+        None => Err(Ring3OtaError::NoDevice),
+    }
+}
+
+/// Reads the current durable `MetadataRecord` from an OTA block device.
+pub fn read_ota_state_on_device<D: OtaBlockDevice>(
+    device: D,
+    layout: Layout,
+) -> Result<MetadataRecord, Ring3OtaError> {
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    let state = store
+        .load()
+        .map_err(map_ring3_store_error)?
+        .ok_or(Ring3OtaError::NotCommitted)?;
+    Ok(MetadataRecord {
+        generation: store.next_generation(),
+        state,
+    })
+}
+
+/// The device's own answer to "would this device admit this package?".
+///
+/// WHY THE DECISION IS MADE ONCE AND ASKED TWICE: as on x86, the staging path
+/// and the read-only query must not be able to disagree about what the device
+/// admits, so both go through this one function. The anti-rollback floor is
+/// derived from the durable state here, never passed in by a caller: there is
+/// one state and one floor.
+fn admit_package(
+    current: &OtaState,
+    package: &[u8],
+    expected_board: u32,
+    expected_arch: u32,
+    is_trusted: impl Fn(&[u8; 32]) -> bool,
+) -> Result<PackageManifest, Ring3OtaError> {
+    let min_version = current.version_floor.max(1);
+    let manifest = interos_ota::package::verify_package(
+        package,
+        expected_board,
+        expected_arch,
+        min_version,
+        |key, signature, signed| {
+            // WHY the argument order differs from x86's seam: this kernel's
+            // verifier takes (message, key, signature).
+            verify_ed25519_signature(signed, key, signature) && is_trusted(key)
+        },
+    )
+    .map_err(|err| match err {
+        interos_ota::package::PackageError::VersionTooOld { .. } => {
+            Ring3OtaError::VersionTooOld
+        }
+        interos_ota::package::PackageError::SignatureInvalid => {
+            // WHY the distinction is drawn here: a signature that does not
+            // verify says nothing about who the publisher is, but a signature
+            // that does verify under an untrusted key is a different refusal
+            // than garbage bytes, and a caller that is told the wrong one is
+            // told the wrong thing about what to fix.
+            if let Ok(m) = PackageManifest::decode(package) {
+                if verify_ed25519_signature(
+                    &m.signed_bytes(),
+                    &m.publisher_key,
+                    &m.signature,
+                ) && !is_trusted(&m.publisher_key)
+                {
+                    return Ring3OtaError::UntrustedPublisher;
+                }
+            }
+            Ring3OtaError::InvalidPackage
+        }
+        _ => Ring3OtaError::InvalidPackage,
+    })?;
+
+    if !interos_ota::policy::accepts_version(current, manifest.version) {
+        return Err(Ring3OtaError::VersionTooOld);
+    }
+
+    // The post-quantum branch, fail-closed on this architecture. A package that
+    // carries a trailing signature envelope, or a device that holds a
+    // post-quantum update root, requires both a classical and a post-quantum
+    // signature under the device's own policy; this build cannot run the
+    // post-quantum verification on the constrained calling stack (see
+    // `Ring3OtaError::PqEnvelopeUnsupported`), so the package is refused and
+    // the classical signature is never accepted as a substitute. This is the
+    // same guarantee the x86 hybrid path gives — a classical-only package on a
+    // device holding a PQ root is refused — reached by failing closed instead
+    // of by verifying the missing half.
+    let image_end = PACKAGE_IMAGE_OFFSET
+        .checked_add(manifest.image_len as usize)
+        .ok_or(Ring3OtaError::InvalidPackage)?;
+    let trailing = package.get(image_end..).unwrap_or(&[]);
+    if OTA_UPDATE_TRUST.lock().has_update_pq_roots() || !trailing.is_empty() {
+        return Err(Ring3OtaError::PqEnvelopeUnsupported);
+    }
+
+    Ok(manifest)
+}
+
+/// SHA-256 of a package or of any other byte string.
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    sha256(data)
+}
+
+/// Asks whether the device would admit this package, without staging it.
+///
+/// WHY THE STAGING PATH IS NOT USED FOR THE ANSWER: staging writes to the
+/// media, and a question must not change what is on the media.
+pub fn package_admitted_on_device<D: OtaBlockDevice>(
+    device: D,
+    layout: Layout,
+    package: &[u8],
+    is_trusted: impl Fn(&[u8; 32]) -> bool,
+) -> Result<u32, Ring3OtaError> {
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    let current = store
+        .load()
+        .map_err(map_ring3_store_error)?
+        .unwrap_or_else(|| OtaState::initial(1));
+    let manifest =
+        admit_package(&current, package, DEVICE_BOARD_ID, DEVICE_ARCH_ID, is_trusted)?;
+    Ok(manifest.version)
+}
+
+/// Verifies a signed OTA package and writes it ONLY to the inactive slot on
+/// `device`, then promotes that slot to `Testing` with trial attempts armed.
+pub fn stage_verified_package_on_device<D: OtaBlockDevice>(
+    device: D,
+    layout: Layout,
+    package: &[u8],
+    expected_board: u32,
+    expected_arch: u32,
+    is_trusted: impl Fn(&[u8; 32]) -> bool,
+) -> Result<(Slot, u32), Ring3OtaError> {
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    let current = store
+        .load()
+        .map_err(map_ring3_store_error)?
+        .unwrap_or_else(|| OtaState::initial(1));
+
+    let manifest = admit_package(
+        &current,
+        package,
+        expected_board,
+        expected_arch,
+        is_trusted,
+    )?;
+
+    // WHY THE PACKAGE IS WRITTEN WHOLE: the media is re-read and verified as a
+    // package — header, image and any envelope attached after the image — so
+    // the staged-slot bytes and the bytes a later verification pass checks are
+    // one thing or nothing. A slot that held only the raw image would be
+    // refused as "not a package" by every reader that follows the format.
+    if current.active().status == interos_ota::state::SlotStatus::Testing {
+        // The active slot is on a trial. Staging another candidate would
+        // retire the only rollback slot until the trial is resolved, so the
+        // kernel refuses the write rather than blindside the rollback path.
+        return Err(Ring3OtaError::NoTrialSlot);
+    }
+    let target_slot = match current.active_slot {
+        Slot::SlotA => Slot::SlotB,
+        Slot::SlotB => Slot::SlotA,
+    };
+
+    store
+        .write_slot(target_slot, package)
+        .map_err(|_| Ring3OtaError::PersistenceFailed)?;
+
+    let staged = interos_ota::policy::stage_candidate(
+        &current,
+        target_slot,
+        manifest.version,
+        package.len() as u32,
+        sha256_bytes(package),
+    );
+    let testing = interos_ota::policy::promote_to_testing(&staged, target_slot);
+    store
+        .save(&testing)
+        .map_err(|_| Ring3OtaError::PersistenceFailed)?;
+
+    Ok((target_slot, manifest.version))
+}
+
+/// Confirms a `Testing` trial slot on `device`, returning `true` if a trial was
+/// promoted to `Valid`.
+///
+/// WHY THE PAYLOAD IS RE-HASHED BEFORE PROMOTION: a record alone never marks a
+/// slot valid (store invariant I4). The bytes on the media are re-read and
+/// compared against the digest the metadata names; a slot whose bytes do not
+/// match is marked `Corrupted` and the confirmation refused. A confirmation
+/// whose durable save fails poisons the slot to `Unverified` first, so a failed
+/// confirmation can only ever stop a boot, never start one.
+pub fn confirm_trial_boot_on_device<D: OtaBlockDevice>(
+    device: D,
+    layout: Layout,
+) -> Result<bool, Ring3OtaError> {
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    let Some(state) = store.load().map_err(map_ring3_store_error)? else {
+        return Ok(false);
+    };
+    let active = state.active_slot;
+    let meta = *state.slot(active);
+    if meta.status != interos_ota::state::SlotStatus::Testing {
+        return Ok(false);
+    }
+    if meta.content_len == 0 {
+        let corrupted = interos_ota::policy::mark_corrupted(&state, active);
+        let _ = store.save(&corrupted);
+        return Err(Ring3OtaError::PersistenceFailed);
+    }
+    match interos_ota::store::verify_slot_against(
+        store.device_mut(),
+        &layout,
+        active,
+        meta.content_len,
+        &meta.content_digest,
+    ) {
+        Ok(Some(_)) => {}
+        _ => {
+            let corrupted = interos_ota::policy::mark_corrupted(&state, active);
+            let _ = store.save(&corrupted);
+            return Err(Ring3OtaError::PersistenceFailed);
+        }
+    }
+    let valid = interos_ota::policy::promote_to_valid(&state, active);
+    match store.save(&valid) {
+        Ok(()) => Ok(true),
+        Err(_) => {
+            let poison = interos_ota::policy::mark_unverified(&state, active);
+            let _ = store.save(&poison);
+            Err(Ring3OtaError::PersistenceFailed)
+        }
+    }
+}
+
+/// Rolls back from the current active slot to the alternate `Valid` slot when
+/// permitted by the anti-rollback version floor.
+pub fn rollback_slot_on_device<D: OtaBlockDevice>(
+    device: D,
+    layout: Layout,
+) -> Result<Slot, Ring3OtaError> {
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    let current = store
+        .load()
+        .map_err(map_ring3_store_error)?
+        .ok_or(Ring3OtaError::NotCommitted)?;
+    let fallback = match current.active_slot {
+        Slot::SlotA => Slot::SlotB,
+        Slot::SlotB => Slot::SlotA,
+    };
+    if !interos_ota::policy::is_bootable_against_floor(&current, fallback) {
+        return Err(Ring3OtaError::NoRollbackTarget);
+    }
+    let demoted = interos_ota::policy::mark_unverified(&current, current.active_slot);
+    let mut rolled = interos_ota::policy::promote_to_valid(&demoted, fallback);
+    rolled.active_slot = fallback;
+    store
+        .save(&rolled)
+        .map_err(|_| Ring3OtaError::PersistenceFailed)?;
+    Ok(fallback)
+}
+
+/// Ring-3 syscall backend: reads durable OTA metadata from the journal-bound
+/// device's qemu-virt OTA region.
+pub fn ring3_read_ota_state() -> Result<MetadataRecord, Ring3OtaError> {
+    with_ring3_device(|device, layout| read_ota_state_on_device(device, layout))
+}
+
+/// Ring-3 syscall backend: asks whether the device would admit this package.
+///
+/// WHY THE STAGING PATH IS NOT USED FOR THE ANSWER: staging writes to the
+/// media, and a question must not change what is on the media.
+pub fn ring3_package_admitted(package: &[u8]) -> Result<u32, Ring3OtaError> {
+    with_ring3_device(|device, layout| {
+        package_admitted_on_device(device, layout, package, |key| {
+            OTA_UPDATE_TRUST.lock().is_update_key_trusted(key)
+        })
+    })
+}
+
+/// Ring-3 syscall backend: verifies and stages a signed OTA package into the
+/// inactive slot strictly against the device-owned board, architecture,
+/// publisher trust registry, and anti-rollback floor.
+pub fn ring3_stage_verified_package(package: &[u8]) -> Result<(Slot, u32), Ring3OtaError> {
+    with_ring3_device(|device, layout| {
+        stage_verified_package_on_device(
+            device,
+            layout,
+            package,
+            DEVICE_BOARD_ID,
+            DEVICE_ARCH_ID,
+            |key| OTA_UPDATE_TRUST.lock().is_update_key_trusted(key),
+        )
+    })
+}
+
+/// Ring-3 syscall backend: confirms a `Testing` trial boot durably.
+pub fn ring3_confirm_trial_boot() -> Result<bool, Ring3OtaError> {
+    with_ring3_device(|device, layout| confirm_trial_boot_on_device(device, layout))
+}
+
+/// Ring-3 syscall backend: rolls back to the alternate `Valid` slot.
+pub fn ring3_rollback_slot() -> Result<Slot, Ring3OtaError> {
+    with_ring3_device(|device, layout| rollback_slot_on_device(device, layout))
+}
+
+/// Ring-3 syscall backend: queries the publisher trust registry.
+pub fn ring3_check_publisher(key: &[u8; 32]) -> bool {
+    OTA_UPDATE_TRUST.lock().is_update_key_trusted(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,5 +1274,369 @@ mod tests {
         assert_eq!(mgr2.active_slot, PartitionSlot::SlotB);
         assert_eq!(mgr2.slot_b.boot_tries_left, 2);
         assert_eq!(mgr2.slot_b.status, SlotStatus::Testing);
+    }
+}
+
+#[cfg(test)]
+mod ring3_tests {
+    //! Cases for the ring-3 OTA layer. They run the same layer the syscalls
+    //! dispatch into, over an in-memory block device, with the compact layout
+    //! the crate's own host tests use; the qemu-virt geometry itself is pinned
+    //! separately by `ring3_layer_names_the_qemu_virt_geometry`.
+    //!
+    //! WHY ONE MUTEX GUARDS THEM ALL: the post-quantum branch of the admission
+    //! decision reads the process-wide trust registry, so a case that
+    //! provisions a root there changes what every other case would be answered.
+    //! Serialising the cases is what makes each one's answer about its own
+    //! arrangement and not about a sibling's.
+
+    use super::*;
+    use alloc::vec;
+    use interos_ota::package::{build_package, ARCH_AARCH64, BOARD_QEMU_VIRT_AARCH64};
+    use interos_ota::state::SlotStatus as DurableSlotStatus;
+
+    struct MemBlockDev {
+        sectors: Vec<[u8; 512]>,
+    }
+
+    impl MemBlockDev {
+        fn new(count: usize) -> Self {
+            Self {
+                sectors: vec![[0u8; 512]; count],
+            }
+        }
+    }
+
+    impl OtaBlockDevice for &mut MemBlockDev {
+        fn read_sector(
+            &mut self,
+            lba: u32,
+            buf: &mut [u8; 512],
+        ) -> Result<(), BlockError> {
+            let s = self.sectors.get(lba as usize).ok_or(BlockError::LbaOutOfRange)?;
+            buf.copy_from_slice(s);
+            Ok(())
+        }
+
+        fn write_sector(
+            &mut self,
+            lba: u32,
+            buf: &[u8; 512],
+        ) -> Result<(), BlockError> {
+            let s = self
+                .sectors
+                .get_mut(lba as usize)
+                .ok_or(BlockError::LbaOutOfRange)?;
+            s.copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn sector_count(&self) -> u32 {
+            self.sectors.len() as u32
+        }
+
+        fn flush(&mut self) -> Result<(), BlockError> {
+            Ok(())
+        }
+    }
+
+    static RING3_TEST_MUTEX: spin::Mutex<()> = spin::Mutex::new(());
+
+    fn compact_layout() -> Layout {
+        Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        }
+    }
+
+    fn signed_pkg(seed: &[u8; 32], version: u32, image: &[u8]) -> (Vec<u8>, [u8; 32]) {
+        let sk = ed25519_dalek::SigningKey::from_bytes(seed);
+        let pk: [u8; 32] = sk.verifying_key().to_bytes();
+        let mut manifest = PackageManifest::for_image(
+            image,
+            BOARD_QEMU_VIRT_AARCH64,
+            ARCH_AARCH64,
+            version,
+            pk,
+        );
+        use ed25519_dalek::Signer;
+        let sig = sk.sign(&manifest.signed_bytes());
+        manifest = manifest.with_signature(sig.to_bytes());
+        (build_package(&manifest, image), pk)
+    }
+
+    #[test]
+    fn ring3_layer_names_the_qemu_virt_geometry() {
+        // The device identity and the geometry are the crate's, not literals
+        // this file could drift with.
+        assert_eq!(DEVICE_BOARD_ID, BOARD_QEMU_VIRT_AARCH64);
+        assert_eq!(DEVICE_ARCH_ID, ARCH_AARCH64);
+        let layout = Layout::qemu_virt_ota_region();
+        assert_eq!(layout.meta_a_lba, interos_ota::store::QEMU_VIRT_OTA_BASE_LBA);
+        assert_eq!(
+            layout.slot_payload_sectors,
+            interos_ota::store::QEMU_VIRT_OTA_SLOT_SECTORS
+        );
+        // The region stays clear of the journal's tail-anchored footprint on
+        // the 64 MiB reference data device: journal start = total - 2560.
+        let reference_total: u32 = (64 * 1024 * 1024) / 512;
+        let journal_start = reference_total - 2560;
+        assert!(
+            layout.total_sectors() <= journal_start,
+            "the OTA region end {} reaches the journal start {}",
+            layout.total_sectors(),
+            journal_start
+        );
+    }
+
+    #[test]
+    fn ring3_stage_confirm_and_rollback_cycle_works_and_refuses_untrusted() {
+        let _guard = RING3_TEST_MUTEX.lock();
+        OTA_UPDATE_TRUST.lock().clear();
+        let layout = compact_layout();
+        let mut dev = MemBlockDev::new(64);
+        assert_eq!(
+            read_ota_state_on_device(&mut dev, layout),
+            Err(Ring3OtaError::NotCommitted)
+        );
+
+        let seed = [0x42u8; 32];
+        let (pkg_v2, pk) = signed_pkg(&seed, 2, b"interos-v2-kernel");
+
+        // Untrusted publisher must be refused before writing slot B.
+        assert_eq!(
+            stage_verified_package_on_device(
+                &mut dev,
+                layout,
+                &pkg_v2,
+                DEVICE_BOARD_ID,
+                DEVICE_ARCH_ID,
+                |_| false
+            ),
+            Err(Ring3OtaError::UntrustedPublisher)
+        );
+
+        // Trusted publisher stages slot B as Testing v2.
+        let (slot, ver) = stage_verified_package_on_device(
+            &mut dev,
+            layout,
+            &pkg_v2,
+            DEVICE_BOARD_ID,
+            DEVICE_ARCH_ID,
+            |k| *k == pk,
+        )
+        .expect("trusted v2 package must stage");
+        assert_eq!(slot, Slot::SlotB);
+        assert_eq!(ver, 2);
+
+        let rec = read_ota_state_on_device(&mut dev, layout).expect("state committed");
+        assert_eq!(rec.state.active_slot, Slot::SlotB);
+        assert_eq!(rec.state.slot_b.status, DurableSlotStatus::Testing);
+        assert_eq!(rec.state.slot_b.version, 2);
+
+        // Rollback from Testing B returns to Valid A.
+        let rolled = rollback_slot_on_device(&mut dev, layout).expect("rollback to A");
+        assert_eq!(rolled, Slot::SlotA);
+        let rec_after_rb =
+            read_ota_state_on_device(&mut dev, layout).expect("state after rb");
+        assert_eq!(rec_after_rb.state.active_slot, Slot::SlotA);
+        assert_eq!(rec_after_rb.state.slot_b.status, DurableSlotStatus::Unverified);
+
+        // No valid alternate slot remains after B is Unverified -> rollback refuses.
+        assert_eq!(
+            rollback_slot_on_device(&mut dev, layout),
+            Err(Ring3OtaError::NoRollbackTarget)
+        );
+
+        // Stage v3 into slot B and confirm trial boot -> Valid B.
+        let (pkg_v3, _) = signed_pkg(&seed, 3, b"interos-v3-kernel");
+        let (slot3, ver3) = stage_verified_package_on_device(
+            &mut dev,
+            layout,
+            &pkg_v3,
+            DEVICE_BOARD_ID,
+            DEVICE_ARCH_ID,
+            |k| *k == pk,
+        )
+        .expect("v3 stage");
+        assert_eq!(slot3, Slot::SlotB);
+        assert_eq!(ver3, 3);
+        assert_eq!(confirm_trial_boot_on_device(&mut dev, layout), Ok(true));
+        let rec_confirmed =
+            read_ota_state_on_device(&mut dev, layout).expect("confirmed");
+        assert_eq!(rec_confirmed.state.slot_b.status, DurableSlotStatus::Valid);
+    }
+
+    /// The staged slot holds the package itself, not just the image bytes.
+    #[test]
+    fn ring3_staging_writes_the_package_at_the_slot_payload() {
+        let _guard = RING3_TEST_MUTEX.lock();
+        OTA_UPDATE_TRUST.lock().clear();
+        let layout = compact_layout();
+        let mut dev = MemBlockDev::new(64);
+        let seed = [0x9Au8; 32];
+        let (pkg, pk) = signed_pkg(&seed, 2, b"interos-staged-package");
+
+        let (slot, ver) = stage_verified_package_on_device(
+            &mut dev,
+            layout,
+            &pkg,
+            DEVICE_BOARD_ID,
+            DEVICE_ARCH_ID,
+            |k| *k == pk,
+        )
+        .expect("trusted v2 package must stage");
+        assert_eq!(slot, Slot::SlotB);
+        assert_eq!(ver, 2);
+
+        // The slot payload is the package itself: a later verification pass
+        // decodes the package from those bytes.
+        let mut reopened = MemBlockDev {
+            sectors: dev.sectors.clone(),
+        };
+        {
+            let mut store2 = BlockDeviceOtaStore::new(&mut reopened, layout);
+            let staged = store2
+                .read_slot(slot)
+                .expect("slot readable")
+                .expect("slot holds content");
+            assert_eq!(staged, pkg, "the slot payload is the package itself");
+        }
+
+        let record =
+            read_ota_state_on_device(&mut reopened, layout).expect("state committed");
+        assert_eq!(record.state.slot(slot).content_len, pkg.len() as u32);
+        assert_eq!(
+            record.state.slot(slot).content_digest,
+            sha256_bytes(&pkg)
+        );
+    }
+
+    /// The admission query answers the question and changes nothing on the
+    /// media: a question must not change what is on the media.
+    #[test]
+    fn ring3_admission_query_never_writes_the_media() {
+        let _guard = RING3_TEST_MUTEX.lock();
+        OTA_UPDATE_TRUST.lock().clear();
+        let layout = compact_layout();
+        let mut dev = MemBlockDev::new(64);
+        let seed = [0x7Cu8; 32];
+        let (pkg, pk) = signed_pkg(&seed, 2, b"interos-admitted-package");
+
+        // Stage first so the device has committed state to answer against.
+        stage_verified_package_on_device(
+            &mut dev,
+            layout,
+            &pkg,
+            DEVICE_BOARD_ID,
+            DEVICE_ARCH_ID,
+            |k| *k == pk,
+        )
+        .expect("stage for the query");
+
+        let before = dev.sectors.clone();
+
+        // Admitted: the trusted publisher's package, newer than the floor.
+        let (pkg_v3, _) = signed_pkg(&seed, 3, b"interos-admitted-package-v3");
+        assert_eq!(
+            package_admitted_on_device(&mut dev, layout, &pkg_v3, |k| *k == pk),
+            Ok(3)
+        );
+        // Refused: an untrusted publisher, and a package that is not a package.
+        assert_eq!(
+            package_admitted_on_device(&mut dev, layout, &pkg_v3, |_| false),
+            Err(Ring3OtaError::UntrustedPublisher)
+        );
+        assert_eq!(
+            package_admitted_on_device(&mut dev, layout, b"not a package", |k| *k == pk),
+            Err(Ring3OtaError::InvalidPackage)
+        );
+
+        assert_eq!(dev.sectors, before, "the query wrote to the media");
+    }
+
+    /// A post-quantum update root makes every classical package fail closed,
+    /// and a trailing envelope is refused even with no root installed. The
+    /// classical signature is never accepted as a substitute for the missing
+    /// post-quantum half.
+    #[test]
+    fn ring3_pq_root_makes_classical_packages_fail_closed() {
+        let _guard = RING3_TEST_MUTEX.lock();
+        OTA_UPDATE_TRUST.lock().clear();
+        let layout = compact_layout();
+        let mut dev = MemBlockDev::new(64);
+        let seed = [0x5Bu8; 32];
+        let (pkg, pk) = signed_pkg(&seed, 2, b"interos-classical-package");
+
+        // With no PQ root and a trusted publisher, the classical package is
+        // admitted: the refusal below is the policy and not a broken path.
+        assert_eq!(
+            package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == pk),
+            Ok(2)
+        );
+
+        // Provision a post-quantum update root (the identifier space is the
+        // envelope's; the bytes only matter for hybrid verification, which
+        // this build does not run).
+        let pq_key_id = sha256_bytes(&[0x6Cu8; 32]);
+        assert!(OTA_UPDATE_TRUST
+            .lock()
+            .provision_update_pq_root(&pq_key_id, 2));
+
+        // The same classical package is now refused: the device holds a PQ
+        // root, so acceptance would require the post-quantum half.
+        assert_eq!(
+            package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == pk),
+            Err(Ring3OtaError::PqEnvelopeUnsupported)
+        );
+        // And staging it is refused the same way, before any write.
+        assert_eq!(
+            stage_verified_package_on_device(
+                &mut dev,
+                layout,
+                &pkg,
+                DEVICE_BOARD_ID,
+                DEVICE_ARCH_ID,
+                |k| *k == pk,
+            ),
+            Err(Ring3OtaError::PqEnvelopeUnsupported)
+        );
+
+        // A package carrying a trailing envelope is refused even with no root
+        // installed: the envelope is a post-quantum claim this build cannot
+        // verify.
+        OTA_UPDATE_TRUST.lock().clear();
+        let mut with_envelope = pkg.clone();
+        with_envelope.extend_from_slice(b"IOSQ-fake-trailing-bytes");
+        assert_eq!(
+            package_admitted_on_device(&mut dev, layout, &with_envelope, |k| *k == pk),
+            Err(Ring3OtaError::PqEnvelopeUnsupported)
+        );
+    }
+
+    #[test]
+    fn update_trust_registry_provisions_and_withdraws() {
+        let _guard = RING3_TEST_MUTEX.lock();
+        let mut trust = OtaUpdateTrust::new();
+        let key = [0x11u8; 32];
+        assert!(!trust.is_update_key_trusted(&key));
+        assert!(trust.provision_update_key(&key));
+        assert!(trust.is_update_key_trusted(&key));
+        // The same key twice is not a second grant.
+        assert!(!trust.provision_update_key(&key));
+
+        let pq_id = [0x22u8; 32];
+        assert!(!trust.has_update_pq_roots());
+        assert!(trust.provision_update_pq_root(&pq_id, 2));
+        assert!(trust.has_update_pq_roots());
+        assert_eq!(trust.update_pq_root_count(), 1);
+        assert!(!trust.provision_update_pq_root(&pq_id, 2));
+
+        trust.clear();
+        assert!(!trust.is_update_key_trusted(&key));
+        assert!(!trust.has_update_pq_roots());
     }
 }

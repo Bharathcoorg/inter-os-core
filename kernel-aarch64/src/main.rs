@@ -1725,6 +1725,309 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         "[OK] OTA Commit: Successfully marked Slot B as Valid (v5.6.0 active production release)."
     );
 
+    // 26b. Ring-3 OTA Admission & Staging over the durable qemu-virt region
+    // (parity increment #1b — the `interos-ota`-backed layer).
+    //
+    // WHAT THIS SECTION PROVES, and on what: the ring-3 layer in
+    // `kernel-aarch64/src/ota.rs` answers the device's admission questions and
+    // shapes the durable A/B media through the SAME crate the x86 kernel and
+    // the host tool run, over the journal-bound virtio-blk device's qemu-virt
+    // OTA region — an extent proven non-overlapping with the journal tail.
+    // Every `[OTA3]` signal below is what the real device did to the real media
+    // in this boot; nothing is modelled.
+    //
+    // WHAT THIS SECTION DOES NOT CLAIM: it is not boot selection. A kernel that
+    // starts after the boot decision cannot own it; guest boot-stage slot
+    // selection on AArch64 is follow-up work, and a staged slot is not booted
+    // by anything yet.
+    //
+    // WHY THE JOURNEY WRITES TO THE MEDIA ON EVERY BOOT: the OTA region is the
+    // device's own reserved extent, and the journal selftest above already
+    // commits a fresh generation per boot for the same reason — a second boot
+    // over the same disk is the persistence proof a single boot cannot give.
+    // The journey is state-tolerant: on a device that already holds committed
+    // state it reports what happened instead of assuming a fresh layout, and
+    // it never panics on an OTA answer.
+    kprintln!("--- [Testing Ring-3 OTA Admission & Staging (interos-ota path)] ---");
+    {
+        use interos_ota::package::{build_package, PackageManifest};
+        use interos_ota::state::{Slot as DurableSlot, SlotStatus as DurableSlotStatus};
+
+        fn hex_str(bytes: &[u8]) -> alloc::string::String {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = alloc::string::String::with_capacity(bytes.len() * 2);
+            for b in bytes {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        }
+
+        fn slot_name(slot: DurableSlot) -> &'static str {
+            match slot {
+                DurableSlot::SlotA => "A",
+                DurableSlot::SlotB => "B",
+            }
+        }
+
+        fn slot_status_token(status: DurableSlotStatus) -> &'static str {
+            match status {
+                DurableSlotStatus::Valid => "valid",
+                DurableSlotStatus::Testing => "testing",
+                DurableSlotStatus::Unverified => "unverified",
+                DurableSlotStatus::Corrupted => "corrupted",
+            }
+        }
+
+        let layout = interos_ota::store::Layout::qemu_virt_ota_region();
+        kprintln!(
+            "[OTA3] ring3 path present: board={} arch={} layout=qemu_virt base_lba={} slot_sectors={}",
+            ota::DEVICE_BOARD_ID,
+            ota::DEVICE_ARCH_ID,
+            layout.meta_a_lba,
+            layout.slot_payload_sectors
+        );
+
+        // Boot self-test publisher key material. This is a throwaway
+        // signature-test keypair, not a device secret and not an
+        // update-authorisation credential: a real publisher keeps its Ed25519
+        // secret key offline and never ships it.
+        let ring3_seed: [u8; 32] = [
+            0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x60, 0x71, 0x82, 0x93, 0xa4, 0xb5, 0xc6, 0xd7, 0xe8,
+            0xf9, 0x0a, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+            0xdd, 0xee, 0xff, 0x01,
+        ];
+        let ring3_pubkey = crypto::ed25519_public_key(&ring3_seed);
+        let build_ring3_pkg = |version: u32, tag: &[u8]| -> alloc::vec::Vec<u8> {
+            let image: alloc::vec::Vec<u8> = tag.to_vec();
+            let mut manifest = PackageManifest::for_image(
+                &image,
+                ota::DEVICE_BOARD_ID,
+                ota::DEVICE_ARCH_ID,
+                version,
+                ring3_pubkey,
+            );
+            let signature =
+                crypto::sign_ed25519_signature(&ring3_seed, &manifest.signed_bytes());
+            manifest = manifest.with_signature(signature);
+            build_package(&manifest, &image)
+        };
+
+        // The registry starts withdrawn so the journey's answers are about
+        // this boot's arrangements and not about a previous boot's.
+        ota::OTA_UPDATE_TRUST.lock().clear();
+        assert!(
+            ota::OTA_UPDATE_TRUST.lock().provision_update_key(&ring3_pubkey),
+            "the self-test publisher key must provision"
+        );
+
+        if !interos_kernel_core::storage::persistent::is_block_device_bound() {
+            // The honest answer for a device with no block device: the path
+            // exists, the media does not, and neither admission nor staging
+            // can be answered.
+            kprintln!(
+                "[OTA3] state=unavailable reason=no_device (no block device is bound; admission and staging are unavailable on this device)"
+            );
+        } else {
+            // 1. Read the durable state (OtaGetState backend).
+            match ota::ring3_read_ota_state() {
+                Ok(record) => {
+                    let state = &record.state;
+                    kprintln!(
+                        "[OTA3] state=committed generation={} active_slot={} slot_A version={} status={} slot_B version={} status={} floor={}",
+                        record.generation,
+                        slot_name(state.active_slot),
+                        state.slot_a.version,
+                        slot_status_token(state.slot_a.status),
+                        state.slot_b.version,
+                        slot_status_token(state.slot_b.status),
+                        state.version_floor
+                    );
+                }
+                Err(ota::Ring3OtaError::NotCommitted) => {
+                    kprintln!("[OTA3] state=uncommitted");
+                }
+                Err(err) => {
+                    kprintln!(
+                        "[OTA3] state=unavailable reason={}",
+                        err.reason_token()
+                    );
+                }
+            }
+
+            // 2. The read-only admission query (OtaPackageAdmitted backend):
+            // a question must not change what is on the media.
+            let pkg_v2 = build_ring3_pkg(2, b"INTEROS_RING3_SELFTEST_V2");
+            match ota::ring3_package_admitted(&pkg_v2) {
+                Ok(version) => kprintln!(
+                    "[OTA3] admitted version={} publisher={}",
+                    version,
+                    hex_str(&ring3_pubkey)
+                ),
+                Err(err) => kprintln!(
+                    "[OTA3] admission_refused version=0 reason={}",
+                    err.reason_token()
+                ),
+            }
+
+            // 3. The publisher trust query (OtaCheckPublisher backend): the
+            // self-test publisher is trusted; an unknown key is not.
+            let unknown_key = [0xEEu8; 32];
+            kprintln!(
+                "[OTA3] publisher_check trusted={} key={}",
+                ota::ring3_check_publisher(&ring3_pubkey) as u8,
+                hex_str(&ring3_pubkey)
+            );
+            kprintln!(
+                "[OTA3] publisher_check trusted={} key={}",
+                ota::ring3_check_publisher(&unknown_key) as u8,
+                hex_str(&unknown_key)
+            );
+
+            // 4. Stage v2 into the inactive slot (OtaStagePackage backend).
+            let pkg_v3 = build_ring3_pkg(3, b"INTEROS_RING3_SELFTEST_V3");
+            match ota::ring3_stage_verified_package(&pkg_v2) {
+                Ok((slot, version)) => kprintln!(
+                    "[OTA3] staged slot={} version={}",
+                    slot_name(slot),
+                    version
+                ),
+                Err(err) => kprintln!(
+                    "[OTA3] stage_refused version=0 reason={}",
+                    err.reason_token()
+                ),
+            }
+
+            // 5. Stage again while the active slot may be on a trial: the
+            // staging path must refuse rather than retire the rollback slot.
+            match ota::ring3_stage_verified_package(&pkg_v3) {
+                Ok((slot, version)) => kprintln!(
+                    "[OTA3] staged slot={} version={}",
+                    slot_name(slot),
+                    version
+                ),
+                Err(err) => kprintln!(
+                    "[OTA3] stage_refused version=0 reason={}",
+                    err.reason_token()
+                ),
+            }
+
+            // 6. Confirm the trial slot (OtaConfirmTrial backend): the payload
+            // is re-verified against the digest the media names before the
+            // promotion is committed.
+            match ota::ring3_confirm_trial_boot() {
+                Ok(true) => {
+                    if let Ok(record) = ota::ring3_read_ota_state() {
+                        let state = &record.state;
+                        kprintln!(
+                            "[OTA3] confirmed slot={} version={} status={}",
+                            slot_name(state.active_slot),
+                            state.active().version,
+                            slot_status_token(state.active().status)
+                        );
+                    }
+                }
+                Ok(false) => kprintln!("[OTA3] confirm=no_trial"),
+                Err(err) => kprintln!(
+                    "[OTA3] confirm_refused reason={}",
+                    err.reason_token()
+                ),
+            }
+
+            // 7. Roll back to the alternate slot (OtaRollbackSlot backend),
+            // and stage once more so a successful rollback has something to
+            // move between on a fresh device.
+            match ota::ring3_rollback_slot() {
+                Ok(slot) => kprintln!("[OTA3] rolled_back to_slot={}", slot_name(slot)),
+                Err(err) => kprintln!(
+                    "[OTA3] rollback_refused reason={}",
+                    err.reason_token()
+                ),
+            }
+            match ota::ring3_stage_verified_package(&pkg_v3) {
+                Ok((slot, version)) => kprintln!(
+                    "[OTA3] staged slot={} version={}",
+                    slot_name(slot),
+                    version
+                ),
+                Err(err) => kprintln!(
+                    "[OTA3] stage_refused version=0 reason={}",
+                    err.reason_token()
+                ),
+            }
+            match ota::ring3_rollback_slot() {
+                Ok(slot) => kprintln!("[OTA3] rolled_back to_slot={}", slot_name(slot)),
+                Err(err) => kprintln!(
+                    "[OTA3] rollback_refused reason={}",
+                    err.reason_token()
+                ),
+            }
+
+            // 8. The negative path: a post-quantum update root makes every
+            // classical package fail closed. The root identifier is a
+            // deterministic test value (SHA-256 of a fixed seed); this
+            // registry holds root references only, because the post-quantum
+            // verification the root would gate is not run on this architecture
+            // yet (the ML-DSA verifier's stack needs exceed a kernel task's
+            // 16 KiB stack — see `Ring3OtaError::PqEnvelopeUnsupported`).
+            // The probe version is far above any floor the journey can raise,
+            // so a refusal here is unambiguously the post-quantum policy and
+            // not the version gate.
+            let pq_root_id = crypto::sha256(&[0x51u8; 32]);
+            assert!(
+                ota::OTA_UPDATE_TRUST
+                    .lock()
+                    .provision_update_pq_root(&pq_root_id, 2),
+                "the self-test post-quantum root must provision"
+            );
+            let pq_probe = build_ring3_pkg(0x7FFF_FFFF, b"INTEROS_RING3_SELFTEST_PQ_PROBE");
+            match ota::ring3_package_admitted(&pq_probe) {
+                Ok(version) => {
+                    // A classical-only package must NEVER be admitted on a
+                    // device holding a post-quantum root. If this line ever
+                    // fires, the fail-closed branch has regressed.
+                    panic!(
+                        "POLICY REGRESSION: classical-only package admitted on a PQ-rooted device (version {})",
+                        version
+                    );
+                }
+                Err(err) => kprintln!(
+                    "[OTA3] refused_with_pq_root version=0 reason={}",
+                    err.reason_token()
+                ),
+            }
+        }
+
+        // The registry is RAM-only: withdraw it so the rest of the boot (and
+        // any later reader) finds the device in its shipped state.
+        ota::OTA_UPDATE_TRUST.lock().clear();
+        kprintln!(
+            "[OTA3] trust registry withdrawn after self-test (RAM-only; a reboot withdraws it regardless)"
+        );
+
+        // The syscall arms exist and fail closed: with no credentialed caller
+        // (the boot self-test runs before any task holds the OTA authority),
+        // the admission query is refused before anything else happens. The
+        // credentialed positive path through the arm needs a task with the
+        // capability and a user buffer — the update-service daemon embedding,
+        // which is follow-up work.
+        let denied = syscall::sys_dispatch(
+            syscall::SYS_OTA_PACKAGE_ADMITTED,
+            0x1000, // a user pointer no boot caller owns
+            64,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(
+            denied, -13,
+            "the admission arm must refuse an uncredentialed caller"
+        );
+        kprintln!(
+            "[OTA3] syscall_arm OtaPackageAdmitted refused_uncredentialed_caller verified"
+        );
+    }
+
     // 27. Sovereign Audio Architecture & I2S PCM Codec Driver
     kprintln!("--- [Testing Sovereign Audio Architecture & I2S PCM Codec Driver] ---");
 

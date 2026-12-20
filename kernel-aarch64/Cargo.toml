@@ -13,6 +13,12 @@ interos-android-shared = { path = "../kernel/src/compat/android/shared" }
 ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc"] }
 interos-kernel-core = { path = "kernel-core" }
 interos-fdt = { path = "../crates/interos-fdt" }
+# WHY the ring-3 OTA path links the architecture-neutral A/B crate: the durable
+# state machine, the slot store and the package format are the same code the x86
+# kernel and the host tool run (`kernel/src/ota.rs`, `crates/ota-qemu-tool`), so
+# a package staged on the host and a package admitted by this kernel are checked
+# by one set of rules. The crate is `no_std` and dependency-free by design.
+interos-ota = { path = "../crates/interos-ota" }
 
 # WHY this crate has to declare its own profiles: it is excluded from the root
 # workspace (`Cargo.toml` `exclude` list) precisely so the architecture kernels

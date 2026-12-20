@@ -87,6 +87,46 @@ fn with_bound_device<R>(
     let drive = guard.as_deref_mut().ok_or(PersistentError::Unavailable)?;
     operation(drive)
 }
+
+/// Lends the bound block device to one caller for the duration of `operation`,
+/// and returns `None` when no device is bound.
+///
+/// WHY THIS EXISTS BESIDE `with_bound_device`: the journal is one owner of the
+/// bound device, and other subsystems that share the device must not interleave
+/// a write with a journal commit. The x86 kernel solves the same problem for its
+/// OTA staging path by taking `ATA_STAGING` out of its mutex for the duration of
+/// one operation and putting it back afterwards (`kernel/src/ota.rs`,
+/// `with_staging_device`). This is that shape for the shared core: the device is
+/// taken out of the binding slot, handed to the caller, and returned
+/// unconditionally afterwards, so the journal's own reads and commits see the slot
+/// empty while the operation runs and answer `Unavailable` rather than sharing
+/// the device with a concurrent writer.
+///
+/// WHAT THE CALLER OWNS: exclusive access for the duration of `operation`, and
+/// nothing else. The device's identity, the region it belongs to, and the
+/// journal's tail reservation are not the caller's to change; a caller that
+/// writes outside its own reserved region corrupts the journal. The AArch64 OTA
+/// ring-3 path is the intended consumer: it stages packages into the
+/// `qemu_virt_ota_region` of the same virtio-blk data device the journal is
+/// bound to, a region proven non-overlapping with the journal tail.
+///
+/// WHY THE SLOT IS EMPTIED RATHER THAN THE LOCK HELD: a staging operation writes
+/// tens of thousands of sectors, and holding the binding mutex across that would
+/// keep every other CPU's journal commit spinning on a lock for the whole write.
+/// Emptying the slot costs the journal a window of `Unavailable` answers instead,
+/// which is the same window the x86 staging path creates on `ATA_STAGING`.
+pub fn with_exclusive_block_device<R>(
+    operation: impl FnOnce(&mut (dyn BlockDevice + Send)) -> R,
+) -> Option<R> {
+    let taken = {
+        let mut guard = BOUND_DEVICE.lock();
+        guard.take()
+    };
+    let drive = taken?;
+    let result = operation(&mut *drive);
+    *BOUND_DEVICE.lock() = Some(drive);
+    Some(result)
+}
 /// Slots in the primary region: one alternating pair for each of kinds 1..=8.
 /// This literal is pinned by tests/test_storage_contract.py; see that test.
 const SLOT_COUNT: u32 = 16;
