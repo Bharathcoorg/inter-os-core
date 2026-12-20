@@ -3661,7 +3661,13 @@ pub fn consent_query(task_id: u64, out: &mut [u8]) -> Result<usize, i64> {
 
 /// Resolves an interactive user consent request in the kernel.
 /// Requires SystemControl or ProcessSpawn capability.
-/// decision: 1 = Granted (session), 2 = Denied, 3 = GrantedOnce.
+/// decision: 1 = Granted (session), 2 = Denied, 3 = Reserved for one-time
+/// grants.
+///
+/// WHY decision 3 is currently refused: sensitive actions do not yet have a
+/// common invocation boundary that could consume a one-time grant, so the
+/// kernel answers `FeatureDisabled` for decision 3. The number stays
+/// reserved for when that boundary exists.
 pub fn consent_resolve(request_id: u64, decision: u32) -> Result<usize, i64> {
     let ret = unsafe {
         syscall2(
