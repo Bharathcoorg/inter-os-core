@@ -276,8 +276,11 @@ its DEX invokes `java.util.Calendar` 183 times across 22 signatures,
 `java.util.Enumeration` twice. An integration test scans the real DEX's
 `method_ids` pool for those signatures and asserts the dispatch path answers
 them, so the coverage is anchored to the artifact rather than to a hand-typed
-subset. `android.view.MotionEvent` (570 call sites in this APK) has no
-dispatch arm and is reported as missing, not covered.
+subset. `android.view.MotionEvent` (570 call sites in this APK) has a
+bounded dispatch arm: its getters answer from the event a touch dispatch is
+delivering and fail closed at every other time, so only the delivered-event
+window is covered, not the call sites as a whole. The class figure in the
+table above predates that arm.
 
 Host tests also exercise the real signed APK through signature/audit refusal,
 manifest and DEX parsing, bounded resource attachment, an activity lifecycle,
@@ -326,11 +329,24 @@ Test counts are a dated observation, not a permanent compatibility metric.
 - `ResourceBundle` only reads `.properties` entries retained from the APK.
   `ListResourceBundle` and the class-based bundle forms are not loaded, and
   there is no fallback to a system bundle.
-- `android.view.MotionEvent` has no dispatch arm in the VM. Host touch input
-  reaches the view hierarchy through the manager's `dispatch_touch` path, but
-  application bytecode that calls `MotionEvent.getX`/`getActionMasked`/
-  `getPointerId` receives an unsupported result. This APK touches those
-  signatures at 570 call sites.
+- `android.view.MotionEvent` has a bounded dispatch arm, not event delivery.
+  While the manager delivers a touch through `dispatch_touch_checked`, the VM
+  holds the event in flight, and `getAction`/`getActionMasked`, `getX`/`getY`,
+  `getRawX`/`getRawY`, `getPointerId`, `getPointerCount`, `getHistorySize`,
+  `getDownTime`/`getEventTime`/`getTimestamp` answer from that one event: the
+  action discriminant (whose values already match Android's `ACTION_*` codes),
+  the coordinate pair the platform recorded — raw answers with the same pair,
+  because the bounded input model has no separate screen-absolute stream —
+  one pointer at index 0, no retained history, and the event's timestamp,
+  subject to the synthetic clock above. The getters read the dispatch context,
+  not a receiver object: the runtime never mints a `MotionEvent` on the VM
+  heap, so `<init>`, `obtain`, and every method outside that closed set fail
+  closed with `UnsupportedFrameworkApi`, and outside the delivery window so do
+  the getters — the runtime never answers with coordinates it never observed.
+  Application bytecode is still never handed the event as an object, and
+  `onTouchEvent` delivery remains unimplemented. This APK touches those
+  signatures at 570 call sites; only the delivered-event getter window is
+  covered.
 - `PreferenceManager.setDefaultValues` currently reports
   `UnsupportedFrameworkApi`; it does not claim to have applied defaults that
   were not applied.

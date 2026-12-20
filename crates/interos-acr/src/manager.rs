@@ -1802,10 +1802,29 @@ impl AcrManager {
     /// consumed with nothing said about the handler that threw would tell
     /// the caller the application did something it did not do.
     pub fn dispatch_touch_checked(&mut self, pid: u32, event: &MotionEvent) -> Result<bool, AcrError> {
+        // WHY the event is in flight on the VM for the whole dispatch, and
+        // cleared on every path: the guest callbacks below may call
+        // `MotionEvent` getters, and the runtime answers those only from the
+        // event this dispatch is delivering. The wrapper clears the event
+        // once the inner dispatch returns -- success or failure -- so no
+        // getter can answer from a stale event after the touch is done.
+        let result = self.dispatch_touch_checked_inner(pid, event);
+        if let Some(app) = self.apps.get_mut(&pid) {
+            app.vm.set_motion_event_in_flight(None);
+        }
+        result
+    }
+
+    fn dispatch_touch_checked_inner(&mut self, pid: u32, event: &MotionEvent) -> Result<bool, AcrError> {
         let (consumed, cb_handles) = {
             let Some(app) = self.apps.get_mut(&pid) else {
                 return Err(AcrError::AppNotFound);
             };
+            // Set after the app lookup: there is no VM to hold the event
+            // when the application is not running, and the wrapper's clear
+            // is then a no-op. The field survives `invoke_app_method`'s VM
+            // swap because the swap moves this same VM out and back.
+            app.vm.set_motion_event_in_flight(Some(*event));
             let consumed = match app.root_view.as_mut() {
                 Some(root) => root.dispatch_touch_event(event),
                 None => false,
@@ -4173,6 +4192,164 @@ mod tests {
             manager.dispatch_touch_checked(pid, &up),
             Ok(true),
             "click callback living in secondary DEX must be resolved and invoked"
+        );
+    }
+
+    /// The MotionEvent in flight is held for exactly the delivery window:
+    /// set while the touch and the application's callback run, cleared
+    /// before the dispatch returns.
+    #[test]
+    fn touch_dispatch_holds_the_motion_event_in_flight_only_during_delivery() {
+        let package = "org.example.inflight";
+        let activity_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_lifecycle_test_dex(&activity_class, None);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_dex(package, &[], &dex);
+        let mut manager = AcrManager::new();
+        let pid = manager.install_and_launch(&apk, 1, 1024 * 1024).expect("launch");
+
+        let resume_index = {
+            let app = manager.apps.get(&pid).expect("app");
+            app.parsed_dex
+                .as_ref()
+                .expect("parsed dex")
+                .methods
+                .iter()
+                .find(|m| m.class_name == activity_class && m.method_name == "onResume")
+                .expect("onResume method")
+                .method_index as u32
+        };
+
+        let mut btn = View::button(1, "Tap", 14, 0xFF00FF00);
+        btn.set_on_click_callback(resume_index);
+        btn.layout_width = crate::view::LayoutDimension::MatchParent;
+        btn.layout_height = crate::view::LayoutDimension::MatchParent;
+        btn.measure(
+            crate::view::MeasureSpec::make(360, crate::view::MeasureMode::Exactly),
+            crate::view::MeasureSpec::make(640, crate::view::MeasureMode::Exactly),
+        );
+        btn.layout(0, 0, 360, 640);
+        manager.apps.get_mut(&pid).expect("app").root_view = Some(btn);
+
+        let down = MotionEvent {
+            action: crate::view::MotionAction::Down,
+            x: 10,
+            y: 10,
+            timestamp_ms: 0,
+        };
+        let up = MotionEvent {
+            action: crate::view::MotionAction::Up,
+            x: 10,
+            y: 10,
+            timestamp_ms: 16,
+        };
+
+        // The press runs no callback, and the release runs the application's
+        // own onResume; either way the event must not outlive the dispatch.
+        assert_eq!(manager.dispatch_touch_checked(pid, &down), Ok(true));
+        assert!(
+            manager.apps.get(&pid).expect("app").vm.motion_event_in_flight().is_none(),
+            "the event must not outlive the dispatch that carried it"
+        );
+        assert_eq!(manager.dispatch_touch_checked(pid, &up), Ok(true));
+        assert!(
+            manager.apps.get(&pid).expect("app").vm.motion_event_in_flight().is_none(),
+            "the event must not outlive the dispatch that carried it"
+        );
+    }
+
+    /// A callback that cannot run is reported, and the delivery window is
+    /// closed on that path too: a failed dispatch must not leave the event
+    /// in flight.
+    #[test]
+    fn touch_dispatch_closes_the_delivery_window_when_the_callback_fails() {
+        let package = "org.example.inflightfail";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_lifecycle_test_dex(&main_class, None);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_dex(package, &[], &dex);
+        let mut manager = AcrManager::new();
+        let pid = manager.install_and_launch(&apk, 1, 1024 * 1024).expect("launch");
+
+        // A button whose callback names a method the DEX does not hold.
+        let mut btn = View::button(2, "Send", 14, 0xFF00FF00);
+        btn.set_on_click_callback(4242);
+        btn.layout_width = crate::view::LayoutDimension::MatchParent;
+        btn.layout_height = crate::view::LayoutDimension::MatchParent;
+        btn.measure(
+            crate::view::MeasureSpec::make(360, crate::view::MeasureMode::Exactly),
+            crate::view::MeasureSpec::make(640, crate::view::MeasureMode::Exactly),
+        );
+        btn.layout(0, 0, 360, 640);
+        manager.apps.get_mut(&pid).expect("app").root_view = Some(btn);
+
+        let down = MotionEvent {
+            action: crate::view::MotionAction::Down,
+            x: 10,
+            y: 10,
+            timestamp_ms: 0,
+        };
+        let up = MotionEvent {
+            action: crate::view::MotionAction::Up,
+            x: 10,
+            y: 10,
+            timestamp_ms: 16,
+        };
+        assert!(manager.dispatch_touch_checked(pid, &down).expect("the press is delivered"));
+        assert!(
+            manager.apps.get(&pid).expect("app").vm.motion_event_in_flight().is_none(),
+            "the press's delivery window is closed before the dispatch returns"
+        );
+        assert_eq!(
+            manager.dispatch_touch_checked(pid, &up),
+            Err(AcrError::CallbackExecutionFailed),
+            "a callback the DEX does not hold must be reported"
+        );
+        assert!(
+            manager.apps.get(&pid).expect("app").vm.motion_event_in_flight().is_none(),
+            "a failed callback must not leave the event in flight"
+        );
+    }
+
+    /// The in-flight event survives `invoke_app_method`'s VM swap: the swap
+    /// moves the same VM out and back, and the delivery window must span the
+    /// whole callback, not just the code around the swap.
+    #[test]
+    fn the_motion_event_in_flight_survives_the_invoke_app_method_vm_swap() {
+        let package = "org.example.inflightswap";
+        let activity_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_lifecycle_test_dex(&activity_class, None);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_dex(package, &[], &dex);
+        let mut manager = AcrManager::new();
+        let pid = manager.install_and_launch(&apk, 1, 1024 * 1024).expect("launch");
+
+        let event = MotionEvent {
+            action: crate::view::MotionAction::Move,
+            x: 5,
+            y: 6,
+            timestamp_ms: 42,
+        };
+        manager.apps.get_mut(&pid).expect("app").vm.set_motion_event_in_flight(Some(event));
+
+        let parsed = DexPackage::parse(&dex).expect("test DEX");
+        manager
+            .invoke_app_method(pid, &parsed, &activity_class, "onResume")
+            .expect("the callback runs");
+
+        let held = manager
+            .apps
+            .get(&pid)
+            .expect("app")
+            .vm
+            .motion_event_in_flight()
+            .expect("the event survives the VM swap");
+        assert_eq!(held.timestamp_ms, 42);
+        assert_eq!(held.action, crate::view::MotionAction::Move);
+        // And the getter answers from it while it is in flight.
+        assert_eq!(
+            manager.apps.get_mut(&pid).expect("app")
+                .vm
+                .dispatch_framework_method(&parsed, "Landroid/view/MotionEvent;", "getAction", &[0], &[0])
+                .unwrap(),
+            2
         );
     }
 

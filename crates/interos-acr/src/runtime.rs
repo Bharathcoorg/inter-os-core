@@ -2583,6 +2583,20 @@ pub struct DalvikVmState {
     pub activity_result_extras: BTreeMap<String, BundleValue>,
     pub posted_notifications: Vec<PostedNotification>,
     pub shown_toasts: Vec<ShownToast>,
+    /// The touch event the manager is delivering to this VM right now, if any.
+    ///
+    /// WHY the VM holds it: the bounded model has no `MotionEvent` heap
+    /// object — the runtime must not mint one app-side — so the event a
+    /// touch dispatch is delivering is dispatch context, held here for
+    /// exactly the window in which the manager runs the application's own
+    /// callbacks. The `android/view/MotionEvent` getter arm answers only
+    /// from this field, so the window in which those getters can answer is
+    /// precisely the window in which a real event is being delivered.
+    ///
+    /// WHY only the manager may set it: the event comes from real input at
+    /// the system service; application bytecode has no path to place an
+    /// event into its own VM.
+    motion_event_in_flight: Option<super::view::MotionEvent>,
     /// Messages drained from the main Looper that carried neither a
     /// Runnable nor a handler target, so no guest callback could run.
     /// Counted separately from dispatched messages because a count of these
@@ -4654,6 +4668,7 @@ impl DalvikVmState {
             activity_result_extras: BTreeMap::new(),
             posted_notifications: Vec::new(),
             shown_toasts: Vec::new(),
+            motion_event_in_flight: None,
             undispatchable_messages: 0,
             notification_channels: BTreeSet::new(),
             native_libraries: BTreeMap::new(),
@@ -4889,6 +4904,24 @@ impl DalvikVmState {
     /// Number of verified `.properties` classpath entries attached, if any.
     pub fn classpath_properties_count(&self) -> Option<usize> {
         self.classpath_properties.as_ref().map(|m| m.len())
+    }
+
+    /// Records the touch event the manager is delivering to this VM, or
+    /// clears it with `None` when the delivery is over.
+    ///
+    /// WHY the manager is the only caller that may set this: the event is
+    /// the platform's, captured from real input at the system service, and
+    /// the manager brackets every guest callback with the delivery window.
+    /// Application bytecode has no path to place an event into its own VM,
+    /// so the `android/view/MotionEvent` getters can only ever answer from
+    /// an event the platform is actually delivering.
+    pub fn set_motion_event_in_flight(&mut self, event: Option<super::view::MotionEvent>) {
+        self.motion_event_in_flight = event;
+    }
+
+    /// The touch event in flight for this VM, if a delivery is in progress.
+    pub fn motion_event_in_flight(&self) -> Option<super::view::MotionEvent> {
+        self.motion_event_in_flight
     }
 
     /// Returns the number of compiled XML resources currently attached.
@@ -29165,6 +29198,79 @@ impl DalvikVmState {
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
+            // WHY this arm answers from dispatch context instead of a
+            // receiver object: the bounded model has no `MotionEvent` heap
+            // object -- the runtime must not mint one app-side -- so the
+            // event being delivered is the VM's in-flight field, set by the
+            // manager for exactly the window in which guest callbacks run.
+            // The getters below answer from that event and never consult
+            // the receiver register. Outside the delivery window, and for
+            // every method outside the closed set below (`<init>`,
+            // `obtain`, `recycle`, ...), the call fails closed with
+            // `UnsupportedFrameworkApi`: the runtime never answers with
+            // coordinates it never observed.
+            "android/view/MotionEvent" => {
+                let Some(event) = self.motion_event_in_flight else {
+                    return Err(DalvikVmError::UnsupportedFrameworkApi);
+                };
+                match method_name {
+                    "getAction" | "getActionMasked" => {
+                        // The bounded model carries one pointer, so the
+                        // requested action and the masked action are the
+                        // same discriminant, and its values already match
+                        // Android's ACTION_DOWN/UP/MOVE/CANCEL codes.
+                        let action = event.action as u32;
+                        self.last_return_value = action;
+                        self.last_return_wide_hi = 0;
+                        self.last_return_string = None;
+                        Ok(action)
+                    }
+                    "getX" | "getY" | "getRawX" | "getRawY" => {
+                        // WHY raw answers with the same pair: the bounded
+                        // input model has one coordinate pair per event and
+                        // no separate screen-absolute stream, so raw
+                        // coordinates are the stored coordinates, not a
+                        // fabricated offset. Float returns follow the VM's
+                        // register convention: raw IEEE-754 bits.
+                        let value = match method_name {
+                            "getY" | "getRawY" => event.y,
+                            _ => event.x,
+                        };
+                        let bits = (value as f32).to_bits();
+                        self.last_return_value = bits;
+                        self.last_return_wide_hi = 0;
+                        self.last_return_string = None;
+                        Ok(bits)
+                    }
+                    "getPointerId" | "getPointerCount" | "getHistorySize" => {
+                        // Truthful statements about the single-pointer,
+                        // no-history bounded model: one pointer, index 0,
+                        // and no historical samples retained.
+                        let value = if method_name == "getPointerCount" {
+                            1
+                        } else {
+                            0
+                        };
+                        self.last_return_value = value;
+                        self.last_return_wide_hi = 0;
+                        self.last_return_string = None;
+                        Ok(value)
+                    }
+                    "getDownTime" | "getEventTime" | "getTimestamp" => {
+                        // Every time getter answers with the one event
+                        // timestamp the platform recorded for this event;
+                        // the synthetic-clock caveat is documented in
+                        // docs/ANDROID_COMPATIBILITY.md. Wide (long)
+                        // returns follow the VM's low/high word convention.
+                        let ts = event.timestamp_ms;
+                        self.last_return_value = (ts & 0xFFFF_FFFF) as u32;
+                        self.last_return_wide_hi = ((ts >> 32) & 0xFFFF_FFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
             "android/view/ScaleGestureDetector$SimpleOnScaleGestureListener"
             | "android/view/ScaleGestureDetector$OnScaleGestureListener" => match method_name {
                 "<init>" | "onScaleEnd" => {
@@ -39146,6 +39252,140 @@ mod tests {
             .unwrap();
         assert_eq!(
             vm.dispatch_framework_method(&dex, "Landroid/content/ContentResolver;", "query", &[0, 1], &[cr_id, uri_id]),
+            Err(DalvikVmError::UnsupportedFrameworkApi)
+        );
+    }
+
+    /// A MotionEvent getter with no event in flight fails closed, and the
+    /// failure is reported through the unsupported-API diagnostic channel
+    /// rather than answered with zeros.
+    #[test]
+    fn motion_event_getters_fail_closed_without_an_event_in_flight() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        for method in ["getAction", "getX", "getPointerCount", "getDownTime"] {
+            assert_eq!(
+                vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", method, &[0], &[0]),
+                Err(DalvikVmError::UnsupportedFrameworkApi),
+                "{method} must not answer when no event is being delivered"
+            );
+        }
+        let diag = vm.last_unsupported_api().expect("diagnostic captured");
+        assert_eq!(diag.api_class, "Landroid/view/MotionEvent;");
+        assert_eq!(diag.api_method, "getDownTime");
+    }
+
+    /// While a touch is being delivered, the MotionEvent getters answer from
+    /// the event in flight, and the answers are truthful statements about the
+    /// single-pointer bounded model.
+    #[test]
+    fn motion_event_getters_answer_from_the_event_in_flight() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+        vm.set_motion_event_in_flight(Some(crate::view::MotionEvent {
+            action: crate::view::MotionAction::Down,
+            x: 12,
+            y: 34,
+            timestamp_ms: 99,
+        }));
+
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getX", &[0], &[0]).unwrap(),
+            12.0f32.to_bits()
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getY", &[0], &[0]).unwrap(),
+            34.0f32.to_bits()
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getRawX", &[0], &[0]).unwrap(),
+            12.0f32.to_bits()
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getRawY", &[0], &[0]).unwrap(),
+            34.0f32.to_bits()
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getAction", &[0], &[0]).unwrap(),
+            0
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getActionMasked", &[0], &[0]).unwrap(),
+            0
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getPointerId", &[0], &[0]).unwrap(),
+            0
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getPointerCount", &[0], &[0]).unwrap(),
+            1
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getHistorySize", &[0], &[0]).unwrap(),
+            0
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getDownTime", &[0], &[0]).unwrap(),
+            99
+        );
+        assert_eq!(vm.last_return_wide_hi, 0);
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getEventTime", &[0], &[0]).unwrap(),
+            99
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getTimestamp", &[0], &[0]).unwrap(),
+            99
+        );
+        // The getters read the dispatch context; they do not consume it.
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getAction", &[0], &[0]).unwrap(),
+            0
+        );
+        assert_eq!(vm.motion_event_in_flight().map(|e| e.timestamp_ms), Some(99));
+    }
+
+    /// The runtime never mints a MotionEvent app-side, and every method
+    /// outside the closed getter set fails closed even while an event is in
+    /// flight; clearing the event closes the getters again.
+    #[test]
+    fn motion_event_minting_and_unmodelled_methods_fail_closed() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+        vm.set_motion_event_in_flight(Some(crate::view::MotionEvent {
+            action: crate::view::MotionAction::Move,
+            x: -5,
+            y: 7,
+            timestamp_ms: 1234,
+        }));
+
+        for method in ["<init>", "obtain", "recycle", "getMetaState", "getActionIndex"] {
+            assert_eq!(
+                vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", method, &[0], &[0]),
+                Err(DalvikVmError::UnsupportedFrameworkApi),
+                "{method} is outside the bounded model and must fail closed"
+            );
+        }
+        // Negative coordinates round-trip through the float register bits,
+        // and the Move discriminant is Android's ACTION_MOVE value.
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getX", &[0], &[0]).unwrap(),
+            (-5.0f32).to_bits()
+        );
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getAction", &[0], &[0]).unwrap(),
+            2
+        );
+        // Clearing the event closes the getters again: nothing outlives the
+        // delivery window.
+        vm.set_motion_event_in_flight(None);
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getX", &[0], &[0]),
             Err(DalvikVmError::UnsupportedFrameworkApi)
         );
     }
