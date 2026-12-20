@@ -1070,3 +1070,217 @@ fn tampered_package_version_and_untrusted_key_are_rejected_without_touching_medi
         Err(PackageError::SignatureInvalid)
     );
 }
+
+// ---------------------------------------------------------------------------
+// The qemu-virt OTA region (parity increment #1a).
+//
+// The extents these tests assert against are the ones the qemu-virt kernels
+// actually allocate on the one virtio-blk data device they attach:
+//
+// * the kernel-core journal, anchored to the device tail — 20 slots of 128
+//   sectors (kernel-aarch64/kernel-core/src/storage/persistent.rs:41,
+//   :90-104, :137-168), bound to the first virtio-mmio block device
+//   (kernel-aarch64/src/storage.rs:413-478, kernel-riscv64/src/storage.rs:101-128);
+// * the VFS data, which on qemu-virt is not a separate extent at all: it is
+//   persisted as journal kind-4 records (kernel-aarch64/src/vfs.rs:688,709),
+//   models and package blobs included (kernel-aarch64/src/vfs.rs:147,160-176);
+// * the canonical data-disk reservations the region also avoids: the boot
+//   area [0, 4096) and the documented InterFS extent from LBA 4096,
+//   historically capped at 32809 sectors ending at 36905
+//   (kernel/src/storage/filesystem.rs:15, persistent.rs:21-24).
+// ---------------------------------------------------------------------------
+
+/// The 64 MiB reference data image the qemu-virt boot verifiers create
+/// (tests/verify_aarch64_boot.py:85-89, tests/verify_riscv_boot.py:85-89;
+/// the journal's own tests name the same size "the 64 MiB reference image",
+/// persistent.rs:803).
+const REFERENCE_DATA_SECTORS: u32 = 131_072;
+
+/// The journal's first sector on the reference image: the tail anchor minus
+/// 20 slots × 128 sectors. On every larger device the journal starts even
+/// later, so this is the earliest the journal can ever begin.
+const JOURNAL_BASE_LBA: u32 = REFERENCE_DATA_SECTORS - 2_560;
+
+/// The documented InterFS extent of the canonical data disk: it starts at
+/// LBA 4096 and was historically capped at 32809 sectors, ending at 36905.
+const INTERFS_BASE_LBA: u32 = 4096;
+const INTERFS_END_LBA: u32 = 36905;
+
+/// The qemu-virt region answers `contains_lba` true exactly on its own
+/// contiguous span, sector by sector, across the whole reference device.
+#[test]
+fn qemu_virt_region_answers_true_only_inside_its_own_sectors() {
+    use crate::store::{QEMU_VIRT_OTA_BASE_LBA, QEMU_VIRT_OTA_SLOT_SECTORS};
+
+    let layout = Layout::qemu_virt_ota_region();
+
+    // The named geometry, stated independently of `Layout::at`.
+    assert_eq!(layout.meta_a_lba, QEMU_VIRT_OTA_BASE_LBA);
+    assert_eq!(layout.meta_b_lba, QEMU_VIRT_OTA_BASE_LBA + 1);
+    assert_eq!(layout.slot_a_lba, QEMU_VIRT_OTA_BASE_LBA + 2);
+    assert_eq!(layout.slot_payload_sectors, QEMU_VIRT_OTA_SLOT_SECTORS);
+    // 2 metadata + 2 headers + 2 payloads: the region is 65540 sectors.
+    assert_eq!(
+        layout.total_sectors(),
+        QEMU_VIRT_OTA_BASE_LBA + 4 + 2 * QEMU_VIRT_OTA_SLOT_SECTORS
+    );
+
+    // Exhaustive walk: the four ranges `contains_lba` unions are contiguous
+    // here, so true must hold exactly on [base, total_sectors) and nowhere
+    // else — every sector of the reference device is checked.
+    for lba in 0..REFERENCE_DATA_SECTORS {
+        let expected = lba >= QEMU_VIRT_OTA_BASE_LBA && lba < layout.total_sectors();
+        assert_eq!(layout.contains_lba(lba), expected, "LBA {lba}");
+    }
+}
+
+/// The verified extents that belong to someone else on the qemu-virt data
+/// device — the journal tail, the documented InterFS extent, the boot area —
+/// are all answered false, and the region ends far below the journal.
+#[test]
+fn qemu_virt_region_never_claims_the_journal_or_the_filesystem_extent() {
+    let layout = Layout::qemu_virt_ota_region();
+
+    // The region ends below the journal's earliest possible start; on larger
+    // devices the journal only moves further away.
+    assert!(layout.total_sectors() < JOURNAL_BASE_LBA);
+
+    // Every sector of the journal tail on the reference image: false.
+    for lba in JOURNAL_BASE_LBA..REFERENCE_DATA_SECTORS {
+        assert!(!layout.contains_lba(lba), "journal LBA {lba} claimed");
+    }
+    // Every sector of the documented InterFS extent: false.
+    for lba in INTERFS_BASE_LBA..INTERFS_END_LBA {
+        assert!(!layout.contains_lba(lba), "InterFS LBA {lba} claimed");
+    }
+    // The boot area in front of it: false.
+    for lba in 0..INTERFS_BASE_LBA {
+        assert!(!layout.contains_lba(lba), "boot-area LBA {lba} claimed");
+    }
+    // The x86 phone's metadata locations are not qemu-virt sectors, and the
+    // first sector past the region is not claimed.
+    assert!(!layout.contains_lba(2048));
+    assert!(!layout.contains_lba(2049));
+    assert!(!layout.contains_lba(layout.total_sectors()));
+}
+
+/// The qemu-virt addition is additive: the x86 phone's geometry, constants
+/// and board identifier are byte-for-byte what they were before.
+#[test]
+fn the_x86_geometry_is_byte_identical_after_the_qemu_virt_addition() {
+    use crate::package::{BOARD_QEMU_VIRT_AARCH64, BOARD_QEMU_VIRT_RISCV64, BOARD_X86_QEMU_PHONE};
+    use crate::store::{X86_PHONE_OTA_BASE_LBA, X86_PHONE_OTA_SLOT_SECTORS};
+
+    // The literals the platform, the host tool and the guest all read.
+    assert_eq!(X86_PHONE_OTA_BASE_LBA, 2048);
+    assert_eq!(X86_PHONE_OTA_SLOT_SECTORS, 48 * 1024);
+    let layout = Layout::x86_phone_ota_region();
+    assert_eq!(layout.meta_a_lba, 2048);
+    assert_eq!(layout.meta_b_lba, 2049);
+    assert_eq!(layout.slot_a_lba, 2050);
+    assert_eq!(layout.slot_b_lba, 51203); // 2050 + 1 + 49152
+    assert_eq!(layout.slot_payload_sectors, 49152);
+    assert_eq!(layout.total_sectors(), 100356); // 51203 + 1 + 49152
+    assert_eq!(layout.slot_capacity_bytes(), 49152 * 512);
+
+    // The region's own answers, at its boundaries.
+    assert!(!layout.contains_lba(2047));
+    assert!(layout.contains_lba(2048));
+    assert!(layout.contains_lba(2049));
+    assert!(layout.contains_lba(2050));
+    assert!(layout.contains_lba(51202)); // last sector of slot A's payload
+    assert!(layout.contains_lba(51203)); // slot B header
+    assert!(layout.contains_lba(100355)); // last sector of slot B's payload
+    assert!(!layout.contains_lba(100356));
+
+    // The board namespace is additive too: the x86 phone keeps 1, and the
+    // qemu-virt boards take the next free identifiers.
+    assert_eq!(BOARD_X86_QEMU_PHONE, 1);
+    assert_eq!(BOARD_QEMU_VIRT_AARCH64, 2);
+    assert_eq!(BOARD_QEMU_VIRT_RISCV64, 3);
+}
+
+/// A full store run on the qemu-virt geometry over a simulated 64 MiB
+/// reference device: every write lands inside the region, and the journal
+/// tail and the documented filesystem extent come back byte-identical.
+#[test]
+fn a_qemu_virt_store_run_never_touches_the_journal_tail_or_the_filesystem_extent() {
+    use crate::state::{META_MAGIC, SECTOR_SIZE};
+    use crate::store::QEMU_VIRT_OTA_BASE_LBA;
+
+    let layout = Layout::qemu_virt_ota_region();
+    let mut device = FakeDevice::new(REFERENCE_DATA_SECTORS);
+
+    // Mark the extents that belong to someone else on this device: the
+    // journal's twenty slot headers on the reference image, and the first
+    // and last sectors of the documented InterFS extent. Sentinels, not
+    // zeroes, so "unchanged" is not vacuously true.
+    let sentinel = [0xC3u8; SECTOR_SIZE];
+    for slot in 0..20u32 {
+        device.poke(JOURNAL_BASE_LBA + slot * 128, 0, &sentinel);
+    }
+    device.poke(INTERFS_BASE_LBA, 0, &sentinel);
+    device.poke(INTERFS_END_LBA - 1, 0, &sentinel);
+
+    let journal_before = {
+        let bytes = device.bytes();
+        bytes[(JOURNAL_BASE_LBA as usize) * SECTOR_SIZE..].to_vec()
+    };
+    let interfs_before = {
+        let bytes = device.bytes();
+        bytes[(INTERFS_BASE_LBA as usize) * SECTOR_SIZE
+            ..(INTERFS_END_LBA as usize) * SECTOR_SIZE]
+            .to_vec()
+    };
+
+    // A full store run on the qemu-virt geometry: two commits, two slot
+    // images with headers, and a read-back of each slot.
+    let mut store = BlockDeviceOtaStore::new(device, layout);
+    store.save(&OtaState::initial(540)).expect("commit 1");
+    let image = vec![0x5Au8; SECTOR_SIZE * 2048]; // 1 MiB
+    store.write_slot(Slot::SlotA, &image).expect("slot A");
+    store.write_slot(Slot::SlotB, &image).expect("slot B");
+    assert_eq!(
+        store.read_slot(Slot::SlotA).expect("read A").as_deref(),
+        Some(image.as_slice())
+    );
+    assert_eq!(
+        store.read_slot(Slot::SlotB).expect("read B").as_deref(),
+        Some(image.as_slice())
+    );
+    store.save(&OtaState::initial(541)).expect("commit 2");
+
+    let device = store.device();
+    // Every write the store made landed inside its own region, and the run
+    // really wrote (the test is not vacuous).
+    assert!(!device.write_log.is_empty());
+    for lba in &device.write_log {
+        assert!(
+            layout.contains_lba(*lba),
+            "write to LBA {lba} is outside the qemu-virt region"
+        );
+    }
+
+    // The extents that belong to someone else are byte-identical.
+    let bytes = device.bytes();
+    assert_eq!(
+        &bytes[(JOURNAL_BASE_LBA as usize) * SECTOR_SIZE..],
+        &journal_before[..],
+        "the journal tail must survive an OTA run"
+    );
+    assert_eq!(
+        &bytes[(INTERFS_BASE_LBA as usize) * SECTOR_SIZE
+            ..(INTERFS_END_LBA as usize) * SECTOR_SIZE],
+        &interfs_before[..],
+        "the filesystem extent must survive an OTA run"
+    );
+
+    // And the region itself carries what the run committed: a metadata
+    // record at the base, and the staged image at slot A's payload.
+    assert_eq!(
+        &bytes[(QEMU_VIRT_OTA_BASE_LBA as usize) * SECTOR_SIZE..][..META_MAGIC.len()],
+        &META_MAGIC[..]
+    );
+    let payload_a = (QEMU_VIRT_OTA_BASE_LBA + 3) as usize * SECTOR_SIZE;
+    assert_eq!(&bytes[payload_a..payload_a + 64], &image[..64]);
+}

@@ -74,6 +74,24 @@ pub const PACKAGE_IMAGE_OFFSET: usize = PACKAGE_HEADER_LEN;
 /// The board identifier of the x86 QEMU phone.
 pub const BOARD_X86_QEMU_PHONE: u32 = 1;
 
+/// The board identifier of the AArch64 QEMU `virt` board.
+///
+/// WHY 2: boards are their own identifier space, separate from the
+/// architecture identifiers below; this is the next free board after the x86
+/// phone. The device it names is the QEMU `virt` machine the boot verifiers
+/// run (`-M virt`, one `virtio-blk-device` data disk), where the kernel-core
+/// journal and a future OTA store share that one virtio-blk device. A package
+/// for this device names this board together with [`ARCH_AARCH64`].
+pub const BOARD_QEMU_VIRT_AARCH64: u32 = 2;
+
+/// The board identifier of the RISC-V 64 QEMU `virt` board.
+///
+/// WHY 3: the next free board after the AArch64 `virt` board. Same device
+/// shape as [`BOARD_QEMU_VIRT_AARCH64`] — one virtio-blk data disk carrying
+/// the kernel-core journal — on the RISC-V `virt` memory map. A package for
+/// this device names this board together with [`ARCH_RISCV64`].
+pub const BOARD_QEMU_VIRT_RISCV64: u32 = 3;
+
 /// The architecture identifier of x86_64.
 pub const ARCH_X86_64: u32 = 1;
 

@@ -26,6 +26,13 @@
 //! once, here, so the host tool, the kernel and the guest read the same
 //! geometry instead of three literals that can drift apart.
 //!
+//! The qemu-virt boards (AArch64 and RISC-V 64) carry their OTA region
+//! (`qemu_virt_ota_region`) on the *same* virtio-blk data device as the
+//! kernel-core journal, so that geometry is placed in the gap between the
+//! canonical data-disk reservations and the journal's tail-anchored
+//! footprint. The constants cite the extents that placement was chosen
+//! against; the x86 region, by contrast, is written on a dedicated device.
+//!
 //! THE INVARIANTS THIS FILE ENCODES:
 //!
 //! * I1 — A metadata record is believed only when its own SHA-256 verifies.
@@ -69,6 +76,66 @@ pub const X86_PHONE_OTA_BASE_LBA: u32 = 2048;
 /// WHY 24 MiB: it holds the phone's boot image (~16.5 MiB) with room to spare,
 /// and the QEMU journey that installs a second image writes a payload of this order.
 pub const X86_PHONE_OTA_SLOT_SECTORS: u32 = 48 * 1024;
+
+/// The first sector of the OTA region on the qemu-virt data device
+/// (AArch64 and RISC-V 64 QEMU `virt`).
+///
+/// WHY 40960 (20 MiB), stated against the extents this region must not touch
+/// on the one virtio-blk device the qemu-virt boards attach (`datad`):
+///
+/// * THE JOURNAL IS THE HARD EXTENT. The kernel-core journal anchors its slots
+///   to the *tail* of whatever device it is bound to
+///   (`kernel-aarch64/kernel-core/src/storage/persistent.rs:137-168`:
+///   `region_base = total - journal_reserved()`, with `journal_reserved()` =
+///   20 slots × 128 sectors = 2560, from `SLOT_SECTORS = 128` at :41 and
+///   `TOTAL_SLOT_COUNT = 16 + 4` at :90-104). Both qemu-virt kernels bind the
+///   journal to the first virtio-mmio block device — the data disk
+///   (`kernel-aarch64/src/storage.rs:413-478`, `kernel-riscv64/src/storage.rs:101-128`).
+///   On the 64 MiB reference data image the verifiers create
+///   (`tests/verify_aarch64_boot.py:85-89`, `tests/verify_riscv_boot.py:85-89`,
+///   and the journal's own "64 MiB reference image" at
+///   `persistent.rs:803`), the journal therefore owns [128512, 131072).
+///   Because the anchor is the device tail, the journal starts at
+///   `total - 2560` ≥ 128512 on *every* device of 64 MiB or more, so this
+///   region's end (sector 106500, exclusive) stays clear of the journal on
+///   every device at or above the reference size — with 22012 sectors
+///   (10.75 MiB) of margin on the smallest one.
+/// * THE VFS DATA IS THE SAME EXTENT. On qemu-virt the VFS is not a separate
+///   on-disk filesystem: it persists as journal records (kind 4,
+///   `kernel-aarch64/src/vfs.rs:688,709`; models and package blobs are VFS
+///   paths under `/data`, `kernel-aarch64/src/vfs.rs:147,160-176`), so all
+///   VFS data lives inside the journal tail above, nowhere else.
+/// * THE CANONICAL DATA-DISK RESERVATIONS ARE AVOIDED TOO. The data-disk
+///   contract of this repository reserves [0, 4096) for the bootloader and
+///   partition area and documents the InterFS region as starting at LBA 4096
+///   (`kernel/src/storage/filesystem.rs:15`), historically capped at 32809
+///   sectors and ending at LBA 36905 (`persistent.rs:21-24`, the gap the
+///   journal's own extension region was carved from). Neither InterFS nor the
+///   vault runs on qemu-virt today — kernel-core's storage has no filesystem
+///   module (`kernel-aarch64/kernel-core/src/storage/mod.rs:32-35`) — so this
+///   avoidance is forward compatibility with the documented data-disk shape,
+///   not a current writer. 40960 is the first mebibyte-aligned sector above
+///   36905.
+///
+/// The x86 base (2048) is deliberately NOT reused: on x86 the OTA region sits
+/// on a dedicated device (`ATA_STAGING`, `ide.1,0`), while here it shares the
+/// data device with the journal, and 2048 falls inside the reserved boot area
+/// of the canonical data-disk contract.
+pub const QEMU_VIRT_OTA_BASE_LBA: u32 = 40960;
+
+/// The sectors reserved for one slot's image on the qemu-virt data device
+/// (16 MiB).
+///
+/// WHY 16 MiB AND NOT THE x86 PHONE'S 24 MiB: the x86 geometry does not fit.
+/// Its region needs 2 + 2 × (1 + 49152) = 98308 sectors, and only
+/// 128512 − 40960 = 87552 sectors lie between this region's base and the
+/// journal start on the 64 MiB reference image. 16 MiB (32768 sectors) holds
+/// the measured AArch64 kernel image — `target/kernel-aarch64.img` is
+/// 13,337,736 bytes (12.72 MiB, 26051 sectors) — with 3.28 MiB of headroom,
+/// and keeps the whole region (65540 sectors) clear of the journal tail.
+/// A slot that cannot hold the image is refused at staging with
+/// `SlotContentTooLarge`, so the bound is enforced, not merely documented.
+pub const QEMU_VIRT_OTA_SLOT_SECTORS: u32 = 32 * 1024;
 
 /// Slot header format version.
 pub const SLOT_HEADER_VERSION: u32 = 1;
@@ -193,6 +260,30 @@ impl Layout {
     /// disagreement here is an update that writes over the wrong sectors.
     pub const fn x86_phone_ota_region() -> Layout {
         Layout::at(X86_PHONE_OTA_BASE_LBA, X86_PHONE_OTA_SLOT_SECTORS)
+    }
+
+    /// The OTA geometry of the qemu-virt data device (AArch64 and RISC-V 64):
+    /// metadata at 40960 and 40961, then two 16 MiB image slots, ending at
+    /// sector 106500 — clear of the kernel-core journal's tail-anchored
+    /// region on every device of at least the 64 MiB reference size.
+    ///
+    /// WHY A NAMED CONSTRUCTOR AND NOT A PARAMETERIZED CALLER: for exactly
+    /// the reason `x86_phone_ota_region` is one — a geometry that the host
+    /// tool, the kernel and the guest must all read has to be named once.
+    /// The qemu-virt slices that will consume this (the aarch64/riscv syscall
+    /// batch, and whatever host tool stages images onto the `datad` device)
+    /// would otherwise carry base and slot literals of their own, and a
+    /// disagreement about where a slot lives is an update that writes over
+    /// the wrong sectors. `Layout::at` remains for geometries that are
+    /// genuinely per-caller (the host tests' compact `default_ota_region`).
+    ///
+    /// WHY THIS REGION AND THE x86 REGION MAY NUMERICALLY OVERLAP WITHOUT
+    /// CONFLICT: they live on different media. The x86 region is written on a
+    /// dedicated OTA device (`ATA_STAGING`); this one is written on the
+    /// qemu-virt data device, which carries the journal and nothing else.
+    /// Neither kernel ever binds both geometries to one device.
+    pub const fn qemu_virt_ota_region() -> Layout {
+        Layout::at(QEMU_VIRT_OTA_BASE_LBA, QEMU_VIRT_OTA_SLOT_SECTORS)
     }
 
     /// The first sector of a slot's header.
