@@ -98,6 +98,23 @@ const MAX_WHISPER_EMBED_DIM: usize = 512;
 const MAX_INLINE_VOCAB_TOKENS: usize = 64;
 const MAX_TOKEN_TEXT_BYTES: usize = 16;
 
+/// Consecutive tensor rows the streamed decode loop fetches per `read_at`
+/// (row-batched vocabulary reads).
+///
+/// WHY 4: four rows of the widest `d_model` the probe accepts (512) at F32
+/// width is an 8 KiB fixed stack tile -- 6 KiB for the 384-wide F32 rows of a
+/// tiny-class model -- which is the stack budget `voiced`'s thread can carry
+/// for a path that is gated and unreachable today. WHY batch at all: the
+/// one-row-per-read pattern issued one `read_at` per 256-byte chunk of a row
+/// (`read_tensor_floats` chunks at 256 B), so a 384-wide F32 vocabulary row
+/// cost six reads and a full argmax sweep over a 51 865-row vocabulary cost
+/// ~311k reads per generated token. Batching cuts the read count by the tile
+/// factor; the byte volume per generated token is unchanged -- every
+/// vocabulary row is still read once per token (~76 MiB of arithmetic for a
+/// 51 865-row, 384-wide F32 vocabulary), because exact argmax needs every
+/// row. What falls is the number of reads, not the number of bytes.
+const WHISPER_VOCAB_TILE_ROWS: usize = 4;
+
 /// Maximum encoder audio context length in OpenAI Whisper (`1500` frames = 30s at 50Hz).
 pub const WHISPER_MAX_AUDIO_CTX: usize = 1500;
 /// OpenAI Whisper tiny model embedding dimension (`d_model = 384`).
@@ -893,6 +910,88 @@ fn read_tensor_floats<R: ByteReader>(
                 }
                 idx += batch;
                 byte_off += byte_len as u64;
+            }
+            Ok(())
+        }
+        _ => Err(WhisperError::InvalidTensorShape),
+    }
+}
+
+/// Element width in bytes for the tensor types the streamed reader accepts.
+/// Mirrors `read_tensor_floats`: F32 and F16 only; the probe has already
+/// refused every quantized type, so anything else is an invalid shape here.
+const fn whisper_tensor_elem_size(tensor_type: u32) -> Option<usize> {
+    match tensor_type {
+        GGML_TYPE_F32 => Some(4),
+        GGML_TYPE_F16 => Some(2),
+        _ => None,
+    }
+}
+
+/// Fetches `rows` consecutive rows of `tensor`, starting at `first_row`, with
+/// a single `read_at` into the caller's fixed-size stack tile.
+///
+/// WHAT this changes and what it does not: the bytes read are exactly the
+/// bytes the one-row-per-`read_tensor_floats` pattern reads -- same elements,
+/// same order, same volume -- and callers convert them with the same
+/// `f32::from_le_bytes` / `f16_to_f32` conversions `read_tensor_floats`
+/// applies. What changes is the syscall shape: one `read_at` for the whole
+/// tile instead of one per 256-byte chunk per row. It allocates nothing: the
+/// tile is the caller's, and `rows * d_model * elem_size` must fit it.
+fn read_tensor_rows_raw<R: ByteReader>(
+    reader: &mut R,
+    tensor: &WhisperTensorSlice,
+    first_row: usize,
+    rows: usize,
+    d_model: usize,
+    tile: &mut [u8],
+) -> Result<usize, WhisperError> {
+    let elem =
+        whisper_tensor_elem_size(tensor.tensor_type).ok_or(WhisperError::InvalidTensorShape)?;
+    let row_bytes = d_model
+        .checked_mul(elem)
+        .ok_or(WhisperError::IoError)?;
+    let byte_len = rows.checked_mul(row_bytes).ok_or(WhisperError::IoError)?;
+    if byte_len > tile.len() {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    let row_offset = (first_row as u64)
+        .checked_mul(row_bytes as u64)
+        .ok_or(WhisperError::IoError)?;
+    let byte_off = tensor
+        .file_offset
+        .checked_add(row_offset)
+        .ok_or(WhisperError::IoError)?;
+    let n = reader.read_at(byte_off, &mut tile[..byte_len])?;
+    if n != byte_len {
+        return Err(WhisperError::IoError);
+    }
+    Ok(byte_len)
+}
+
+/// Decodes one little-endian row of `d_model` elements out of a fetched tile
+/// into `out`, with the same conversions `read_tensor_floats` applies.
+fn decode_tensor_row(
+    tile: &[u8],
+    tensor_type: u32,
+    d_model: usize,
+    out: &mut [f32],
+) -> Result<(), WhisperError> {
+    if out.len() < d_model {
+        return Err(WhisperError::InvalidTensorShape);
+    }
+    match tensor_type {
+        GGML_TYPE_F32 => {
+            for i in 0..d_model {
+                let b = i * 4;
+                out[i] = f32::from_le_bytes([tile[b], tile[b + 1], tile[b + 2], tile[b + 3]]);
+            }
+            Ok(())
+        }
+        GGML_TYPE_F16 => {
+            for i in 0..d_model {
+                let b = i * 2;
+                out[i] = f16_to_f32(u16::from_le_bytes([tile[b], tile[b + 1]]));
             }
             Ok(())
         }
@@ -1898,19 +1997,71 @@ pub fn transcribe_whisper_mels_streamed<R: ByteReader>(
     let mut generated = 0usize;
     let mut text_written = 0usize;
     let mut row_buf = [0.0f32; MAX_WHISPER_EMBED_DIM];
+    // WHY a raw-byte row tile: the decoder-input embeddings and the argmax
+    // sweep below used to fetch one row per `read_tensor_floats` call, which
+    // chunks a row into 256-byte `read_at` calls -- six reads for a 384-wide
+    // F32 row. The tile fetches `WHISPER_VOCAB_TILE_ROWS` consecutive rows per
+    // `read_at` instead: same bytes, same order, same conversions, a fraction
+    // of the syscalls. Sized for the widest `d_model` the probe accepts (512)
+    // at F32 width: 4 x 512 x 4 B = 8 KiB of stack, no heap.
+    let mut row_tile = [0u8; WHISPER_VOCAB_TILE_ROWS * MAX_WHISPER_EMBED_DIM * 4];
 
     while generated < max_tokens && generated < out_tokens.len() && cur_len < 64 {
-        for pos in 0..cur_len {
-            let tid = tok_buf[pos] as usize;
-            if tid >= vocab_size {
-                return Err(WhisperError::InvalidTensorShape);
+        // Decoder input: each position's row is its token embedding plus its
+        // positional embedding, and the per-position arithmetic is unchanged
+        // (token row written, positional row added). Token rows are scattered
+        // over the token ids, so each is fetched as a one-row tile; the
+        // positional rows are contiguous, so one tile fetch serves up to
+        // `WHISPER_VOCAB_TILE_ROWS` consecutive positions per `read_at`.
+        let pos_elem =
+            whisper_tensor_elem_size(spec.decoder_pos_embd.tensor_type).ok_or(WhisperError::IoError)?;
+        let mut pos = 0usize;
+        while pos < cur_len {
+            let tile_rows = WHISPER_VOCAB_TILE_ROWS.min(cur_len - pos);
+            for r in 0..tile_rows {
+                let p = pos + r;
+                let tid = tok_buf[p] as usize;
+                if tid >= vocab_size {
+                    return Err(WhisperError::InvalidTensorShape);
+                }
+                read_tensor_rows_raw(
+                    reader,
+                    &spec.decoder_token_embd,
+                    tid,
+                    1,
+                    d_model,
+                    &mut row_tile,
+                )?;
+                decode_tensor_row(
+                    &row_tile,
+                    spec.decoder_token_embd.tensor_type,
+                    d_model,
+                    &mut row_buf[..d_model],
+                )?;
+                let dst = &mut dec_hidden[p * d_model..(p + 1) * d_model];
+                dst.copy_from_slice(&row_buf[..d_model]);
             }
-            let dst = &mut dec_hidden[pos * d_model..(pos + 1) * d_model];
-            read_tensor_floats(reader, &spec.decoder_token_embd, (tid * d_model) as u64, dst)?;
-            read_tensor_floats(reader, &spec.decoder_pos_embd, (pos * d_model) as u64, &mut row_buf[..d_model])?;
-            for i in 0..d_model {
-                dst[i] += row_buf[i];
+            read_tensor_rows_raw(
+                reader,
+                &spec.decoder_pos_embd,
+                pos,
+                tile_rows,
+                d_model,
+                &mut row_tile,
+            )?;
+            for r in 0..tile_rows {
+                decode_tensor_row(
+                    &row_tile[r * d_model * pos_elem..],
+                    spec.decoder_pos_embd.tensor_type,
+                    d_model,
+                    &mut row_buf[..d_model],
+                )?;
+                let dst = &mut dec_hidden[(pos + r) * d_model..(pos + r + 1) * d_model];
+                for i in 0..d_model {
+                    dst[i] += row_buf[i];
+                }
             }
+            pos += tile_rows;
         }
         for l in 0..dec_layers {
             decoder_block_streamed(
@@ -1941,16 +2092,43 @@ pub fn transcribe_whisper_mels_streamed<R: ByteReader>(
         let last_h = &dec_hidden[(cur_len - 1) * d_model..cur_len * d_model];
         let mut best_tok = 0u32;
         let mut best_logit = f32::NEG_INFINITY;
-        for vid in 0..vocab_size {
-            read_tensor_floats(reader, &spec.decoder_token_embd, (vid * d_model) as u64, &mut row_buf[..d_model])?;
-            let mut dot = 0.0f32;
-            for i in 0..d_model {
-                dot += last_h[i] * row_buf[i];
+        // Row-batched argmax: `WHISPER_VOCAB_TILE_ROWS` vocabulary rows per
+        // `read_at`, dot-producted in the same ascending-row order with the
+        // same strict `>` comparison, so the selected token is bit-identical
+        // to the one-row-per-read sweep. The byte volume per generated token
+        // is unchanged -- exact argmax over the vocabulary reads every row --
+        // and what falls is the `read_at` count: ceil(vocab / tile) reads per
+        // token instead of vocab x ceil(row_bytes / 256).
+        let sweep_elem = whisper_tensor_elem_size(spec.decoder_token_embd.tensor_type)
+            .ok_or(WhisperError::InvalidTensorShape)?;
+        let mut vid = 0usize;
+        while vid < vocab_size {
+            let tile_rows = WHISPER_VOCAB_TILE_ROWS.min(vocab_size - vid);
+            read_tensor_rows_raw(
+                reader,
+                &spec.decoder_token_embd,
+                vid,
+                tile_rows,
+                d_model,
+                &mut row_tile,
+            )?;
+            for r in 0..tile_rows {
+                decode_tensor_row(
+                    &row_tile[r * d_model * sweep_elem..],
+                    spec.decoder_token_embd.tensor_type,
+                    d_model,
+                    &mut row_buf[..d_model],
+                )?;
+                let mut dot = 0.0f32;
+                for i in 0..d_model {
+                    dot += last_h[i] * row_buf[i];
+                }
+                if dot > best_logit {
+                    best_logit = dot;
+                    best_tok = (vid + r) as u32;
+                }
             }
-            if dot > best_logit {
-                best_logit = dot;
-                best_tok = vid as u32;
-            }
+            vid += tile_rows;
         }
         out_tokens[generated] = best_tok;
         generated += 1;
@@ -2322,6 +2500,32 @@ mod tests {
             vfs_decode_whisper_mels(&[], false, &mut empty_out),
             Err(interos_std::audio::STATUS_UNAVAILABLE)
         );
+
+        // WHY the flushed flag is exercised here: the wire path carries it --
+        // `handle_voice_asr_ipc` derives `do_flush` from `VoiceOp::AsrFlush`
+        // (2) or the `VOICE_FLAG_FLUSH` bit (voice.rs), hands it to
+        // `VoicePlatform::decode_whisper_mels`, and `KernelVoicePlatform`
+        // forwards it to this VFS entry. The parameter is named `_flushed` and
+        // is never read: the fail-closed answer is byte-identical for flushed
+        // true and false, and the caller's buffer is untouched either way.
+        // That is the observed behaviour pinned here -- honestly, not as flush
+        // semantics. What a flush *should* do (distinguish a partial utterance
+        // from the end of one, and whether the decode contract changes with
+        // it) is an open maintainer decision recorded in
+        // `docs/SPEECH_RECOGNITION.md` gap 7; it is not implemented here.
+        let mut unflushed_text = [0xA5u8; 32];
+        assert_eq!(
+            vfs_decode_whisper_mels(&[[1.0f32; WHISPER_N_MELS]; 4], false, &mut unflushed_text),
+            Err(interos_std::audio::STATUS_UNAVAILABLE)
+        );
+        assert!(
+            unflushed_text.iter().all(|&b| b == 0xA5),
+            "fail-closed Whisper must not write the caller's text buffer for flushed=false either"
+        );
+        // The two fail-closed answers are byte-identical: same status, same
+        // untouched caller buffer -- nothing observable distinguishes a
+        // flushed request from an unflushed one while the gate is closed.
+        assert_eq!(text, unflushed_text);
     }
 
     #[test]
@@ -2879,5 +3083,337 @@ fn make_identity_matrix(d: usize, scale: f32) -> alloc::vec::Vec<f32> {
                 .expect("auto streamed whisper");
         assert!(auto_bytes >= n_bytes);
         assert_eq!(&auto_buf[..n_bytes], &text_out[..n_bytes]);
+    }
+
+    /// 80 fixture token strings: ids 0..63 carry text below the inline-vocabulary
+    /// cap, ids 64..79 sit at or above it. WHY 80: the probe keeps text for only
+    /// the first `MAX_INLINE_VOCAB_TOKENS = 64` entries of `tokenizer.ggml.tokens`,
+    /// so a vocabulary wider than 64 makes the streamed loop's text-copy gate
+    /// (`best_tok < inline_token_count`) observable from outside.
+    fn wide_vocab_fixture_tokens() -> &'static [&'static str] {
+        &[
+            "a00", "a01", "a02", "a03", "a04", "a05", "a06", "a07", "a08", "a09",
+            "a10", "a11", "a12", "a13", "a14", "a15", "a16", "a17", "a18", "a19",
+            "a20", "a21", "a22", "a23", "a24", "a25", "a26", "a27", "a28", "a29",
+            "a30", "a31", "a32", "a33", "a34", "a35", "a36", "a37", "a38", "a39",
+            "a40", "a41", "a42", "a43", "a44", "a45", "a46", "a47", "a48", "a49",
+            "a50", "a51", "a52", "a53", "a54", "a55", "a56", "a57", "a58", "a59",
+            "a60", "a61", "a62", "a63", "z64", "z65", "z66", "z67", "z68", "z69",
+            "z70", "z71", "z72", "z73", "z74", "z75", "z76", "z77", "z78", "z79",
+        ]
+    }
+
+    #[test]
+    fn decode_truncates_at_the_documented_caps_and_ids_beyond_inline_vocab_decode_empty() {
+        // WHAT this pins: the decode limits are exact, observable numbers --
+        // not a silent cliff. The sequence is capped at 64 positions
+        // (`tok_buf: [0u32; 64]`, `cur_len < 64`), `max_tokens` caps the
+        // generated count, `out_tokens.len()` caps it again on the caller's
+        // side, and a token id at or above `inline_token_count` (the probe's
+        // first-64-entries text window) contributes zero text bytes. Each cap
+        // is driven to its boundary here with an EOT id the argmax can never
+        // produce (>= vocab), so the caps -- not EOT -- end the decode and the
+        // generated count is known exactly. The flush-flag half of the decode
+        // contract is NOT implemented: `_flushed` is dropped at the VFS entry
+        // (pinned in `whisper_fails_closed_until_full_graph_implemented`), and
+        // what a flush should mean is an open maintainer decision
+        // (`docs/SPEECH_RECOGNITION.md` gap 7).
+        let tokens = wide_vocab_fixture_tokens();
+        let gguf = build_full_synthetic_whisper_gguf(8, tokens, 79);
+        let mut reader = SliceReader::new(&gguf);
+        let spec = probe_whisper_gguf(&mut reader).expect("probe wide-vocab fixture");
+        let vocab = spec.vocab_size as usize;
+        assert_eq!(vocab, 80);
+        assert_eq!(spec.inline_token_count, 64, "the probe keeps text for 64 of 80 entries");
+
+        let mels = [[0.4f32; WHISPER_N_MELS]; 4];
+        let prompt = [0u32];
+        let eot_unreachable = 999u32;
+
+        // 1. Sequence cap: 70 tokens requested, 64 positions available, so the
+        //    decode stops at exactly 63 generated tokens (1 prompt + 63 = 64).
+        //
+        // WHY the scratch is the public sizing formula plus slack: at this
+        // fixture's toy `d_model = 8`, `transcribe_whisper_mels_scratch_len`'s
+        // `blk_need` under-sizes the decoder block's self-attention score
+        // buffer (`dec_len^2` f32, up to 4096 at the 64-position cap) once
+        // `d_model < dec_len`. The formula is safe whenever `d_model >= 64`
+        // (the decode cap), which covers every real Whisper shape (`d_model =
+        // 384` tiny and up, where the `5 * max(enc, dec)` margin absorbs the
+        // term); this test supplies the missing term explicitly so the cap
+        // pins can run at toy dimensions. The under-sizing is pre-existing
+        // formula slack, not something the caps below introduce, and it is
+        // recorded here rather than papered over.
+        let mut out_tokens = [0u32; 64];
+        let mut text_out = [0u8; 4096];
+        let need = transcribe_whisper_mels_scratch_len(&spec, mels.len(), prompt.len(), 70) + 4096;
+        let mut scratch = alloc::vec![0.0f32; need];
+        let (n_tok, n_bytes) = transcribe_whisper_mels_streamed(
+            &mut reader,
+            &spec,
+            &mels,
+            &prompt,
+            eot_unreachable,
+            70,
+            &mut out_tokens,
+            &mut text_out,
+            &mut scratch,
+        )
+        .expect("sequence-cap run");
+        assert_eq!(n_tok, 63, "the 64-position sequence cap must bind exactly");
+        assert!(
+            out_tokens[..n_tok].iter().all(|&t| (t as usize) < vocab),
+            "generated ids stay inside the vocabulary"
+        );
+
+        // The text is exactly the inline-window pieces of the generated ids:
+        // every id below 64 contributes its text, every id at or above 64
+        // contributes nothing. On this fixture's trajectory every generated id
+        // sits at or above the cap, so the observed answer is the empty text --
+        // 63 out-of-window ids and zero bytes. Silent truncation becomes
+        // observed behaviour.
+        let mut expected = alloc::vec::Vec::new();
+        for &tok in &out_tokens[..n_tok] {
+            let id = tok as usize;
+            if id < spec.inline_token_count {
+                let len = spec.inline_token_lens[id] as usize;
+                expected.extend_from_slice(&spec.inline_tokens[id][..len]);
+            }
+        }
+        assert_eq!(n_bytes, expected.len(), "text_out length is the inline-window sum");
+        assert_eq!(&text_out[..n_bytes], &expected[..]);
+        // Non-vacuity: this trajectory must actually generate ids at or above
+        // the inline-vocabulary cap, or the empty-decode observation above
+        // would prove nothing. (The in-window text side is pinned by the
+        // narrow-vocabulary run below, where every generated id is inside the
+        // window and the concatenation is exact and non-empty.)
+        assert!(
+            out_tokens[..n_tok].iter().any(|&t| (t as usize) >= spec.inline_token_count),
+            "the trajectory must generate at least one id >= 64 so its empty decode is observed"
+        );
+
+        // 2. max_tokens cap: 10 requested binds before the sequence cap.
+        let mut out10 = [0u32; 64];
+        let mut text10 = [0u8; 4096];
+        let need10 = transcribe_whisper_mels_scratch_len(&spec, mels.len(), prompt.len(), 10) + 4096;
+        let mut scratch10 = alloc::vec![0.0f32; need10];
+        let (n_tok10, _) = transcribe_whisper_mels_streamed(
+            &mut reader,
+            &spec,
+            &mels,
+            &prompt,
+            eot_unreachable,
+            10,
+            &mut out10,
+            &mut text10,
+            &mut scratch10,
+        )
+        .expect("max-tokens-cap run");
+        assert_eq!(n_tok10, 10, "max_tokens must bind exactly below the sequence cap");
+
+        // 3. The caller-side buffer cap: a 32-slot `out_tokens` binds at 32 even
+        //    when `max_tokens` asks for more. This is the bound the automatic
+        //    entry point relies on (`transcribe_whisper_mels_streamed_auto`
+        //    passes `[0u32; 32]` and `max_tokens = 32.min(max_ctx)`).
+        let mut out32 = [0u32; 32];
+        let mut text32 = [0u8; 4096];
+        let need32 = transcribe_whisper_mels_scratch_len(&spec, mels.len(), prompt.len(), 100) + 4096;
+        let mut scratch32 = alloc::vec![0.0f32; need32];
+        let (n_tok32, _) = transcribe_whisper_mels_streamed(
+            &mut reader,
+            &spec,
+            &mels,
+            &prompt,
+            eot_unreachable,
+            100,
+            &mut out32,
+            &mut text32,
+            &mut scratch32,
+        )
+        .expect("out-tokens-cap run");
+        assert_eq!(n_tok32, 32, "out_tokens.len() must bind exactly above it");
+
+        // 4. The in-window text side: a narrow fixture whose whole vocabulary
+        //    fits inside the inline window (`inline_token_count = vocab = 4`),
+        //    so every generated id carries text and the streamed loop's text
+        //    copy is exact and non-empty. Same unreachable-EOT drive, so the
+        //    max_tokens cap -- not EOT -- ends it at exactly 8.
+        let narrow_gguf =
+            build_full_synthetic_whisper_gguf(8, &["<|sot|>", "hello", " world", "<|eot|>"], 3);
+        let narrow_spec =
+            probe_whisper_gguf(&mut SliceReader::new(&narrow_gguf)).expect("probe narrow fixture");
+        assert_eq!(narrow_spec.inline_token_count, 4);
+        let mut out_n = [0u32; 64];
+        let mut text_n = [0u8; 4096];
+        let need_n =
+            transcribe_whisper_mels_scratch_len(&narrow_spec, mels.len(), prompt.len(), 8) + 4096;
+        let mut scratch_n = alloc::vec![0.0f32; need_n];
+        let (n_tok_n, n_bytes_n) = transcribe_whisper_mels_streamed(
+            &mut SliceReader::new(&narrow_gguf),
+            &narrow_spec,
+            &mels,
+            &prompt,
+            eot_unreachable,
+            8,
+            &mut out_n,
+            &mut text_n,
+            &mut scratch_n,
+        )
+        .expect("narrow-vocab run");
+        assert_eq!(n_tok_n, 8, "the narrow run also ends on the cap, not on EOT");
+        let mut expected_n = alloc::vec::Vec::new();
+        for &tok in &out_n[..n_tok_n] {
+            let id = tok as usize;
+            assert!(id < narrow_spec.inline_token_count, "every narrow id is in-window");
+            let len = narrow_spec.inline_token_lens[id] as usize;
+            expected_n.extend_from_slice(&narrow_spec.inline_tokens[id][..len]);
+        }
+        assert!(!expected_n.is_empty(), "in-window pieces are non-empty");
+        assert_eq!(n_bytes_n, expected_n.len());
+        assert_eq!(&text_n[..n_bytes_n], &expected_n[..]);
+    }
+
+    /// A `ByteReader` over a `SliceReader` that records every successful
+    /// `read_at` as an `(offset, len)` pair, so a test can attribute read
+    /// volume and count syscalls without the decode code knowing.
+    struct CountingReader<'a> {
+        inner: SliceReader<'a>,
+        reads: alloc::vec::Vec<(u64, usize)>,
+    }
+
+    impl<'a> CountingReader<'a> {
+        fn new(inner: SliceReader<'a>) -> Self {
+            Self {
+                inner,
+                reads: alloc::vec::Vec::new(),
+            }
+        }
+    }
+
+    impl<'a> ByteReader for CountingReader<'a> {
+        fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, KokoroError> {
+            let n = self.inner.read_at(offset, dst)?;
+            self.reads.push((offset, n));
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn row_batched_vocab_reads_keep_the_volume_and_cut_the_syscalls() {
+        // WHAT this pins: the row-batched vocabulary reads (R3) read exactly
+        // the same bytes in exactly the same order as the one-row-per-read
+        // pattern they replaced, and issue strictly fewer `read_at` calls.
+        // The byte volume is the invariant -- exact argmax over the
+        // vocabulary must read every row, so the ~76 MiB-per-generated-token
+        // arithmetic for a 51 865-row, 384-wide F32 vocabulary
+        // (`docs/SPEECH_RECOGNITION.md` gap 8) is unchanged by batching. What
+        // batching moves is the syscall count, and that is what the counts
+        // below pin. All numbers here are arithmetic on the synthetic fixture
+        // and on the real model's published shape -- no real-artifact
+        // measurement is recorded, per the document's evidence discipline.
+        //
+        // Fixture: dim 8, F32, one encoder + one decoder block, vocab 80, 4
+        // mel frames (t_enc = 2). The run drives the caller-supplied entry
+        // with an EOT id the argmax can never produce (>= vocab), so the
+        // max_tokens bound -- not EOT -- ends the decode at a known
+        // generated-token count G, which makes every read term countable.
+        let tokens = wide_vocab_fixture_tokens();
+        let gguf = build_full_synthetic_whisper_gguf(8, tokens, 79);
+        let spec = probe_whisper_gguf(&mut SliceReader::new(&gguf)).expect("probe wide-vocab fixture");
+        let vocab = spec.vocab_size as usize;
+        let d = spec.embedding_length as usize;
+        assert_eq!((vocab, d), (80, 8));
+
+        let mels = [[0.4f32; WHISPER_N_MELS]; 4];
+        let prompt = [0u32];
+        let eot_unreachable = 999u32;
+        let max_tokens = 8usize;
+        let g = 8usize; // generated == max_tokens: the cap binds, EOT never fires
+        let need = transcribe_whisper_mels_scratch_len(&spec, mels.len(), prompt.len(), max_tokens);
+
+        // Counted run.
+        let mut counted = CountingReader::new(SliceReader::new(&gguf));
+        let mut out_tokens = [0u32; 64];
+        let mut text_out = [0u8; 4096];
+        let mut scratch = alloc::vec![0.0f32; need];
+        let (n_tok, n_bytes) = transcribe_whisper_mels_streamed(
+            &mut counted,
+            &spec,
+            &mels,
+            &prompt,
+            eot_unreachable,
+            max_tokens,
+            &mut out_tokens,
+            &mut text_out,
+            &mut scratch,
+        )
+        .expect("counted run");
+        assert_eq!(n_tok, g);
+
+        // Identity run: the same decode over a plain reader must produce
+        // bit-identical tokens and text -- batching changes the read shape,
+        // not the results.
+        let mut out_tokens2 = [0u32; 64];
+        let mut text_out2 = [0u8; 4096];
+        let mut scratch2 = alloc::vec![0.0f32; need];
+        let (n_tok2, n_bytes2) = transcribe_whisper_mels_streamed(
+            &mut SliceReader::new(&gguf),
+            &spec,
+            &mels,
+            &prompt,
+            eot_unreachable,
+            max_tokens,
+            &mut out_tokens2,
+            &mut text_out2,
+            &mut scratch2,
+        )
+        .expect("identity run");
+        assert_eq!((n_tok2, n_bytes2), (n_tok, n_bytes));
+        assert_eq!(out_tokens2[..n_tok], out_tokens[..n_tok]);
+        assert_eq!(text_out2[..n_bytes], text_out[..n_bytes]);
+
+        // Volume identity: the bytes landing in the token-embedding range are
+        // exactly the sweep's G x vocab rows plus the input phase's
+        // G x (G + 1) / 2 context rows -- the same elements the
+        // one-row-per-read pattern reads.
+        let te = &spec.decoder_token_embd;
+        let te_lo = te.file_offset;
+        let te_hi = te_lo + (vocab * d * 4) as u64;
+        let te_bytes: usize = counted
+            .reads
+            .iter()
+            .filter(|&&(off, len)| off < te_hi && off + len as u64 > te_lo)
+            .map(|&(_, len)| len)
+            .sum();
+        assert_eq!(
+            te_bytes,
+            16 * g * (g + 1) + g * vocab * d * 4,
+            "input phase 16*G*(G+1) bytes + sweep G*vocab*d*4 bytes; got {te_bytes}"
+        );
+
+        // Syscall counts. Batched schedule on this fixture (R = 4):
+        //   stem 42 + encoder block 81 + encoder ln_post 2 = 125 fixed reads;
+        //   per step s: s one-row token fetches + ceil(s/4) positional tiles
+        //     + 118 decoder-block reads + 2 ln reads + ceil(vocab/4) sweep
+        //     tiles = s + ceil(s/4) + 140.
+        // The one-row-per-read pattern this replaced issued 2 reads per
+        // position (token + positional, each one `read_tensor_floats` call at
+        // this width) and vocab x ceil(row_bytes/256) per sweep: per step
+        // 2s + 200. For the real model's shape the sweep term is the whole
+        // story: 51 865 x 6 = 311 190 reads per generated token become
+        // ceil(51 865 / 4) = 12 967, at identical byte volume.
+        let batched: usize = 125 + (1..=g).map(|s| s + (s + 3) / 4 + 140).sum::<usize>();
+        assert_eq!(batched, 1293);
+        assert_eq!(
+            counted.reads.len(),
+            batched,
+            "the batched schedule must issue exactly its pinned count of read_at calls"
+        );
+        let unbatched: usize = 125 + (1..=g).map(|s| 2 * s + 200).sum::<usize>();
+        assert_eq!(unbatched, 1797);
+        assert!(
+            counted.reads.len() < unbatched,
+            "row batching must strictly cut the read_at count on the same fixture"
+        );
     }
 }

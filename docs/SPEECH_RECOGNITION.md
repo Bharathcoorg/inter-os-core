@@ -37,7 +37,7 @@ The `voiced` daemon itself is real: `userspace/system-service/src/bin/voiced.rs`
 
 `inference.rs` implements the Whisper signal front end with no allocation: `WhisperFrameStreamer` (`inference.rs:7010`) converts normalized 16 kHz f32 samples into 80-bin log-mel frames with a 400-point Hann window and a 160-sample hop (`push_samples`, `inference.rs:7041`), and `flush` (`inference.rs:7065`) zero-pads the tail. `detect_voice_activity`, `resample_linear` and `pcm16_to_f32_normalized` run the VAD and rate bridge around it.
 
-`voice.rs` owns this as fixed-size state (`VoiceServiceState`, `voice.rs:56`): `asr_streamer`, `asr_pcm_scratch` (`ASR_PCM_SCRATCH_MAX = 640` samples = 40 ms), `asr_f32_scratch`, and `asr_mel_frames` (`ASR_MEL_FRAMES_MAX = 8` frames per IPC call). `handle_voice_asr_ipc` (`voice.rs:938`) reads a bounded batch, normalizes it, gates it on VAD when the caller sets `VOICE_FLAG_VAD_REQUIRED`, pushes it through the streamer, and collects at most 8 frames.
+`voice.rs` owns this as fixed-size state (`VoiceServiceState`, `voice.rs:60`): `asr_streamer`, `asr_pcm_scratch` (`ASR_PCM_SCRATCH_MAX = 640` samples = 40 ms), `asr_f32_scratch`, and `asr_mel_frames` (`ASR_MEL_FRAMES_MAX = 8` frames per IPC call). `handle_voice_asr_ipc` (`voice.rs:942`) reads a bounded batch, normalizes it, gates it on VAD when the caller sets `VOICE_FLAG_VAD_REQUIRED`, pushes it through the streamer, and collects at most 8 frames (gap 3).
 
 Host tests that drive it: `inference::speech::tests::whisper_frame_streamer_flushes_partial_tail_and_sanitizes_non_finite`, `inference::speech::tests::whisper_frame_streamer_matches_single_frame_log_mel_across_chunked_pushes`, `inference::speech::tests::whisper_vad_distinguishes_silence_from_speech_and_handles_edge_inputs`, `inference::speech::tests::resample_linear_and_peak_normalize_bridge_kokoro_to_whisper_rates`.
 
@@ -77,11 +77,11 @@ The full streamed pipeline exists in `whisper.rs` and is unit-tested end to end 
 | sinusoidal positional embeddings | `add_sinusoidal_pos_emb` (`whisper.rs:1008`) |
 | pre-LN encoder block | `encoder_block_streamed` (`whisper.rs:1675`) over `mha_streamed` (`whisper.rs:1632`) |
 | decoder block, causal self-attention + non-causal cross-attention | `decoder_block_streamed` (`whisper.rs:1724`) |
-| autoregressive greedy decode, argmax over the whole vocabulary | inline in `transcribe_whisper_mels_streamed` (`whisper.rs:1853-1920`), plus the in-memory `whisper_greedy_decode` (`whisper.rs:1372`) |
-| scratch sizing | `transcribe_whisper_mels_scratch_len` (`whisper.rs:1961`) |
-| entry points | `transcribe_whisper_mels_streamed` (`whisper.rs:1785`, caller-supplied scratch) and `transcribe_whisper_mels_streamed_auto` (`whisper.rs:1984`, allocates its own scratch) |
+| autoregressive greedy decode, argmax over the whole vocabulary (row-batched, gap 8) | inline in `transcribe_whisper_mels_streamed` (`whisper.rs:1933`, decode loop at `whisper.rs:2009-2160`), plus the in-memory `whisper_greedy_decode` (`whisper.rs:1503`) |
+| scratch sizing | `transcribe_whisper_mels_scratch_len` (`whisper.rs:2188`) |
+| entry points | `transcribe_whisper_mels_streamed` (`whisper.rs:1933`, caller-supplied scratch) and `transcribe_whisper_mels_streamed_auto` (`whisper.rs:2211`, allocates its own scratch) |
 
-Tests: `streamed_whisper_full_transformer_synthetic_gguf`, `temporal_conv_stem_downsamples_2x_and_preserves_order`, `whisper_encoder_and_decoder_preserve_temporal_order`, `whisper_causal_mask_prevents_future_leakage`, `whisper_greedy_decode_terminates_on_eot_and_respects_max_tokens`, `whisper_sinusoidal_pos_emb_matches_formula_and_tiny_dims`, `partial_conv_stem_probe_synthetic_whisper_gguf`.
+Tests: `streamed_whisper_full_transformer_synthetic_gguf`, `temporal_conv_stem_downsamples_2x_and_preserves_order`, `whisper_encoder_and_decoder_preserve_temporal_order`, `whisper_causal_mask_prevents_future_leakage`, `whisper_greedy_decode_terminates_on_eot_and_respects_max_tokens`, `whisper_sinusoidal_pos_emb_matches_formula_and_tiny_dims`, `partial_conv_stem_probe_synthetic_whisper_gguf`, `decode_truncates_at_the_documented_caps_and_ids_beyond_inline_vocab_decode_empty` (gap 7), `row_batched_vocab_reads_keep_the_volume_and_cut_the_syscalls` (gap 8).
 
 Two facts bound what "written and unit-tested" means here:
 
@@ -93,6 +93,8 @@ Two facts bound what "written and unit-tested" means here:
 `handle_voice_asr_ipc` refuses an ASR request at `voice.rs:1023` when `platform.whisper_provisioned()` is false — before any model code, after resetting the streamer — and `KernelVoicePlatform::whisper_provisioned`/`decode_whisper_mels` (`voice.rs:532`, `voice.rs:555`) each check `whisper::WHISPER_FULL_GRAPH_IMPLEMENTED` themselves. Pinned by:
 
 - `voice::tests::kernel_voice_platform_fails_closed_when_full_graphs_unimplemented` (poison-pattern `text_out` proves the buffer is untouched);
+- `whisper::tests::whisper_fails_closed_until_full_graph_implemented` also pins the dropped `_flushed` flag: the fail-closed answer is byte-identical for flushed true and false, and the caller's buffer is untouched either way (gap 7);
+- `voice::tests::asr_stream_stores_at_most_one_window_per_call_and_flush_flag_reaches_the_platform` pins the bounded-window surface and the wire-to-platform flush plumbing (gap 3);
 - `tests/test_voice_graph_gate_truth_contract.py`, the voice-graph truth contract: both gates exist and are `false`, each gate's fail-closed return precedes its allocating call, `voiced` refuses before either VFS entry point, each module header names its allocating functions, no third allocating function appears undocumented, and `MemoryHeap` never appears in the `ServiceId::Voice` policy.
 
 ---
@@ -120,11 +122,13 @@ What is missing for a real `audio in -> text out` path, in the order a contribut
 
 ### Gap 3 — The audio window is 8 frames, not an utterance
 
-**Lands in:** `voice.rs` `handle_voice_asr_ipc` and `VoiceServiceState` (`voice.rs:56-69`), with `whisper.rs::transcribe_whisper_mels_streamed` as the consumer.
+**Lands in:** `voice.rs` `handle_voice_asr_ipc` and `VoiceServiceState` (`voice.rs:60`), with `whisper.rs::transcribe_whisper_mels_streamed` as the consumer.
 
-Whisper's reference graph pads or crops an utterance to 30 s — 3000 mel frames at 100 fps — and runs a 1500-position encoder (`WHISPER_MAX_AUDIO_CTX = 1500`, `whisper.rs:84`). `voiced` holds at most `ASR_MEL_FRAMES_MAX = 8` frames per IPC call (`voice.rs:47`), resets the streamer on refusal, and each accepted call decodes only the frames that arrived in it. Each 8-frame call would be encoded and decoded independently: fragments, not utterances.
+Whisper's reference graph pads or crops an utterance to 30 s — 3000 mel frames at 100 fps — and runs a 1500-position encoder (`WHISPER_MAX_AUDIO_CTX = 1500`, `whisper.rs:119`). `voiced` holds at most `ASR_MEL_FRAMES_MAX = 8` frames per IPC call (`voice.rs:51`), resets the streamer on refusal, and each accepted call decodes only the frames that arrived in it. **The surface statement, plainly: only bounded windows are transcribed.** Consecutive calls are independent fragments — the streamer carries audio samples across calls, but the decoded set is per call and is never accumulated into an utterance.
 
-**What must exist first:** a decision, taken as a product statement and not a code detail — either accumulate mel frames in `voiced` to the 30 s boundary (and the scratch arithmetic in gap 6's table says a 30-second window needs about 17.7 MiB of f32 scratch, which cannot be a caller-supplied stack buffer on this service), or state in the surface that only bounded windows are transcribed.
+The per-call bound is enforced by the collection closure (`voice.rs:1084` on the push path, `voice.rs:1097` on the flush path): frames emitted past the 8th are silently dropped. The response's `mel_frames_emitted` counts every frame the streamer emitted in the call, while the decoder only ever sees the stored subset — the two counters can diverge by construction. Today they cannot: a call pushes at most `ASR_PCM_SCRATCH_MAX = 640` samples, which the 400-sample/160-hop streamer turns into at most 4 frames, plus at most 1 from `flush` — so a call emits at most 5 of the 8 slots, the drop guard is latent rather than active, and the response counter equals the decoder's input frame for frame. If either bound grows, the response would start counting frames the decoder never saw. Pinned by `voice::tests::asr_stream_stores_at_most_one_window_per_call_and_flush_flag_reaches_the_platform`: five 640-sample calls plus a flush emit `[2, 4, 4, 4, 4, 1]` frames per call — 19 in aggregate, more than one window, with no call's decode batch above 4 and nothing dropped.
+
+**What must exist first:** a decision, taken as a product statement and not a code detail — either accumulate mel frames in `voiced` to the 30 s boundary (and the scratch arithmetic in gap 6's table says a 30-second window needs about 17.7 MiB of f32 scratch, which cannot be a caller-supplied stack buffer on this service), or keep the bounded-window surface above and state it in every user-facing place that implies otherwise. The bounded-window half of that decision is now written down here; the accumulate half remains open.
 
 ### Gap 4 — Detokenisation covers 64 vocabulary entries
 
@@ -148,7 +152,7 @@ Regression tests: `voice::whisper::tests::whisper_probe_refuses_a_head_count_the
 
 **Lands in:** `whisper.rs::transcribe_whisper_mels_streamed_auto` (`whisper.rs:1984`) — the one allocating non-test function in the module, `alloc::vec!`-ing its scratch at `whisper.rs:2005` — and the `ServiceId::Voice` capability policy in `kernel/src/services.rs`.
 
-The kernel grants `ServiceId::Voice`: `AudioStream` READ|WRITE, `AudioCapture` READ|INVOKE, `VoiceService` READ|WRITE|INVOKE, `IpcSend` WRITE, `IpcReceive` READ, read-only `FileSystemRead` (granted precisely so `voiced` can stream these GGUF weights), and the common `TimerTickRead` / `EventPoll`. It denies `MemoryHeap` — pinned by `kernel/src/services.rs` `voice_service_holds_minimal_least_privilege_capabilities` and by `tests/test_voice_graph_gate_truth_contract.py::test_voiced_holds_no_memory_heap_capability`. (The `voice.rs` module header names both `MemoryHeap` and `FileSystemRead` as absent; the `FileSystemRead` half is not what the kernel does — read the policy and its test as the authority.)
+The kernel grants `ServiceId::Voice`: `AudioStream` READ|WRITE, `AudioCapture` READ|INVOKE, `VoiceService` READ|WRITE|INVOKE, `IpcSend` WRITE, `IpcReceive` READ, read-only `FileSystemRead` (granted precisely so `voiced` can stream these GGUF weights), and the common `TimerTickRead` / `EventPoll`. It denies `MemoryHeap` — pinned by `kernel/src/services.rs` `voice_service_holds_minimal_least_privilege_capabilities` and by `tests/test_voice_graph_gate_truth_contract.py::test_voiced_holds_no_memory_heap_capability`. (The `voice.rs` module header used to name both `MemoryHeap` and `FileSystemRead` as absent; the `FileSystemRead` half was never what the kernel does. The header now states the true split: no `MemoryHeap` — a pending capability decision — and read-only `FileSystemRead` granted for the model-artifact path. Read the policy and its test as the authority either way.)
 
 The caller-supplied-scratch entry point already exists: `transcribe_whisper_mels_streamed` takes its scratch as `&mut [f32]`. What it costs:
 
@@ -165,19 +169,23 @@ Both are arithmetic from `transcribe_whisper_mels_scratch_len`, not measurements
 
 **Lands in:** `whisper.rs::transcribe_whisper_mels_streamed_auto` and `whisper.rs::vfs_decode_whisper_mels`.
 
-- The automatic prompt is `[SOT]` alone (`whisper.rs:1993-1999`): no language, task or timestamp tokens, so the decode header is not a reference header.
-- `vfs_decode_whisper_mels` takes `_flushed` (`whisper.rs:2026`) and never reads it; nothing distinguishes a partial utterance from the end of one.
-- The sequence is capped at 64 tokens (`tok_buf: [0u32; 64]`, `cur_len < 64`) and `max_tokens` at 32, so a long utterance truncates silently.
+The current limits, and where each is pinned:
 
-**What must exist first:** the prompt-token and flush decisions made explicit in the request/response contract, and tests for both.
+- The automatic prompt is `[SOT]` alone (`whisper.rs:2221`, the `sot`/`eot`/`max_tokens` selection in `transcribe_whisper_mels_streamed_auto`): no language, task or timestamp tokens, so the decode header is not a reference header.
+- `vfs_decode_whisper_mels` takes `_flushed` (`whisper.rs:2255`) and never reads it — the flag is dropped at the VFS entry. The wire does carry it: `handle_voice_asr_ipc` derives `do_flush` from `VoiceOp::AsrFlush` (2) or the `VOICE_FLAG_FLUSH` bit (`voice.rs:1092`) and forwards it through `VoicePlatform::decode_whisper_mels`. The fail-closed answer is byte-identical for flushed true and false, with the caller's buffer untouched either way — pinned as observed behaviour, not as flush semantics, by `whisper::tests::whisper_fails_closed_until_full_graph_implemented`, and the wire-to-platform plumbing by `voice::tests::asr_stream_stores_at_most_one_window_per_call_and_flush_flag_reaches_the_platform`. Nothing distinguishes a partial utterance from the end of one, and that is deliberate: flush semantics are not implemented.
+- The sequence is capped at 64 positions (`tok_buf: [0u32; 64]`, `cur_len < 64`, `whisper.rs:1994` / `whisper.rs:2009`), `max_tokens` at `32.min(max_ctx)` on the automatic path (`whisper.rs:2230`), and the caller's `out_tokens` length bounds the generated count again. A long utterance truncates at exactly those numbers — no longer silently: `whisper::tests::decode_truncates_at_the_documented_caps_and_ids_beyond_inline_vocab_decode_empty` drives each cap to its boundary (63 generated under a 70-token request, 10 under `max_tokens = 10`, 32 under a 32-slot buffer) and pins that token ids at or above the inline-vocabulary window (64) decode to empty text while in-window ids concatenate exactly.
+
+**What must exist first:** the prompt-token and flush decisions made explicit in the request/response contract — what a flush means (end-of-utterance marker? partial-result boundary?), whether the prompt carries language/task tokens, and how truncation is reported to the caller — and tests for both. These are maintainer contract decisions, not code details; nothing in this document or the code pretends they have been taken.
 
 ### Gap 8 — Per-token cost and artifact identity
 
 **Lands in:** the greedy loop in `transcribe_whisper_mels_streamed` and `whisper.rs::probe_vfs_whisper_gguf`.
 
-The argmax streams `decoder.token_embedding.weight` from VFS one row at a time, once per candidate token, per generated token (`whisper.rs:1895-1905`). For a 51 865-token model at `d_model = 384` F32 that is ~76 MiB of file reads per generated token, ~2.4 GiB per 32-token utterance — arithmetic the code performs, not a measurement. Separately, `probe_vfs_whisper_gguf` returns the first path that probes: no digest, no size, no identity check, so a mismatched artifact is admitted on header shape alone.
+The argmax streams `decoder.token_embedding.weight` from VFS row by row, once per candidate token, per generated token — now in row-batched tiles: `WHISPER_VOCAB_TILE_ROWS = 4` rows per `read_at` (`whisper.rs:2095`), a fixed 8 KiB stack tile, no heap; the decoder-input embeddings and the positional rows are batched the same way (`whisper.rs:2018`). Batching moved the syscall count, not the byte volume: exact argmax over the vocabulary must read every row, so for a 51 865-token model at `d_model = 384` F32 the sweep still reads ~76 MiB per generated token, ~2.4 GiB per 32-token utterance — arithmetic the code performs, not a measurement. What fell is the read count: `ceil(51 865 / 4) = 12 967` `read_at` calls per generated token instead of `51 865 × 6 = 311 190` under the old one-row-per-256-byte-chunk pattern, at identical volume. Pinned on the synthetic fixture by `whisper::tests::row_batched_vocab_reads_keep_the_volume_and_cut_the_syscalls`: the token-embedding byte volume equals the one-row arithmetic exactly, the `read_at` count equals the batched schedule exactly (1293 vs 1797 on the fixture), and the outputs are bit-identical to an uncounted run. A resident vocab table — the option that would move the bytes, not just the reads — remains open.
 
-**What must exist first:** a row-batched vocabulary read (or a resident vocab table), and an artifact identity check against the pinned digest from gap 1.
+Separately, `probe_vfs_whisper_gguf` returns the first path that probes: no digest, no size, no identity check, so a mismatched artifact is admitted on header shape alone.
+
+**What must exist first:** an artifact identity check against the pinned digest from gap 1; and, if the per-token read volume itself must fall, a resident vocab table or an F16 artifact — a batched read cannot reduce the volume, because exact argmax reads every row.
 
 ---
 
@@ -199,7 +207,8 @@ The argmax streams `decoder.token_embedding.weight` from VFS one row at a time, 
 - That the graph is "nearly done" because `transcribe_whisper_mels_streamed` is written. Written and unverified is not nearly done; the reference number does not exist yet.
 - That `decode_whisper_mels_with_gguf` is a Whisper implementation. It averages the input to one frame, takes a centre kernel tap and projects against at most 64 vocabulary rows.
 - That the synthetic-GGUF suites prove correctness. They prove shape, ordering and termination on fixtures built to satisfy the reader.
-- That flipping `WHISPER_FULL_GRAPH_IMPLEMENTED` is a one-line change. It is read by `vfs_whisper_provisioned` (`whisper.rs:1942`), `vfs_decode_whisper_mels` (`whisper.rs:2031`) and twice in `voice.rs` (`voice.rs:533`, `voice.rs:561`), and its value is pinned by Rust tests, by the voice-graph truth contract and, through it, by `tests/run_all_contracts.py`.
+- That flipping `WHISPER_FULL_GRAPH_IMPLEMENTED` is a one-line change. It is read by `vfs_whisper_provisioned` (`whisper.rs:2169`), `vfs_decode_whisper_mels` (`whisper.rs:2258`) and twice in `voice.rs` (`voice.rs:537`, `voice.rs:565`), and its value is pinned by Rust tests, by the voice-graph truth contract and, through it, by `tests/run_all_contracts.py`.
+- That the row-batched vocabulary reads made transcription cheaper per token in bytes. They cut the `read_at` count, not the read volume: exact argmax reads every vocabulary row, so the ~76 MiB-per-generated-token arithmetic for a 51 865-row, 384-wide F32 vocabulary is unchanged (gap 8). What changed is the number of reads, and that is what is pinned.
 - That a 30-second utterance, or a token id >= 64, is handled. Neither is.
 - That the `head_count` check is missing. It is present (gap 5, closed), and the shape it refuses is refused at the probe rather than at a division.
 - That `voiced` cannot read a model file. It can — it holds read-only `FileSystemRead`. What it cannot do is allocate.

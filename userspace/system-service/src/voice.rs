@@ -3,13 +3,17 @@
 
 //! Capability-checked voice and audio IPC dispatch (`voiced`).
 //!
-//! Strictly `#![no_std]`, zero heap allocation (`ServiceId::Voice` holds no
-//! `MemoryHeap` and no `FileSystemRead` capabilities in the kernel capability
-//! policy). Every request carrying `AudioCapture`, `VoiceService`, or
-//! `AudioStream` handles is authenticated against the kernel-reported
-//! `sender_task_id` via `interos_std::audio::authorize_*`, and missing models
-//! or hardware fail closed with `STATUS_UNAVAILABLE` rather than fabricating
-//! audio or transcripts.
+//! Strictly `#![no_std]`, zero heap allocation: the kernel capability policy
+//! grants `ServiceId::Voice` no `MemoryHeap` (granting one is a pending
+//! capability decision -- `docs/SPEECH_RECOGNITION.md` gap 6), and does grant
+//! it read-only `FileSystemRead`, precisely so the ASR/TTS paths can stream
+//! the verified GGUF weights from the model depot without write or heap
+//! authority (`kernel/src/services.rs`, `ServiceId::Voice` policy). Every
+//! request carrying `AudioCapture`, `VoiceService`, or `AudioStream` handles
+//! is authenticated against the kernel-reported `sender_task_id` via
+//! `interos_std::audio::authorize_*`, and missing models or hardware fail
+//! closed with `STATUS_UNAVAILABLE` rather than fabricating audio or
+//! transcripts.
 
 #[path = "kokoro.rs"]
 pub mod kokoro;
@@ -1442,6 +1446,15 @@ mod tests {
         asr_cursor: usize,
         decoded_transcript: &'static [u8],
         mel_frames_seen: usize,
+        /// How many times `decode_whisper_mels` was entered.
+        decode_calls: usize,
+        /// The `mel_frames.len()` of every decode entry, in order -- lets a
+        /// test pin that each decode saw exactly one IPC call's frames.
+        decode_batches: alloc::vec::Vec<usize>,
+        /// The largest single decode batch seen.
+        max_decode_batch: usize,
+        /// The `flushed` argument of the most recent decode entry.
+        last_decode_flushed: Option<bool>,
         synthesized_pcm_24k: alloc::vec::Vec<i16>,
         ac97_bytes_written: usize,
         sent: alloc::vec::Vec<SentMessage>,
@@ -1463,6 +1476,10 @@ mod tests {
                 asr_cursor: 0,
                 decoded_transcript: b"",
                 mel_frames_seen: 0,
+                decode_calls: 0,
+                decode_batches: alloc::vec::Vec::new(),
+                max_decode_batch: 0,
+                last_decode_flushed: None,
                 synthesized_pcm_24k: alloc::vec::Vec::new(),
                 ac97_bytes_written: 0,
                 sent: alloc::vec::Vec::new(),
@@ -1572,12 +1589,16 @@ mod tests {
         fn decode_whisper_mels(
             &mut self,
             mel_frames: &[[f32; WHISPER_N_MELS]],
-            _flushed: bool,
+            flushed: bool,
             text_out: &mut [u8],
         ) -> Result<usize, u32> {
             if !self.whisper_ready {
                 return Err(STATUS_UNAVAILABLE);
             }
+            self.decode_calls += 1;
+            self.decode_batches.push(mel_frames.len());
+            self.max_decode_batch = self.max_decode_batch.max(mel_frames.len());
+            self.last_decode_flushed = Some(flushed);
             self.mel_frames_seen += mel_frames.len();
             let n = self.decoded_transcript.len().min(text_out.len());
             text_out[..n].copy_from_slice(&self.decoded_transcript[..n]);
@@ -1834,6 +1855,113 @@ mod tests {
         assert!(platform.synthesized_pcm_24k.iter().any(|&s| s.abs() > 1000));
         // 45 samples at 24 kHz -> 90 stereo frames at 48 kHz -> 360 bytes.
         assert_eq!(platform.ac97_bytes_written, 360);
+    }
+
+    #[test]
+    fn asr_stream_stores_at_most_one_window_per_call_and_flush_flag_reaches_the_platform() {
+        // WHAT this pins, honestly: (1) the decoder only ever sees ONE IPC
+        // call's mel frames -- consecutive calls are independent fragments,
+        // and no decode batch exceeds ASR_MEL_FRAMES_MAX; (2) the collection
+        // closure's silent-drop guard for frames past the window is latent
+        // today, because a call pushes at most ASR_PCM_SCRATCH_MAX = 640
+        // samples, which the streamer turns into at most 4 frames plus at
+        // most 1 flush frame -- so every call's emitted count equals its
+        // stored count and nothing is dropped yet; the guard becomes live the
+        // moment either bound grows, and the response's mel_frames_emitted
+        // would then start counting frames the decoder never saw; (3) the
+        // wire's flush intent (VoiceOp::AsrFlush / VOICE_FLAG_FLUSH) arrives
+        // at the platform's decode entry as `flushed` -- the voice.rs half of
+        // the plumbing whose far end (the VFS entry dropping `_flushed`, and
+        // the fail-closed answer being identical for flushed true/false) is
+        // pinned in whisper.rs's
+        // `whisper_fails_closed_until_full_graph_implemented`. What a flush
+        // should MEAN is an open maintainer decision, recorded in
+        // `docs/SPEECH_RECOGNITION.md` gap 7 -- not implemented here.
+        let sender = 42u64;
+        let voice_cap = 0x0001_0000_0010u64;
+
+        let mut state = VoiceServiceState::new();
+        let mut platform = MockVoicePlatform::new();
+        platform.authorized_voice = Some((sender, voice_cap));
+        platform.whisper_ready = true;
+        platform.decoded_transcript = b"frag";
+        // Five calls' worth of 1 kHz speech-like PCM at the per-call cap.
+        platform.asr_pcm_source = voiced_16khz_pcm(5 * ASR_PCM_SCRATCH_MAX);
+
+        let mut req = VoiceAsrRequest {
+            voice_cap_handle: voice_cap,
+            capture_cap_handle: 0,
+            op: VoiceOp::AsrStream as u8,
+            // No VAD flag: the VAD span is computed but not used to slice, so
+            // every normalized sample of the call is pushed -- the frame
+            // counts below are exact and deterministic.
+            flags: 0,
+            reserved: 0,
+            sample_rate_hz: WHISPER_SAMPLE_RATE_HZ,
+            sample_count: ASR_PCM_SCRATCH_MAX as u32,
+            sequence: 1,
+            pipe_id: NO_SHM_PIPE,
+        };
+        let mut wire = [0u8; VoiceAsrRequest::WIRE_LEN];
+        let mut tx_buf = [0u8; 256];
+
+        // WHY [2, 4, 4, 4, 4, 1]: the streamer's ring is 400 samples with a
+        // 160-sample hop, so the first 640-sample call from empty emits 2
+        // frames and leaves 320 buffered; every later 640-sample call emits 4
+        // and re-buffers 320; the flush call zero-pads the 320-sample tail and
+        // emits exactly 1. Aggregate 19 frames -- more than one 8-frame
+        // window -- while no single call ever exceeds 4.
+        let expected_batches = [2usize, 4, 4, 4, 4, 1];
+        let mut total_emitted = 0usize;
+
+        for (idx, &expected) in expected_batches.iter().enumerate() {
+            let flushing = idx == expected_batches.len() - 1;
+            req.op = if flushing { VoiceOp::AsrFlush as u8 } else { VoiceOp::AsrStream as u8 };
+            req.flags = if flushing { VOICE_FLAG_FLUSH } else { 0 };
+            req.sample_count = if flushing { 0 } else { ASR_PCM_SCRATCH_MAX as u32 };
+            req.sequence = (idx + 1) as u32;
+            req.to_bytes(&mut wire);
+            let resp = handle_voice_asr_ipc(
+                &mut state,
+                &mut platform,
+                sender,
+                MSG_TYPE_VOICE_ASR,
+                &wire,
+                &mut tx_buf,
+            );
+            assert_eq!(resp.status, STATUS_SUCCESS);
+            assert_eq!(resp.sequence, req.sequence);
+            assert_eq!(resp.text_len, 4, "the mock transcript is copied per call");
+            assert_eq!(resp.text_str(), "frag");
+            assert_eq!(
+                resp.flushed,
+                u8::from(flushing),
+                "the response echoes the wire's flush intent"
+            );
+            assert_eq!(
+                resp.mel_frames_emitted as usize, expected,
+                "call {idx} emits exactly its streamer's frames"
+            );
+            total_emitted += resp.mel_frames_emitted as usize;
+
+            if flushing {
+                // The flush intent reached the platform's decode entry.
+                assert_eq!(platform.last_decode_flushed, Some(true));
+            } else {
+                assert_eq!(platform.last_decode_flushed, Some(false));
+            }
+        }
+
+        // Aggregate frames exceed one bounded window ...
+        assert!(total_emitted > ASR_MEL_FRAMES_MAX);
+        // ... yet the decoder saw exactly one call's frames per entry, never
+        // more than the window, and nothing was accumulated across calls.
+        assert_eq!(platform.decode_batches, expected_batches);
+        assert!(platform.max_decode_batch <= ASR_MEL_FRAMES_MAX);
+        assert_eq!(platform.decode_calls, expected_batches.len());
+        // Today emitted == stored on every call (the drop guard is latent):
+        // the response counter and the decoder's input agree frame for frame.
+        assert_eq!(platform.mel_frames_seen, total_emitted);
     }
 
     #[test]
