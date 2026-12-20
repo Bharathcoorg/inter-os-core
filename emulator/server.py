@@ -2140,6 +2140,75 @@ def reset_monitor_connection():
             pass
 
 
+def qemu_pointer_hmp_delivery_policy(profile_key):
+    """Delivery-honesty policy for HMP pointer injection on `profile_key`.
+
+    WHY a policy per profile: a successful monitor reply to mouse_move or
+    mouse_button is an acknowledgement from the QEMU monitor, not proof that
+    the guest consumed the event. Whether Studio may claim more than that
+    depends on what pointer hardware the profile actually attaches and
+    whether the guest can observe the event at all:
+
+      x86_64: the q35 i8042 PS/2 controller is the guest's real pointer bus
+        (kernel/src/drivers/ps2_mouse.rs, drained in sys_input_event_poll),
+        so the legacy response shape is kept for the canonical VM.
+      aarch64: virtio-tablet-pci and virtio-keyboard-pci are attached and the
+        guest binds their eventq slots (kernel-aarch64/src/virtio.rs, proven
+        fault-free by tests/verify_aarch64_virtio_gpu.py), but the guest's
+        VirtIO-Input consumer posts to the input queue without a serial echo
+        or an input counter, so per-event receipt is NOT observable from the
+        serial stream. Delivery is therefore reported unverified, never
+        confirmed (docs/DIAGNOSTICS_AND_PERFORMANCE.md: an unconfirmed
+        injection must report unverified or fail closed).
+      riscv64: no pointer device is attached — the guest has no VirtIO-Input
+        driver — so QEMU has nowhere to route mouse events. The endpoint
+        fails closed instead of pretending a hardware pointer exists.
+    """
+    if profile_key == "x86_64":
+        return {
+            "mode": "legacy",
+            "hardware_pointer": True,
+            "delivery_method": "qemu_hmp_monitor",
+        }
+    if profile_key == "aarch64":
+        return {
+            "mode": "unverified",
+            "hardware_pointer": True,
+            "delivery_method": "unverified",
+            "delivery_confirmed": False,
+            "delivery_note": (
+                "QEMU monitor accepted the event (virtio-tablet-pci / virtio-keyboard-pci "
+                "are attached and the guest binds their eventq slots), but guest receipt is "
+                "not observable on this profile: the VirtIO-Input consumer posts to the "
+                "input queue without a serial echo or counter, so delivery is reported "
+                "unverified rather than confirmed."
+            ),
+        }
+    if profile_key == "riscv64":
+        return {
+            "mode": "unavailable",
+            "hardware_pointer": False,
+            "delivery_method": "unavailable",
+            "error": (
+                "The riscv64 profile attaches no pointer device: the guest has no "
+                "VirtIO-Input driver, so QEMU has no pointing device to route mouse "
+                "events to. Pointer input on this profile is serial injection only "
+                "(POST /api/touch/event)."
+            ),
+        }
+    # Any profile this Studio does not know: fail closed rather than guess.
+    return {
+        "mode": "unavailable",
+        "hardware_pointer": False,
+        "delivery_method": "unavailable",
+        "error": (
+            f"No pointer hardware is known for profile '{profile_key}'; HMP pointer "
+            "injection is unavailable. Serial injection (POST /api/touch/event) is "
+            "the only pointer route."
+        ),
+    }
+
+
 current_device_orientation = 'portrait'
 _capture_lock = threading.Lock()
 _last_frame_cache = {}
@@ -3212,15 +3281,65 @@ def launch_qemu_profile(profile_key="x86_64", ram_mb=None, smp=1):
         cmd.extend(qemu_x86_audio_args(exe))
     elif arch == "aarch64":
         cmd.extend(["-machine", "virt", "-cpu", "cortex-a53", "-kernel", img_path])
+        # WHY the virtio-blk data disk: the aarch64 guest binds virtio-mmio/PCI
+        # block for its journal and persistent VFS (kernel-aarch64 journal:
+        # "kernel-core journal: virtio-blk bound"; the exact wiring below is
+        # what tests/verify_aarch64_boot.py, tests/verify_aarch64_virtio_gpu.py
+        # and tests/test_cross_arch_persistence.py already prove). Without it
+        # the profile ran RAM-only: the journal fell back and every persistent
+        # write was refused while the OS ran. The image comes from the same
+        # canonical preparation the x86 branch uses (prepare_studio_data_disk,
+        # per-arch "interos-data-{arch}.img" sized from the canonical profile)
+        # — no new creation path — and the overlay keeps the pristine base
+        # immutable exactly as on x86.
+        cmd.extend([
+            "-drive", f"format={data_disk['format']},file={data_disk['path']},if=none,id=datad",
+            "-device", "virtio-blk-device,drive=datad",
+        ])
     elif arch == "riscv64":
         cmd.extend(["-machine", "virt", "-cpu", "rv64", "-bios", "default", "-kernel", img_path])
+        # WHY the virtio-blk data disk: same parity argument as aarch64. The
+        # riscv64 guest binds VirtioMmioBlockDevice from kernel-core for its
+        # journal ("[STORAGE] virtio-blk bound at MMIO"; proven by
+        # tests/verify_riscv_boot.py and tests/test_cross_arch_persistence.py
+        # over the exact device string below). The image is prepared by the
+        # same canonical prepare_studio_data_disk path as every other profile.
+        cmd.extend([
+            "-drive", f"format={data_disk['format']},file={data_disk['path']},if=none,id=datad",
+            "-device", "virtio-blk-device,drive=datad",
+        ])
 
-    # Give every architecture a real display device. The `virt` machine has no
+    # Display and input devices per non-x86 profile. The `virt` machine has no
     # framebuffer by default, so Device Studio's phone viewport had nothing to
     # show and no VNC pixels to stream.
-    if arch in ("aarch64", "riscv64"):
-        cmd.extend(["-device", "bochs-display", "-device", "usb-ehci,id=usb0"])
-        # This guest does not implement an EHCI/USB HID driver yet; browser-to-guest input remains explicit serial injection on these non-canonical profiles.
+    #
+    # WHY aarch64 gets virtio-gpu-pci + the virtio-input PCI pair: these are
+    # the devices the guest actually binds — VirtIO-GPU 2D scanout plus
+    # VirtIO-Input PCI (0x1AF4:0x1052) on eventq slots 0 and 1
+    # (kernel-aarch64/src/virtio.rs) — and the exact set
+    # tests/verify_aarch64_virtio_gpu.py and
+    # tests/verify_aarch64_interactive.py --display virtio-gpu prove boots and
+    # accepts monitor-injected pointer/keyboard events without guest faults.
+    # The usb-ehci this profile used to attach was dead weight: the guest has
+    # no EHCI/USB HID driver, so an attached-but-unused controller invited a
+    # hardware claim the guest could never answer. It is removed; the
+    # virtio-input pair is the QEMU-reachable equivalent the guest really
+    # binds. Pointer delivery over this route is still reported unverified
+    # until the guest exposes an observable input reaction — see
+    # qemu_pointer_hmp_delivery_policy and the canonical-route note at
+    # /api/touch/event.
+    # WHY riscv64 keeps bochs-display and gets no pointer device: the riscv64
+    # guest has no VirtIO-GPU driver and no VirtIO-Input driver, so bochs is
+    # the display it can scan out (VNC streams the Bochs DISPI framebuffer)
+    # and pointer input on this profile is serial injection only. Attaching a
+    # pointer device the guest cannot bind would be the same invite-to-fake
+    # the removed usb-ehci was.
+    if arch == "aarch64":
+        cmd.extend(["-device", "virtio-gpu-pci"])
+        cmd.extend(["-device", "virtio-keyboard-pci"])
+        cmd.extend(["-device", "virtio-tablet-pci"])
+    elif arch == "riscv64":
+        cmd.extend(["-device", "bochs-display"])
 
     # The x86_64 profile tries the host's hardware accelerator first and always
     # keeps plain TCG as the last candidate, so a WHPX that cannot start this
@@ -6603,6 +6722,32 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
                 'detail': msg
             }).encode())
             return
+        # THE CANONICAL POINTER ROUTE, PER PROFILE (parity increment #2):
+        #   x86_64  -- serial COM1 absolute injection (this endpoint) is the
+        #              canonical route for the Studio UI. The HMP mouse_* path
+        #              (/api/pointer/hmp_event) drives the guest's real i8042
+        #              PS/2 controller and is kept as the hardware test route
+        #              with its legacy response shape.
+        #   aarch64 -- serial COM1 injection remains canonical: it is the only
+        #              route with a guest-observable acknowledgement (the guest
+        #              echoes "[UART INPUT] Hardware touch tap received" for
+        #              TAP and swipes for SWIPE, kernel-aarch64
+        #              src/input_queue.rs). The virtio-tablet/keyboard HMP
+        #              route is real hardware — the devices are attached and
+        #              the guest binds their eventq slots — but per-event
+        #              receipt has no observable reaction, so that route
+        #              reports delivery_method=unverified
+        #              (qemu_pointer_hmp_delivery_policy) and is not canonical.
+        #   riscv64 -- serial COM1 injection is the only pointer route: the
+        #              guest has no VirtIO-Input driver, no pointer device is
+        #              attached, and the HMP endpoint fails closed here.
+        # VNC pointer events are not a delivery route for the Studio UI on any
+        # profile: the Studio's RFB client is a scanout viewer, and the
+        # websockify bridge only carries events from external VNC clients into
+        # QEMU's UI input layer, where a profile with a pointer device (x86
+        # PS/2, aarch64 virtio-tablet) may receive them with the same
+        # unobservable-receipt caveat. Serial injection is what the device's
+        # own window uses, on every profile.
         if self.path == '/api/touch/event':
             dev_state = qemu_device_state()
             if not dev_state.get("running", False):
@@ -6715,6 +6860,26 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if self.path == '/api/pointer/hmp_event':
+            # WHY a policy gate before anything else: a successful monitor ack
+            # says the QEMU monitor accepted the event, not that the guest
+            # consumed it. Whether this endpoint may claim more than that per
+            # profile is decided by qemu_pointer_hmp_delivery_policy (see its
+            # docstring and the canonical-route note at /api/touch/event).
+            # Profiles with no pointer device fail closed here rather than
+            # reporting a delivery that cannot have happened.
+            policy = qemu_pointer_hmp_delivery_policy(active_profile_key)
+            if policy['mode'] == 'unavailable':
+                self.send_response(409)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    'success': False,
+                    'status': 'UNAVAILABLE',
+                    'hardware_pointer': policy['hardware_pointer'],
+                    'delivery_method': policy['delivery_method'],
+                    'error': policy['error']
+                }).encode())
+                return
             dev_state = qemu_device_state()
             if not dev_state.get("running", False):
                 self.send_response(503)
@@ -6750,14 +6915,33 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_response(200 if ok else 500)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
-                self.wfile.write(json.dumps({
-                    'success': ok,
-                    'status': 'DISPATCHED' if ok else 'FAILED',
-                    'action': action,
-                    'hardware_pointer': True,
-                    'delivery_method': 'qemu_hmp_monitor',
-                    'response': resp
-                }).encode())
+                if policy['mode'] == 'legacy':
+                    self.wfile.write(json.dumps({
+                        'success': ok,
+                        'status': 'DISPATCHED' if ok else 'FAILED',
+                        'action': action,
+                        'hardware_pointer': True,
+                        'delivery_method': 'qemu_hmp_monitor',
+                        'response': resp
+                    }).encode())
+                else:
+                    # WHY unverified on the non-legacy profiles: the monitor
+                    # ack below is all Studio can observe. On aarch64 the
+                    # virtio-input devices are real and bound, but the guest
+                    # gives no serial echo or counter for VirtIO-Input
+                    # consumption, so guest receipt has no reaction to assert
+                    # and the honest label is unverified — never a confirmation
+                    # the monitor ack cannot support.
+                    self.wfile.write(json.dumps({
+                        'success': ok,
+                        'status': 'DISPATCHED' if ok else 'FAILED',
+                        'action': action,
+                        'hardware_pointer': policy['hardware_pointer'],
+                        'delivery_method': policy['delivery_method'],
+                        'delivery_confirmed': policy['delivery_confirmed'],
+                        'delivery_note': policy['delivery_note'],
+                        'response': resp
+                    }).encode())
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 self.send_response(400)
                 self.send_header('Content-Type', 'application/json')
