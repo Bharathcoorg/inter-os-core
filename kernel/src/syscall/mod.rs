@@ -4004,6 +4004,21 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
         81 => {
             let (user_ptr, user_len) = if a1 < 0x1000 && a3 > 0 { (a2, a3 as usize) } else { (a1, a2 as usize) };
             if user_len == 0 || user_len > 4096 { return SyscallResult::InvalidArguments as i64; }
+            // Capability gate (B1/B-2 symmetry with 76 and with aarch64/riscv64):
+            // the service snapshot is privileged metadata. Authorize by capability
+            // TYPE so callers are not responsible for their own table layout, and
+            // fail closed BEFORE any copy. A task may enumerate via service-manager
+            // invoke authority (SystemControl/INVOKE/SERVICE_MANAGER_OBJECT) or via
+            // the same READ grant syscall 76 uses (FileSystemRead/READ); every
+            // other task is denied. (x86_64 has no SystemResource cap, so the
+            // FileSystemRead READ branch keeps 81 consistent with 76; documented
+            // cross-arch asymmetry: aarch64/riscv64 use the narrower SystemResource.)
+            let sched = SCHEDULER.lock();
+            let current = match sched.current_task() { Some(t) => t, None => return SyscallResult::PermissionDenied as i64 };
+            let allowed = current.cap_table.authorize_object(CapabilityType::SystemControl, Rights::INVOKE, SERVICE_MANAGER_OBJECT)
+                || current.cap_table.authorize_capability(CapabilityType::FileSystemRead, Rights::READ);
+            drop(sched);
+            if !allowed { return SyscallResult::PermissionDenied as i64; }
             let cap = user_len.min(1024);
             let mut out = [0u8; 1024];
             match sys_service_list(&mut out[..cap]) {

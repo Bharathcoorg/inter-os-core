@@ -715,6 +715,19 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                 Ok(pair) => pair,
                 Err(err) => return err,
             };
+            // Fail closed BEFORE copying the user buffer when the caller lacks
+            // IpcSend/INVOKE on the recipient (deny-before-copy discipline).
+            // The authoritative targeted re-check remains in router.send().
+            if caps
+                .check_targeted(
+                    crate::capability::CapabilityType::IpcSend,
+                    crate::capability::Rights::INVOKE,
+                    recipient,
+                )
+                .is_err()
+            {
+                return -13;
+            }
 
             let mut kbuf = [0u8; IPC_MAX_PAYLOAD];
             if len > 0 {

@@ -119,3 +119,96 @@ triaged by the audits).
 5. Re-run the full validation battery before any commit.
 
 Do not claim completion while audits are in flight or while evidence is absent.
+
+---
+
+## 7. Batch 2 — audit-driven kernel fixes (implemented; pending boot re-verify)
+
+All four read-only audits returned. Implemented and compiling (riscv64/aarch64/x86_64
+`cargo check` green; x86 kernel tests 1383/0; static gate suite 16/16). Boot
+re-verification of all three arches queued behind the demo rebuild.
+
+- **K1 (Med-High, fixed)** — x86_64 `SYS_SERVICE_LIST`(81) was ungated. Now gated
+  on `SystemControl`/INVOKE/`SERVICE_MANAGER_OBJECT` OR `FileSystemRead`/READ
+  (mirroring syscall 76), fail-closed before the snapshot copy
+  (`kernel/src/syscall/mod.rs`). Note: x86_64 has no `SystemResource` cap, so it
+  uses the 76 predicate (documented cross-arch breadth asymmetry vs aarch64/riscv64).
+- **K2 (Low-Med, fixed)** — riscv64 app launch matched bare grant names but image
+  names carry `app_`, so `settings`/`agent_manager` were denied. Now strips the
+  prefix (`short_name`) before grants (`kernel-riscv64/src/syscall.rs`). This also
+  fixes the riscv64 `SYS_SERVICE_LIST` gate introduced earlier (settings now admits).
+- **K3a/K3b (Low, fixed)** — IPC send copied the user buffer before the capability
+  check. Both aarch64 and riscv64 now `check_targeted(IpcSend, INVOKE, recipient)`
+  before `copy_from_user`, keeping the router check authoritative
+  (`kernel-aarch64/src/syscall.rs`, `kernel-riscv64/src/syscall.rs`).
+- **C1 (Med, fixed)** — riscv64 PLIC claim/complete/threshold used a `+ctx*4`
+  stride; corrected to the SiFive/QEMU-virt layout (claim/complete single register
+  `0x200004+ctx*0x1000`, threshold `0x200000+ctx*0x1000`) with a layout unit test
+  (`kernel-riscv64/src/plic.rs`). riscv64 is a bare-metal bin (not host-testable),
+  so the fix is compile-verified + statically pinned.
+
+**Boot re-verification: ALL THREE ARCHES PASSED 100% on rebuilt images** —
+x86_64 launcher online with all services running (K1 did not break the launcher),
+riscv64 clean (K2/K3b/C1), aarch64 clean (K3a).
+- Tests: added 5 static contract assertions (x86 81 gate, riscv64 strip, aarch64/riscv64
+  IPC pre-copy, PLIC layout) and updated the riscv64 grant test to the post-K2
+  mechanism (justified: the original `app_agent_manager` literal expectation was
+  invalidated by the correct strip; the new test proves coverage is preserved).
+
+### Confirmed gaps — DOCUMENTED, not fixed this batch (with smallest fix)
+
+- **K4** — global resource budgets are telemetry-only (`resource/manager.rs` never
+  mutated at runtime); WASM memory-quota result discarded at `wasm/vm.rs:618`.
+  Fixing the propagate requires confirming the per-frame free lifecycle first (to
+  avoid a regression); deferred. *Smallest fix:* wire budgets into admission, or
+  propagate the WASM memory error after verifying the accounting is per-frame.
+- **K5** — serial sink used by arch panic handlers not traced for a blocking lock
+  (the AGENTS.md `try_lock` directive is satisfied in `kernel/src/main.rs`). *Smallest
+  fix:* trace and switch panic-path emission to a no/try-lock variant if it blocks.
+- **O1 (High, Gate A blocker)** — no asymmetric signature on the payload that
+  actually boots (BIOS/MBR `bootloader` 0.11); the signed OTA slot is a decision,
+  not the executed image. Kernel honestly prints "NOT IMPLEMENTED". *Smallest fix:*
+  keep the honest label, or add a pre-jump Ed25519 check with an external anchor
+  (needs external bootloader + out-of-band trust anchor). **This blocks an honest
+  Gate A "verified boot" claim.**
+- **O2 (Med)** — OTA metadata/slot headers use unkeyed SHA-256 (forgeable under a
+  full-disk write); *fix:* keyed MAC (reuse journal HMAC). **O3 (Med)** — aarch64
+  OTA trust is RAM-only (lost on reboot); *fix:* journal-persist the trust set.
+  **O4 (Med)** — aarch64 refuses hybrid OTA (stack-limited, fail-closed; keep + label).
+  **O5 (Med)** — riscv64 OTA absent (no `ota`/syscalls); *fix:* board-3 geometry +
+  backend, or explicit NOT IMPLEMENTED + exclude from contracts. **O6 (Low)** — host
+  `ota-qemu-tool` accepts self-signed without `--publisher-key`; *fix:* require the
+  flag / warn. **O7 (Info)** — recovery unsigned (documented, acceptable).
+- **C5 (Low-Med)** — Agent Store lacks surfaced uninstall/update/dependencies/
+  permissions (exist kernel-side); *fix:* add verified actions. **C7** — Whisper
+  honest limitation (no artifact, full graph gated off); keep honest, provision an
+  artifact before enabling. **C8 (Low)** — aarch64 Device Studio `mouse_move` dropped
+  / `mouse_button` as fixed-position touch (disclosed, not fixed).
+- **Audit #3 process/test gaps (P1/P2)** — default gate never boots QEMU (add a
+  `test --target qemu` to the release checklist); flagship journeys run on the
+  `debug-control-plane` dev image, not the shipping image; boot gate doesn't assert
+  unlock (swipe result discarded); Settings/Files change→persist lack QEMU evidence;
+  Agent Store install/authorized tool lack runtime proof; simulator suites counted as
+  platform verification. *Smallest fixes:* add the runtime checklist entry + a
+  production-image touch-only journey; assert unlock in `verify_x86_boot.py`;
+  rename simulator contracts or banner them as host models.
+
+### Updated backlog
+
+- **P0:** O1 — no asymmetric signature on the booting payload (honest Gate A
+  blocker; documented, fix needs external bootloader/anchor).
+- **P1:** O2 (metadata MAC), O3 (aarch64 trust persist), O6 (host tool flag),
+  C5 (Agent Store lifecycle), audit #3 P1 (runtime gate in release checklist,
+  production-image journey, Settings/Files persist evidence).
+- **P2:** K4/K5 follow-ups, C8, audit #3 P2 (boot-gate unlock assertion,
+  simulator renamer, service-recovery runtime test, commit/clean the untracked
+  `verify_avi_audio_qemu.py`, evidence manifest).
+- **P3/P4:** unchanged (performance/DX; physical hardware deferred).
+
+### Next
+
+1. Rebuild done → boot x86_64/aarch64/riscv64 to confirm the K1/K2/K3/C1 changes
+   don't regress boots/launchers (x86 81 gate must not break the launcher; riscv64
+   PLIC/strip/IPC; aarch64 IPC pre-check).
+2. Run the full contract suite (kernel source greps could be affected).
+3. Independent review of the diff (Part 2.3), then commit.

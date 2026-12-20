@@ -43,3 +43,42 @@ audit #3. Not asserted here until then.
 
 - Audit #3 (acceptance/journey/disabled features) and #4 (cross-arch targets) will
   fill the gate and journey tables with real evidence.
+
+---
+
+## Batch 2 — audit #3 (QEMU acceptance) findings: release blockers / next steps
+
+Audit #3 found the default verification is STATIC/HOST-ONLY and never boots a guest,
+so a green default check says nothing about runtime. Recorded as release blockers /
+next steps (not code changes this batch):
+
+- **P1 — default gate never boots QEMU.** `interos.py contracts` and
+  `run_all_contracts.py` are static/host; 30 runtime suites are skipped. *Fix:* add a
+  `tools/interos.py test --target qemu` (or `verify-runtime`) to the mandatory
+  pre-release checklist and record its exit code; label `contracts` output "static only".
+- **P1 — dev image, not shipping image.** Flagship journeys (E2E, E2B inference) require
+  the `debug-control-plane` image; the shipping image path is untested for them. *Fix:*
+  add a production-image touch-only smoke (unlock→launcher→Notes→reboot) or state the
+  dev-image evidence limitation in release notes.
+- **P1 — Settings/Files change→persist lack QEMU evidence.** *Fix:* extend the E2E with
+  change→`SYNC`→cold-reboot→read-back assertions for a settings key and a created file.
+- **P2 — boot gate doesn't assert unlock.** `verify_x86_boot.py` sends the swipe but
+  discards the result; a lock screen could pass the framebuffer stats. *Fix:* assert
+  `unlocked` + "Home surface rendered." (as the lifecycle suite does).
+- **P2 — simulator suites counted as platform verification.** The Python simulator
+  "contract tests" are self-contained models, not guest evidence. *Fix:* rename to
+  `*_model_contract.py` / banner as host models; keep pin counts but stop citing as platform proof.
+- **P2 — Agent Store install / authorized tool lack runtime proof.** *Fix:* add a QEMU
+  journey (stage signed .rapp → install in Agent Store → assert registry; agentd
+  plan→approve→tool with denied/allowed).
+- **P2 — service failure/recovery claimed but only static.** *Fix:* a debug-control-plane
+  verb to fail a named service + assert PID1 restart and `SVC_LIST` back to running
+  (fail-closed in production).
+- **P3 —** Voice is OFF (refusal only) — keep in any acceptance report as NOT IMPLEMENTED.
+- **P3 —** Runtime evidence is gitignored (`target/verify/*.log`) and
+  `tests/verify_avi_audio_qemu.py` is untracked. *Fix:* commit a small provenance
+  manifest (hash/date/command/PASS line) and commit or delete the AVI script.
+
+Cross-audit note: the two strongest runtime claims (guest inference, semantic retrieval)
+have local recorded logs (gitignored) but are not reproducible from a fresh clone without
+hours-long reruns; document that honestly in the release candidate.

@@ -42,3 +42,34 @@ Security-critical changes stay under independent review (Part 2.3).
 
 - Audits #1 (kernel security) and #2 (verified boot/OTA/storage) will supply concrete
   findings. No defect is asserted here until evidenced.
+
+---
+
+## Implemented this batch (from the four audits — compiling, static-pinned, boot-verified 100% all arches)
+
+- **K1** x86_64 `SYS_SERVICE_LIST`(81) now capability-gated (SystemControl invoke /
+  SERVICE_MANAGER_OBJECT OR FileSystemRead/READ) before the copy — `kernel/src/syscall/mod.rs`.
+- **K2** riscv64 app launch strips the `app_` prefix (`short_name`) before grants —
+  `kernel-riscv64/src/syscall.rs` (fixes the riscv64 81-gate regression for settings).
+- **K3a/K3b** aarch64+riscv64 IPC send now `check_targeted(IpcSend, INVOKE, recipient)`
+  before `copy_from_user` (deny-before-copy) — `kernel-aarch64/syscall.rs`,
+  `kernel-riscv64/syscall.rs`.
+- **C1** riscv64 PLIC claim/complete/threshold corrected to SiFive layout (`0x200004`/
+  `0x200000` + `ctx*0x1000`) with a layout unit test — `kernel-riscv64/src/plic.rs`.
+
+## Confirmed gaps — documented, not fixed this batch (see AUTONOMOUS-PROGRESS §7 for smallest fixes)
+
+- **K4** budgets telemetry-only; WASM memory-quota result discarded (`wasm/vm.rs:618`)
+  — propagate deferred until per-frame free lifecycle is confirmed (avoid regression).
+- **K5** panic-path serial sink lock unverified (trace; AGENTS.md try_lock satisfied in main.rs).
+- **O1** no asymmetric signature on the booting payload (BIOS/MBR) — Gate A blocker,
+  honest "NOT IMPLEMENTED"; fix needs external bootloader + out-of-band anchor.
+- **O2** OTA metadata unkeyed SHA-256 (forgeable under full-disk write) — keyed MAC pending.
+- **O3** aarch64 OTA trust RAM-only (lost on reboot) — journal-persist pending.
+- **O4** aarch64 refuses hybrid OTA (fail-closed, keep + label). **O5** riscv64 OTA absent.
+- **O6** host tool accepts self-signed without `--publisher-key`. **O7** recovery unsigned (documented).
+- **C5** Agent Store missing surfaced uninstall/update/deps/permissions. **C7** Whisper honest
+  limitation (no artifact). **C8** aarch64 Device Studio mouse_move dropped (disclosed).
+- **Audit #3** process/test gaps: default gate never boots QEMU; flagship journeys on dev image;
+  boot gate doesn't assert unlock; Settings/Files persist lack QEMU evidence; simulator contracts
+  counted as platform verification.

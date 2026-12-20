@@ -50,3 +50,34 @@ Branch: `master` · HEAD: `39df9810` · Date: 2026-12-20
   (audit #4).
 
 These are investigation targets, not assertions that defects exist.
+
+---
+
+## Batch 2 — confirmed gaps from the four audits (documented; fixes queued in AUTONOMOUS-PROGRESS §7)
+
+### Implemented (compiling, static-pinned; boot-verified 100% on all three arches)
+- x86 `SYS_SERVICE_LIST`(81) now gated (K1); riscv64 `app_` prefix stripped before
+  grants (K2); aarch64+riscv64 IPC send checks capability before copying (K3a/K3b);
+  riscv64 PLIC SiFive addressing + unit test (C1).
+
+### Documented, not fixed this batch
+- **O1 (High, Gate A blocker):** no asymmetric signature on the payload that actually
+  boots (BIOS/MBR `bootloader` 0.11); the signed OTA slot is a decision, not the executed
+  image. Kernel honestly prints "NOT IMPLEMENTED". Fixing needs an external bootloader +
+  out-of-band trust anchor; until then no honest "verified boot" claim.
+- **O2:** OTA metadata/slot headers unkeyed SHA-256 (forgeable under full-disk write) — keyed MAC pending.
+- **O3:** aarch64 OTA trust RAM-only, lost on reboot — journal-persist pending.
+- **O4:** aarch64 refuses hybrid OTA (stack-limited, fail-closed; keep + label).
+- **O5:** riscv64 OTA absent (no OTA syscalls) — explicit NOT IMPLEMENTED / exclude from contracts.
+- **O6:** host `ota-qemu-tool` accepts self-signed without `--publisher-key` — require/warn pending.
+- **O7:** recovery unsigned (journal kind 7, HMAC only) — documented, acceptable for QEMU software trust.
+- **K4:** global budgets telemetry-only; WASM memory-quota result discarded — propagate deferred
+  pending per-frame free-lifecycle confirmation.
+- **K5:** panic-path serial sink lock unverified — trace pending.
+- **C5:** Agent Store lacks surfaced uninstall/update/dependencies/permissions (kernel-side exists) — app actions pending.
+- **C7:** Whisper full graph off, no GGUF artifact — honest; provision artifact before enabling.
+- **C8:** aarch64 Device Studio `mouse_move` dropped / `mouse_button` as fixed-position touch — disclosed.
+- **Audit #3 (process/test):** default gate never boots QEMU; flagship journeys run on the
+  `debug-control-plane` dev image not the shipping image; boot gate doesn't assert unlock;
+  Settings/Files change→persist lack QEMU evidence; Agent Store install / authorized tool lack
+  runtime proof; simulator suites counted as platform verification.

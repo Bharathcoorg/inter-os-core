@@ -412,20 +412,33 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                 match get_caller_identity_and_caps() {
                     Err(err) => err,
                     Ok((curr_id, caps)) => {
-                        let mut kbuf = [0u8; crate::ipc::IPC_MAX_PAYLOAD];
-                        if len > 0 && copy_from_user(&mut kbuf, addr, len).is_err() {
-                            -14
-                        } else if len == 0 && addr >= KERNEL_DRAM_START {
-                            -14
+                        // Fail closed BEFORE copying the user buffer when the
+                        // caller lacks IpcSend/INVOKE on the recipient.
+                        if caps
+                            .check_targeted(
+                                crate::capability::CapabilityType::IpcSend,
+                                crate::capability::Rights::INVOKE,
+                                recipient,
+                            )
+                            .is_err()
+                        {
+                            -13
                         } else {
-                            let mut router = crate::ipc::IPC_ROUTER.lock();
-                            match router.send(&caps, curr_id, recipient, msg_type, &kbuf[..len]) {
-                                Ok(_) => len as i64,
-                                Err(crate::ipc::IpcError::CapabilityDenied(_)) => -13,
-                                Err(crate::ipc::IpcError::TargetNotFound) => -3,
-                                Err(crate::ipc::IpcError::MailboxFull) => -11, // -EAGAIN
-                                Err(crate::ipc::IpcError::MailboxEmpty) => -11,
-                                Err(crate::ipc::IpcError::MessageTooLarge) => -22,
+                            let mut kbuf = [0u8; crate::ipc::IPC_MAX_PAYLOAD];
+                            if len > 0 && copy_from_user(&mut kbuf, addr, len).is_err() {
+                                -14
+                            } else if len == 0 && addr >= KERNEL_DRAM_START {
+                                -14
+                            } else {
+                                let mut router = crate::ipc::IPC_ROUTER.lock();
+                                match router.send(&caps, curr_id, recipient, msg_type, &kbuf[..len]) {
+                                    Ok(_) => len as i64,
+                                    Err(crate::ipc::IpcError::CapabilityDenied(_)) => -13,
+                                    Err(crate::ipc::IpcError::TargetNotFound) => -3,
+                                    Err(crate::ipc::IpcError::MailboxFull) => -11, // -EAGAIN
+                                    Err(crate::ipc::IpcError::MailboxEmpty) => -11,
+                                    Err(crate::ipc::IpcError::MessageTooLarge) => -22,
+                                }
                             }
                         }
                     }
@@ -1204,6 +1217,7 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                         } else {
                             match crate::elf::load_elf(user_img.elf) {
                                 Ok(loaded) => {
+                                    let short_name = user_img.name.strip_prefix("app_").unwrap_or(user_img.name);
                                     let mut sched = SCHEDULER.lock();
                                     let mut caps = crate::capability::CapabilityTable::new();
                                     let _ = caps.mint(crate::capability::CapabilityType::IpcSend, crate::capability::Rights::INVOKE, None);
@@ -1215,7 +1229,7 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                                     let _ = caps.mint(crate::capability::CapabilityType::TimerTickRead, crate::capability::Rights::READ, None);
                                     let _ = caps.mint(crate::capability::CapabilityType::FileSystemRead, crate::capability::Rights::READ, None);
                                     if matches!(
-                                        user_img.name,
+                                        short_name,
                                         "settings"
                                             | "dialer"
                                             | "vault"
@@ -1235,11 +1249,10 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                                         let _ = caps.mint(crate::capability::CapabilityType::FileSystemWrite, crate::capability::Rights::WRITE, None);
                                     }
                                     if matches!(
-                                        user_img.name,
+                                        short_name,
                                         "launcher"
                                             | "compositor"
                                             | "settings"
-                                            | "app_agent_manager"
                                             | "agent_manager"
                                             | "agentmanager"
                                     ) {
@@ -1252,7 +1265,7 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                                             None,
                                         );
                                     }
-                                    if matches!(user_img.name, "browser" | "calendar" | "messages" | "vault") {
+                                    if matches!(short_name, "browser" | "calendar" | "messages" | "vault") {
                                         let _ = caps.mint(crate::capability::CapabilityType::CryptoEntropyRead, crate::capability::Rights::READ, None);
                                     }
                                     let tid = sched.spawn_user_process(caller_pid, user_img.name, loaded.entry_point, loaded.stack_top, Some(loaded.address_space), caps);

@@ -36,10 +36,16 @@ const PRIORITY_STRIDE: usize = 0x4;
 const ENABLE_BASE_OFFSET: usize = 0x2000;
 /// Enable-bit block per context (32 words x 4 bytes = 0x80).
 const ENABLE_STRIDE: usize = 0x80;
-/// Claim/complete block offset from base.
-const CONTEXT_CLAIM_OFFSET: usize = 0x20_0000;
-/// Threshold block offset from base.
-const CONTEXT_THRESHOLD_OFFSET: usize = 0x20_1000;
+/// Claim/complete block offset from base. On the SiFive/QEMU-virt PLIC the
+/// claim/complete register is a single memory-mapped slot per context at
+/// 0x200004 + ctx*0x1000: reading it claims the top pending source, writing
+/// the returned id completes it. The previous +ctx*4 stride wrongly landed on
+/// neighbouring hart registers and left complete writing an unused word.
+const CONTEXT_CLAIM_OFFSET: usize = 0x20_0004;
+/// Threshold block offset from base: 0x200000 + ctx*0x1000.
+const CONTEXT_THRESHOLD_OFFSET: usize = 0x20_0000;
+/// Per-context stride for claim/complete and threshold (0x1000).
+const CONTEXT_STRIDE: usize = 0x1000;
 
 /// A PLIC controller bound to a physical base address.
 #[derive(Copy, Clone, Debug)]
@@ -65,15 +71,16 @@ impl Plic {
     }
 
     fn claim_ptr(&self, context: usize) -> *mut u32 {
-        (self.base + CONTEXT_CLAIM_OFFSET + context * 4) as *mut u32
+        (self.base + CONTEXT_CLAIM_OFFSET + context * CONTEXT_STRIDE) as *mut u32
     }
 
     fn complete_ptr(&self, context: usize) -> *mut u32 {
-        (self.base + CONTEXT_CLAIM_OFFSET + context * 4 + 4) as *mut u32
+        // Same register as claim: writing the claimed id completes it.
+        (self.base + CONTEXT_CLAIM_OFFSET + context * CONTEXT_STRIDE) as *mut u32
     }
 
     fn threshold_ptr(&self, context: usize) -> *mut u32 {
-        (self.base + CONTEXT_THRESHOLD_OFFSET + context * 4) as *mut u32
+        (self.base + CONTEXT_THRESHOLD_OFFSET + context * CONTEXT_STRIDE) as *mut u32
     }
 
     /// Sets the priority (0 = never interrupt, 1..7 = increasing urgency).
@@ -135,6 +142,28 @@ impl Plic {
     /// context (`2*hart`) followed by an S-mode context (`2*hart + 1`).
     pub fn supervisor_context(hart: usize) -> usize {
         hart * 2 + 1
+    }
+}
+
+#[cfg(test)]
+mod plic_layout_tests {
+    use super::*;
+
+    // Pins the SiFive/QEMU-virt PLIC register layout: claim/complete is a
+    // single per-context register at 0x200004 + ctx*0x1000 (read claims,
+    // write completes), and threshold is at 0x200000 + ctx*0x1000. The
+    // previous +ctx*4 stride addressed neighbouring hart registers.
+    #[test]
+    fn plic_uses_sifive_claim_complete_and_threshold_layout() {
+        let p = Plic::new(0x0c00_0000);
+        assert_eq!(p.claim_ptr(0) as usize, 0x0c00_0000 + 0x20_0004);
+        assert_eq!(p.complete_ptr(0) as usize, 0x0c00_0000 + 0x20_0004);
+        assert_eq!(p.claim_ptr(1) as usize, 0x0c00_0000 + 0x20_0004 + 0x1000);
+        assert_eq!(p.complete_ptr(1) as usize, 0x0c00_0000 + 0x20_0004 + 0x1000);
+        assert_eq!(p.threshold_ptr(0) as usize, 0x0c00_0000 + 0x20_0000);
+        assert_eq!(p.threshold_ptr(1) as usize, 0x0c00_0000 + 0x20_0000 + 0x1000);
+        // claim and complete MUST target the same register (PLIC handshake).
+        assert_eq!(p.claim_ptr(2) as usize, p.complete_ptr(2) as usize);
     }
 }
 
