@@ -241,6 +241,15 @@ pub struct WasmVm {
     pub stack: Vec<Value>,
     pub fuel: u64,
     pub instructions_executed: u64,
+    /// How much of this VM's linear memory has already been metered against
+    /// the Resource Manager quota by
+    /// `invoke_export_with_resource_manager`. Memory only grows (no shrink
+    /// opcode exists), so this is monotonic and makes repeated invocations
+    /// on one VM idempotent per byte. A destroyed VM must have its metered
+    /// bytes released via `ResourceManager::free_wasm_memory` by its owner;
+    /// no VM owner exists yet (no per-task registry, `WasmExecute` is
+    /// `FeatureDisabled`), so this is documented platform truth.
+    metered_memory_bytes: usize,
     /// Current native CALL recursion depth. Private accounting: incremented
     /// and restored by `execute_function` on every path, including errors.
     call_depth: usize,
@@ -256,6 +265,7 @@ impl WasmVm {
             stack: Vec::with_capacity(64),
             fuel,
             instructions_executed: 0,
+            metered_memory_bytes: 0,
             call_depth: 0,
             frame_base: 0,
         }
@@ -602,6 +612,18 @@ impl WasmVm {
     }
 
     /// Invokes an exported function with Resource Manager fuel and memory accounting.
+    ///
+    /// ACCOUNTING SCOPE (PLATFORM TRUTH): this method's only caller today is
+    /// the unit test below; the boot self-test in `kernel/src/main.rs` uses
+    /// `invoke_export` directly and the `WasmExecute` syscall is
+    /// `FeatureDisabled` (see `kernel/src/syscall/mod.rs`). The memory quota
+    /// is therefore not enforced against any production workload. Memory is
+    /// metered as a per-VM delta (only the growth since the last invocation
+    /// is charged), so repeated invocations on one VM do not double-count.
+    /// A future runtime harness must still call
+    /// `ResourceManager::free_wasm_memory` when a VM is destroyed and
+    /// `ResourceManager::reset_wasm_frame_metering` once per frame; the fuel
+    /// counter (`wasm_fuel_metered_this_frame`) is cumulative until reset.
     pub fn invoke_export_with_resource_manager(
         &mut self,
         name: &str,
@@ -613,9 +635,18 @@ impl WasmVm {
 
         let result = self.invoke_export(name, args);
 
+        // Propagate the quota failure (fail-closed) instead of discarding it.
+        // Only the growth since the last invocation is charged; on quota
+        // error the ledger is left untouched so a retry after freeing space
+        // can succeed. Memory was consumed by the VM regardless of the
+        // call's outcome, so the metering runs even when `result` is `Err`,
+        // and a quota failure supersedes the call result.
         let mem_size = self.memory.size();
-        if mem_size > 0 {
-            let _ = rm.allocate_wasm_memory(mem_size);
+        if mem_size > self.metered_memory_bytes {
+            let delta = mem_size - self.metered_memory_bytes;
+            rm.allocate_wasm_memory(delta)
+                .map_err(|_| WasmError::MemoryQuotaExceeded)?;
+            self.metered_memory_bytes = mem_size;
         }
 
         result
@@ -894,6 +925,52 @@ mod tests {
         let res = vm.invoke_export_with_resource_manager("ans", &[], &mut rm);
         assert_eq!(res, Ok(Some(Value::I32(42))));
         assert_eq!(rm.wasm_fuel_metered_this_frame, 50);
+        assert_eq!(rm.wasm_memory_allocated_bytes, WASM_PAGE_SIZE);
+    }
+
+    /// The quota error is propagated (fail-closed) instead of discarded, and
+    /// the rejected bytes are not added to the ledger.
+    #[test]
+    fn resource_manager_memory_quota_exceeded_is_propagated() {
+        let mut rm = crate::resource::ResourceManager::new();
+        assert_eq!(rm.allocate_wasm_memory(1024 * 1024), Ok(())); // saturate 1 MiB quota
+
+        let mut module = WasmModule::new();
+        let code = alloc::vec![opcodes::I32_CONST, 0x2A, opcodes::RETURN, opcodes::END];
+        let idx = module.add_function("ans", 0, 0, code);
+        module.add_export("ans", idx);
+        let mut vm = WasmVm::new(module, WasmMemory::new(1, 1), 50);
+
+        let res = vm.invoke_export_with_resource_manager("ans", &[], &mut rm);
+        assert_eq!(res, Err(WasmError::MemoryQuotaExceeded));
+        // Rejected bytes are not added to the ledger.
+        assert_eq!(rm.wasm_memory_allocated_bytes, 1024 * 1024);
+    }
+
+    /// Regression for the old additive-with-no-free accumulation: repeated
+    /// invocations on one long-lived VM must not multiply the charge. This
+    /// fails at frame 17 under bare full-size re-metering.
+    #[test]
+    fn repeated_invocations_on_one_vm_stay_within_quota() {
+        let mut rm = crate::resource::ResourceManager::new();
+        let mut module = WasmModule::new();
+        let code = alloc::vec![opcodes::I32_CONST, 0x2A, opcodes::RETURN, opcodes::END];
+        let idx = module.add_function("ans", 0, 0, code);
+        module.add_export("ans", idx);
+        // Sized above what 32 short invocations consume but below the
+        // 500_000 per-frame meter; the per-frame reset in the loop (what a
+        // real harness must do) keeps each frame inside the fuel quota, so
+        // the assertion below exercises memory delta metering, not fuel.
+        let mut vm = WasmVm::new(module, WasmMemory::new(1, 1), 100_000);
+
+        for _ in 0..32 {
+            rm.reset_wasm_frame_metering(); // what a real per-frame harness must do
+            assert_eq!(
+                vm.invoke_export_with_resource_manager("ans", &[], &mut rm),
+                Ok(Some(Value::I32(42)))
+            );
+        }
+        // 32 invocations of a 1-page VM must still count as exactly one page.
         assert_eq!(rm.wasm_memory_allocated_bytes, WASM_PAGE_SIZE);
     }
 

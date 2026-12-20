@@ -46,6 +46,11 @@ pub enum WasmError {
     StackUnderflow,
     TypeMismatch,
     FuelExhausted,
+    /// The WASM linear-memory quota (`ResourceManager::wasm_memory_quota_bytes`)
+    /// was exceeded by the metered allocation in
+    /// `WasmVm::invoke_export_with_resource_manager`. The rejected bytes are
+    /// not added to the ledger; the ledger is only advanced on success.
+    MemoryQuotaExceeded,
     FunctionNotFound(String),
     UnknownOpcode(u8),
     Trap(String),

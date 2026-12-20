@@ -50,11 +50,23 @@ pub struct ThermalStatus {
 }
 
 /// Unified Resource Manager configuration and telemetry.
+///
+/// Platform truth: the `ram_*` counters and the tier/inference-admission
+/// policies have no production writers or readers in the kernel yet — the
+/// global instance is exercised only by the boot self-test (on a local
+/// instance) and unit tests. Real inference admission lives in userspace
+/// (`userspace/system-service`) with its own free-RAM ledger. The WASM quota
+/// and fuel fields are enforced inside
+/// `WasmVm::invoke_export_with_resource_manager`, whose only caller today is
+/// a unit test; the `WasmExecute` syscall is `FeatureDisabled`.
 pub struct ResourceManager {
     pub battery: BatteryStatus,
     pub thermal: ThermalStatus,
+    /// System RAM total. Telemetry-only: no production writer or reader yet.
     pub ram_total_bytes: usize,
+    /// RAM currently allocated. Telemetry-only: no production writer yet.
     pub ram_allocated_bytes: usize,
+    /// RAM held by foreground tasks. Telemetry-only: no production writer yet.
     pub ram_foreground_bytes: usize,
     pub active_foreground_task: bool,
     pub wasm_fuel_limit_per_frame: u64,
@@ -112,6 +124,9 @@ impl ResourceManager {
 
     /// Evaluates whether an AI inference task described by the ResourceManifest
     /// is permitted to start, based on current thermal and power constraints.
+    ///
+    /// Platform truth: no production caller yet — the boot self-test runs this
+    /// on a local instance and userspace admission uses its own ledger.
     pub fn admit_inference_task(&self, manifest: &ResourceManifest) -> bool {
         // If thermal throttling is active, only admit small inference models.
         if self.thermal.present && self.thermal.throttling {
@@ -135,6 +150,9 @@ impl ResourceManager {
     }
 
     /// Evaluates whether a workload tier is permitted to execute given current power, thermal, and task priorities.
+    ///
+    /// Platform truth: no production caller yet — the boot self-test runs this
+    /// on a local instance; the scheduler does not consult tiers today.
     pub fn is_tier_permitted(&self, tier: WorkloadTier) -> bool {
         // Critical safety and foreground always permitted
         if tier <= WorkloadTier::CriticalCommunications {
