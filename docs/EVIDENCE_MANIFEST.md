@@ -23,8 +23,12 @@ repository. Logs are recorded by their PASS/FAIL line as printed by the tool.
 
 `python tools/interos.py runtime-smoke` runs a real boot via
 `tests/verify_x86_boot.py` and reports its exit code unchanged (0 pass,
-1 fail, 2 blocked). A row below is added only after a genuine boot at the
-recorded commit.
+1 fail, 2 blocked). Recorded rows below are genuine boots at the recorded
+commit; the raw serial console is `target/x86_boot.log` (gitignored).
+
+| Date (UTC) | Commit | Command | Result | Log (gitignored path) |
+|---|---|---|---|---|
+| 2026-12-20 | 5dc88810 | `python tools/interos.py runtime-smoke` | PASS (exit 0) — `[SUCCESS] x86_64 QEMU boot verification PASSED (100%)`, incl. `[OK] Unlock to Home (swipe)`; demo rebuilt first (`build demo` exit 0) | `target/x86_boot.log` |
 
 ## Reproducing
 
