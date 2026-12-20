@@ -28,8 +28,9 @@ the hybrid key exchange is implemented in the SDK client and still offers a
 classical fallback; the ML-DSA signature verifiers are implemented in
 first-party code and validated against published vectors, with no third-party
 audit and no formal verification behind them, and the kernel envelope path
-verifies ML-DSA-65 and ML-DSA-87 — but the hybrid path has not been run on a
-device or in QEMU.*
+verifies ML-DSA-65 and ML-DSA-87; the hybrid path has been run end-to-end
+in a live QEMU guest for the OTA package class, and has not been run for the
+other artifact classes or on physical hardware.*
 
 ## 1. Scope
 
@@ -384,8 +385,21 @@ still fails closed: the post-quantum signature resolves to no trusted key, so
 the envelope is refused rather than accepted on its classical signature alone
 (`an_uninstalled_post_quantum_root_is_refused` in
 `kernel/src/crypto/signature_envelope.rs`). The post-quantum path is
-implemented and unit-tested on the host; no device, QEMU or hardware run of
-the hybrid path has been performed in this repository.
+implemented and unit-tested on the host, and the OTA package class has
+additionally been verified in a live QEMU guest
+(`tests/verify_hybrid_ota_qemu.py`): a hybrid package is admitted by the
+device's own policy, staged by the kernel into the inactive slot and booted
+from it; a classical-only package is refused on a device holding a
+post-quantum root — nothing staged — and admitted on one that does not; and
+an unconfirmed hybrid trial boot spends its attempts and rolls back to the
+baseline slot. The test's own bounds apply: the staged payload is a synthetic
+image, the trust roots arrive over the debug console, and the guest's daemon —
+not the host — stages the package through the kernel's admission path, so what
+is proven is the device's admission, staging, slot-selection and recovery
+behaviour, not a production boot chain. The other artifact classes (the
+`.rapp` package, the update record, the boot slot package) remain verified by
+host unit and contract tests only, and no physical hardware run of any class
+has been performed.
 
 ## 5. Key hierarchy and custody limits
 
