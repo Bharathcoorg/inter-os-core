@@ -307,5 +307,9 @@ def test_android_compatibility_scope_is_not_misrepresented_as_full_art_or_ring3_
     runtime = read("kernel/src/compat/android/runtime.rs")
     android = read("kernel/src/compat/android/mod.rs")
     assert "not ART or a separate Ring-3 Android" in runtime
-    assert "does not yet provide a separate Ring-3 Android app process" in android
+    # WHY this pin: the header must state plainly that there is no second,
+    # independent Android process per app -- the older wording ("does not yet
+    # provide") read like a missing feature rather than the actual architecture,
+    # which is one ACR service process that the kernel-side primitives guard.
+    assert "does not provide a separate Ring-3 process per application" in android
     assert "Ring 3 isolated memory" not in runtime
