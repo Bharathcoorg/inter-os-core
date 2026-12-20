@@ -62,9 +62,9 @@ next steps (not code changes this batch):
   dev-image evidence limitation in release notes.
 - **P1 — Settings/Files change→persist lack QEMU evidence.** *Fix:* extend the E2E with
   change→`SYNC`→cold-reboot→read-back assertions for a settings key and a created file.
-- **P2 — boot gate doesn't assert unlock.** `verify_x86_boot.py` sends the swipe but
-  discards the result; a lock screen could pass the framebuffer stats. *Fix:* assert
-  `unlocked` + "Home surface rendered." (as the lifecycle suite does).
+- **P2 — boot gate doesn't assert unlock.** FIXED in `c969e568`:
+  `verify_x86_boot.py` now requires the swipe AND the "Home surface rendered"
+  marker (exit 1 otherwise), so a lock screen can no longer pass.
 - **P2 — simulator suites counted as platform verification.** The Python simulator
   "contract tests" are self-contained models, not guest evidence. *Fix:* rename to
   `*_model_contract.py` / banner as host models; keep pin counts but stop citing as platform proof.
@@ -76,8 +76,10 @@ next steps (not code changes this batch):
   (fail-closed in production).
 - **P3 —** Voice is OFF (refusal only) — keep in any acceptance report as NOT IMPLEMENTED.
 - **P3 —** Runtime evidence is gitignored (`target/verify/*.log`) and
-  `tests/verify_avi_audio_qemu.py` is untracked. *Fix:* commit a small provenance
-  manifest (hash/date/command/PASS line) and commit or delete the AVI script.
+  `tests/verify_avi_audio_qemu.py` was untracked. FIXED by committing the AVI
+  verifier and adding `docs/EVIDENCE_MANIFEST.md` (commit/date/command/result)
+  plus an `interos.py runtime-smoke` boot gate so the checklist has a real
+  boot with a recorded exit code.
 
 Cross-audit note: the two strongest runtime claims (guest inference, semantic retrieval)
 have local recorded logs (gitignored) but are not reproducible from a fresh clone without

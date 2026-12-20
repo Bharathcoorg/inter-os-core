@@ -157,11 +157,14 @@ riscv64 clean (K2/K3b/C1), aarch64 clean (K3a).
 
 ### Confirmed gaps — DOCUMENTED, not fixed this batch (with smallest fix)
 
-- **K4** — global resource budgets are telemetry-only (`resource/manager.rs` never
-  mutated at runtime); WASM memory-quota result discarded at `wasm/vm.rs:618`.
-  Fixing the propagate requires confirming the per-frame free lifecycle first (to
-  avoid a regression); deferred. *Smallest fix:* wire budgets into admission, or
-  propagate the WASM memory error after verifying the accounting is per-frame.
+- **K4 RESOLVED** (this batch): propagated the WASM memory-quota error
+  (fail-closed) and switched metering to per-VM delta so repeated invocations
+  on one VM don't accumulate (`wasm/vm.rs`, `wasm/types.rs` + 2 regression
+  tests). Global budgets remain telemetry-only with no admission path — now
+  documented as platform truth in `resource/manager.rs`. The audit's own gate
+  ("confirm per-frame free lifecycle first") is satisfied for the code that
+  exists: the accounting is per-VM, and destruction/release stays documented
+  as absent (no VM owner / no runtime harness).
 - **K5** — serial sink used by arch panic handlers not traced for a blocking lock
   (the AGENTS.md `try_lock` directive is satisfied in `kernel/src/main.rs`). *Smallest
   fix:* trace and switch panic-path emission to a no/try-lock variant if it blocks.
@@ -171,8 +174,23 @@ riscv64 clean (K2/K3b/C1), aarch64 clean (K3a).
   keep the honest label, or add a pre-jump Ed25519 check with an external anchor
   (needs external bootloader + out-of-band trust anchor). **This blocks an honest
   Gate A "verified boot" claim.**
-- **O2 (Med)** — OTA metadata/slot headers use unkeyed SHA-256 (forgeable under a
-  full-disk write); *fix:* keyed MAC (reuse journal HMAC). **O3 (Med)** — aarch64
+- **O2 (Med, ACCEPTED RISK with precise residual)** — OTA metadata/slot headers
+  use unkeyed SHA-256. A full-disk forger can rewrite `version_floor`
+  (anti-rollback/downgrade), `status`/`active_slot`, `generation` and
+  `confirmed_attestation` (the latter has no kernel reader today — write-only).
+  It cannot admit an *unsigned* image: slot content is gated by the publisher
+  Ed25519 signature + trust store + image digest (`boot/mod.rs` verify path),
+  and the live boot decision is host/BIOS-made today (kernel module is a
+  read-back/attestation). Residual: host-written v1 claims stay forgeable until
+  the kernel re-commits; the factory-baseline path (`content_len==0`, Valid,
+  zero digest, version≥floor) is bootable without a package check. Full keyed
+  migration is NOT minimal (it collides with the host tool's metadata writes,
+  which have no device seed); the containable step is forward-only
+  authenticated kernel commits + a provenance clamp (closes downgrade/attestation
+  forgery). **Cross-arch blocker:** aarch64 must publish the OTA key from the
+  device seed at the same lock-held point as the journal key before keyed
+  verification is enabled there — not confirmed, so aarch64 stays unkeyed.
+  End state (B): host stages content only, kernel owns all metadata authority. **O3 (Med)** — aarch64
   OTA trust is RAM-only (lost on reboot); *fix:* journal-persist the trust set.
   **O4 (Med)** — aarch64 refuses hybrid OTA (stack-limited, fail-closed; keep + label).
   **O5 (Med)** — riscv64 OTA absent (no `ota`/syscalls); *fix:* board-3 geometry +

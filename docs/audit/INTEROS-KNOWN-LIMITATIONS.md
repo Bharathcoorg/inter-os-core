@@ -65,14 +65,24 @@ These are investigation targets, not assertions that defects exist.
   boots (BIOS/MBR `bootloader` 0.11); the signed OTA slot is a decision, not the executed
   image. Kernel honestly prints "NOT IMPLEMENTED". Fixing needs an external bootloader +
   out-of-band trust anchor; until then no honest "verified boot" claim.
-- **O2:** OTA metadata/slot headers unkeyed SHA-256 (forgeable under full-disk write) — keyed MAC pending.
+- **O2:** OTA metadata/slot headers unkeyed SHA-256 (forgeable under full-disk
+  write) — accepted risk with precise residual: content stays publisher-signature
+  gated and the boot decision is host/BIOS-made; a forger can lower
+  `version_floor`/forge `status`/`active_slot`/write-only `confirmed_attestation`,
+  and the factory baseline boots without a package check. Containable step:
+  forward-only authenticated kernel commits + provenance clamp; full migration
+  (B) is a separate work order. **aarch64 seed publication unresolved** — unkeyed
+  there until settled.
 - **O3:** aarch64 OTA trust RAM-only, lost on reboot — journal-persist pending.
 - **O4:** aarch64 refuses hybrid OTA (stack-limited, fail-closed; keep + label).
 - **O5:** riscv64 OTA absent (no OTA syscalls) — explicit NOT IMPLEMENTED / exclude from contracts.
 - **O6:** host `ota-qemu-tool` accepts self-signed without `--publisher-key` — require/warn pending.
 - **O7:** recovery unsigned (journal kind 7, HMAC only) — documented, acceptable for QEMU software trust.
-- **K4:** global budgets telemetry-only; WASM memory-quota result discarded — propagate deferred
-  pending per-frame free-lifecycle confirmation.
+- **K4 RESOLVED** (this batch): WASM memory-quota result is propagated
+  (fail-closed, `WasmError::MemoryQuotaExceeded`) and metering is per-VM delta
+  so repeated invocations no longer accumulate (`wasm/vm.rs` + 2 regression
+  tests). Global budgets remain telemetry-only — no admission path exists —
+  now documented as such in `resource/manager.rs`.
 - **K5 RESOLVED:** the panic path is non-blocking — serial `_print_internal` uses `SERIAL1.try_lock` + a bounded spin (drops the line on contention) and the panic handler uses `try_lock` for SCHEDULER/heap (kernel/src/serial.rs:271-293, kernel/src/main.rs:754-764). No blocking lock in panic.
 - **C5:** Agent Store lacks surfaced uninstall/update/dependencies/permissions (kernel-side exists) — app actions pending.
 - **C7:** Whisper full graph off, no GGUF artifact — honest; provision artifact before enabling.

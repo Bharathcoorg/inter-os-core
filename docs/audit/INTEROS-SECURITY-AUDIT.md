@@ -59,12 +59,22 @@ Security-critical changes stay under independent review (Part 2.3).
 
 ## Confirmed gaps — documented, not fixed this batch (see AUTONOMOUS-PROGRESS §7 for smallest fixes)
 
-- **K4** budgets telemetry-only; WASM memory-quota result discarded (`wasm/vm.rs:618`)
-  — propagate deferred until per-frame free lifecycle is confirmed (avoid regression).
+- **K4 RESOLVED** (this batch): the discarded quota result is now propagated
+  (fail-closed, `WasmError::MemoryQuotaExceeded`) and memory is metered as a
+  per-VM delta so repeated invocations on one VM no longer accumulate
+  (`wasm/vm.rs`, `wasm/types.rs`; 2 regression tests). Resource accounting
+  itself remains out of reach (no runtime harness, `WasmExecute` is
+  `FeatureDisabled`), so the budgets stay telemetry-only — now documented as
+  platform truth rather than implied enforced (`resource/manager.rs`).
 - **K5 RESOLVED** (non-blocking): serial `_print_internal` uses `SERIAL1.try_lock` + bounded spin (drops on contention); panic uses `try_lock` for SCHEDULER/heap (serial.rs:271-293, main.rs:754-764).
 - **O1** no asymmetric signature on the booting payload (BIOS/MBR) — Gate A blocker,
   honest "NOT IMPLEMENTED"; fix needs external bootloader + out-of-band anchor.
-- **O2** OTA metadata unkeyed SHA-256 (forgeable under full-disk write) — keyed MAC pending.
+- **O2** OTA metadata unkeyed SHA-256 (forgeable under full-disk write) — accepted
+  risk with precise residual (content signature-gated, boot decision host-made;
+  downgrade/attestation forgery via metadata; factory baseline boots w/o package
+  check). Containable step: forward-only authenticated kernel commits +
+  provenance clamp; full migration (B) separate work order. **aarch64 seed
+  publication unresolved** — unkeyed there until settled.
 - **O3** aarch64 OTA trust RAM-only (lost on reboot) — journal-persist pending.
 - **O4** aarch64 refuses hybrid OTA (fail-closed, keep + label). **O5** riscv64 OTA absent.
 - **O6** host tool accepts self-signed without `--publisher-key`. **O7** recovery unsigned (documented).
