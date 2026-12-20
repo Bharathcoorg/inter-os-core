@@ -377,7 +377,7 @@ def summarize_counts(stats):
             f"{stats['errored']} errored, {stats['skipped']} skipped")
 
 
-def check_case_floors(pt_results, framework_tests):
+def check_case_floors(pt_results, framework_tests, artifact_skipped=frozenset()):
     """Compares each suite's collected case count against its own pinned floor.
 
     Returns the list of human-readable violations (empty means every pin held).
@@ -391,6 +391,14 @@ def check_case_floors(pt_results, framework_tests):
     violation, reported against a suite the runner never intended to run.
     The pin is rejected here rather than quietly ignored, because a pin that
     does nothing is worse than no pin: it looks like the suite is protected.
+
+    WHY artifact-skipped suites are exempt: a suite measuring published model
+    weights is removed from the run set where the depot does not hold them
+    (see the artifact-dependency filter above), and that is an honest "not run
+    here", not a shrinkage of the gate -- the same reasoning that keeps it from
+    skipping its own cases into a failed gate. The pin still holds everywhere
+    else: on a host with the artifacts the suite is collected and checked
+    normally, so exemption never lets a real collection loss pass.
     """
     violations = []
     for p in sorted(PINNED_FRAMEWORK_COLLECTED_CASES):
@@ -401,6 +409,8 @@ def check_case_floors(pt_results, framework_tests):
                 "runtime-dependent skip list, so it collects no cases and the "
                 "pin can never hold. Remove the pin or remove the suite from "
                 "the skip list.")
+            continue
+        if p in artifact_skipped:
             continue
         stats = pt_results.get(p)
         if stats is None:
@@ -847,7 +857,9 @@ def run_contracts(target_files=None):
         # about what the gate *collected*, which is the one number a deleted or
         # misnamed test can move without any assertion turning red.
         if not is_subset_run:
-            violations = check_case_floors(pt_results, framework_tests)
+            violations = check_case_floors(
+                pt_results, framework_tests,
+                {path for path, _ in artifact_skipped})
             if violations:
                 floor_violations.extend(violations)
 
