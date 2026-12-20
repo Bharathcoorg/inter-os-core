@@ -108,6 +108,39 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
         plic::base()
     );
 
+    // 2b-3. Arm the first registered PLIC handler: the UART0 line-status
+    // source (DTB-named, documented QEMU virt source 10 as fallback). WHY
+    // here: the PLIC is bound above and the DTB is parsed; the source is
+    // armed but masked -- `sie` stays clear through the boot self-tests and
+    // `trap::enable_external_interrupts()` unmasks it after they finish, the
+    // same two-phase posture as the boot-armed supervisor timer. The polled
+    // console path is the data path regardless; this handler is the
+    // overrun/error observability hook.
+    let uart_irq_info = fdt::board_info();
+    match unsafe { input_queue::init_uart_irq() } {
+        Ok(()) => {
+            let source_label = if uart_irq_info.from_fdt {
+                "from DTB"
+            } else {
+                "QEMU virt documented default"
+            };
+            let (events, signaled, last_lsr) = input_queue::uart_irq_observations();
+            println!(
+                "[BOOT] PLIC handler registry: UART0 line-status armed (source {} {}, aperture 0x{:08x}, arm LSR=0x{:02x}, events={}, signaled={}; delivery gated on sie.SEIE until the post-self-test opt-in).",
+                uart_irq_info.uart_irq,
+                source_label,
+                uart_irq_info.uart_base,
+                last_lsr,
+                events,
+                signaled
+            );
+        }
+        Err(e) => println!(
+            "[BOOT] PLIC handler registry: UART0 line-status NOT armed ({:?}); the polled console path is unaffected.",
+            e
+        ),
+    }
+
     // 2c. Persistent storage: the image extent for the boot guard (linker
     // bounds, because a -kernel-loaded image has no ELF header in RAM to
     // walk), then the virtio-blk binding for the shared core's journal, then
@@ -721,6 +754,21 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
 
     println!("[INIT] Loaded native U-mode payload at VA 0x{:08x} (W^X RX code segment).", mmu::USER_CODE_VADDR);
     println!("[INIT] Initialized U-mode stack at VA 0x{:08x} (W^X RW stack segment).", mmu::USER_STACK_TOP);
+
+    // Unmask the supervisor external interrupt class only now that every boot
+    // self-test has run with `sie` clear (the documented boot posture). WHY
+    // this is safe to unmask: the only external source armed is the UART0
+    // line-status source registered in 2b-3, its PLIC base is bound (so the
+    // dispatch path never falls back to the DTB mutex in trap context), and
+    // its handler takes no locks, allocates nothing, and prints nothing.
+    // WHY delivery is not instantaneous: a trap is taken only while
+    // `sstatus.SIE` is set -- the parked-task `wfi` loop and trap-return
+    // windows -- the same granularity the supervisor timer already has.
+    unsafe {
+        trap::enable_external_interrupts();
+    }
+    println!("[BOOT] sie.SEIE unmasked: UART0 line-status interrupt deliverable at the next SIE window (self-tests ran fully masked).");
+
     println!("[INIT] Dropping CPU execution privilege from S-mode to U-mode via sret...");
 
     unsafe {

@@ -5,9 +5,9 @@
 //!
 //! Uses the shared hardened `interos-fdt` parser to read the DTB pointer
 //! handed to `_start` in `a1` by the bootloader/firmware and records the
-//! physical memory base/size, 16550 UART aperture, PLIC, CLINT, and timebase
-//! frequency. Missing nodes fall back to documented QEMU `virt` defaults with
-//! `from_fdt == false`.
+//! physical memory base/size, 16550 UART aperture and interrupt source, PLIC,
+//! CLINT, and timebase frequency. Missing nodes fall back to documented QEMU
+//! `virt` defaults with `from_fdt == false`.
 
 use spin::Mutex;
 
@@ -25,6 +25,10 @@ pub struct BoardInfo {
     pub memory_base: u64,
     pub memory_size: u64,
     pub uart_base: u64,
+    /// PLIC source number of the UART interrupt, from the DTB `interrupts`
+    /// property of the UART node; the documented QEMU `virt` value (10) when
+    /// the DTB does not describe it.
+    pub uart_irq: u32,
     pub plic_base: u64,
     pub clint_base: u64,
     pub timebase_freq: u64,
@@ -40,6 +44,11 @@ impl BoardInfo {
             memory_base: 0x8000_0000,
             memory_size: 0,
             uart_base: 0x1000_0000,
+            // WHY 10: the documented QEMU `virt` wiring puts UART0 on PLIC
+            // source 10. Used only when the DTB does not describe the UART
+            // interrupt, mirroring the uart_base default above -- the same
+            // machine, the same documented map.
+            uart_irq: 10,
             plic_base: 0x0c00_0000,
             clint_base: 0x0200_0000,
             timebase_freq: 10_000_000,
@@ -77,6 +86,17 @@ pub fn init_from_fdt(parser: &FdtParser) -> BoardInfo {
             if node.is_compatible("ns16550a") {
                 if let Some((base, _)) = node.get_prop("reg").and_then(|r| r.as_reg_u64()) {
                     info.uart_base = base;
+                }
+                // WHY as_u32 works here: a PLIC interrupt specifier's first
+                // cell is the source number (`#interrupt-cells = 2`, cell 0 =
+                // interrupt id), and `as_u32` reads the property's first
+                // big-endian cell. A missing property or a zero first cell
+                // keeps the documented QEMU `virt` default rather than
+                // routing source 0, which does not exist.
+                if let Some(irq) = node.get_prop("interrupts").and_then(|p| p.as_u32()) {
+                    if irq != 0 {
+                        info.uart_irq = irq;
+                    }
                 }
             }
             if node.is_compatible("sifive,plic-1.0") || node.is_compatible("riscv,plic0") {

@@ -11,9 +11,18 @@
 //!
 //! The controller base address is taken from the parsed DTB (`fdt::board_info`)
 //! and only falls back to the documented QEMU `virt` base when no DTB was
-//! available. External interrupts (`scause` code 9) are claimed here; the
-//! current handler records the claim and completes it (a documented stub — the
-//! per-IRQ device handler registry is a remaining gap, see module notes).
+//! available. External interrupts (`scause` code 9) are claimed here, handed
+//! to the handler registered for the source, and completed: the handshake is
+//! claim -> handler -> complete, so a level-triggered device condition is
+//! cleared before the controller is told the interrupt is done.
+//!
+//! [`register_handler`] stores the handler in a fixed table indexed by source
+//! id, then sets its priority and enables it for the supervisor context of
+//! the registering hart. A source with no registered handler keeps the
+//! historical record-and-complete behavior: the claim is counted
+//! ([`claim_count`]) and stays visible in [`last_claimed_irq`], then is
+//! completed unserviced. The first registered handler is the UART0
+//! line-status source; see `input_queue::init_uart_irq`.
 
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -133,6 +142,32 @@ static PLIC_BASE: AtomicUsize = AtomicUsize::new(0);
 static LAST_CLAIMED_IRQ: AtomicU32 = AtomicU32::new(0);
 static CLAIM_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Number of handler-table slots, indexed directly by PLIC source id.
+///
+/// WHY 32: source 0 does not exist, and the sources QEMU `virt` wires are
+/// few -- UART0 is source 10 and the virtio-mmio slots are not PLIC-wired on
+/// that machine -- so 31 usable slots cover every source this kernel is
+/// documented to arm, with headroom. A claimed source at or above the table
+/// size is not refused at claim time: it has no slot and keeps the
+/// record-and-complete behavior. `register_handler` refuses such a source up
+/// front instead of dropping the registration silently.
+pub const MAX_IRQ_HANDLERS: usize = 32;
+
+/// A PLIC source handler. Handlers run in trap context from
+/// `dispatch_external`: they must be lock-free (the interrupted context may
+/// hold any mutex), allocation-free, and free of console output (an SBI ecall
+/// from trap context would re-trap). The UART0 line-status handler in
+/// `input_queue` is the worked example.
+pub type IrqHandler = unsafe extern "C" fn();
+
+/// Handler table indexed by PLIC source id; a slot holds the handler address
+/// as a `usize` (0 = none). WHY atomics: a slot is written once during boot
+/// registration and read from trap context on every claim -- the same
+/// boot-write/trap-read pattern as `PLIC_BASE` above. The `[const { .. }; N]`
+/// initializer matches the page-table arrays in `mmu.rs`.
+static IRQ_HANDLERS: [AtomicUsize; MAX_IRQ_HANDLERS] =
+    [const { AtomicUsize::new(0) }; MAX_IRQ_HANDLERS];
+
 /// Binds the driver to the discovered (or default) PLIC base.
 pub fn init(base: usize) {
     PLIC_BASE.store(base, Ordering::SeqCst);
@@ -148,12 +183,17 @@ pub fn base() -> usize {
     }
 }
 
-/// Services an external interrupt for `hart`: claims the top source, records
-/// it, and completes it.
+/// Services an external interrupt for `hart`: claims the top source, runs the
+/// handler registered for it, and completes it.
 ///
-/// This is a documented stub: it proves the claim/complete handshake against
-/// real controller state and records the claim, but dispatch to a per-device
-/// handler table is a remaining gap (see `kernel-riscv64` bring-up notes).
+/// WHY complete comes after the handler: the PLIC handshake is
+/// claim -> service the device -> complete. A level-triggered source only
+/// de-asserts once its device condition is cleared (the UART0 handler reads
+/// LSR, which clears the line-status bits); completing before the handler ran
+/// would let the controller re-present the same unserviced condition.
+///
+/// A source with no registered handler keeps the record-and-complete behavior
+/// unchanged: the claim is recorded and counted, then completed unserviced.
 ///
 /// # Safety
 /// Must be called from the external-interrupt trap path with a live PLIC.
@@ -164,8 +204,9 @@ pub unsafe fn dispatch_external(hart: usize) {
     LAST_CLAIMED_IRQ.store(irq, Ordering::SeqCst);
     if irq != 0 {
         CLAIM_COUNT.fetch_add(1, Ordering::SeqCst);
-        // Documented stub: record the claim, then complete so the controller
-        // does not re-present the same source indefinitely.
+        if let Some(handler) = handler_for(irq) {
+            handler();
+        }
         plic.complete(context, irq);
     }
 }
@@ -178,4 +219,51 @@ pub fn last_claimed_irq() -> u32 {
 /// Total number of non-spurious external IRQs claimed since boot.
 pub fn claim_count() -> u64 {
     CLAIM_COUNT.load(Ordering::SeqCst)
+}
+
+/// Registers `handler` for PLIC source `irq` and routes that source to the
+/// supervisor context of the registering hart.
+///
+/// The slot is stored before the source is enabled, so the first interrupt
+/// for the source can only arrive once the slot already holds the handler.
+/// The device-side arm (e.g. the 16550 IER write in
+/// `input_queue::init_uart_irq`) is the caller's responsibility and happens
+/// after this returns `Ok`, so a source cannot assert before its handler is
+/// registered.
+///
+/// # Safety
+/// `handler` must satisfy the trap-context contract of [`IrqHandler`] and be
+/// `'static` code. The caller must guarantee the device behind `irq` can
+/// signal this hart's PLIC context.
+pub unsafe fn register_handler(irq: u32, handler: IrqHandler) -> Result<(), &'static str> {
+    if irq == 0 || irq as usize >= MAX_IRQ_HANDLERS {
+        return Err("PLIC: source 0 does not exist and the handler table covers sources 1..31");
+    }
+    let hart = crate::mmu::current_hart_id();
+    let context = Plic::supervisor_context(hart);
+    let plic = Plic::new(base());
+    // SeqCst so the slot store is ordered before the enable write below: an
+    // interrupt can only arrive after the source is enabled, and the trap
+    // context must see the slot, not a stale zero.
+    IRQ_HANDLERS[irq as usize].store(handler as usize, Ordering::SeqCst);
+    plic.set_priority(irq, 1);
+    plic.enable(context, irq);
+    Ok(())
+}
+
+/// The handler registered for `irq`, if any. Trap-context safe: one bounds
+/// check and one atomic load, no locks.
+fn handler_for(irq: u32) -> Option<IrqHandler> {
+    if irq as usize >= MAX_IRQ_HANDLERS {
+        return None;
+    }
+    let raw = IRQ_HANDLERS[irq as usize].load(Ordering::SeqCst);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: a slot only ever holds a value stored by `register_handler`
+    // from an `IrqHandler` itself, and the zero case was rejected above.
+    // `usize` and a fn pointer are both pointer-sized on rv64, so the round
+    // trip through the integer representation is exact.
+    Some(unsafe { core::mem::transmute::<usize, IrqHandler>(raw) })
 }

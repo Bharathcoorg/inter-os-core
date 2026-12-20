@@ -104,6 +104,27 @@ pub unsafe fn disable_timer_interrupts() {
     asm!("csrc sie, {0}", in(reg) (1usize << 5), options(nomem, nostack, preserves_flags));
 }
 
+/// Enables the supervisor external interrupt source (`sie.SEIE`).
+///
+/// WHY this is a separate opt-in from [`enable_timer_interrupts`]: the boot
+/// self-tests run with `sie` clear (the documented boot posture in `main`),
+/// and unmasking the external class is a separate decision -- it exposes
+/// exactly the sources drivers have armed in the PLIC registry and nothing
+/// else. The one source armed at boot is the UART0 line-status interrupt,
+/// whose handler is trap-safe by construction (one volatile register read
+/// plus atomic stores; no locks, no allocation, no console output).
+///
+/// A trap is still taken only while `sstatus.SIE` is set -- the parked-task
+/// `wfi` loop and the trap-return windows -- so delivery granularity matches
+/// the timer path and nothing here perturbs the cooperative path.
+///
+/// # Safety
+/// Caller must have registered every external handler it expects to run; a
+/// source with no handler is claimed, counted, and completed unserviced.
+pub unsafe fn enable_external_interrupts() {
+    asm!("csrs sie, {0}", in(reg) (1usize << 9), options(nomem, nostack, preserves_flags));
+}
+
 /// Enables or disables preemptive scheduling from the timer handler.
 pub fn set_preemptive_scheduling(enabled: bool) {
     PREEMPTIVE.store(enabled, Ordering::SeqCst);
