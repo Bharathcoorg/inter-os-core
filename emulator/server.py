@@ -2154,12 +2154,22 @@ def qemu_pointer_hmp_delivery_policy(profile_key):
         so the legacy response shape is kept for the canonical VM.
       aarch64: virtio-tablet-pci and virtio-keyboard-pci are attached and the
         guest binds their eventq slots (kernel-aarch64/src/virtio.rs, proven
-        fault-free by tests/verify_aarch64_virtio_gpu.py), but the guest's
-        VirtIO-Input consumer posts to the input queue without a serial echo
-        or an input counter, so per-event receipt is NOT observable from the
-        serial stream. Delivery is therefore reported unverified, never
-        confirmed (docs/DIAGNOSTICS_AND_PERFORMANCE.md: an unconfirmed
-        injection must report unverified or fail closed).
+        fault-free by tests/verify_aarch64_virtio_gpu.py), but what each HMP
+        action can reach is narrower than the monitor ack suggests (verified
+        against QEMU 11.1.0 ui/input.c + hw/input/virtio-input-hid.c):
+        mouse_move queues a RELATIVE axis event, and QEMU's input layer routes
+        events by handler mask — the keyboard handler declares KEY only and
+        the tablet handler BTN|ABS only — so with no relative-pointer device
+        attached the move event is dropped inside QEMU and never reaches the
+        guest at all. mouse_button queues a BTN event, which the tablet
+        converts to EV_KEY BTN_LEFT (0x110); the guest consumes that as a
+        touch at its current absolute position (initialized to 360,720 and
+        unchanged by the dropped moves), silently: the VirtIO-Input consumer
+        posts to the input queue without a serial echo or an input counter,
+        so per-event receipt is NOT observable from the serial stream.
+        Delivery is therefore reported unverified, never confirmed
+        (docs/DIAGNOSTICS_AND_PERFORMANCE.md: an unconfirmed injection must
+        report unverified or fail closed).
       riscv64: no pointer device is attached — the guest has no VirtIO-Input
         driver — so QEMU has nowhere to route mouse events. The endpoint
         fails closed instead of pretending a hardware pointer exists.
@@ -2177,11 +2187,16 @@ def qemu_pointer_hmp_delivery_policy(profile_key):
             "delivery_method": "unverified",
             "delivery_confirmed": False,
             "delivery_note": (
-                "QEMU monitor accepted the event (virtio-tablet-pci / virtio-keyboard-pci "
-                "are attached and the guest binds their eventq slots), but guest receipt is "
-                "not observable on this profile: the VirtIO-Input consumer posts to the "
-                "input queue without a serial echo or counter, so delivery is reported "
-                "unverified rather than confirmed."
+                "QEMU monitor accepted the HMP command, which is not guest receipt. On "
+                "this profile the move action is weaker than it looks: QEMU's input layer "
+                "routes relative axis events only to handlers declaring a relative mask, "
+                "and the attached devices (virtio-tablet-pci: BTN|ABS, virtio-keyboard-pci: "
+                "KEY) include none, so mouse_move is dropped inside QEMU and never reaches "
+                "the guest. mouse_button does reach the tablet as EV_KEY BTN_LEFT and the "
+                "guest consumes it as a touch at its current absolute position, but that "
+                "consumption posts to the input queue without a serial echo or counter, so "
+                "receipt is unobservable here and delivery is reported unverified rather "
+                "than confirmed."
             ),
         }
     if profile_key == "riscv64":
@@ -6748,6 +6763,26 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
         # PS/2, aarch64 virtio-tablet) may receive them with the same
         # unobservable-receipt caveat. Serial injection is what the device's
         # own window uses, on every profile.
+        #
+        # THE WEB UI'S COORDINATE MAPPING FEEDS ONLY THE SERIAL ROUTE. The
+        # Studio page letterboxes the guest frame in its canvas and maps
+        # pointer positions through the letterbox into the guest's logical
+        # 720x1440 portrait space (emulator/app.js getGuestPointerRect /
+        # mapPoint), then posts them here with coords='portrait'. That
+        # mapping is correct for the route it feeds: the guest bounds-checks
+        # every serial tap against x<720, y<1440 (kernel-aarch64
+        # src/input_queue.rs) and echoes an observable reaction. There is no
+        # web-to-virtio-tablet mapping to audit: no Studio web code calls
+        # /api/pointer/hmp_event, the HMP endpoint forwards caller-supplied
+        # dx/dy deltas verbatim, and the tablet's absolute axis space
+        # (0..32767 per axis, scaled by the guest driver to the framebuffer,
+        # kernel-aarch64 src/virtio.rs poll_virtio_input) is only ever
+        # written by QEMU-internal input-layer conversions. On aarch64 those
+        # conversions cannot carry a caller-chosen position anyway: relative
+        # moves are dropped (no relative-pointer handler attached) and button
+        # events land at the tablet's current absolute position, so the UI
+        # makes no coordinate-accurate hardware-pointer claim on any
+        # profile.
         if self.path == '/api/touch/event':
             dev_state = qemu_device_state()
             if not dev_state.get("running", False):

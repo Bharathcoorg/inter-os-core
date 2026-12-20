@@ -159,6 +159,14 @@ class StudioNonX86ProfileContractTests(unittest.TestCase):
         self.assertEqual(aarch64["delivery_method"], "unverified")
         self.assertFalse(aarch64["delivery_confirmed"])
         self.assertIn("unverified", aarch64["delivery_note"])
+        # The note must carry the verified QEMU routing facts, not just the
+        # generic caveat: on this profile relative moves are dropped inside
+        # QEMU (the attached handlers declare KEY and BTN|ABS masks only, no
+        # relative mask), and button events reach the tablet as EV_KEY
+        # BTN_LEFT at its fixed absolute position. A future edit that softens
+        # the note back into a generic "may have been delivered" claim fails.
+        self.assertIn("dropped inside QEMU", aarch64["delivery_note"])
+        self.assertIn("EV_KEY BTN_LEFT", aarch64["delivery_note"])
 
         riscv = server.qemu_pointer_hmp_delivery_policy("riscv64")
         self.assertEqual(riscv["mode"], "unavailable")
@@ -199,6 +207,15 @@ class StudioNonX86ProfileContractTests(unittest.TestCase):
         self.assertIn("serial COM1 injection is the only pointer route", note)
         # ...and the VNC route is made honest, not claimed.
         self.assertIn("VNC pointer events are not a delivery route", note)
+        # The web UI's letterbox->720x1440 mapping is documented as feeding
+        # only the serial route, and no web-to-virtio-tablet absolute
+        # mapping is claimed (none exists: no web code calls the HMP
+        # endpoint, and the tablet's 0..32767 axis space is written only by
+        # QEMU-internal conversions).
+        self.assertIn(
+            "THE WEB UI'S COORDINATE MAPPING FEEDS ONLY THE SERIAL ROUTE", note
+        )
+        self.assertIn("no Studio web code calls", note)
 
 
 if __name__ == "__main__":
