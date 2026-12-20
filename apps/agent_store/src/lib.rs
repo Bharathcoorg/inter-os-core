@@ -1261,7 +1261,22 @@ impl StoreApp {
         self.clear_message();
         self.pending = None;
         self.library_pending = None;
-        self.scroll = ScrollState::new(self.scroll.content_h, self.scroll.viewport_h, 0);
+        // WHY the Library scroll range is re-solved here instead of merely
+        // preserved: one ScrollState is shared across the tabs, but content_h
+        // belongs to the list behind it. Preserving it on a tab switch kept
+        // Discover's small content_h (measured 173) behind the Library's 16
+        // rows, so max_offset collapsed to 0 and every Library drag read as
+        // a navigation gesture -- the list could not be scrolled and the app
+        // exited. Re-solving the Library range from the loaded package count
+        // (with the trailing stride, exactly as load_from_payload does) keeps
+        // max_offset valid for the rows actually shown, so the last row is
+        // reachable. Other tabs keep the content_h their own loader set.
+        let content_h = if destination == Destination::Library {
+            count_line_h() + ROW_GAP + self.package_count * ROW_STRIDE + ROW_STRIDE
+        } else {
+            self.scroll.content_h
+        };
+        self.scroll = ScrollState::new(content_h, self.scroll.viewport_h, 0);
         changed
     }
 
@@ -1286,7 +1301,13 @@ impl StoreApp {
         self.package_count = outcome.shown;
         self.total_valid = outcome.total_valid;
         self.registry = RegistryStatus::Listed;
-        let content_h = count_line_h() + ROW_GAP + outcome.shown * ROW_STRIDE;
+        // content_h includes a trailing stride so the LAST window (first =
+        // shown - rows-per-viewport, which is what brings the final row into
+        // view) is reachable: with only count_line_h + shown*ROW_STRIDE the
+        // max_offset can fall short of (shown - viewport_rows)*ROW_STRIDE by a
+        // few px (the viewport shows whole strides plus slack), leaving the
+        // final row's window unreachable and the last row undrawable.
+        let content_h = count_line_h() + ROW_GAP + outcome.shown * ROW_STRIDE + ROW_STRIDE;
         self.scroll = ScrollState::new(content_h, LIBRARY_VIEWPORT_H, 0);
         outcome
     }
@@ -2008,10 +2029,25 @@ impl StoreApp {
             return false;
         }
         let before = self.scroll.offset;
-        self.scroll.apply_drag(dy);
-        self.scroll.offset = (self.scroll.offset / ROW_STRIDE) * ROW_STRIDE;
-        self.scroll.clamp();
-        self.scroll.offset != before
+        // Move by the drag (dy<0 reveals lower rows), then snap to the NEAREST
+        // row stride and clamp to the reachable max AFTER snapping. WHY
+        // nearest and not floor: the previous floor-snapped AFTER the clamp,
+        // so a drag smaller than one stride (e.g. -100px) rounded the offset
+        // back to 0, `offset == before`, and the caller read that as "not a
+        // scroll" and exited the app as a navigation gesture. Rounding to the
+        // nearest stride makes even a sub-stride drag move the list. Clamping
+        // AFTER the snap (not before) keeps the max reachable offset intact so
+        // the final rows can be scrolled to. Returns whether the offset moved.
+        let moved = if dy < 0 {
+            self.scroll.offset + (dy.unsigned_abs() as usize)
+        } else {
+            self.scroll.offset.saturating_sub(dy as usize)
+        };
+        let max = self.scroll.max_offset();
+        let snapped = ((moved + ROW_STRIDE / 2) / ROW_STRIDE) * ROW_STRIDE;
+        self.scroll.offset = snapped.min(max);
+        let moved_flag = self.scroll.offset != before;
+        moved_flag
     }
 
     /// Paints the whole screen into `surface`.
@@ -2833,6 +2869,63 @@ mod tests {
     }
 
     #[test]
+    fn small_drag_scrolls_and_last_row_is_reachable() {
+        // WHY this test: the old handle_body_drag floor-snapped the offset to a
+        // ROW_STRIDE multiple AFTER clamping, so a drag smaller than one stride
+        // (e.g. -100px) rounded the offset back to 0, returned false, and the
+        // input loop read that as "not a scroll" and exited the app as a
+        // navigation gesture. A sub-stride drag must now scroll (return true
+        // and move the offset by one stride), and a large drag must reach the
+        // last window (first = shown - viewport_rows) so the final row renders.
+        let mut app = StoreApp::new();
+        let mut buf = [0u8; 4096];
+        let n = write_rows(&mut buf, 16); // 15 first-party + the storekit row
+        app.load_from_payload(&buf[..n]);
+        app.select_destination(Destination::Library);
+        // The -100px drag that used to be swallowed (and exit the app).
+        assert!(app.handle_body_drag(360, 800, -100),
+                "a -100px drag must scroll (not return false / exit)");
+        assert_eq!(app.scroll_offset(), ROW_STRIDE,
+                "one stride per sub-stride drag (nearest snap)");
+        // A large drag reaches the last window (first = 16 - 11 = 5), bringing
+        // the final row into view instead of leaving it unreachable.
+        let before = app.scroll_offset();
+        assert!(app.handle_body_drag(360, 800, -100_000), "large drag scrolls");
+        assert!(app.scroll_offset() > before);
+        assert!(app.scroll_offset() >= (16 - 11) * ROW_STRIDE,
+                "last window (first=5) reachable so row 15 is drawn");
+    }
+
+    #[test]
+    fn library_scroll_range_resolved_after_switching_from_discover() {
+        // WHY this test: select_destination used to preserve the one shared
+        // scroll.content_h across tabs. Entering Library after Discover kept
+        // Discover's small content_h (measured 173) behind the Library's 16
+        // rows, so max_offset collapsed to 0 and every Library drag read as a
+        // navigation gesture (the app exited). Re-solving the Library range
+        // from the loaded package count must restore a scrollable list, and a
+        // large drag must still reach the last window.
+        let mut app = StoreApp::new();
+        let mut buf = [0u8; 4096];
+        let n = write_rows(&mut buf, 16); // 15 first-party + the storekit row
+        app.load_from_payload(&buf[..n]);
+        // Browsing Discover first leaves a small content_h on the shared
+        // scroll state, exactly the QEMU sequence that produced max_offset 0.
+        app.select_destination(Destination::Discover);
+        app.load_discover_from_listing(b"");
+        app.select_destination(Destination::Library);
+        // A -100px drag must scroll (not return false / exit the app).
+        assert!(app.handle_body_drag(360, 800, -100),
+                "Library must scroll after switching from Discover");
+        assert_eq!(app.scroll_offset(), ROW_STRIDE,
+                "one stride per sub-stride drag (nearest snap)");
+        // A large drag still reaches the last window (first = 16 - 11 = 5).
+        assert!(app.handle_body_drag(360, 800, -100_000), "large drag scrolls");
+        assert!(app.scroll_offset() >= (16 - 11) * ROW_STRIDE,
+                "last window reachable so row 15 is drawn");
+    }
+
+    #[test]
     fn nav_taps_select_the_destination_under_the_finger() {
         let mut app = StoreApp::new();
         // Bar slots at the 720-wide reference size are 180px each,
@@ -3037,7 +3130,12 @@ mod tests {
 
         assert!(app.handle_body_drag(360, 800, -100_000));
         assert!(app.scroll_offset() > 0);
-        assert_eq!(app.scroll_offset() % ROW_STRIDE, 0, "offset is not stride-snapped");
+        // WHY not a stride multiple: the offset may sit in the last partial
+        // stride at the bottom (that is how the final row is brought into
+        // view), so what matters is that the last window is reachable and the
+        // offset is clamped at the bottom -- not that it is a whole stride.
+        assert!(app.scroll_offset() >= (MAX_PACKAGES - 11) * ROW_STRIDE,
+                "last window reachable so the final row is drawn");
 
         // Already at the end: another drag down moves nothing.
         assert!(!app.handle_body_drag(360, 800, -100_000));
