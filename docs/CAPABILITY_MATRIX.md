@@ -118,21 +118,21 @@ application. Each was checked against the source named beside it.
 
 | App | Manifest | Declared | Capabilities exercised | Used but undeclared | Used but not declarable |
 | --- | --- | --- | --- | --- | --- |
-| `agent_manager` | yes | 17 | 16 | 0 | none |
+| `agent_manager` | yes | 17 | 17 | 0 | none |
 | `agent_store` | yes | 5 | 4 | 0 | none |
-| `browser` | yes | 14 | 13 | 0 | `crypto.entropy` |
+| `browser` | yes | 14 | 15 | 0 | `crypto.entropy` |
 | `calculator` | yes | 9 | 9 | 0 | none |
 | `calendar` | yes | 11 | 12 | 0 | `crypto.entropy` |
 | `camera` | yes | 8 | 8 | 0 | none |
-| `compositor` | yes | 6 | 5 | 1 | system.control |
+| `compositor` | yes | 6 | 6 | 0 | none |
 | `dialer` | yes | 12 | 12 | 0 | none |
 | `file_manager` | yes | 11 | 11 | 0 | none |
-| `gallery` | yes | 9 | 7 | 0 | none |
+| `gallery` | yes | 9 | 9 | 0 | none |
 | `launcher` | yes | 14 | 14 | 0 | none |
 | `messages` | yes | 12 | 13 | 0 | `crypto.entropy` |
-| `music` | yes | 12 | 11 | 0 | none |
-| `notes` | yes | 11 | 9 | 0 | none |
-| `settings` | yes | 15 | 14 | 0 | none |
+| `music` | yes | 12 | 12 | 0 | none |
+| `notes` | yes | 11 | 11 | 0 | none |
+| `settings` | yes | 15 | 15 | 0 | none |
 | `vault` | yes | 7 | 7 | 0 | none |
 | `video_player` | yes | 8 | 8 | 0 | none |
 | `webview_demo` | yes | 5 | 4 | 0 | none |
@@ -170,8 +170,10 @@ does not mint them to that application.
 | `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:7277` |
 | `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:7317` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:7366` |
+| `content_index_list` | `content.index_read` | `apps/agent_manager/src/lib.rs:4014` |
+| `intent_list` | `content.index_read` | `apps/agent_manager/src/lib.rs:4042` |
 
-**Declared but not exercised**: `CAP_CONTENT_INDEX`
+**Declared but not exercised**: none
 
 **Exercised but not declared**: none
 
@@ -234,8 +236,13 @@ declaration is visible below rather than implied.
 | `event_poll` | `event.poll` | `apps/browser/src/main.rs:14281` |
 | `input_event_poll` | `event.poll` | `apps/browser/src/main.rs:14293` |
 | `net_recvfrom` | `network.receive` | `apps/browser/src/main.rs:14405` |
+| `content_index_refresh` | `content.index_read` | `apps/browser/src/main.rs:6447` |
+| `content_index_find_path` | `content.index_read` | `apps/browser/src/main.rs:6450` |
+| `content_index_list` | `content.index_read` | `apps/browser/src/main.rs:6478` |
+| `intent_dispatch` | `content.intent_dispatch` | `apps/browser/src/main.rs:6589` |
+| `intent_pending` | `content.index_read` | `apps/browser/src/main.rs:7095` |
 
-**Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
+**Declared but not exercised**: none
 
 **Exercised but not declared**: none
 
@@ -345,8 +352,9 @@ the answer for being unparseable.
 | `surface_create` | `framebuffer.direct`, `surface.create` | `apps/compositor/src/main.rs:221` |
 | `get_ticks` | `timer.tick` | `apps/compositor/src/main.rs:226` |
 | `event_poll` | `event.poll` | `apps/compositor/src/main.rs:250` |
+| `service_heartbeat` | `system.control` | `apps/compositor/src/main.rs:232` |
 
-**Declared but not exercised**: `CAP_SYSTEM_CONTROL`
+**Declared but not exercised**: none
 
 **Exercised but not declared**: none
 
@@ -426,8 +434,15 @@ the answer for being unparseable.
 | `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/gallery/src/main.rs:6152` |
 | `event_poll` | `event.poll` | `apps/gallery/src/main.rs:6159` |
 | `input_event_poll` | `event.poll` | `apps/gallery/src/main.rs:6273` |
+| `content_index_find_path` | `content.index_read` | `apps/gallery/src/main.rs:1484` |
+| `intent_resolve` | `content.index_read` | `apps/gallery/src/main.rs:1489` |
+| `intent_dispatch` | `content.intent_dispatch` | `apps/gallery/src/main.rs:1463` |
+| `intent_pending` | `content.index_read` | `apps/gallery/src/main.rs:1613` |
+| `content_index_refresh` | `content.index_read` | `apps/gallery/src/main.rs:1646` |
+| `content_index_list` | `content.index_read` | `apps/gallery/src/main.rs:1769` |
+| `intent_list` | `content.index_read` | `apps/gallery/src/main.rs:5252` |
 
-**Declared but not exercised**: `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT`
+**Declared but not exercised**: none
 
 **Exercised but not declared**: none
 
@@ -517,8 +532,10 @@ the answer for being unparseable.
 | `audio_stream_open` | `audio.stream` | `apps/music/src/playback.rs:384` |
 | `audio_stream_status` | `audio.stream` | `apps/music/src/playback.rs:711` |
 | `audio_stream_write` | `audio.stream` | `apps/music/src/playback.rs:773` |
+| `content_index_refresh` | `content.index_read` | `apps/music/src/library.rs:282` |
+| `intent_pending` | `content.index_read` | `apps/music/src/main.rs:283` |
 
-**Declared but not exercised**: `CAP_CONTENT_INDEX`
+**Declared but not exercised**: none
 
 **Exercised but not declared**: none
 
@@ -542,8 +559,10 @@ the answer for being unparseable.
 | `event_poll` | `event.poll` | `apps/notes/src/main.rs:3315` |
 | `input_event_poll` | `event.poll` | `apps/notes/src/main.rs:3327` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/notes/src/main.rs:3342` |
+| `content_index_refresh` | `content.index_read` | `apps/notes/src/library.rs:171` |
+| `rtc_get_time` | `rtc.read` | `sdk/rust/interos-std/src/lib.rs:1794` |
 
-**Declared but not exercised**: `CAP_REALTIME_CLOCK`, `CAP_CONTENT_INDEX`
+**Declared but not exercised**: none
 
 **Exercised but not declared**: none
 
@@ -572,8 +591,12 @@ the answer for being unparseable.
 | `surface_create` | `framebuffer.direct`, `surface.create` | `apps/settings/src/main.rs:8804` |
 | `event_poll` | `event.poll` | `apps/settings/src/main.rs:8907` |
 | `input_event_poll` | `event.poll` | `apps/settings/src/main.rs:8992` |
+| `intent_pending` | `content.index_read` | `apps/settings/src/main.rs:1861` |
+| `content_index_find_path` | `content.index_read` | `apps/settings/src/main.rs:1959` |
+| `intent_list` | `content.index_read` | `apps/settings/src/main.rs:4035` |
+| `intent_resolve` | `content.index_read` | `apps/settings/src/main.rs:4077` |
 
-**Declared but not exercised**: `CAP_CONTENT_INDEX`
+**Declared but not exercised**: none
 
 **Exercised but not declared**: none
 
@@ -728,13 +751,7 @@ They are not ambient authority -- the container claims more than it uses,
 not less -- and they are listed so that the claim is visible rather than
 implied.
 
-- **`agent_manager`** declares `CAP_CONTENT_INDEX` and never exercises it.
 - **`agent_store`** declares `CAP_FILESYSTEM_READ` and never exercises it: the package-registry syscall checks no capability in the kernel, and the declaration holds the authority the SDK documents for that read.
-- **`browser`** declares `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT` and never exercises it.
-- **`gallery`** declares `CAP_CONTENT_INDEX`, `CAP_CONTENT_INTENT` and never exercises it.
-- **`music`** declares `CAP_CONTENT_INDEX` and never exercises it.
-- **`notes`** declares `CAP_REALTIME_CLOCK`, `CAP_CONTENT_INDEX` and never exercises it.
-- **`settings`** declares `CAP_CONTENT_INDEX` and never exercises it.
 - **`webview_demo`** declares `CAP_FILESYSTEM_READ` and never exercises it.
 
 The webview bridge (`webview.bridge`, id 36) is the other authority a
