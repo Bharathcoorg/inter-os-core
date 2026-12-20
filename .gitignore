@@ -62,6 +62,8 @@ target/audit/
 docs/audits/*
 !docs/audits/POST_REMEDIATION_INDEPENDENT_VERIFICATION.md
 *AUDIT*.md
+!docs/audit/INTEROS-COMPLETION-AUDIT.md
+!docs/audit/INTEROS-SECURITY-AUDIT.md
 *REPORT*.md
 *ROADMAP*.md
 *.audit.md
