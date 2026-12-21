@@ -168,7 +168,7 @@ fn decode_protection_level(byte: u8) -> Option<interos_pqc::ProtectionLevel> {
 }
 
 /// Answers whether an identifier is a disguised spelling of a first-party
-/// system package id.
+/// system package id or process name.
 ///
 /// WHY the conflict identity is normalized while the stored identifier is not:
 /// without this, `Org.Interos.Settings` or `org.interos.settings ` would pass
@@ -178,11 +178,24 @@ fn decode_protection_level(byte: u8) -> Option<interos_pqc::ProtectionLevel> {
 /// together with ASCII case. The identifier actually recorded, looked up in
 /// the blob store, and checked against the CRL remains the exact verified
 /// string: only the "is this a system package name?" question is normalized.
+///
+/// WHY the process name is checked too: a verified RAPP's task is named after
+/// its package id, and uninstall refuses while a task of that name is alive.
+/// A third-party package that installed under a first-party process name such
+/// as `app_agent_store` or `launcher` would collide with the built-in task that
+/// name belongs to — the Agent Store's own uninstaller runs as `app_agent_store`,
+/// so such a squatter could never be uninstalled, and launching the built-in
+/// would resolve to the squatter while it lived. Refusing the name at this
+/// single install chokepoint (reached by `stage_verified`, `register_verified_apk`
+/// and the dev-bridge commit) closes that for every install path.
 fn is_first_party_conflict(package_id: &str) -> bool {
     let candidate = package_id.trim();
     crate::package::FIRST_PARTY_PACKAGES
         .iter()
-        .any(|pkg| pkg.package_id.eq_ignore_ascii_case(candidate))
+        .any(|pkg| {
+            pkg.package_id.eq_ignore_ascii_case(candidate)
+                || pkg.process_name.eq_ignore_ascii_case(candidate)
+        })
 }
 
 /// Canonical (sorted, de-duplicated) capability ids of a verified manifest.
@@ -3810,6 +3823,73 @@ mod tests {
             );
         }
         assert!(registry.entries().is_empty());
+    }
+
+    /// A first-party process name is as refused as the package id at install.
+    ///
+    /// WHY: a verified RAPP's task is named after its package id, and uninstall
+    /// refuses while a task of that name is alive. A third-party package that
+    /// installed under a built-in process name (`app_agent_store`, `launcher`,
+    /// `compositor`) would be un-uninstallable — the Agent Store's own uninstaller
+    /// runs as `app_agent_store` — and could hijack the built-in's launches while
+    /// it lived. The install chokepoint must refuse these names exactly as it
+    /// refuses the `org.interos.*` ids, without over-refusing near-miss
+    /// third-party ids.
+    #[test]
+    fn first_party_process_names_are_refused_at_install() {
+        let signer = [0xC7u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        // Every first-party process name is refused, with the same normalized
+        // identity as the package id.
+        for pkg in crate::package::FIRST_PARTY_PACKAGES.iter() {
+            assert!(
+                crate::package::rapp::is_valid_package_id(pkg.process_name),
+                "test precondition: process name {:?} must be a valid id shape",
+                pkg.process_name
+            );
+            let manifest = manifest_for(pkg.process_name, signer);
+            assert_eq!(
+                registry.stage_verified(&manifest).unwrap_err(),
+                RegistryRefusal::FirstPartyConflict,
+                "process name {:?} must be refused as a first-party conflict",
+                pkg.process_name
+            );
+        }
+
+        // The normalized case/whitespace identity applies to process names too.
+        for spelling in ["App_Agent_Store", " APP_AGENT_STORE ", "LAUNCHER"] {
+            let manifest = manifest_for(spelling, signer);
+            assert_eq!(
+                registry.stage_verified(&manifest).unwrap_err(),
+                RegistryRefusal::FirstPartyConflict,
+                "spelling {:?} must be refused as a first-party conflict",
+                spelling
+            );
+        }
+        assert!(
+            registry.entries().is_empty(),
+            "a refused process name must leave no record behind"
+        );
+
+        // A near-miss third-party id is not over-refused: it still installs.
+        let control = manifest_for("app_storefront", signer);
+        assert!(
+            registry.stage_verified(&control).is_ok(),
+            "a non-first-party id must still install"
+        );
+
+        // The Android APK path applies the same conflict identity.
+        let _trust = TrustedKeyGuard::new(signer, "com.example.first_party_process_apk");
+        let digest = crate::crypto::Sha256::digest(b"first-party-process-apk");
+        assert_eq!(
+            registry
+                .register_verified_apk("app_agent_store", (1, 0, 0), 1, 21, 34, digest, signer)
+                .unwrap_err(),
+            RegistryRefusal::FirstPartyConflict,
+            "APK under a first-party process name must be refused"
+        );
     }
 
     /// Only the conflict identity is normalized: a non-first-party id that
