@@ -556,6 +556,13 @@ fn commit_to<D: BlockDevice + ?Sized>(
         }
         drive.write_sector(base + sector, &buf).map_err(|_| PersistentError::Io)?;
     }
+    // Persist the payload before the header is written, so a power cut on a
+    // write-back device cannot leave the header durable while the payload is
+    // still in a volatile cache (which would make the tag reject the slot and
+    // silently fall back to the previous generation). This mirrors the x86
+    // journal's contract; without it a commit that returned Ok can vanish
+    // across reboot on AArch64/RISC-V media with a write-back cache.
+    drive.flush().map_err(|_| PersistentError::Io)?;
 
     // WHY the header is written last and is the only thing that publishes the
     // record: a crash anywhere in the payload loop above leaves the previous
@@ -573,6 +580,9 @@ fn commit_to<D: BlockDevice + ?Sized>(
     header[24..56].copy_from_slice(&tag);
     header[56..60].copy_from_slice(&0x494F_534Au32.to_le_bytes());
     drive.write_sector(base, &header).map_err(|_| PersistentError::Io)?;
+    // Persist the header last: once it is durable the record is published, and a
+    // crash before this flush leaves the previous generation authoritative.
+    drive.flush().map_err(|_| PersistentError::Io)?;
 
     Ok(next_generation)
 }
@@ -681,6 +691,67 @@ mod tests {
         fn sector_count(&self) -> u32 { self.total }
 
         fn model(&self) -> &str { "mock" }
+    }
+
+    /// A write-back-cache device: `write_sector` lands in a volatile cache and
+    /// only `flush` makes it persistent, so a test can model a power cut that
+    /// drops the cache. This is the device the payload-before-header flush
+    /// contract exists for; the plain [`MockDevice`] persists every write
+    /// immediately and cannot tell a flushed commit from an unflushed one.
+    struct FlushMockDevice {
+        cache: Vec<u8>,
+        persistent: Vec<u8>,
+        total: u32,
+    }
+
+    impl FlushMockDevice {
+        fn new(total: u32) -> Self {
+            let n = total as usize * SECTOR_SIZE;
+            Self { cache: alloc::vec![0u8; n], persistent: alloc::vec![0u8; n], total }
+        }
+    }
+
+    impl BlockDevice for FlushMockDevice {
+        fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+            if lba >= self.total { return Err(BlockDeviceError::LbaOutOfRange); }
+            let start = lba as usize * SECTOR_SIZE;
+            buf.copy_from_slice(&self.persistent[start..start + SECTOR_SIZE]);
+            Ok(())
+        }
+        fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+            if lba >= self.total { return Err(BlockDeviceError::LbaOutOfRange); }
+            let start = lba as usize * SECTOR_SIZE;
+            self.cache[start..start + SECTOR_SIZE].copy_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), BlockDeviceError> {
+            self.persistent.copy_from_slice(&self.cache);
+            Ok(())
+        }
+        fn sector_count(&self) -> u32 { self.total }
+        fn model(&self) -> &str { "flushmock" }
+    }
+
+    /// On a write-back device the header must not reach persistent storage before
+    /// the payload. `commit_to` flushes both, so a power cut that drops the
+    /// volatile cache leaves a complete record. Without those flushes the record
+    /// lives only in the cache and is lost across the cut — the regression this
+    /// pins, and the reason the core journal mirrors the x86 flush contract.
+    #[test]
+    fn commit_survives_power_loss_only_because_it_flushes() {
+        let mut dev = FlushMockDevice::new(MOCK_SECTORS);
+        let gen = commit_to(&mut dev, b"hello", KIND).expect("commit must succeed");
+        // Simulate power loss: a fresh reader sees only the flushed persistent
+        // storage; the volatile cache is gone.
+        let mut reader = FlushMockDevice {
+            cache: alloc::vec![0u8; dev.persistent.len()],
+            persistent: dev.persistent.clone(),
+            total: MOCK_SECTORS,
+        };
+        let mut out = [0u8; 64];
+        let got = load_latest_from(&mut reader, &mut out, KIND).expect("load after power loss");
+        assert_eq!(got, Some((gen, 5)), "the committed record must survive the power cut");
+        assert_eq!(&out[..5], b"hello");
     }
 
     /// One sector past the journal plus the whole reserved journal region.
