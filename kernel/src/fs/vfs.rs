@@ -3554,51 +3554,196 @@ impl Vfs {
         self.ensure_app_storage(task_id)
     }
 
+    /// Removes the private storage tree an application owns under
+    /// `/apps/<pkg_id>`.
+    ///
+    /// WHY the removal is rolled back when the publish is refused: the
+    /// uninstall syscall restores the package registry entry and blob when
+    /// this returns `Err`, so a tree that had already dropped the app's
+    /// private files in RAM while the on-disk container still named them would
+    /// leave the reinstated package pointing at a tree the syscall layer
+    /// cannot recreate. The inode table, path maps and directory children are
+    /// captured before mutation, the publish is attempted while the removal is
+    /// still reversible, and any refusal restores the snapshot exactly. A
+    /// device-less boot is tolerated by `publish_mutation` so a RAM-only
+    /// system keeps its previous behavior.
+    ///
+    /// Spill-backed payloads (spilled oversized files and device-held files)
+    /// are removed from the block store only after the commit that stops
+    /// naming them is down, and only when no surviving hard link still
+    /// references the same inode. Pending new spill generations are made by
+    /// the commit itself; the payload names this call removes are the ones
+    /// whose inodes left the tree.
     pub fn remove_app_storage(&mut self, pkg_id: &str) -> Result<(), FsError> {
         if pkg_id.is_empty() || pkg_id.contains('/') || pkg_id.contains('\\') || pkg_id.contains("..") {
             return Err(FsError::InvalidPath);
         }
         let needle = alloc::format!("/apps/{}", pkg_id);
+        let subtree = alloc::format!("{}/", needle);
+        let in_scope = |p: &String| p.ends_with(&needle) || p.contains(&subtree);
+
         let targets: Vec<String> = self.path_to_inode.keys()
-            .filter(|p| p.ends_with(&needle) || p.contains(&alloc::format!("{}/", needle)))
+            .filter(|p| in_scope(p))
             .cloned()
             .collect();
-
         let link_targets: Vec<String> = self.hard_links.keys()
-            .filter(|p| p.ends_with(&needle) || p.contains(&alloc::format!("{}/", needle)))
+            .filter(|p| in_scope(p))
             .cloned()
             .collect();
 
-        for link in link_targets {
-            self.hard_links.remove(&link);
+        // Full snapshot: a rollback must put back any inode whose `nlink` the
+        // removal decrements (including a hard-link target owned by another
+        // tree), every path mapping, and every directory's child list.
+        let inodes_before: BTreeMap<InodeId, Inode> = self.inodes.clone();
+        let paths_before: BTreeMap<String, InodeId> = self.path_to_inode.clone();
+        let links_before: BTreeMap<String, InodeId> = self.hard_links.clone();
+        let page_cache_before: Vec<Option<CachePage>> = {
+            let cache = self.page_cache.borrow();
+            cache
+                .slots
+                .iter()
+                .map(|slot| {
+                    if slot.present {
+                        Some(CachePage {
+                            inode: slot.inode,
+                            page_index: slot.page_index,
+                            valid: slot.valid,
+                            present: slot.present,
+                            referenced: slot.referenced,
+                            data: slot.data.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let storage_generation_before = self.storage_generation;
+        let data_generation_before = self.data_generation.get();
+        let metadata_generation_before = self.metadata_generation.get();
+
+        for link in &link_targets {
+            self.hard_links.remove(link);
         }
 
         let mut sorted_targets = targets;
         sorted_targets.sort_by(|a, b| b.len().cmp(&a.len()));
 
-        for target in sorted_targets {
-            if let Some(inode_id) = self.path_to_inode.remove(&target) {
-                if let Some(inode) = self.inodes.get_mut(&inode_id) {
-                    inode.nlink = inode.nlink.saturating_sub(1);
-                    inode.ctime = crate::interrupts::get_system_ticks();
+        // `nlink` counts the named path plus one per hard link. Removing a
+        // target path or a hard link each drops one reference, mirroring
+        // `unlink`; the inode disappears when the count reaches zero and its
+        // block-store payload is scheduled for release. Removal is deferred
+        // until the commit below accepts the tree, so a refused commit can
+        // restore the inode and its payload untouched.
+        let mut removed_payloads: Vec<String> = Vec::new();
+        let mut drop_reference = |inodes: &mut BTreeMap<InodeId, Inode>,
+                                  page_cache: &core::cell::RefCell<PageCache>,
+                                  inode_id: InodeId,
+                                  removed_payloads: &mut Vec<String>| {
+            if let Some(inode) = inodes.get_mut(&inode_id) {
+                inode.nlink = inode.nlink.saturating_sub(1);
+                inode.ctime = crate::interrupts::get_system_ticks();
+            }
+            if inodes.get(&inode_id).map(|i| i.nlink == 0).unwrap_or(false) {
+                if let Some(inode) = inodes.remove(&inode_id) {
+                    // A payload that no path names must not outlive the path:
+                    // leaving it would hold disk blocks no file can reach.
+                    // Inline payloads never reached the block store; skip them
+                    // so only spilled or device-held payloads are named.
+                    let spilled = inode.size > SNAPSHOT_FILE_LIMIT
+                        || inode.block_backed
+                        || !inode.payload_storage_path.is_empty();
+                    if spilled {
+                        let name = payload_storage_name(&inode);
+                        if !removed_payloads.iter().any(|existing| existing == &name) {
+                            removed_payloads.push(name);
+                        }
+                    }
                 }
-                if self.inodes.get(&inode_id).map(|i| i.nlink == 0).unwrap_or(false) {
-                    self.inodes.remove(&inode_id);
-                    // WHY the pages are dropped with the inode: the inode is
-                    // gone, so nothing may read its bytes again, and the cache's
-                    // ceiling is a byte ceiling -- a slot that keeps a dead
-                    // file's page is memory the kernel has given away for
-                    // nothing. An inode that survives under another link keeps
-                    // its pages, because its bytes have not changed.
-                    self.page_cache.borrow_mut().invalidate(inode_id.0);
-                }
+                // WHY the pages are dropped with the inode: the inode is
+                // gone, so nothing may read its bytes again, and the cache's
+                // ceiling is a byte ceiling -- a slot that keeps a dead
+                // file's page is memory the kernel has given away for
+                // nothing. An inode that survives under another link keeps
+                // its pages, because its bytes have not changed.
+                page_cache.borrow_mut().invalidate(inode_id.0);
+            }
+        };
+
+        for target in &sorted_targets {
+            if let Some(inode_id) = self.path_to_inode.remove(target) {
+                drop_reference(&mut self.inodes, &self.page_cache, inode_id, &mut removed_payloads);
             }
         }
 
+        // A hard link removed above also carried a reference; once both the
+        // path and the hard link are gone, an inode that existed only under
+        // that link must not survive unreachable in the inode table.
+        for link in &link_targets {
+            let Some(inode_id) = links_before.get(link).copied() else {
+                continue;
+            };
+            drop_reference(&mut self.inodes, &self.page_cache, inode_id, &mut removed_payloads);
+        }
+
+        self.rebuild_children();
         self.bump_data_generation();
         self.bump_metadata_generation();
-        self.persist_metadata_snapshot().map_err(|_| FsError::IntegrityViolation)?;
-        let _ = self.persist_data_snapshot();
+        // Keep one storage-generation bump per affected shared-storage path,
+        // matching `unlink`; the rollback restores the previous count.
+        for target in &sorted_targets {
+            self.bump_storage_generation(target);
+        }
+
+        // Publish while the in-memory removal is still reversible. A real
+        // refusal restores the tree exactly; a device-less boot is tolerated
+        // (and reports not-durable through `sync`, as elsewhere).
+        if let Err(error) = self.publish_mutation() {
+            self.inodes = inodes_before;
+            self.path_to_inode = paths_before;
+            self.hard_links = links_before;
+            {
+                let mut cache = self.page_cache.borrow_mut();
+                for (slot, saved) in cache.slots.iter_mut().zip(page_cache_before.into_iter()) {
+                    match saved {
+                        Some(page) => {
+                            slot.inode = page.inode;
+                            slot.page_index = page.page_index;
+                            slot.valid = page.valid;
+                            slot.present = page.present;
+                            slot.referenced = page.referenced;
+                            slot.data = page.data;
+                        }
+                        None => {
+                            slot.present = false;
+                            slot.referenced = false;
+                            slot.valid = 0;
+                            slot.data = Vec::new();
+                        }
+                    }
+                }
+            }
+            self.storage_generation = storage_generation_before;
+            self.data_generation.set(data_generation_before);
+            self.metadata_generation.set(metadata_generation_before);
+            return Err(error);
+        }
+
+        // The commit that names the removal is now down; the payloads the
+        // removed inodes owned are unreachable, so release their block-store
+        // files. A payload referenced by a surviving inode (possible through
+        // a pre-existing shared storage name) is kept.
+        for name in removed_payloads {
+            let still_referenced = self.inodes.values().any(|inode| {
+                let spilled = inode.size > SNAPSHOT_FILE_LIMIT
+                    || inode.block_backed
+                    || !inode.payload_storage_path.is_empty();
+                spilled && payload_storage_name(inode) == name
+            });
+            if !still_referenced {
+                let _ = (self.spill.remove)(&name);
+            }
+        }
         Ok(())
     }
 
@@ -7841,6 +7986,39 @@ mod tests {
         }
     }
 
+    /// The per-thread switch that makes the legacy data-half journal refuse
+    /// writes. A commit writes its journal before its container, so a refusal
+    /// here proves `publish_mutation` fails at the data half (the part a
+    /// metadata-only failure never reaches) without running an over-budget
+    /// tree.
+    std::thread_local! {
+        static JOURNAL_REFUSED: core::cell::Cell<bool> =
+            const { core::cell::Cell::new(false) };
+    }
+
+    fn toggled_journal_write(sealed: &[u8]) -> bool {
+        if JOURNAL_REFUSED.with(|refused| refused.get()) {
+            return false;
+        }
+        memory_journal(sealed)
+    }
+
+    fn toggled_journal_store() -> SpillStore {
+        let base = memory_store();
+        SpillStore {
+            write: base.write,
+            read_at: base.read_at,
+            file_len: base.file_len,
+            remove: base.remove,
+            reserve: base.reserve,
+            write_at: base.write_at,
+            truncate: base.truncate,
+            journal: toggled_journal_write,
+            seal: base.seal,
+            open: base.open,
+        }
+    }
+
     /// A device that will not give a whole page back cannot leave that page's
     /// bytes in the cache.
     ///
@@ -8149,6 +8327,120 @@ mod tests {
             vfs.page_cache_present_for_test(),
             0,
             "the removed application's page is not kept"
+        );
+    }
+
+    /// Removing an application's storage must release the block-store payload
+    /// of a device-held (spill-backed) private file, not leave it on the device.
+    ///
+    /// WHY this matters: the inode and the path are gone from the tree, but the
+    /// spill file is the only place the deleted bytes lived. Leaving it behind
+    /// hands an uninstalled application's private file blocks to no inode.
+    #[test]
+    fn vfs_removing_an_apps_storage_releases_its_spilled_payload() {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.test_backing_device.set(Some(true));
+        vfs.mkdir("/apps");
+        vfs.mkdir("/apps/org.example");
+        let path = "/apps/org.example/fixture.gguf";
+        let id = vfs.create_block_backed_file(path);
+        let task_id = TaskId(1415);
+        let caps = stream_caps(task_id);
+        let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
+        let payload = alloc::vec![0x4Bu8; PAGE_CACHE_PAGE_SIZE * 3];
+        vfs.write(task_id, &caps, 0, fd, &payload).expect("streamed payload");
+        let name = spill_path_for(path);
+        assert_eq!(
+            memory_file_len(&name),
+            Some(payload.len() as u64),
+            "the payload reached the block store before removal"
+        );
+
+        vfs.remove_app_storage("org.example").expect("storage removed");
+        assert_eq!(
+            vfs.lookup(path),
+            None,
+            "the removed application's private file is gone"
+        );
+        assert!(
+            memory_file_len(&name).is_none(),
+            "the deleted oversized payload must not linger in the block store"
+        );
+    }
+
+    /// When the data snapshot cannot be persisted the removal must fail closed
+    /// and leave the VFS tree exactly as it was handed in, so the uninstall
+    /// syscall's registry/blob restore cannot find a mismatched tree.
+    ///
+    /// WHY the journal gate: the commit writes its journal (the data half the
+    /// legacy restore falls back to) before its container, so refusing the
+    /// journal makes `publish_mutation` fail at the data half. The store
+    /// toggle is thread-local, matching the existing refusal tests.
+    #[test]
+    fn vfs_removing_an_apps_storage_rolls_back_when_the_data_snapshot_is_refused() {
+        JOURNAL_REFUSED.with(|refused| refused.set(false));
+        let mut vfs = Vfs::with_spill_store(toggled_journal_store());
+        vfs.test_backing_device.set(Some(true));
+        vfs.mkdir("/apps");
+        vfs.mkdir("/apps/org.example");
+        let path = "/apps/org.example/private.bin";
+        let id = vfs.create_block_backed_file(path);
+        let task_id = TaskId(1416);
+        let caps = stream_caps(task_id);
+        let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
+        let payload = alloc::vec![0x2Cu8; PAGE_CACHE_PAGE_SIZE];
+        vfs.write(task_id, &caps, 0, fd, &payload).expect("streamed payload");
+        let name = spill_path_for(path);
+        assert_eq!(
+            memory_file_len(&name),
+            Some(payload.len() as u64),
+            "the payload reached the block store before removal"
+        );
+        let inodes_before = vfs.inodes.len();
+        let paths_before = vfs.path_to_inode.len();
+
+        JOURNAL_REFUSED.with(|refused| refused.set(true));
+        let result = vfs.remove_app_storage("org.example");
+        JOURNAL_REFUSED.with(|refused| refused.set(false));
+
+        assert!(
+            result.is_err(),
+            "a refused data snapshot must fail the removal instead of being discarded"
+        );
+        assert_eq!(
+            vfs.lookup(path),
+            Some(id),
+            "the rollback restores the removed private file's path"
+        );
+        assert!(
+            vfs.lookup("/apps/org.example").is_some(),
+            "the rollback restores the removed app directory"
+        );
+        assert_eq!(
+            vfs.inodes.len(),
+            inodes_before,
+            "the rollback restores every inode"
+        );
+        assert_eq!(
+            vfs.path_to_inode.len(),
+            paths_before,
+            "the rollback restores every path mapping"
+        );
+        assert_eq!(
+            memory_file_len(&name),
+            Some(payload.len() as u64),
+            "the payload is not released before the commit accepts the removal"
+        );
+        // The restored inode keeps the device-held bytes it was created with.
+        assert_eq!(vfs.read_file_range(path, 0, &mut alloc::vec![0u8; payload.len()]), Ok(payload.len()));
+        assert_eq!(
+            vfs.remove_app_storage("/bad"),
+            Err(FsError::InvalidPath),
+            "an invalid package id is still rejected"
+        );
+        assert!(
+            !vfs.persist_unavailable.get(),
+            "a refused journal write is not latched as a read-only filesystem"
         );
     }
 
