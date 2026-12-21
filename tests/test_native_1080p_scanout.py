@@ -295,16 +295,31 @@ def main():
         # ---------------------------------------------------------------------
         print("\n[PHASE 3] Capturing Native 1080x2400 screendump from QEMU monitor...")
         ppm_1080 = ROOT / "target" / "scanout_native_1080x2400.ppm"
-        sz_1080 = client.screendump(ppm_1080, min_size=7776000)
-        assert sz_1080 > 1000, f"Failed to capture 1080x2400 screendump (size={sz_1080})"
-        stats_1080 = analyze_ppm(ppm_1080)
-        print(f"  [OK] Native 1080p screendump: {stats_1080['width']}x{stats_1080['height']}, "
-              f"bytes={stats_1080['total_bytes']}, distinct_colors={stats_1080['distinct_colors']}")
-
-        assert stats_1080['width'] == 1080, f"Expected width 1080, got {stats_1080['width']}"
-        assert stats_1080['height'] == 2400, f"Expected height 2400, got {stats_1080['height']}"
-        assert stats_1080['total_bytes'] == 1080 * 2400 * 3, f"Unexpected byte count: {stats_1080['total_bytes']}"
-        assert stats_1080['distinct_colors'] >= 8, f"Insufficient distinct colors: {stats_1080['distinct_colors']}"
+        # WHY a bounded wait instead of one fixed delay: the compositor flips a
+        # frame into the new canvas at its own pace, and a capture that lands
+        # before that flip sees the new geometry with stale or blank contents.
+        # The assertion is unchanged -- the captured 1080x2400 frame must show
+        # real content -- but the test waits for that content rather than for a
+        # guessed wall-clock delay. A genuinely blank frame keeps failing and
+        # times out, so this does not weaken the check.
+        deadline = time.time() + 25.0
+        stats_1080 = None
+        attempts = 0
+        while time.time() < deadline:
+            attempts += 1
+            sz_1080 = client.screendump(ppm_1080, min_size=7776000)
+            if sz_1080 > 1000:
+                stats_1080 = analyze_ppm(ppm_1080)
+                if stats_1080["distinct_colors"] >= 8:
+                    break
+            time.sleep(0.5)
+        assert stats_1080 is not None, "no 1080x2400 frame was captured"
+        print(f"  [OK] Captured {attempts} frame(s) before the new canvas showed content; "
+              f"1080x2400 frame has {stats_1080['distinct_colors']} distinct colors")
+        assert stats_1080["width"] == 1080, f"Expected width 1080, got {stats_1080['width']}"
+        assert stats_1080["height"] == 2400, f"Expected height 2400, got {stats_1080['height']}"
+        assert stats_1080["total_bytes"] == 1080 * 2400 * 3, f"Unexpected byte count: {stats_1080['total_bytes']}"
+        assert stats_1080["distinct_colors"] >= 8, f"Insufficient distinct colors: {stats_1080['distinct_colors']}"
         print("  [OK] Native 1080x2400 pixel geometry, RGB buffer integrity and color diversity verified!")
 
         # ---------------------------------------------------------------------

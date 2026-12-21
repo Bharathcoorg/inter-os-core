@@ -200,14 +200,14 @@ contract fails if the kernel does not mint them to that application.
 | `event_poll` | `event.poll` | `apps/agent_store/src/main.rs:118` |
 | `input_event_poll` | `event.poll` | `apps/agent_store/src/main.rs:129` |
 | `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:156` |
-| `package_registry` | `fs.read` | `apps/agent_store/src/lib.rs:1782` |
-| `fs_list` | `fs.read` | `apps/agent_store/src/lib.rs:1437` |
-| `verify_package` | `fs.read` | `apps/agent_store/src/lib.rs:1402` |
-| `package_install` | `fs.read`, `fs.write` | `apps/agent_store/src/lib.rs:1760` |
-| `package_uninstall` | `fs.write` | `apps/agent_store/src/lib.rs:1638` |
+| `package_registry` | `fs.read` | `apps/agent_store/src/lib.rs:1794` |
+| `fs_list` | `fs.read` | `apps/agent_store/src/lib.rs:1449` |
+| `verify_package` | `fs.read` | `apps/agent_store/src/lib.rs:1414` |
+| `package_install` | `fs.read`, `fs.write` | `apps/agent_store/src/lib.rs:1772` |
+| `package_uninstall` | `fs.write` | `apps/agent_store/src/lib.rs:1650` |
 
-The package registry (`package_registry`, `apps/agent_store/src/lib.rs:1782`)
-is an exercised row: the syscall 76 arm authorises `FileSystemRead` by type
+The package registry (`package_registry`) is an exercised row: the syscall 76
+arm authorises `FileSystemRead` by type
 (`kernel/src/syscall/mod.rs`, the `76 =>` arm), which is the `fs.read` wire
 above. `fs_list` (85) and `verify_package` (14) check `FileSystemRead` in
 `READ`, and `package_install` (27) checks `FileSystemWrite` in `WRITE` and
