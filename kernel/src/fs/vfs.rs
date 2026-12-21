@@ -1026,6 +1026,17 @@ pub struct Vfs {
     /// gives the cache the same single-threaded exclusivity the `Cell` fields
     /// beside it rely on, without widening every reader to `&mut self`.
     page_cache: core::cell::RefCell<PageCache>,
+    /// Digests the authenticated metadata snapshot recorded for each persistent
+    /// file, keyed by path.
+    ///
+    /// WHY this exists: the commit container is sealed, but a spilled payload
+    /// larger than the inline limit lives in the block store *outside* the
+    /// container, so the seal does not cover it. The metadata half still names
+    /// the digest those bytes had at commit time, so the data restore verifies a
+    /// spill payload against it and refuses a same-length corruption instead of
+    /// restoring it silently. Populated during metadata restore, consumed during
+    /// data restore.
+    restore_digests: core::cell::RefCell<BTreeMap<String, [u8; 32]>>,
 }
 
 /// The refusal a filesystem operation gives when the caller holds no usable
@@ -1222,6 +1233,7 @@ impl Vfs {
             #[cfg(test)]
             test_backing_device: core::cell::Cell::new(None),
             page_cache: core::cell::RefCell::new(PageCache::new(PAGE_CACHE_MAX_SLOTS)),
+            restore_digests: core::cell::RefCell::new(BTreeMap::new()),
         };
 
         // Create root directory "/"
@@ -1255,6 +1267,7 @@ impl Vfs {
             #[cfg(test)]
             test_backing_device: core::cell::Cell::new(None),
             page_cache: core::cell::RefCell::new(PageCache::new(PAGE_CACHE_MAX_SLOTS)),
+            restore_digests: core::cell::RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -1299,6 +1312,7 @@ impl Vfs {
             #[cfg(test)]
             test_backing_device: core::cell::Cell::new(None),
             page_cache: core::cell::RefCell::new(PageCache::new(PAGE_CACHE_MAX_SLOTS)),
+            restore_digests: core::cell::RefCell::new(BTreeMap::new()),
         };
         vfs.mkdir("/");
         vfs
@@ -5280,6 +5294,10 @@ pub fn read_file_for_task(
 
     /// Decodes a validated metadata snapshot into the inode tree.
     fn decode_metadata_snapshot(&mut self, buf: &[u8], len: usize, version: u8) {
+        // WHY cleared first: a VFS instance can decode more than one metadata
+        // snapshot across its life, and a digest left from an earlier decode
+        // would be checked against a later, unrelated spill.
+        self.restore_digests.borrow_mut().clear();
         if len < 6 { return; }
         let count = u16::from_le_bytes([buf[4], buf[5]]) as usize;
         let mut pos = 6usize;
@@ -5344,6 +5362,17 @@ pub fn read_file_for_task(
             // applied to the inode here.
             pos += 4;
             let mut persisted_digest=[0u8;32]; persisted_digest.copy_from_slice(&buf[pos..pos+32]); pos += 32;
+            // WHY the digest is retained: the metadata half is sealed and names the
+            // bytes each persistent regular file held at commit time. A spill
+            // payload lives outside the seal, so the data restore checks it against
+            // this. Only a non-zero digest is kept; a zero digest is the "no
+            // content" sentinel (directories, not-yet-written files) and must not
+            // become a verification target.
+            if kind == 2 && persisted_digest != [0u8; 32] && is_persistent_data_path(path) {
+                self.restore_digests
+                    .borrow_mut()
+                    .insert(path.to_string(), persisted_digest);
+            }
             let (uid,gid,mode,nlink,atime,mtime,ctime) = if version >= 2 {
                 let uid = match buf[pos..pos+4].try_into() { Ok(b) => u32::from_le_bytes(b), Err(_) => break }; pos += 4;
                 let gid = match buf[pos..pos+4].try_into() { Ok(b) => u32::from_le_bytes(b), Err(_) => break }; pos += 4;
@@ -5762,6 +5791,26 @@ pub fn read_file_for_task(
                 let name = spill_path_for_generation(path, generation);
                 match load_spilled_payload(&store, &name, dlen) {
                     Some(payload) => {
+                        // WHY this is verified: the spill file lives in the block
+                        // store outside the sealed container, so the seal does not
+                        // cover it. The metadata half recorded the payload's digest
+                        // at commit time; a same-length corruption on the device
+                        // would otherwise be restored silently. A path with no
+                        // recorded non-zero digest keeps the historical length-only
+                        // check.
+                        let digest_ok = match self.restore_digests.borrow().get(path) {
+                            Some(expected) if *expected != [0u8; 32] => {
+                                Sha256::digest(&payload) == *expected
+                            }
+                            _ => true,
+                        };
+                        if !digest_ok {
+                            crate::serial_println!(
+                                "[VFS RESTORE] Spilled payload digest mismatch for {}; not restored",
+                                path
+                            );
+                            continue;
+                        }
                         let parent = parent_path(path);
                         if parent != "/" { self.ensure_dir_path(parent); }
                         crate::serial_println!("[VFS RESTORE] Restored spilled file: {} ({} bytes)", path, dlen);
@@ -6541,6 +6590,7 @@ pub static VFS: Mutex<Vfs> = Mutex::new(Vfs {
     #[cfg(test)]
     test_backing_device: core::cell::Cell::new(None),
     page_cache: core::cell::RefCell::new(PageCache::new(PAGE_CACHE_MAX_SLOTS)),
+    restore_digests: core::cell::RefCell::new(BTreeMap::new()),
 });
 
 fn generate_ppm_p6(r_base: u8, g_base: u8, b_base: u8, r_step: i8, g_step: i8, b_step: i8) -> alloc::vec::Vec<u8> {
@@ -9689,6 +9739,52 @@ mod tests {
             restored.inodes[&file].data.as_slice(),
             payload.as_slice(),
             "the restored bytes are the spilled bytes the container named"
+        );
+    }
+
+    #[test]
+    fn vfs_a_same_length_corruption_of_a_spilled_payload_is_refused_on_restore() {
+        // WHY this matters: a spill payload lives in the block store outside the
+        // sealed commit container, so the seal does not cover it. A storage
+        // corruption that flips bytes without changing the length would otherwise
+        // be restored silently. The metadata half records the payload's digest at
+        // commit time, so the restore verifies against it and refuses.
+        let mut source = Vfs::with_spill_store(memory_store());
+        source.test_backing_device.set(Some(true));
+        source.mkdir("/storage");
+        source.mkdir("/storage/downloads");
+        let payload = alloc::vec![0x6Bu8; 20_000];
+        source.create_file("/storage/downloads/corrupt_probe.bin", &payload, false);
+        assert_eq!(source.publish_commit(), Ok(()), "the spilled tree commits");
+
+        // Corrupt the generation-named spill in place with a same-length payload.
+        let published = source.load_commit_container().expect("the container is published");
+        let generation = published_generation(&published);
+        let spill_name =
+            spill_path_for_generation("/storage/downloads/corrupt_probe.bin", generation);
+        let corrupted: Vec<u8> = (0u8..=255).cycle().take(payload.len()).collect();
+        assert_ne!(corrupted, payload, "the corruption must differ from the original");
+        assert_eq!(
+            memory_file_len(&spill_name),
+            Some(payload.len() as u64),
+            "the spill exists at the generation-named path before corruption"
+        );
+        assert!(memory_write(&spill_name, &corrupted), "the spill is corrupted in place");
+
+        // Restore through the real path. The digest mismatch must refuse the
+        // payload, leaving the path present (the metadata record creates it) but
+        // empty rather than holding corrupt bytes.
+        let mut restored = Vfs::with_spill_store(memory_store());
+        restored.restore_metadata_snapshot();
+        restored.restore_data_snapshot();
+        restored.rebuild_children();
+        let file = restored
+            .lookup("/storage/downloads/corrupt_probe.bin")
+            .expect("the metadata record still creates the path");
+        assert_eq!(
+            restored.inodes[&file].data.as_slice(),
+            [].as_slice(),
+            "a same-length corruption must not be restored; the file stays empty"
         );
     }
 
