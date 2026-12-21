@@ -5280,12 +5280,20 @@ pub fn sys_net_recvfrom(sock_id: crate::net::SocketId, out_buf: &mut [u8]) -> Re
 }
 
 /// Runs a pre-flight zero-trust capability audit for a package.
+///
+/// WHY this never returns `Approved` (0): this call has only the package id,
+/// not the bytes, so it cannot verify the signature, publisher trust or target
+/// compatibility. Reporting Approved here would let an app gate installation on
+/// an unverified claim. It returns `RequiresConsent` (1) for a non-revoked id
+/// (the caller must run the full verify path before installing) and
+/// `BlockedForbidden` (2) for a revoked id. `Approved`/`SignatureInvalid` come
+/// from the full verification path, not this pre-flight.
 pub fn sys_package_audit(pkg_id: &str) -> Result<u32, SyscallResult> {
     let reg = crate::package::REVOCATION_REGISTRY.lock();
     if reg.is_package_revoked(pkg_id) {
-        return Err(SyscallResult::IntegrityViolation);
+        return Ok(2);
     }
-    Ok(0)
+    Ok(1)
 }
 
 /// Installs a verified package onto persistent VFS storage.
@@ -11196,6 +11204,46 @@ mod tests {
             authorize_package_manager(&manager),
             Ok(()),
             "the platform package-manager capability must authorize it"
+        );
+    }
+
+    /// The pre-flight audit must never report `Approved` for a package it did not
+    /// verify: it has only the id, so a non-revoked id is "requires consent"
+    /// (run the full verify path) and a revoked id is "blocked". Regression for
+    /// the false-approve where any non-revoked id returned 0.
+    #[test]
+    fn package_audit_never_reports_approved_without_verification() {
+        use crate::package::revocation::{RevocationReason, RevocationRecord, REVOCATION_REGISTRY};
+
+        let id = "pkg.audit.false.approve";
+        let unverified = sys_package_audit(id);
+        assert_eq!(
+            unverified,
+            Ok(1),
+            "an unverified, non-revoked id must not be Approved"
+        );
+
+        // WHY insert directly instead of calling `revoke_package`: that call
+        // persists to the journal, and this test only exercises the verdict
+        // mapping, not CRL persistence.
+        REVOCATION_REGISTRY.lock().revoked_packages.insert(
+            crate::alloc::string::String::from(id),
+            RevocationRecord {
+                target_id: crate::alloc::string::String::from(id),
+                reason: RevocationReason::MaliciousBehavior,
+                revoked_at_epoch: 1,
+                issuer: crate::alloc::string::String::from("root"),
+            },
+        );
+        // WHY remove before asserting: a panic in the assertions below must not
+        // leave the id revoked for every later parallel test in this process.
+        let revoked = sys_package_audit(id);
+        REVOCATION_REGISTRY.lock().revoked_packages.remove(id);
+        assert_eq!(unverified, Ok(1), "an unverified id must not be Approved");
+        assert_eq!(
+            revoked,
+            Ok(2),
+            "a revoked id must be BlockedForbidden, not Approved"
         );
     }
 

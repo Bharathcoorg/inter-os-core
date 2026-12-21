@@ -1075,8 +1075,15 @@ pub fn resource_query() -> (u8, u8, bool) {
     (battery, temp, throttling)
 }
 
-/// Performs a zero-trust pre-flight capability audit for a marketplace package.
-/// Returns audit verdict (0 = Approved, 1 = RequiresConsent, 2 = BlockedForbidden, 3 = SignatureInvalid).
+/// Pre-flight package audit for a marketplace package.
+/// Returns the pre-flight verdict: 1 = RequiresConsent (run the full verify
+/// path), 2 = BlockedForbidden (revoked). 0 = Approved and 3 = SignatureInvalid
+/// are results of the full verification path, not this call.
+/// WHY this audit never returns 0 or 3: it receives only the package id, not
+/// the bytes, so it cannot verify the signature or publisher trust. It returns
+/// 1 (RequiresConsent) for a non-revoked id -- the caller must run the full
+/// verify path before installing -- and 2 (BlockedForbidden) for a revoked id.
+/// `Approved`/`SignatureInvalid` are results of the full verification path.
 pub fn package_audit(pkg_id: &str) -> Result<u32, i64> {
     let ret = unsafe {
         syscall2(
