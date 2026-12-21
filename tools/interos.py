@@ -3211,6 +3211,8 @@ def cmd_uninstall(args):
                 return 0
             else:
                 log_error(f"Uninstallation failed: {data.get('error')}")
+                if data.get("remedy"):
+                    log_error(data["remedy"])
                 return 1
     except Exception as e:
         log_error(f"Could not connect to emulator: {e}")
@@ -3301,7 +3303,19 @@ def cmd_install(args):
             log_success(f"Package '{filename}' installed successfully into guest sandbox!")
             return 0
     except Exception as e:
-        log_error(f"Installation failed: {e}")
+        # A 409 from the Studio API carries the guest's refusal and, for a
+        # production image, the remedy (see server._guest_control_plane_reply).
+        detail = e
+        read = getattr(e, "read", None)
+        if callable(read):
+            try:
+                payload = json.loads(read().decode("utf-8", errors="replace"))
+                detail = payload.get("error") or detail
+                if payload.get("remedy"):
+                    log_error(payload["remedy"])
+            except Exception:
+                pass
+        log_error(f"Installation failed: {detail}")
         return 1
 
 

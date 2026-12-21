@@ -1675,6 +1675,32 @@ def send_guest_serial_command(command, wait_for=None, timeout=12):
     return False, f"timeout waiting for guest response: {wait_for}"
 
 
+def _guest_control_plane_reply(action, guest_msg):
+    """Explain a named refusal caused by a production image's console gate.
+
+    WHY: the default Studio profile boots the production image, where the
+    unauthenticated commit/uninstall verbs are compiled out. A raw 409 with the
+    guest's REJECT line is honest but does not tell the operator the remedy.
+    This maps that specific named refusal to a stable status and a remedy, and
+    returns None for every other refusal so the generic GUEST_REJECTED path
+    still handles tampering, bad signatures and traversal.
+    """
+    markers = {
+        "install": "production install control requires the debug-control-plane feature",
+        "uninstall": "production uninstall control requires the debug-control-plane feature",
+    }
+    marker = markers.get(action, "")
+    if marker and marker in guest_msg:
+        return (
+            "GUEST_DEBUG_CONTROL_PLANE_REQUIRED",
+            f"This guest is a production image (debug-control-plane OFF), so the console "
+            f"{action} verb is refused by name. Install/uninstall through the Agent Store "
+            f"cards on the phone (the person-confirmed syscall path), or boot the "
+            f"debug-control-plane image if this console action is intentional.",
+        )
+    return None
+
+
 def transfer_rapp_to_guest(package_bytes, package_id, timeout=30):
     if len(package_bytes) > 60000:
         return False, "RAPP exceeds guest package blob limit"
@@ -6065,6 +6091,20 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
             guest_ok, guest_msg = transfer_rapp_to_guest(body, app_id)
             if not guest_ok:
                 serial_lines.append(f"[RAPP_REJECT] Guest install failed for '{pkg_name}': {guest_msg}")
+                guarded = _guest_control_plane_reply("install", guest_msg)
+                if guarded is not None:
+                    status, remedy = guarded
+                    self.send_response(409)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(json.dumps({
+                        'success': False,
+                        'status': status,
+                        'error': guest_msg,
+                        'remedy': remedy,
+                        'package': app_entry,
+                    }).encode())
+                    return
                 self.send_response(409)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
@@ -6101,6 +6141,21 @@ class StudioAPIHandler(http.server.SimpleHTTPRequestHandler):
                     f"[RAPP_HOST] UNINSTALLED id={target_id}",
                     timeout=12,
                 )
+                if not guest_ok:
+                    guarded = _guest_control_plane_reply("uninstall", guest_msg)
+                    if guarded is not None:
+                        status, remedy = guarded
+                        self.send_response(409)
+                        self.send_header('Content-Type', 'application/json')
+                        self.end_headers()
+                        self.wfile.write(json.dumps({
+                            'success': False,
+                            'status': status,
+                            'error': guest_msg,
+                            'remedy': remedy,
+                            'uninstalled': target_id,
+                        }).encode())
+                        return
                 self.send_response(200 if guest_ok else 409)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
