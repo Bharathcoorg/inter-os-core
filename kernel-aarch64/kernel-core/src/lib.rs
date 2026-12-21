@@ -46,4 +46,5 @@ extern crate alloc;
 
 pub mod console;
 pub mod crypto;
+pub mod package;
 pub mod storage;
