@@ -266,7 +266,22 @@ def test_the_registry_is_built_from_the_packages_manifests():
     # it is uninstalled, so a package that is gone cannot still be the answer.
     syscall = read(KERNEL / "syscall" / "mod.rs")
     assert "registry.register(&verified.package_id, &verified.intents)" in syscall
-    assert "registry.unregister(pkg_id)" in syscall
+    # WHY the helper and the ordering: the syscall and dev paths share one
+    # cleanup that runs only after the registry entry, blob and private storage
+    # are gone, so a failed removal cannot leave a restored package without
+    # its handlers (the original bug). Asserting the ordering, not just the
+    # presence of a call, is what pins that property.
+    assert "fn uninstall_cleanup(pkg_id: &str)" in syscall
+    helper_start = syscall.index("fn uninstall_cleanup")
+    helper_end = syscall.index("pub fn dev_uninstall_verified_rapp")
+    helper = syscall[helper_start:helper_end]
+    assert "INTENT_REGISTRY.lock().unregister(pkg_id)" in helper
+    first_remove = syscall.index("remove_app_storage(pkg_id)")
+    first_cleanup = syscall.index("uninstall_cleanup(pkg_id)")
+    assert first_cleanup > first_remove
+    second_remove = syscall.index("remove_app_storage(pkg_id)", first_remove + 1)
+    second_cleanup = syscall.index("uninstall_cleanup(pkg_id)", first_cleanup + 1)
+    assert second_cleanup > second_remove
 
 
 # -----------------------------------------------------------------------------

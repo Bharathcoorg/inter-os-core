@@ -1850,15 +1850,33 @@ fn verify_package_in(
     cap_slot: usize,
     path: &str,
 ) -> Result<RappManifest, SyscallResult> {
+    if !is_staged_package_path(path) {
+        return Err(SyscallResult::PermissionDenied);
+    }
     verify_package_bytes_in(vfs, cap_table, cap_slot, path).map(|(manifest, _)| manifest)
 }
 
 /// Largest package blob the verification path will read.
 const MAX_VERIFY_PACKAGE_SIZE: usize = 16 * 1024 * 1024;
 
+/// The only paths package verification accepts: the system staging area.
+///
+/// WHY a prefix plus traversal rejection rather than an app-sandbox check:
+/// the verifier has no object scope of its own (manifest caps are object 0),
+/// so the path must name a staged package. Rejecting `..` and `\` keeps the
+/// check meaningful regardless of how the VFS normalizes components.
+fn is_staged_package_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.starts_with("/packages/")
+        && !path.contains("..")
+        && !path.contains('\\')
+}
+
 /// Loads and cryptographically validates a `.rapp` application package from the VFS.
 ///
-/// Requires `FileSystemRead` capability in `cap_slot`.
+/// Requires `FileSystemRead` capability in `cap_slot` and a path under
+/// `/packages` (the system staging area); arbitrary VFS paths are refused so
+/// verification cannot be used as a cross-sandbox existence/size/oracle.
 pub fn sys_verify_package(
     cap_slot: usize,
     path: &str,
@@ -4020,8 +4038,14 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             if len==0||len>128{return SyscallResult::InvalidArguments as i64;}
             let mut buf=[0u8;128]; let pkg=match read_user_string(a2,len,&mut buf){Ok(s)=>s,Err(_)=>return SyscallResult::InvalidArguments as i64};
             let sched=SCHEDULER.lock(); let current=match sched.current_task(){Some(t)=>t,None=>return SyscallResult::PermissionDenied as i64};
-            if !current.cap_table.authorize_capability(CapabilityType::FileSystemWrite,Rights::WRITE){return SyscallResult::PermissionDenied as i64;}
+            let cap_table=current.cap_table.clone();
             drop(sched);
+            // WHY PackageInstall and not FileSystemWrite: rollback disables a
+            // device-wide package. Any app holding ordinary filesystem write
+            // could otherwise suspend another publisher's app; the platform-only
+            // package-manager authority is the gate, the same predicate install
+            // and uninstall use.
+            if let Err(err)=authorize_package_manager(&cap_table){return err as i64;}
             if a4==0{return SyscallResult::PermissionDenied as i64;}
             match crate::package::PACKAGE_REGISTRY.lock().rollback(pkg){Ok(())=>SyscallResult::Success as i64,Err(_)=>SyscallResult::FileNotFound as i64}
         }
@@ -5278,19 +5302,34 @@ pub(crate) fn authorize_manifest_for_install(manifest: &RappManifest) -> Result<
     Ok(())
 }
 
+/// Authorization for package install/uninstall.
+///
+/// WHY `PackageInstall` and not `FileSystemWrite`: the registry and blob
+/// store are device-wide, so any app holding ordinary filesystem write could
+/// otherwise install or uninstall packages — including another app's — without
+/// a package-manager decision. `PackageInstall` (41) is platform-only
+/// (`requires_platform_publisher`), so requiring it makes the operation a
+/// system/package-manager authority instead of a declarable app permission.
+/// The caller's consent flag is a UI intent, not the security authority.
+fn authorize_package_manager(caps: &crate::capability::CapabilityTable) -> Result<(), SyscallResult> {
+    if caps.authorize_capability(CapabilityType::PackageInstall, Rights::WRITE) {
+        Ok(())
+    } else {
+        Err(SyscallResult::PermissionDenied)
+    }
+}
+
 pub fn sys_package_install(_cap_slot: usize, pkg_id: &str, user_consent: bool) -> Result<(), SyscallResult> {
     if !user_consent { return Err(SyscallResult::PermissionDenied); }
 
     let (read_slot, task_id, cap_table) = {
         let sched = SCHEDULER.lock();
         let current = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
-        if !current.cap_table.authorize_capability(CapabilityType::FileSystemWrite, Rights::WRITE) {
-            return Err(SyscallResult::PermissionDenied);
-        }
         let read_slot = current.cap_table.find_slot(CapabilityType::FileSystemRead, Rights::READ)
             .ok_or(SyscallResult::PermissionDenied)?;
         (read_slot, current.id, current.cap_table.clone())
     };
+    authorize_package_manager(&cap_table)?;
 
     if pkg_id.is_empty()
         || pkg_id.len() > crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN
@@ -5701,6 +5740,24 @@ pub fn sys_app_restart(app_id: &str) -> Result<TaskId, SyscallResult> {
     sys_app_launch(app_id)
 }
 
+/// Withdraws everything a package registered while it was installed.
+///
+/// WHY this runs only after the registry entry, blob and private storage are
+/// gone: on any earlier failure the package must remain fully usable, and
+/// re-registering intents or re-creating notifications on rollback is more
+/// error-prone than never having withdrawn them. Both the dev and syscall
+/// paths share this so a successful uninstall cannot leave notifications or
+/// notification-block policy behind for a reinstall to inherit.
+fn uninstall_cleanup(pkg_id: &str) {
+    crate::content::INTENT_REGISTRY.lock().unregister(pkg_id);
+    crate::notification::NOTIFICATION_MANAGER
+        .lock()
+        .cancel_all_for_package_all_users(pkg_id);
+    crate::notification::NOTIFICATION_MANAGER
+        .lock()
+        .remove_app_policy(pkg_id);
+}
+
 pub fn dev_uninstall_verified_rapp(pkg_id: &str) -> Result<(), SyscallResult> {
     if pkg_id.is_empty() || pkg_id.len() > crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN
         || pkg_id.contains('/') || pkg_id.contains('\\') || pkg_id.contains("..") {
@@ -5742,26 +5799,18 @@ pub fn dev_uninstall_verified_rapp(pkg_id: &str) -> Result<(), SyscallResult> {
         let _ = crate::package::PACKAGE_REGISTRY.lock().restore_entry(previous_entry);
         return Err(SyscallResult::DeviceError);
     }
-    crate::content::INTENT_REGISTRY.lock().unregister(pkg_id);
-    crate::notification::NOTIFICATION_MANAGER
-        .lock()
-        .cancel_all_for_package_all_users(pkg_id);
-    crate::notification::NOTIFICATION_MANAGER
-        .lock()
-        .remove_app_policy(pkg_id);
+    uninstall_cleanup(pkg_id);
     Ok(())
 }
 
 pub fn sys_package_uninstall(_cap_slot: usize, pkg_id: &str, user_consent: bool) -> Result<(), SyscallResult> {
     if !user_consent { return Err(SyscallResult::PermissionDenied); }
-    let current = {
+    let (task_id, cap_table) = {
         let sched = SCHEDULER.lock();
         let task = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
-        if !task.cap_table.authorize_capability(CapabilityType::FileSystemWrite, Rights::WRITE) {
-            return Err(SyscallResult::PermissionDenied);
-        }
-        task.id
+        (task.id, task.cap_table.clone())
     };
+    authorize_package_manager(&cap_table)?;
     if pkg_id.is_empty() || pkg_id.len() > crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN
         || pkg_id.contains('/') || pkg_id.contains('\\') || pkg_id.contains("..") {
         return Err(SyscallResult::InvalidArguments);
@@ -5788,13 +5837,6 @@ pub fn sys_package_uninstall(_cap_slot: usize, pkg_id: &str, user_consent: bool)
         registry.uninstall(pkg_id).map_err(|_| SyscallResult::DeviceError)?;
     }
 
-    // WHY the handlers are withdrawn with the package: a package that is gone
-    // must not still be the answer to "who handles this file?".
-    {
-        let mut registry = crate::content::INTENT_REGISTRY.lock();
-        registry.unregister(pkg_id);
-    }
-
     let previous_blob = crate::package::PACKAGE_BLOB_STORE.lock().get(pkg_id).cloned();
     if crate::package::PACKAGE_BLOB_STORE.lock().remove(pkg_id).is_err() {
         let _ = crate::package::PACKAGE_REGISTRY.lock().restore_entry(previous_entry);
@@ -5813,7 +5855,8 @@ pub fn sys_package_uninstall(_cap_slot: usize, pkg_id: &str, user_consent: bool)
         return Err(SyscallResult::DeviceError);
     }
 
-    serial_println!("[PACKAGE] Task {} uninstalled package '{}' and removed private app data.", current.0, pkg_id);
+    uninstall_cleanup(pkg_id);
+    serial_println!("[PACKAGE] Task {} uninstalled package '{}' and removed private app data.", task_id.0, pkg_id);
     Ok(())
 }
 
@@ -7801,6 +7844,15 @@ pub fn sys_package_register_apk(
         return Err(SyscallResult::PermissionDenied);
     }
 
+    // WHY the previous entry is snapshotted before the registration: the
+    // registry write is in place and the blob write can still fail after it.
+    // Rolling back with no previous entry would delete a pre-existing
+    // registration; restoring the snapshot keeps the old version launchable
+    // when the new blob cannot be persisted.
+    let previous_apk_entry = {
+        let registry = crate::package::PACKAGE_REGISTRY.lock();
+        registry.entries().iter().find(|e| e.package_id == package_id).cloned()
+    };
     crate::package::PACKAGE_REGISTRY.lock().seed();
     let reg_result = crate::package::PACKAGE_REGISTRY
         .lock()
@@ -7845,7 +7897,17 @@ pub fn sys_package_register_apk(
             package_id,
             candidate.bytes.len()
         );
-        let _ = crate::package::PACKAGE_REGISTRY.lock().rollback_install(package_id, None);
+        match previous_apk_entry {
+            Some(previous) => {
+                // Restore the pre-update registration; the previous blob is
+                // still content-addressed under its own digest and remains
+                // readable, so the old version stays launchable.
+                let _ = crate::package::PACKAGE_REGISTRY.lock().restore_entry(previous);
+            }
+            None => {
+                let _ = crate::package::PACKAGE_REGISTRY.lock().rollback_install(package_id, None);
+            }
+        }
         return Err(SyscallResult::DeviceError);
     }
     Ok(app_uid)
@@ -11090,6 +11152,53 @@ mod tests {
         assert!(vfs.read_file_for_task(&caps, 0, "/packages/absent.rapp", 8192).is_err());
     }
 
+    /// Pins the package-manager authorization predicate both install and
+    /// uninstall syscalls call. Filesystem write alone must not authorize
+    /// installing or uninstalling packages — including another app's — while
+    /// the platform-only `PackageInstall` capability is the positive control.
+    #[test]
+    fn package_install_requires_the_platform_package_install_capability() {
+        use crate::capability::{Capability, CapabilityId, CapabilityType, Rights};
+
+        let mut fs_only = crate::capability::CapabilityTable::new_for_task(TaskId(201), 4);
+        fs_only
+            .insert(Capability {
+                id: CapabilityId(7101),
+                cap_type: CapabilityType::FileSystemWrite,
+                rights: Rights::WRITE,
+                object_id: 0,
+            })
+            .unwrap();
+        fs_only
+            .insert(Capability {
+                id: CapabilityId(7102),
+                cap_type: CapabilityType::FileSystemRead,
+                rights: Rights::READ,
+                object_id: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            authorize_package_manager(&fs_only),
+            Err(SyscallResult::PermissionDenied),
+            "filesystem write alone must not authorize package install/uninstall"
+        );
+
+        let mut manager = crate::capability::CapabilityTable::new_for_task(TaskId(202), 4);
+        manager
+            .insert(Capability {
+                id: CapabilityId(7103),
+                cap_type: CapabilityType::PackageInstall,
+                rights: Rights::READ.union(Rights::WRITE),
+                object_id: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            authorize_package_manager(&manager),
+            Ok(()),
+            "the platform package-manager capability must authorize it"
+        );
+    }
+
     /// Drives the verification body of `sys_verify_package` with a genuinely
     /// signed package, exercising the same read, bound and parse sequence the
     /// syscall runs once it has taken a capability table from the scheduler.
@@ -11151,6 +11260,23 @@ mod tests {
             manifest.is_err(),
             "a tampered package must not verify, got {:?}",
             manifest.map(|m| m.package_id)
+        );
+
+        // Verification is confined to the staging area: it must not be usable
+        // as a cross-sandbox existence/size/signature oracle over other paths.
+        assert!(
+            matches!(
+                verify_package_in(&vfs, &caps, 0, "/etc/passwd"),
+                Err(SyscallResult::PermissionDenied)
+            ),
+            "verifying outside /packages must be refused"
+        );
+        assert!(
+            matches!(
+                verify_package_in(&vfs, &caps, 0, "/packages/../user/1/private.txt"),
+                Err(SyscallResult::PermissionDenied)
+            ),
+            "a traversal out of /packages must be refused"
         );
     }
 

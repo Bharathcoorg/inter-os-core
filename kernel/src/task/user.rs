@@ -2797,6 +2797,13 @@ pub fn spawn_app_agent_store(id_security: TaskId) -> TaskId {
         object_id: 0,
     }).ok();
     caps.insert(Capability {
+        id: CapabilityId(2955),
+        cap_type: CapabilityType::PackageInstall,
+        rights: Rights::READ.union(Rights::WRITE),
+        object_id: 0,
+    })
+    .expect("failed to insert package install cap");
+    caps.insert(Capability {
         id: CapabilityId(2954),
         cap_type: CapabilityType::FileSystemWrite,
         rights: Rights::WRITE,
