@@ -25,6 +25,9 @@ repository. Logs are recorded by their PASS/FAIL line as printed by the tool.
 | 2026-12-20 | 4145661e | `python tests/verify_agent_store_uninstall.py` | PASS (exit 0) — first-party uninstall refusal: detected first row (org.interos.settings), card opened, Uninstall surfaced `REFUSED_PERMISSION` (-1) with the id, re-open showed the row still installed (no optimistic removal) | `target/verify_agent_store_uninstall/serial.txt` |
 | 2026-12-20 | bbb136ee,f61f708b | `python tests/verify_agent_store_update_uninstall.py` | PASS (exit 0) — signed v1.0.0 installed from Discover, updated to v2.0.0 via the 3-button Update card (kernel installed v2, app logged OK), downgrade refused (still v2.0.0), uninstall succeeded (kernel + app log + registry + row gone); 15/15 checks | `target/verify_agent_store_update_uninstall/serial.txt` |
 | 2026-12-21 | abbab57f,38bd94f3 | `python tests/verify_agent_store_negative_arch.py` | PASS (exit 0) — 9/9: an aarch64 package is refused by arch on direct commit and staging on the debug image and is absent from STUDIO_PKG_LIST; the production image refuses RAPP_COMMIT and RAPP_UNINSTALL by name and still answers STUDIO_PKG_LIST | `target/verify_agent_store_negative_arch/serial_debug.txt`, `serial_production.txt` |
+| 2026-12-21 | aa650e53 | `cargo test --manifest-path kernel/Cargo.toml` | 1393 passed, 0 failed, 1 ignored (incl. spill-survival, metadata-overflow, integrity no-latch/recovery, unlink-accumulation) | `target/full_after_accumulation_test.log` |
+| 2026-12-21 | aa650e53 | `python tests/run_all_contracts.py` | 2034/2034 passed, 0 failed; 28 script contracts; runner floor OK; 2062 accounted | `target/full_contracts_snapshot_fix.log` |
+| 2026-12-21 | aa650e53 | `cargo check --workspace` | exit 0 | `target/check_ws_after_fix.log` |
 
 ## Boot gate (real QEMU)
 
