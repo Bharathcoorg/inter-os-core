@@ -110,6 +110,9 @@ RESIDUAL_GATED_VERBS = (
     "STUDIO_FS_COMMIT",
     "STUDIO_FS_DELETE_FILE",
     "STUDIO_FS_MKDIR",
+    "RAPP_STAGE",
+    "RAPP_STAGE_CHUNK",
+    "RAPP_STAGE_COMMIT",
 )
 
 CFG_NOT_GATE = '#[cfg(not(feature = "debug-control-plane"))]'
@@ -126,6 +129,21 @@ TLS_MUTATION_MARKERS = (
     "[RAPP_HOST] TRUSTED",
     "Controlled diagnostic fault",
     "[PANIC_POLICY] updated=",
+)
+
+# Reply markers emitted ONLY by the gated supply-chain staging handlers. Their
+# presence in a production ELF would prove the host can still place a package
+# into /packages without an install decision; their absence is the proof.
+RAPPS_STAGE_REFUSAL_MARKERS = (
+    "[RAPP_STAGE] REJECT production staging requires the debug-control-plane feature",
+    "[RAPP_STAGE] REJECT production chunk upload requires the debug-control-plane feature",
+    "[RAPP_STAGE] REJECT production stage commit requires the debug-control-plane feature",
+)
+
+# Success replies that must not survive into a production image: staging is a
+# debug-control-plane supply path, not a production feature.
+RAPPS_STAGE_SUCCESS_MARKERS = (
+    "[RAPP_STAGE] STAGED",
 )
 
 # Read-only diagnostics and the synthetic-labelled sensor injection that MUST stay
@@ -333,6 +351,30 @@ def test_residual_trust_and_panic_verbs_are_cfg_gated_in_source():
         )
 
 
+def test_rapp_stage_supply_is_cfg_gated_in_source():
+    """RAPP_STAGE is the supply half of the Agent Store: it writes a signed
+    package into the kernel-owned /packages namespace without any install
+    decision. It is as gated as RAPP_COMMIT and RAPP_UNINSTALL, and a
+    production image must refuse it by name rather than silently ignore it."""
+    lines = SERIAL_RS.read_text(encoding="utf-8").splitlines()
+    for verb in ("RAPP_STAGE", "RAPP_STAGE_CHUNK", "RAPP_STAGE_COMMIT"):
+        gates = _gate_lines_for_verb(lines, verb)
+        assert CFG_GATE in gates, (
+            f"{verb} has no #[cfg(feature = \"debug-control-plane\")] arm"
+        )
+        assert CFG_NOT_GATE in gates, (
+            f"{verb} has no production refusal arm: a default image would still "
+            f"accept a staged package from the unauthenticated COM1 line"
+        )
+    text = SERIAL_RS.read_text(encoding="utf-8")
+    prod = text.split("mod tests {", 1)[0]
+    for marker in RAPPS_STAGE_REFUSAL_MARKERS:
+        assert marker in prod, (
+            f"the RAPP_STAGE production refusal does not contain {marker!r}: "
+            f"the guest would have to guess why the verb was refused"
+        )
+
+
 def test_panic_policy_set_is_gated_and_get_is_kept():
     """PANIC_POLICY is a mixed verb: GET is a read-only diagnostic that stays in
     every build, SET mutates the panic response and must be compiled out. The gate
@@ -431,6 +473,29 @@ def test_production_release_binary_excludes_trust_and_panic_mutations():
         f"production release kernel {binary} still contains gated mutation reply markers "
         f"{present_markers}. The mutating handlers (including the bare TLS_TRUST install "
         f"and PANIC_POLICY SET) were not compiled out. Rebuild with the feature OFF."
+    )
+
+
+def test_production_release_binary_excludes_rapp_stage_supply():
+    binary = next((p for p in BINARY_CANDIDATES if p.is_file()), None)
+    if binary is None:
+        pytest.skip(
+            "LOUD SKIP (NOT A PASS): no release kernel binary at "
+            "target/x86_64-unknown-none/release/kernel (or the kernel/target mirror). "
+            "Build a default production image (feature OFF) and re-run to prove the "
+            "RAPP_STAGE supply path is absent from the shipped ELF."
+        )
+    data = binary.read_bytes()
+    missing_refusals = [m for m in RAPPS_STAGE_REFUSAL_MARKERS if m.encode("ascii") not in data]
+    assert not missing_refusals, (
+        f"production release kernel {binary} is missing the RAPP_STAGE refusal "
+        f"markers {missing_refusals}. The refusal must name the feature it needs."
+    )
+    leaked = [m for m in RAPPS_STAGE_SUCCESS_MARKERS if m.encode("ascii") in data]
+    assert not leaked, (
+        f"production release kernel {binary} still contains the RAPP_STAGE success "
+        f"markers {leaked}. The host supply path was not compiled out. Rebuild "
+        f"with the feature OFF."
     )
 
 

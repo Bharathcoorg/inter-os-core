@@ -140,6 +140,7 @@ static RAPP_TRANSFER: Mutex<Option<RappTransfer>> = Mutex::new(None);
 /// two different transactions share one in-memory state machine. The transfer
 /// shape is the same `RappTransfer`, so nothing about the console protocol is
 /// duplicated.
+#[cfg(feature = "debug-control-plane")]
 static RAPP_STAGE_TRANSFER: Mutex<Option<RappTransfer>> = Mutex::new(None);
 
 /// A trust anchor arriving over more console lines than one line can hold.
@@ -1077,6 +1078,7 @@ fn handle_rapp_command(s: &str) -> bool {
     // fine and then fails the install -- a screen that promises what the
     // platform will refuse. The install bound removes the mismatch from
     // the device's view.
+    #[cfg(feature = "debug-control-plane")]
     if verb.eq_ignore_ascii_case("RAPP_STAGE") {
         let Some(id) = parts.next() else { return true; };
         let Some(len) = parts.next().and_then(|v| v.parse::<usize>().ok()) else { return true; };
@@ -1097,6 +1099,13 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("RAPP_STAGE") {
+        serial_println!("[RAPP_STAGE] REJECT production staging requires the debug-control-plane feature");
+        return true;
+    }
+
+    #[cfg(feature = "debug-control-plane")]
     if verb.eq_ignore_ascii_case("RAPP_STAGE_CHUNK") {
         let Some(offset) = parts.next().and_then(|v| v.parse::<usize>().ok()) else { return true; };
         let Some(hex) = parts.next() else { return true; };
@@ -1127,6 +1136,13 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("RAPP_STAGE_CHUNK") {
+        serial_println!("[RAPP_STAGE] REJECT production chunk upload requires the debug-control-plane feature");
+        return true;
+    }
+
+    #[cfg(feature = "debug-control-plane")]
     if verb.eq_ignore_ascii_case("RAPP_STAGE_COMMIT") {
         let mut transfer = RAPP_STAGE_TRANSFER.lock();
         let Some(state) = transfer.take() else {
@@ -1177,6 +1193,12 @@ fn handle_rapp_command(s: &str) -> bool {
                 serial_println!("[RAPP_STAGE] REJECT package namespace write failed");
             }
         }
+        return true;
+    }
+
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("RAPP_STAGE_COMMIT") {
+        serial_println!("[RAPP_STAGE] REJECT production stage commit requires the debug-control-plane feature");
         return true;
     }
 
@@ -2944,7 +2966,15 @@ fn handle_serial_command(cmd: &[u8]) {
                 if let Some(drive) = ata.as_mut() {
                     let total = drive.sector_count();
                     let layout = crate::storage::filesystem::FilesystemLayout::canonical();
-                    let end = total.saturating_sub(layout.tail_reserved_sectors);
+                    let tail_end = total.saturating_sub(layout.tail_reserved_sectors);
+                    // WHY the vault bound: the facade's region rule ends the
+                    // InterFS region at the vault when one exists. FSCK must use
+                    // the same end, or on a vaulted disk it would mount a region
+                    // overlapping the vault's first sectors.
+                    let end = match crate::storage::vault::vault_base_lba(total) {
+                        Some(vault_base) => vault_base,
+                        None => tail_end,
+                    };
                     let region = end.saturating_sub(layout.base_lba);
                     if region >= crate::storage::filesystem::MIN_INTERFS_REGION_SECTORS {
                         match crate::storage::interfs::InterFs::mount_region(drive, layout.base_lba, region) {
