@@ -361,29 +361,44 @@ fn load_latest_from<D: BlockDevice + ?Sized>(
     let total = drive.sector_count();
 
     let mut best: Option<(u64, usize)> = None;
+    let mut published_corrupt = false;
     let mut candidate = alloc::vec![0u8; PAYLOAD_CAPACITY];
     for slot in 0..TOTAL_SLOT_COUNT {
         let Some(base) = slot_base(total, slot) else { continue; };
-        if let Some((generation, len)) = read_slot(drive, base, &mut candidate, kind)? {
-            // WHY strict `>`: a record is only ever promoted over another one by
-            // a strictly newer generation. Re-reading the same generation twice
-            // therefore cannot change which bytes come back, which is what makes
-            // recovery idempotent.
-            if best.map(|(g, _)| generation > g).unwrap_or(true) {
-                if len > out.len() {
-                    // WHY an error rather than a skip: this record validated, so it
-                    // exists. Reporting "no record" to a caller whose buffer was
-                    // too small would let it conclude it has nothing to recover and
-                    // replace committed state, when in fact it simply failed to read
-                    // what was there. The caller must hear about it.
-                    return Err(PersistentError::TooLarge);
+        match read_slot(drive, base, &mut candidate, kind) {
+            Ok(Some((generation, len))) => {
+                // WHY strict `>`: a record is only ever promoted over another one by
+                // a strictly newer generation. Re-reading the same generation twice
+                // therefore cannot change which bytes come back, which is what makes
+                // recovery idempotent.
+                if best.map(|(g, _)| generation > g).unwrap_or(true) {
+                    if len > out.len() {
+                        // WHY an error rather than a skip: this record validated, so it
+                        // exists. Reporting "no record" to a caller whose buffer was
+                        // too small would let it conclude it has nothing to recover and
+                        // replace committed state, when in fact it simply failed to read
+                        // what was there. The caller must hear about it.
+                        return Err(PersistentError::TooLarge);
+                    }
+                    out[..len].copy_from_slice(&candidate[..len]);
+                    best = Some((generation, len));
                 }
-                out[..len].copy_from_slice(&candidate[..len]);
-                best = Some((generation, len));
             }
+            Ok(None) => {}
+            // WHY skip but remember: one slot's unusable length must not hide a
+            // valid sibling (a torn header in the newest pair slot should recover
+            // the older generation), but if *no* slot validates the caller still
+            // learns this is not first boot. `Ok(None)` there would let the
+            // keystore mint a replacement root and orphan every credential.
+            Err(PersistentError::Corrupt) => published_corrupt = true,
+            Err(e) => return Err(e),
         }
     }
-    Ok(best)
+    match best {
+        Some(record) => Ok(Some(record)),
+        None if published_corrupt => Err(PersistentError::Corrupt),
+        None => Ok(None),
+    }
 }
 
 /// Authentication key for journal records, published once the device seed
@@ -929,6 +944,27 @@ mod tests {
             .expect("the committed floor must survive");
         assert_eq!(&out[..len], &raised[..], "an interrupted advance must not lose the floor");
         assert_eq!(generation, 2);
+    }
+
+    /// A corrupt newest header must not hide the valid sibling: the older
+    /// generation is still a committed record and must recover.
+    #[test]
+    fn a_corrupt_newest_header_falls_back_to_the_valid_sibling() {
+        let pair = pair_start_for_kind(KIND).expect("kind must have a pair") as u32;
+        let mut dev = MockDevice::new(MOCK_SECTORS);
+        assert_eq!(commit_to(&mut dev, &payload(0x21, 700), KIND), Ok(1));
+        assert_eq!(commit_to(&mut dev, &payload(0x22, 700), KIND), Ok(2));
+
+        // Generation 2 lives in the second slot of the pair; make its header
+        // length unreadable while generation 1 in the first slot stays intact.
+        dev.publish_unreadable_header(pair.wrapping_add(1) as u32, KIND, (PAYLOAD_CAPACITY + 1) as u32);
+
+        let mut out = alloc::vec![0u8; PAYLOAD_CAPACITY];
+        let (generation, len) = load_latest_from(&mut dev, &mut out, KIND)
+            .expect("the valid sibling must answer")
+            .expect("a recovered record must be present");
+        assert_eq!(generation, 1);
+        assert_eq!(&out[..len], &payload(0x21, 700)[..]);
     }
 
     /// A committed record this build cannot interpret must be reported, not
