@@ -180,7 +180,13 @@ class SystemContractTests(unittest.TestCase):
         self.assertIn("pub fn app_launch", sdk)
         self.assertIn("parse_rapp(&state.bytes)", serial)
         self.assertIn("stage_verified", serial)
-        self.assertIn("activate(&verified.package_id)", serial)
+        # The legacy commit activates through the dependency-policy path, the
+        # same gate the install syscall uses, so an unsatisfied dependency is
+        # refused here too.
+        self.assertIn(
+            "activate_version_with_policy(&verified.package_id, verified.version, &verified.policy)",
+            serial,
+        )
         # The stage path is supply, not install: it verifies through the
         # same chain the install path uses, then writes into the
         # kernel-owned package namespace and stops. A stage commit that

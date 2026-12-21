@@ -1223,6 +1223,15 @@ fn handle_rapp_command(s: &str) -> bool {
             serial_println!("[RAPP_HOST] REJECT architecture does not match this kernel");
             return true;
         }
+        // WHY the empty payload and dependency checks here: this is the legacy
+        // console commit, and it must not admit a package the install syscall
+        // would refuse. A zero-length payload is not a launchable artifact, and
+        // an unsatisfied dependency would leave the package Active but broken;
+        // the syscall path refuses both, so this path does too.
+        if verified.payload_len == 0 {
+            serial_println!("[RAPP_HOST] REJECT empty payload");
+            return true;
+        }
         let previous_entry = {
             let registry = crate::package::PACKAGE_REGISTRY.lock();
             registry.entries().iter().find(|e| e.package_id == verified.package_id).cloned()
@@ -1237,7 +1246,10 @@ fn handle_rapp_command(s: &str) -> bool {
         }
         let registry_ok = {
             let mut registry = crate::package::PACKAGE_REGISTRY.lock();
-            registry.stage_verified(&verified).is_ok() && registry.activate(&verified.package_id).is_ok()
+            registry.stage_verified(&verified).is_ok()
+                && registry
+                    .activate_version_with_policy(&verified.package_id, verified.version, &verified.policy)
+                    .is_ok()
         };
         if registry_ok {
             if !verified.intents.is_empty() {
