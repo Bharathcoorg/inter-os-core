@@ -1061,6 +1061,14 @@ impl PackageRegistry {
         // duplicates another snapshot id is corrupt.
         let mut previous_active: Vec<PackageEntry> = Vec::new();
         if is_v6 && pos < len && buf[pos] == PREVIOUS_ACTIVE_SECTION_TAG {
+            // WHY the bound: the section is a tag byte plus a count byte. A
+            // corrupted image whose tag is the final byte would otherwise index
+            // `buf[pos + 1]` past the end and panic on the boot path; a section
+            // that cannot hold its count is corrupt, exactly as the floor section
+            // below refuses a truncated tag.
+            if pos + 2 > len {
+                return false;
+            }
             let prev_count = buf[pos + 1] as usize;
             pos += 2;
             if prev_count > MAX_ENTRIES {
@@ -2912,6 +2920,27 @@ mod tests {
             assert_eq!(entry.code_digest, [0xA1u8; 32]);
             assert!(boot3.launch_allowed("com.example.crash_window", (1, 0, 0)));
         }
+    }
+
+    /// A corrupted image whose previous-active tag is the final byte must be
+    /// refused, not panic. The section is a tag byte plus a count byte; a tag
+    /// with no count byte after it is truncated, and reading that count would
+    /// index past the buffer on the boot path. The restore must fail closed.
+    #[test]
+    fn restore_refuses_a_truncated_previous_active_section_without_panicking() {
+        let mut reg = PackageRegistry::new();
+        reg.insert_active_for_test("com.example.trunc_probe", (1, 0, 0));
+        let mut buf = [0u8; 8192];
+        let len = reg.encode(&mut buf).expect("test registry must encode");
+        // Append the previous-active tag as the very last byte: the section is
+        // present but its count byte is missing.
+        let mut truncated = buf[..len].to_vec();
+        truncated.push(PREVIOUS_ACTIVE_SECTION_TAG);
+        let mut restored = PackageRegistry::new();
+        assert!(
+            !restored.restore_from_image(&truncated),
+            "a truncated previous-active section must be refused as corrupt"
+        );
     }
 
     /// Dual-slot authenticated journal test double matching `storage::persistent`'s
