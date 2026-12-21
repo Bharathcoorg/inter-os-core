@@ -5792,17 +5792,37 @@ pub fn dev_uninstall_verified_rapp(pkg_id: &str) -> Result<(), SyscallResult> {
         let store = crate::package::PACKAGE_BLOB_STORE.lock();
         store.get(pkg_id).cloned()
     };
+    // WHY the payload is snapshotted before removal: `remove` reclaims the
+    // content-addressed backing file of a block-backed blob, so a rollback
+    // that reads the payload afterwards can never re-put it — the reinstated
+    // registry record would be a launchable ghost with no blob behind it. An
+    // inline payload lives in the cloned record and survives `remove`, but
+    // snapshotting it here costs the same clone the rollback would do. One
+    // read up front makes the failure path total for both payload kinds.
+    let previous_bytes = previous_blob
+        .as_ref()
+        .and_then(|blob| blob.read_all_verified().ok());
     if crate::package::PACKAGE_BLOB_STORE.lock().remove(pkg_id).is_err() {
         let _ = crate::package::PACKAGE_REGISTRY.lock().restore_entry(previous_entry);
         return Err(SyscallResult::DeviceError);
     }
     if crate::fs::VFS.lock().remove_app_storage(pkg_id).is_err() {
-        if let Some(blob) = previous_blob {
-            if let Ok(bytes) = blob.read_all_verified() {
+        match (&previous_blob, previous_bytes) {
+            (Some(blob), Some(bytes)) => {
                 let _ = crate::package::PACKAGE_BLOB_STORE
                     .lock()
                     .put_verified(&blob.package_id, blob.version, blob.code_digest, &bytes);
             }
+            (Some(_), None) => {
+                // The payload could not be read back before removal, so the
+                // reinstated record has no restorable blob. Log it: without
+                // this line the ghost state would be undiagnosable.
+                serial_println!(
+                    "[PACKAGE] Uninstall of '{}' could not restore the package payload after app-storage removal failed; the registry record was reinstated without a blob.",
+                    pkg_id
+                );
+            }
+            (None, _) => {}
         }
         let _ = crate::package::PACKAGE_REGISTRY.lock().restore_entry(previous_entry);
         return Err(SyscallResult::DeviceError);
@@ -5846,18 +5866,35 @@ pub fn sys_package_uninstall(_cap_slot: usize, pkg_id: &str, user_consent: bool)
     }
 
     let previous_blob = crate::package::PACKAGE_BLOB_STORE.lock().get(pkg_id).cloned();
+    // WHY the payload is snapshotted before removal: see `dev_uninstall_verified_rapp`.
+    // `remove` reclaims the content-addressed backing file of a block-backed
+    // blob, so a rollback that reads the payload afterwards can never re-put
+    // it. The snapshot makes the failure path total for both payload kinds.
+    let previous_bytes = previous_blob
+        .as_ref()
+        .and_then(|blob| blob.read_all_verified().ok());
     if crate::package::PACKAGE_BLOB_STORE.lock().remove(pkg_id).is_err() {
         let _ = crate::package::PACKAGE_REGISTRY.lock().restore_entry(previous_entry);
         return Err(SyscallResult::DeviceError);
     }
 
     if crate::fs::VFS.lock().remove_app_storage(pkg_id).is_err() {
-        if let Some(blob) = previous_blob {
-            if let Ok(bytes) = blob.read_all_verified() {
+        match (&previous_blob, previous_bytes) {
+            (Some(blob), Some(bytes)) => {
                 let _ = crate::package::PACKAGE_BLOB_STORE
                     .lock()
                     .put_verified(&blob.package_id, blob.version, blob.code_digest, &bytes);
             }
+            (Some(_), None) => {
+                // The payload could not be read back before removal, so the
+                // reinstated record has no restorable blob. Log it: without
+                // this line the ghost state would be undiagnosable.
+                serial_println!(
+                    "[PACKAGE] Uninstall of '{}' could not restore the package payload after app-storage removal failed; the registry record was reinstated without a blob.",
+                    pkg_id
+                );
+            }
+            (None, _) => {}
         }
         let _ = crate::package::PACKAGE_REGISTRY.lock().restore_entry(previous_entry);
         return Err(SyscallResult::DeviceError);

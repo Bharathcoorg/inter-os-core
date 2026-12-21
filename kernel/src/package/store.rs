@@ -1257,6 +1257,64 @@ mod tests {
         assert!(store.get("pkg.nodisk").is_none());
     }
 
+    /// WHY this pins the uninstall rollback contract: `remove` reclaims the
+    /// content-addressed backing file of a block-backed blob, so a rollback
+    /// that reads the payload *after* removal can never re-put it — the
+    /// reinstated registry record would be a launchable ghost with no blob
+    /// behind it. The uninstall paths therefore snapshot the payload *before*
+    /// removal. This test pins both halves: the removed blob's own read path
+    /// cannot recover the reclaimed payload, and re-putting from the
+    /// pre-removal snapshot restores a launchable record.
+    #[test]
+    fn a_block_backed_rollback_must_recover_from_a_pre_removal_snapshot() {
+        let mut store = PackageBlobStore::new();
+        store.set_persist_for_test(1);
+
+        // A payload above MAX_BLOB_SIZE is block-backed: its bytes live in a
+        // content-addressed file, not in the journal record.
+        let bytes = alloc::vec![0x5Au8; MAX_BLOB_SIZE + 1];
+        let digest = crate::crypto::Sha256::digest(&bytes);
+        assert!(store.put_verified("pkg.blockbacked", (1, 2, 3), digest, &bytes).is_ok());
+        let blob = store.get("pkg.blockbacked").expect("blob stored").clone();
+        assert!(blob.is_block_backed(), "payload above MAX_BLOB_SIZE must be block-backed");
+        let fname = PackageBlobStore::pkg_data_file_name_for_digest(&digest);
+        assert!(
+            TEST_BACKING_FILES.lock().contains_key(&fname),
+            "the content-addressed backing file must exist"
+        );
+
+        // The pre-removal snapshot the fixed rollback takes.
+        let snapshot = blob.read_all_verified().expect("payload readable before removal");
+        assert_eq!(snapshot, bytes);
+
+        // Removal reclaims the backing file: after this point the blob's own
+        // read path can never recover the payload.
+        assert!(store.remove("pkg.blockbacked").is_ok());
+        assert!(store.get("pkg.blockbacked").is_none());
+        assert!(
+            !TEST_BACKING_FILES.lock().contains_key(&fname),
+            "removal must reclaim the content-addressed backing file"
+        );
+        assert!(
+            blob.read_all_verified().is_err(),
+            "the removed blob cannot re-read its reclaimed payload; this is the hazard the snapshot closes"
+        );
+
+        // The rollback re-puts from the snapshot and the record is launchable again.
+        assert!(
+            store.put_verified("pkg.blockbacked", blob.version, blob.code_digest, &snapshot).is_ok(),
+            "re-putting from the pre-removal snapshot must restore the blob"
+        );
+        let restored = store.get("pkg.blockbacked").expect("rollback restores the blob");
+        assert_eq!(restored.version, (1, 2, 3));
+        assert_eq!(restored.code_digest, digest);
+        assert_eq!(
+            restored.read_all_verified().expect("restored payload verifies"),
+            bytes,
+            "the restored record must hold the exact pre-uninstall payload"
+        );
+    }
+
     #[test]
     fn candidate_read_and_take_are_owner_scoped() {
         let mut store = CandidateArtifactStore::new();
