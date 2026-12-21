@@ -29,6 +29,18 @@ const FLOOR_RECORD_SIZE: usize = 32 + 6;
 const PRG6_HEADER_SIZE: usize = 18;
 /// Marks the presence of the floor section that follows the PRG6 entries.
 const FLOOR_SECTION_TAG: u8 = 0xF1;
+/// Marks the presence of the previous-active snapshot section that follows the
+/// PRG6 entries and precedes the floor section.
+///
+/// WHY this exists: staging an update replaces the single per-id record, so a
+/// power cut between the stage commit and the activation commit would otherwise
+/// leave a staged candidate with no record of the version it replaced, and the
+/// device could not roll back to the last known-good install at boot. The
+/// snapshot preserves that replaced Active record so `seed()` can restore it.
+/// It is written only when a staged candidate has a replaced Active record, and
+/// a PRG6 image without this section restores with no snapshot (backward
+/// compatible).
+const PREVIOUS_ACTIVE_SECTION_TAG: u8 = 0xF2;
 const RECORD_SIZE_V1: usize = 48;
 const RECORD_SIZE_V2: usize = 84;
 const RECORD_SIZE_V3: usize = 140;
@@ -321,6 +333,12 @@ pub struct VersionFloor {
 
 pub struct PackageRegistry {
     entries: Vec<PackageEntry>,
+    /// The Active record each currently staged candidate replaced, keyed by the
+    /// candidate's package id. Kept so a staged candidate whose activation never
+    /// committed can be rolled back to the last known-good install at boot. It
+    /// is persisted in the PRG6 previous-active snapshot section and cleared as
+    /// soon as the candidate is activated, rolled back, uninstalled, or restored.
+    previous_active: Vec<PackageEntry>,
     /// Uninstalled-package anti-rollback floors, ordered oldest first (insertion).
     floors: Vec<VersionFloor>,
     generation: u64,
@@ -346,6 +364,7 @@ impl PackageRegistry {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            previous_active: Vec::new(),
             floors: Vec::new(),
             generation: 0,
             next_android_uid: 10000,
@@ -441,6 +460,202 @@ impl PackageRegistry {
     /// a v6.0 image with zero floors (backward compatible with the format
     /// that PRG6 published before floors existed), and PRG1..PRG5 restore the
     /// same way they always did.
+    /// Writes one PRG6 entry record at `pos`, returning the next offset or
+    /// `None` if it does not fit. This is the single source of the entry layout
+    /// used by both the main entry section and the previous-active snapshot
+    /// section, so the two cannot drift apart.
+    fn write_entry_record(e: &PackageEntry, out: &mut [u8], mut pos: usize) -> Option<usize> {
+        let id = e.package_id.as_bytes();
+        let take = id.len().min(32);
+        if pos + 32 > out.len() { return None; }
+        out[pos..pos + 32].fill(0);
+        out[pos..pos + take].copy_from_slice(&id[..take]);
+        pos += 32;
+        if pos + 8 > out.len() { return None; }
+        out[pos..pos + 8].copy_from_slice(&e.generation.to_le_bytes());
+        pos += 8;
+        if pos + 1 > out.len() { return None; }
+        out[pos] = match e.state {
+            PackageState::Staged => 0,
+            PackageState::Active => 1,
+            PackageState::RolledBack => 2,
+        };
+        pos += 1;
+        if pos + 6 > out.len() { return None; }
+        out[pos..pos + 2].copy_from_slice(&e.version.0.to_le_bytes()); pos += 2;
+        out[pos..pos + 2].copy_from_slice(&e.version.1.to_le_bytes()); pos += 2;
+        out[pos..pos + 2].copy_from_slice(&e.version.2.to_le_bytes()); pos += 2;
+        if pos + 1 > out.len() { return None; }
+        out[pos] = match e.kind {
+            PackageKind::NativeRapp => 0,
+            PackageKind::AndroidApk => 1,
+        };
+        pos += 1;
+        if pos + 4 > out.len() { return None; }
+        out[pos..pos + 4].copy_from_slice(&e.app_uid.to_le_bytes());
+        pos += 4;
+        if pos + 32 > out.len() { return None; }
+        out[pos..pos + 32].copy_from_slice(&e.code_digest);
+        pos += 32;
+        if pos + 8 > out.len() { return None; }
+        out[pos..pos + 8].copy_from_slice(&e.version_code.to_le_bytes());
+        pos += 8;
+        if pos + 8 > out.len() { return None; }
+        out[pos..pos + 4].copy_from_slice(&e.min_sdk.to_le_bytes());
+        out[pos + 4..pos + 8].copy_from_slice(&e.target_sdk.to_le_bytes());
+        pos += 8;
+        if pos + 32 > out.len() { return None; }
+        out[pos..pos + 32].copy_from_slice(&e.signer_identity);
+        pos += 32;
+        if pos + 8 > out.len() { return None; }
+        out[pos..pos + 8].copy_from_slice(&e.principal_id.to_le_bytes());
+        pos += 8;
+        if pos + 1 > out.len() { return None; }
+        out[pos] = encode_protection_level(e.protection);
+        pos += 1;
+        let mask = capability_mask(&e.capabilities)?;
+        if pos + 8 > out.len() { return None; }
+        out[pos..pos + 8].copy_from_slice(&mask.to_le_bytes());
+        pos += 8;
+        let mut intent_count = 0usize;
+        for decl in e.intents.iter().filter(|decl| !decl.value.is_empty()) {
+            intent_count += 1;
+        }
+        if intent_count > crate::package::rapp::RAPP_MAX_INTENTS { return None; }
+        if pos + 1 > out.len() { return None; }
+        out[pos] = intent_count as u8;
+        pos += 1;
+        for decl in e.intents.iter().filter(|decl| !decl.value.is_empty()) {
+            let value = decl.value.as_bytes();
+            if value.len() > crate::package::rapp::RAPP_MAX_INTENT_VALUE_LEN { return None; }
+            if pos + 2 + value.len() > out.len() { return None; }
+            out[pos] = match decl.kind {
+                IntentKind::Mime => 0,
+                IntentKind::Scheme => 1,
+                IntentKind::Action => 2,
+            };
+            out[pos + 1] = value.len() as u8;
+            out[pos + 2..pos + 2 + value.len()].copy_from_slice(value);
+            pos += 2 + value.len();
+        }
+        Some(pos)
+    }
+
+    /// Reads one PRG6 entry record at `pos`, returning the entry and the next
+    /// offset, or `None` if the bytes are malformed or run past the buffer.
+    fn read_entry_record(buf: &[u8], mut pos: usize, len: usize) -> Option<(PackageEntry, usize)> {
+        if pos + 32 > len { return None; }
+        let raw_id = &buf[pos..pos + 32];
+        let end = raw_id.iter().position(|b| *b == 0).unwrap_or(32);
+        let id = match core::str::from_utf8(&raw_id[..end]).ok() {
+            Some(v) if crate::package::rapp::is_valid_package_id(v) => v,
+            _ => return None,
+        };
+        pos += 32;
+        if pos + 8 > len { return None; }
+        let generation = u64::from_le_bytes([
+            buf[pos], buf[pos+1], buf[pos+2], buf[pos+3],
+            buf[pos+4], buf[pos+5], buf[pos+6], buf[pos+7],
+        ]);
+        pos += 8;
+        if pos + 1 > len { return None; }
+        let state = match buf[pos] {
+            0 => PackageState::Staged,
+            1 => PackageState::Active,
+            2 => PackageState::RolledBack,
+            _ => return None,
+        };
+        pos += 1;
+        if pos + 6 > len { return None; }
+        let major = u16::from_le_bytes([buf[pos], buf[pos+1]]); pos += 2;
+        let minor = u16::from_le_bytes([buf[pos], buf[pos+1]]); pos += 2;
+        let patch = u16::from_le_bytes([buf[pos], buf[pos+1]]); pos += 2;
+        if pos + 1 > len { return None; }
+        let kind = match buf[pos] {
+            1 => PackageKind::AndroidApk,
+            _ => PackageKind::NativeRapp,
+        };
+        pos += 1;
+        if pos + 4 > len { return None; }
+        let app_uid = u32::from_le_bytes([buf[pos], buf[pos+1], buf[pos+2], buf[pos+3]]); pos += 4;
+        if pos + 32 > len { return None; }
+        let mut code_digest = [0u8; 32];
+        code_digest.copy_from_slice(&buf[pos..pos+32]); pos += 32;
+        if pos + 8 > len { return None; }
+        let version_code = u64::from_le_bytes([
+            buf[pos], buf[pos+1], buf[pos+2], buf[pos+3],
+            buf[pos+4], buf[pos+5], buf[pos+6], buf[pos+7],
+        ]);
+        pos += 8;
+        if pos + 8 > len { return None; }
+        let min_sdk = u32::from_le_bytes([buf[pos], buf[pos+1], buf[pos+2], buf[pos+3]]); pos += 4;
+        let target_sdk = u32::from_le_bytes([buf[pos+4], buf[pos+5], buf[pos+6], buf[pos+7]]); pos += 4;
+        if pos + 32 > len { return None; }
+        let mut signer_identity = [0u8; 32];
+        signer_identity.copy_from_slice(&buf[pos..pos+32]); pos += 32;
+        if pos + 8 > len { return None; }
+        let principal_id = u64::from_le_bytes([
+            buf[pos], buf[pos+1], buf[pos+2], buf[pos+3],
+            buf[pos+4], buf[pos+5], buf[pos+6], buf[pos+7],
+        ]);
+        pos += 8;
+        if pos + 1 > len { return None; }
+        let protection = match decode_protection_level(buf[pos]) {
+            Some(p) => p,
+            None => return None,
+        };
+        pos += 1;
+        if pos + 8 > len { return None; }
+        let mask = u64::from_le_bytes([
+            buf[pos], buf[pos+1], buf[pos+2], buf[pos+3],
+            buf[pos+4], buf[pos+5], buf[pos+6], buf[pos+7],
+        ]);
+        pos += 8;
+        if pos + 1 > len { return None; }
+        let intent_count = buf[pos] as usize;
+        pos += 1;
+        if intent_count > crate::package::rapp::RAPP_MAX_INTENTS { return None; }
+        let mut intents: Vec<IntentDeclaration> = Vec::with_capacity(intent_count);
+        for _ in 0..intent_count {
+            if pos + 2 > len { return None; }
+            let ikind = match IntentKind::from_raw(buf[pos] as u64) {
+                Some(k) => k,
+                None => return None,
+            };
+            let value_len = buf[pos + 1] as usize;
+            pos += 2;
+            if value_len == 0
+                || value_len > crate::package::rapp::RAPP_MAX_INTENT_VALUE_LEN
+                || pos + value_len > len
+            {
+                return None;
+            }
+            let value = match core::str::from_utf8(&buf[pos..pos + value_len]) {
+                Ok(v) => v.to_string(),
+                Err(_) => return None,
+            };
+            pos += value_len;
+            intents.push(IntentDeclaration { kind: ikind, value });
+        }
+        Some((PackageEntry {
+            package_id: id.to_string(),
+            generation,
+            state,
+            version: (major, minor, patch),
+            kind,
+            app_uid,
+            code_digest,
+            version_code,
+            min_sdk,
+            target_sdk,
+            signer_identity,
+            principal_id,
+            protection,
+            capabilities: capabilities_from_mask(mask),
+            intents,
+        }, pos))
+    }
+
     fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let count = self.entries.len().min(MAX_ENTRIES);
         if out.len() < PRG6_HEADER_SIZE {
@@ -526,6 +741,31 @@ impl PackageRegistry {
                 out[pos + 1] = value.len() as u8;
                 out[pos + 2..pos + 2 + value.len()].copy_from_slice(value);
                 pos += 2 + value.len();
+            }
+        }
+        // The previous-active snapshot section, before the floor section so the
+        // floors remain the last bytes. It preserves the Active record each
+        // currently staged candidate replaced, so a candidate whose activation
+        // never committed can be rolled back at boot. A PRG6 image without this
+        // section restores with no snapshot.
+        let previous_snapshot: Vec<&PackageEntry> = self
+            .previous_active
+            .iter()
+            .filter(|p| {
+                self.entries.iter().any(|e| {
+                    e.package_id == p.package_id && matches!(e.state, PackageState::Staged)
+                })
+            })
+            .collect();
+        if !previous_snapshot.is_empty() {
+            if pos + 2 > out.len() {
+                return None;
+            }
+            out[pos] = PREVIOUS_ACTIVE_SECTION_TAG;
+            out[pos + 1] = previous_snapshot.len() as u8;
+            pos += 2;
+            for entry in previous_snapshot.iter() {
+                pos = Self::write_entry_record(entry, out, pos)?;
             }
         }
         // The uninstalled-package anti-rollback floors, oldest first, after a
@@ -816,6 +1056,29 @@ impl PackageRegistry {
             });
         }
 
+        // PRG6 previous-active snapshot section, read before the floor section.
+        // An image without it restores with no snapshot. A snapshot record that
+        // duplicates another snapshot id is corrupt.
+        let mut previous_active: Vec<PackageEntry> = Vec::new();
+        if is_v6 && pos < len && buf[pos] == PREVIOUS_ACTIVE_SECTION_TAG {
+            let prev_count = buf[pos + 1] as usize;
+            pos += 2;
+            if prev_count > MAX_ENTRIES {
+                return false;
+            }
+            for _ in 0..prev_count {
+                let (entry, new_pos) = match Self::read_entry_record(buf, pos, len) {
+                    Some(v) => v,
+                    None => return false,
+                };
+                if previous_active.iter().any(|p| p.package_id == entry.package_id) {
+                    return false;
+                }
+                pos = new_pos;
+                previous_active.push(entry);
+            }
+        }
+
         // PRG6 floor section. An image that ends right after the entries has
         // no floor section (the PRG6 layout that preceded floor tracking): it
         // restores with zero floors. An image that carries one must begin
@@ -870,6 +1133,7 @@ impl PackageRegistry {
             return false;
         }
         self.entries = entries;
+        self.previous_active = previous_active;
         self.floors = floors;
         self.generation = max_generation;
         self.next_android_uid = next_android_uid;
@@ -960,6 +1224,31 @@ impl PackageRegistry {
                         migrated = true;
                     }
                 }
+                // A staged candidate whose activation never committed must not
+                // strand the device without a launchable record: restore the
+                // Active record it replaced. This is the recovery the stage-time
+                // replacement would otherwise destroy across a reboot.
+                for entry in self.entries.iter_mut() {
+                    if matches!(entry.state, PackageState::Staged)
+                        && crate::package::first_party_package(&entry.package_id).is_none()
+                    {
+                        if let Some(previous) = self
+                            .previous_active
+                            .iter()
+                            .find(|p| p.package_id == entry.package_id)
+                            .cloned()
+                        {
+                            *entry = previous;
+                            migrated = true;
+                        }
+                    }
+                }
+                // Drop snapshots with no live staged candidate.
+                self.previous_active.retain(|p| {
+                    self.entries.iter().any(|e| {
+                        e.package_id == p.package_id && matches!(e.state, PackageState::Staged)
+                    })
+                });
                 if self.backfill_first_party_entries() {
                     migrated = true;
                 }
@@ -1092,6 +1381,7 @@ impl PackageRegistry {
         let old_floors = self.floors.clone();
         let old_gen = self.generation;
         let old_pid = self.next_principal_id;
+        let old_previous = self.previous_active.clone();
         let existing = self.entries.iter().position(|entry| entry.package_id == manifest.package_id);
         if existing.is_none() && self.entries.len() >= MAX_ENTRIES { return Err(RegistryRefusal::RegistryFull); }
 
@@ -1172,6 +1462,14 @@ impl PackageRegistry {
                 );
                 return Err(RegistryRefusal::AuthorityExpansion);
             }
+            // Preserve the Active record this candidate replaces so a crash
+            // between the stage commit and the activation commit can roll the
+            // device back to the last known-good install at boot. A candidate
+            // staged over another candidate keeps the older snapshot.
+            if matches!(previous.state, PackageState::Active) {
+                self.previous_active.retain(|p| p.package_id != previous.package_id);
+                self.previous_active.push(previous.clone());
+            }
             self.generation = self.generation.saturating_add(1);
             let uid = self.entries[idx].app_uid;
             let pid = self.entries[idx].principal_id;
@@ -1226,6 +1524,7 @@ impl PackageRegistry {
             self.floors = old_floors;
             self.generation = old_gen;
             self.next_principal_id = old_pid;
+            self.previous_active = old_previous;
             return Err(RegistryRefusal::PersistenceFailed);
         }
         Ok(())
@@ -1299,6 +1598,9 @@ impl PackageRegistry {
             self.generation = self.entries.iter().map(|entry| entry.generation).max().unwrap_or(0);
             return Err(RegistryRefusal::PersistenceFailed);
         }
+        // The candidate is now Active; the replaced-record snapshot for this id
+        // is no longer needed and must not be written into a future image.
+        self.previous_active.retain(|p| p.package_id != package_id);
         Ok(())
     }
 
@@ -1327,6 +1629,9 @@ impl PackageRegistry {
             self.generation = old_generation;
             return Err(());
         }
+        // The candidate is no longer present (restored or removed); its replaced
+        // -record snapshot is obsolete.
+        self.previous_active.retain(|p| p.package_id != package_id);
         self.generation = self.entries.iter().map(|e| e.generation).max().unwrap_or(0);
         Ok(())
     }
@@ -1353,6 +1658,7 @@ impl PackageRegistry {
 
     /// Restores an installed package record transactionally.
     pub fn restore_entry(&mut self, entry: PackageEntry) -> Result<(), ()> {
+        let restored_id = entry.package_id.clone();
         let existing_idx = self.entries.iter().position(|e| e.package_id == entry.package_id);
         if existing_idx.is_none() && self.entries.len() >= MAX_ENTRIES {
             return Err(());
@@ -1369,6 +1675,8 @@ impl PackageRegistry {
             self.generation = old_gen;
             return Err(());
         }
+        // The restored record supersedes any staged candidate for this id.
+        self.previous_active.retain(|p| p.package_id != restored_id);
         self.generation = self.entries.iter().map(|e| e.generation).max().unwrap_or(0);
         Ok(())
     }
@@ -1417,6 +1725,8 @@ impl PackageRegistry {
             self.generation = old_generation;
             return Err(());
         }
+        // The record is gone; any replaced-record snapshot for it is obsolete.
+        self.previous_active.retain(|p| p.package_id != package_id);
         self.generation = self.entries.iter().map(|entry| entry.generation).max().unwrap_or(0);
         Ok(())
     }
@@ -2541,6 +2851,67 @@ mod tests {
         let mut first_boot = PackageRegistry::new();
         first_boot.seed_with_status(RegistryRestoreStatus::Absent);
         assert!(!first_boot.entries.is_empty());
+    }
+
+    /// A crash between the stage commit and the activation commit must not
+    /// destroy the last known-good install. Staging replaces the single per-id
+    /// record, so without a preserved snapshot the device would reboot onto a
+    /// stranded candidate with no launchable record. The previous-active
+    /// snapshot lets `seed()` restore the replaced Active record.
+    #[test]
+    fn a_crash_between_stage_and_activation_restores_the_last_known_good_install() {
+        let signer = [0xC1u8; 32];
+        let _trust = TrustedKeyGuard::new(signer, "com.example.crash_window");
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x37u8; 32])));
+
+        // Boot 1: install v1 and leave it Active.
+        {
+            let mut boot1 = registry_with_journal(&journal);
+            boot1.seed();
+            let mut v1 = manifest_for("com.example.crash_window", signer);
+            v1.payload_digest = [0xA1u8; 32];
+            boot1.stage_verified(&v1).expect("v1 stages");
+            boot1.activate("com.example.crash_window").expect("v1 activates");
+            assert!(boot1.launch_allowed("com.example.crash_window", (1, 0, 0)));
+        }
+
+        // Boot 2: stage v2 but crash before activation. The stage commit is the
+        // last durable write; v1's Active record is replaced by the candidate.
+        {
+            let mut boot2 = registry_with_journal(&journal);
+            boot2.seed();
+            let mut v2 = manifest_for("com.example.crash_window", signer);
+            v2.version = (2, 0, 0);
+            v2.payload_digest = [0xB2u8; 32];
+            boot2.stage_verified(&v2).expect("v2 stages");
+            assert!(
+                boot2.entries().iter().any(|e| e.package_id == "com.example.crash_window"
+                    && matches!(e.state, PackageState::Staged)),
+                "v2 must be the staged candidate before the crash"
+            );
+            // No activation: this is the crash window.
+        }
+
+        // Boot 3: the device reboots onto the journal written by the stage
+        // commit. The candidate never activated, so the last known-good v1
+        // Active record must be restored, not lost.
+        {
+            let mut boot3 = registry_with_journal(&journal);
+            boot3.seed();
+            let entry = boot3
+                .entries()
+                .iter()
+                .find(|e| e.package_id == "com.example.crash_window")
+                .expect("the package id must still have a record after the crash");
+            assert_eq!(entry.version, (1, 0, 0), "the last known-good version must survive");
+            assert_eq!(
+                entry.state,
+                PackageState::Active,
+                "the restored record must be Active, not a stranded candidate"
+            );
+            assert_eq!(entry.code_digest, [0xA1u8; 32]);
+            assert!(boot3.launch_allowed("com.example.crash_window", (1, 0, 0)));
+        }
     }
 
     /// Dual-slot authenticated journal test double matching `storage::persistent`'s
