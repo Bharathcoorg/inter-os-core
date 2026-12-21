@@ -3209,9 +3209,13 @@ impl Vfs {
                 inode.nlink = inode.nlink.saturating_sub(1);
                 inode.ctime = crate::interrupts::get_system_ticks();
             }
+            // WHY the payload is removed only after the commit: see the regular
+            // path below. A refused commit must not destroy the last-good
+            // container's backing payload for a device-held hard link.
+            let mut reclaimed_payload: Option<String> = None;
             if self.inodes.get(&inode_id).map(|i| i.nlink == 0).unwrap_or(false) {
                 if let Some(inode) = self.inodes.remove(&inode_id) {
-                    (self.spill.remove)(&payload_storage_name(&inode));
+                    reclaimed_payload = Some(payload_storage_name(&inode));
                     // WHY the cache is dropped with the inode: the id is never
                     // reused, so this only reclaims slots; it keeps a removed
                     // file's pages from occupying the fixed budget.
@@ -3221,7 +3225,12 @@ impl Vfs {
             self.rebuild_children();
             self.bump_metadata_generation();
             match self.persist_metadata_snapshot() {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let Some(name) = reclaimed_payload {
+                        (self.spill.remove)(&name);
+                    }
+                    return Ok(());
+                }
                 Err(FsError::PersistenceUnavailable) => return Err(FsError::PersistenceUnavailable),
                 Err(other) => {
                     self.hard_links.insert(norm, inode_id);
@@ -3245,11 +3254,17 @@ impl Vfs {
             inode.nlink = inode.nlink.saturating_sub(1);
             inode.ctime = crate::interrupts::get_system_ticks();
         }
+        // WHY the payload is not removed here: a refused commit leaves the
+        // last-good container still naming this file's backing payload, and a
+        // device-held path's payload is exactly what that container's streamed
+        // entry resolves to at restore. Deleting it before the commit would make
+        // the next reboot restore a 0-byte file. Capture the name and remove the
+        // payload only after the commit accepts the tree, the ordering
+        // remove_app_storage already uses.
+        let mut reclaimed_payload: Option<String> = None;
         if self.inodes.get(&inode_id).map(|i| i.nlink == 0).unwrap_or(false) {
             if let Some(inode) = self.inodes.remove(&inode_id) {
-                // A payload that no path names must not outlive the path: leaving it
-                // would hold disk blocks no file can reach.
-                (self.spill.remove)(&payload_storage_name(&inode));
+                reclaimed_payload = Some(payload_storage_name(&inode));
                 // WHY the cache is dropped with the inode: the id is never
                 // reused, so this only reclaims slots; it keeps a removed
                 // file's pages from occupying the fixed budget.
@@ -3262,7 +3277,12 @@ impl Vfs {
         self.bump_metadata_generation();
 
         match self.persist_metadata_snapshot() {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some(name) = reclaimed_payload {
+                    (self.spill.remove)(&name);
+                }
+                Ok(())
+            }
             Err(FsError::PersistenceUnavailable) => Err(FsError::PersistenceUnavailable),
             Err(other) => {
                 self.path_to_inode.insert(norm, inode_id);
@@ -9785,6 +9805,45 @@ mod tests {
             restored.inodes[&file].data.as_slice(),
             [].as_slice(),
             "a same-length corruption must not be restored; the file stays empty"
+        );
+    }
+
+    /// A refused unlink must not delete a device-held file's backing payload.
+    ///
+    /// WHY: a device-held file's payload lives outside the sealed container and
+    /// is named by the last-good container's streamed entry. Deleting it before
+    /// the commit — as the unlink used to — means a refused commit leaves the
+    /// container naming a payload that no longer exists, and the next reboot
+    /// restores a 0-byte file. The payload is now reclaimed only after the
+    /// commit accepts the tree, so a refusal leaves last-good state intact.
+    #[test]
+    fn vfs_a_refused_unlink_preserves_a_device_held_backing_payload() {
+        let mut vfs = Vfs::with_spill_store(toggled_container_store());
+        vfs.test_backing_device.set(Some(true));
+        vfs.mkdir("/data");
+        vfs.mkdir("/data/scratch");
+        let path = "/data/scratch/keepme.bin";
+        let id = vfs.create_block_backed_file(path);
+        let task_id = TaskId(1499);
+        let caps = stream_caps(task_id);
+        let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
+        let payload: Vec<u8> = (0u8..=255).cycle().take(20_000).collect();
+        vfs.write(task_id, &caps, 0, fd, &payload).expect("payload");
+        let name = spill_path_for(path);
+        assert_eq!(vfs.publish_commit(), Ok(()), "the device-held tree commits");
+
+        // Refuse the next container write, then unlink. The unlink's commit
+        // fails, so it must not have destroyed the payload the last-good
+        // container still names.
+        CONTAINER_WRITE_REFUSED.with(|r| r.set(true));
+        let unlink_result = vfs.unlink(path);
+        CONTAINER_WRITE_REFUSED.with(|r| r.set(false));
+        assert!(unlink_result.is_err(), "the refused commit must fail the unlink");
+
+        assert_eq!(
+            memory_file_len(&name),
+            Some(payload.len() as u64),
+            "a refused unlink must not delete the device-held backing payload"
         );
     }
 
