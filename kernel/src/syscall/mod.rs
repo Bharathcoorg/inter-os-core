@@ -1407,6 +1407,7 @@ pub fn sys_fs_open(
             FsError::FileNotFound => SyscallResult::FileNotFound,
             FsError::IsADirectory => SyscallResult::IsADirectory,
             FsError::ReadOnlyFileSystem => SyscallResult::ReadOnlyFs,
+            FsError::PersistenceUnavailable => SyscallResult::DeviceError,
             FsError::IntegrityViolation => SyscallResult::IntegrityViolation,
             _ => SyscallResult::InvalidArguments,
         })
@@ -1490,6 +1491,7 @@ pub fn sys_fs_write(
         .map_err(|e| match e {
             FsError::CapabilityError(_) | FsError::PermissionDenied => SyscallResult::PermissionDenied,
             FsError::ReadOnlyFileSystem => SyscallResult::ReadOnlyFs,
+            FsError::PersistenceUnavailable => SyscallResult::DeviceError,
             FsError::InvalidFd => SyscallResult::InvalidFd,
             FsError::IsADirectory => SyscallResult::IsADirectory,
             _ => SyscallResult::InvalidArguments,
@@ -1628,6 +1630,7 @@ pub fn sys_fs_unlink(cap_slot: usize, path: &str) -> Result<(), SyscallResult> {
             FsError::CapabilityError(_) | FsError::PermissionDenied => SyscallResult::PermissionDenied,
             FsError::FileNotFound => SyscallResult::FileNotFound,
             FsError::ReadOnlyFileSystem => SyscallResult::ReadOnlyFs,
+            FsError::PersistenceUnavailable => SyscallResult::DeviceError,
             FsError::IntegrityViolation => SyscallResult::IntegrityViolation,
             _ => SyscallResult::InvalidArguments,
         })?;
@@ -1652,11 +1655,27 @@ pub fn sys_fs_mkdir(cap_slot: usize, path: &str) -> Result<(), SyscallResult> {
             FsError::CapabilityError(_) | FsError::PermissionDenied => SyscallResult::PermissionDenied,
             FsError::FileNotFound => SyscallResult::FileNotFound,
             FsError::ReadOnlyFileSystem => SyscallResult::ReadOnlyFs,
+            FsError::PersistenceUnavailable => SyscallResult::DeviceError,
             FsError::IntegrityViolation => SyscallResult::IntegrityViolation,
             _ => SyscallResult::InvalidArguments,
         })?;
-    let _ = vfs.sync();
-    Ok(())
+    match vfs.sync() {
+        Ok(()) => Ok(()),
+        // WHY tolerate NotDurable: a device-less boot is RAM-only by design
+        // (the VFS's publish_mutation already tolerates it) and the directory
+        // exists in RAM. Failing the syscall for an unbound disk would break
+        // the device-less boot path; a real PersistenceUnavailable still
+        // returns DeviceError below.
+        Err(FsError::NotDurable) => Ok(()),
+        Err(e) => return Err(match e {
+            FsError::CapabilityError(_) | FsError::PermissionDenied => SyscallResult::PermissionDenied,
+            FsError::FileNotFound => SyscallResult::FileNotFound,
+            FsError::ReadOnlyFileSystem => SyscallResult::ReadOnlyFs,
+            FsError::PersistenceUnavailable => SyscallResult::DeviceError,
+            FsError::IntegrityViolation => SyscallResult::IntegrityViolation,
+            _ => SyscallResult::InvalidArguments,
+        }),
+    }
 }
 
 /// Maps artifact-lifecycle filesystem failures onto the stable syscall ABI.
@@ -1666,6 +1685,7 @@ fn map_artifact_fs_error(error: FsError) -> SyscallResult {
         FsError::FileNotFound => SyscallResult::FileNotFound,
         FsError::InvalidFd => SyscallResult::InvalidFd,
         FsError::ReadOnlyFileSystem => SyscallResult::ReadOnlyFs,
+        FsError::PersistenceUnavailable => SyscallResult::DeviceError,
         FsError::IntegrityViolation => SyscallResult::IntegrityViolation,
         _ => SyscallResult::InvalidArguments,
     }

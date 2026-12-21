@@ -334,6 +334,11 @@ pub enum FsError {
     /// still succeeds, so a device-less boot keeps a working filesystem and
     /// says out loud that it is RAM-only.
     NotDurable,
+    /// A payload could not be written to the block store (for example the
+    /// data disk is full), so the commit cannot be made durable. This may be
+    /// transient: the caller can retry after space frees, and the filesystem
+    /// must not latch itself read-only for the rest of the boot.
+    PersistenceUnavailable,
 }
 
 /// The block-store operations the VFS uses for the payloads that are too
@@ -1308,7 +1313,7 @@ impl Vfs {
         let norm = normalize_path(path);
         if norm == "/" { return Err(FsError::InvalidPath); }
         let inode_id = self.path_to_inode.get(&norm).copied().ok_or(FsError::FileNotFound)?;
-        let inode = self.inodes.get(&inode_id).ok_or(FsError::FileNotFound)?;
+        let inode = self.inodes.get(&inode_id).cloned().ok_or(FsError::FileNotFound)?;
         if inode.file_type != FileType::Directory { return Err(FsError::NotADirectory); }
         if !inode.children.is_empty() { return Err(FsError::DirectoryNotEmpty); }
 
@@ -1316,8 +1321,22 @@ impl Vfs {
         self.inodes.remove(&inode_id);
         self.rebuild_children();
         self.bump_metadata_generation();
-        let _ = self.persist_metadata_snapshot();
-        Ok(())
+        match self.persist_metadata_snapshot() {
+            Ok(()) => Ok(()),
+            // WHY a full/unclearable tree keeps the RAM removal: rolling back
+            // every deletion would make an over-budget tree undeletable, so
+            // deletions accumulate until the tree fits and the next commit
+            // succeeds. The caller sees the error and the removal is real in
+            // RAM. WHY other errors roll back: a corruption/refusal that the
+            // caller cannot fix by deleting must not silently apply.
+            Err(FsError::PersistenceUnavailable) => Err(FsError::PersistenceUnavailable),
+            Err(other) => {
+                self.inodes.insert(inode_id, inode);
+                self.path_to_inode.insert(norm, inode_id);
+                self.rebuild_children();
+                Err(other)
+            }
+        }
     }
 
     /// Atomically renames a regular file or empty directory within the VFS.
@@ -3110,13 +3129,16 @@ impl Vfs {
             }
             self.rebuild_children();
             self.bump_metadata_generation();
-            if self.persist_metadata_snapshot().is_err() {
-                self.hard_links.insert(norm, inode_id);
-                self.inodes.insert(inode_id, previous);
-                self.rebuild_children();
-                return Err(FsError::IntegrityViolation);
+            match self.persist_metadata_snapshot() {
+                Ok(()) => return Ok(()),
+                Err(FsError::PersistenceUnavailable) => return Err(FsError::PersistenceUnavailable),
+                Err(other) => {
+                    self.hard_links.insert(norm, inode_id);
+                    self.inodes.insert(inode_id, previous);
+                    self.rebuild_children();
+                    return Err(other);
+                }
             }
-            return Ok(());
         }
 
         let inode_id = self.path_to_inode.get(&norm).copied().ok_or(FsError::FileNotFound)?;
@@ -3148,13 +3170,16 @@ impl Vfs {
         self.bump_data_generation();
         self.bump_metadata_generation();
 
-        if self.persist_metadata_snapshot().is_err() {
-            self.path_to_inode.insert(norm, inode_id);
-            self.inodes.insert(inode_id, previous);
-            self.rebuild_children();
-            return Err(FsError::IntegrityViolation);
+        match self.persist_metadata_snapshot() {
+            Ok(()) => Ok(()),
+            Err(FsError::PersistenceUnavailable) => Err(FsError::PersistenceUnavailable),
+            Err(other) => {
+                self.path_to_inode.insert(norm, inode_id);
+                self.inodes.insert(inode_id, previous);
+                self.rebuild_children();
+                Err(other)
+            }
         }
-        Ok(())
     }
 
     pub fn unlink_for_task(
@@ -3227,10 +3252,23 @@ impl Vfs {
         // M9: a new directory is an entry in its parent, so the parent's write
         // bit is the authority for creating it.
         self.enforce_mode(task_id, parent_inode, true)?;
+        let existed = self.path_to_inode.contains_key(&normalized);
         let id = self.mkdir(&normalized);
         self.bump_metadata_generation();
-        let _ = self.persist_metadata_snapshot();
-        Ok(id)
+        match self.persist_metadata_snapshot() {
+            Ok(()) => Ok(id),
+            Err(err) => {
+                // WHY roll back a newly created directory: reporting success
+                // for one that is not durable would vanish on reboot. If the
+                // path already existed, its id is not ours to remove.
+                if !existed {
+                    self.inodes.remove(&id);
+                    self.path_to_inode.remove(&normalized);
+                    self.rebuild_children();
+                }
+                Err(err)
+            }
+        }
     }
 
     pub fn chmod(&mut self, task_caps: &CapabilityTable, _cap_slot: usize, path: &str, mode: u16) -> Result<(), FsError> {
@@ -4216,7 +4254,12 @@ pub fn read_file_for_task(
             return Err(FsError::ReadOnlyFileSystem);
         }
         let result = self.publish_commit_attempt();
-        if result.is_err() && result != Err(FsError::NotDurable) {
+        if result.is_err()
+            && result != Err(FsError::NotDurable)
+            && result != Err(FsError::PersistenceUnavailable)
+            && result != Err(FsError::IntegrityViolation)
+            && result != Err(FsError::TableFull)
+        {
             self.latch_persistence_unavailable();
         }
         result
@@ -4251,10 +4294,15 @@ pub fn read_file_for_task(
         if !data_dirty && !meta_dirty {
             return Ok(());
         }
-        // The payloads that do not fit an entry are written to the block store
-        // first, so the container never records a payload the store does not
-        // hold yet.
-        let spilled = self.store_spilled_payloads();
+        // PLAN the external payloads without writing them, then encode BOTH
+        // halves. Only after both encodings succeed are any payloads written,
+        // so an encode failure (budget, metadata overflow, un-spillable
+        // payload) cannot leave new bytes under the names the previous
+        // container still references. WHY: spilling first and encoding
+        // second let a failed commit clobber a payload the last-good tree
+        // still needed.
+        let spill_plan = self.plan_spilled_payloads()?;
+        let spill_names: Vec<String> = spill_plan.iter().map(|(name, _)| name.clone()).collect();
 
         let capacity = COMMIT_HEADER_LEN + METADATA_SNAPSHOT_LIMIT + DATA_SNAPSHOT_LIMIT;
         let mut plain = Vec::new();
@@ -4269,11 +4317,19 @@ pub fn read_file_for_task(
         let data_start = COMMIT_HEADER_LEN + meta_len;
         let data_len = self.encode_data_snapshot_with(
             &mut plain[data_start..data_start + DATA_SNAPSHOT_LIMIT],
-            &spilled,
-        );
+            &spill_names,
+        )?;
         let total = data_start + data_len;
         plain[..4].copy_from_slice(COMMIT_MAGIC);
         plain[4..COMMIT_HEADER_LEN].copy_from_slice(&(meta_len as u32).to_le_bytes());
+
+        // Both halves are encoded and name the planned payloads. Only now
+        // write them, so the journal and container never name a payload that
+        // is not down. WHY the split: a spill write that fails after earlier
+        // new spills were written can still clobber old bytes (generation-
+        // named spills are the follow-up that removes even that); an encode
+        // failure cannot, which is the ordering this change fixes.
+        self.write_spilled_payloads(&spill_plan)?;
 
         // The legacy journal keeps the data half alone, for a restore that finds
         // no container. It is written before the commit point, so a reset here
@@ -4317,9 +4373,17 @@ pub fn read_file_for_task(
     /// snapshot marks as external only what a restore can read back. The
     /// refusal is reported: a file that cannot be persisted must not look
     /// persisted.
-    fn store_spilled_payloads(&self) -> Vec<String> {
-        let mut stored = Vec::new();
-        for inode in self.inodes.values() {
+    /// Plans the payloads that must live in the block store, without writing
+    /// them. Returns the spill name and the owning inode for every regular
+    /// persistent payload larger than [`SNAPSHOT_FILE_LIMIT`].
+    ///
+    /// WHY a separate plan: the commit has to encode both halves before it
+    /// writes anything, and the encoder needs the set of external payloads.
+    /// Planning first lets it do that without clobbering a payload the
+    /// previous container still references.
+    fn plan_spilled_payloads(&self) -> Result<Vec<(String, InodeId)>, FsError> {
+        let mut plan = Vec::new();
+        for (id, inode) in &self.inodes {
             if inode.file_type != FileType::RegularFile || !is_persistent_data_path(&inode.path) {
                 continue;
             }
@@ -4329,31 +4393,62 @@ pub fn read_file_for_task(
             }
             if data.len() > SPILL_FILE_LIMIT {
                 crate::serial_println!(
-                    "[VFS PERSIST] {} is {} bytes, above the {}-byte ceiling the kernel heap allows; it does not survive a reboot",
+                    "[VFS PERSIST] {} is {} bytes, above the {}-byte ceiling the kernel heap allows; the commit must not report success",
                     inode.path,
                     data.len(),
                     SPILL_FILE_LIMIT
                 );
-                continue;
+                // WHY fail rather than skip: the file exists in RAM and the
+                // caller was told its write landed. Omitting it would silently
+                // lose it on reboot while the commit reported a complete tree.
+                return Err(FsError::PersistenceUnavailable);
             }
-            let name = spill_path_for(&inode.path);
-            if self.spill_payload(&name, data) {
+            plan.push((spill_path_for(&inode.path), *id));
+        }
+        Ok(plan)
+    }
+
+    /// Writes planned payloads and verifies each published length.
+    ///
+    /// WHY the length check: the published length is the commit point, so a
+    /// short spill must not be named by the snapshot.
+    fn write_spilled_payloads(&self, plan: &[(String, InodeId)]) -> Result<(), FsError> {
+        for (name, id) in plan {
+            let inode = self.inodes.get(id).ok_or(FsError::IntegrityViolation)?;
+            if self.spill_payload(name, inode.data.as_slice()) {
                 crate::serial_println!(
                     "[VFS PERSIST] Spilled {} ({} bytes) to {}",
                     inode.path,
-                    data.len(),
+                    inode.data.len(),
                     name
                 );
-                stored.push(name);
             } else {
                 crate::serial_println!(
-                    "[VFS PERSIST] Spill failed for {} ({} bytes); the payload does not survive a reboot",
+                    "[VFS PERSIST] Spill failed for {} ({} bytes); the commit must not report success",
                     inode.path,
-                    data.len()
+                    inode.data.len()
                 );
+                // WHY fail the whole commit: a payload that exists in RAM but
+                // not in the snapshot would silently vanish on reboot while
+                // the caller was told its write succeeded. Refusing the commit
+                // is fail-closed and not latched, so a full disk that later
+                // frees space can be retried.
+                return Err(FsError::PersistenceUnavailable);
             }
         }
-        stored
+        Ok(())
+    }
+
+    /// Writes every oversized payload to the block store and returns the
+    /// names it actually wrote.
+    ///
+    /// WHY this still exists: callers and tests that want the write-and-list
+    /// in one step use it. The commit path plans, encodes, and then writes, so
+    /// an encode failure cannot clobber a payload.
+    fn store_spilled_payloads(&self) -> Result<Vec<String>, FsError> {
+        let plan = self.plan_spilled_payloads()?;
+        self.write_spilled_payloads(&plan)?;
+        Ok(plan.into_iter().map(|(name, _)| name).collect())
     }
 
     /// Writes a payload to the block store and reports whether the whole of
@@ -4391,7 +4486,7 @@ pub fn read_file_for_task(
     /// Used by the snapshot tests, which encode a tree the block store cannot
     /// hold; the save path calls [`Self::encode_data_snapshot_with`].
     #[cfg(test)]
-    fn encode_data_snapshot(&self, buf: &mut [u8]) -> usize {
+    fn encode_data_snapshot(&self, buf: &mut [u8]) -> Result<usize, FsError> {
         self.encode_data_snapshot_with(buf, &[])
     }
 
@@ -4403,8 +4498,14 @@ pub fn read_file_for_task(
     /// A payload larger than [`SNAPSHOT_FILE_LIMIT`] is either named as
     /// external (when the store holds it) or skipped whole; entries are only
     /// committed once their complete header and payload fit.
-    fn encode_data_snapshot_with(&self, buf: &mut [u8], spilled: &[String]) -> usize {
-        if buf.len() < 6 { return 0; }
+    fn encode_data_snapshot_with(
+        &self,
+        buf: &mut [u8],
+        spilled: &[String],
+    ) -> Result<usize, FsError> {
+        if buf.len() < 6 {
+            return Err(FsError::TableFull);
+        }
         buf[..4].copy_from_slice(b"DTA1");
         let mut pos=6usize;
         let mut count=0u16;
@@ -4417,8 +4518,12 @@ pub fn read_file_for_task(
             let path=inode.path.as_bytes();
             let data=inode.data.as_slice();
             if inode.block_backed {
-                if path.len() > 255 { continue; }
-                if pos + 2 + path.len() + 4 > buf.len() { break; }
+                if path.len() > MAX_PATH_LEN {
+                    return Err(FsError::PersistenceUnavailable);
+                }
+                if pos + 2 + path.len() + 4 > buf.len() {
+                    return Err(FsError::PersistenceUnavailable);
+                }
                 buf[pos..pos+2].copy_from_slice(&(path.len() as u16).to_le_bytes()); pos+=2;
                 buf[pos..pos+path.len()].copy_from_slice(path); pos+=path.len();
                 // WHY the encoded length is zero and not `inode.size`: the
@@ -4436,18 +4541,35 @@ pub fn read_file_for_task(
                 continue;
             }
             // A size that no bytes back is a record from a boot that lost the
-            // payload; persisting it again would keep the lie alive.
-            if data.is_empty() && inode.size > 0 { continue; }
-            if path.len()>255 { continue; }
+            // payload. Publishing it would either drop the file or write a
+            // size the bytes do not support; refusing the commit is the
+            // fail-closed answer.
+            if data.is_empty() && inode.size > 0 {
+                return Err(FsError::IntegrityViolation);
+            }
+            if path.len() > MAX_PATH_LEN {
+                return Err(FsError::PersistenceUnavailable);
+            }
             if data.len()>SNAPSHOT_FILE_LIMIT {
                 let name = spill_path_for(&inode.path);
-                if !spilled.iter().any(|s| s == &name) { continue; }
+                if !spilled.iter().any(|s| s == &name) {
+                    // WHY fail: the payload is too large for an inline entry
+                    // and the caller did not spill it. Emitting the entry
+                    // without the bytes, or omitting the file, would both
+                    // leave the commit describing a tree that is not the one
+                    // in RAM.
+                    return Err(FsError::PersistenceUnavailable);
+                }
                 // WHY the length is bounded here: the entry's top bit is the
                 // flag that says "the bytes live in the block store", so a
                 // length that reaches it would be read back as a payload of
                 // the wrong size.
-                if data.len() > 0x7FFF_FFFFusize { continue; }
-                if pos + 2 + path.len() + 4 > buf.len() { break; }
+                if data.len() > 0x7FFF_FFFFusize {
+                    return Err(FsError::PersistenceUnavailable);
+                }
+                if pos + 2 + path.len() + 4 > buf.len() {
+                    return Err(FsError::PersistenceUnavailable);
+                }
                 buf[pos..pos+2].copy_from_slice(&(path.len() as u16).to_le_bytes()); pos+=2;
                 buf[pos..pos+path.len()].copy_from_slice(path); pos+=path.len();
                 let marked = (data.len() as u32) | DATA_ENTRY_EXTERNAL;
@@ -4455,7 +4577,15 @@ pub fn read_file_for_task(
                 count=count.saturating_add(1);
                 continue;
             }
-            if pos + 2 + path.len() + 4 + data.len() > buf.len() { break; }
+            if pos + 2 + path.len() + 4 + data.len() > buf.len() {
+                // WHY fail rather than break: a full window used to end the
+                // loop early, so the committed container described a tree with
+                // a deterministic suffix of files missing while reporting
+                // success. A commit that cannot represent the whole tree must
+                // fail; the caller can retry once space is available or a
+                // higher layer can spill the payloads.
+                return Err(FsError::PersistenceUnavailable);
+            }
             buf[pos..pos+2].copy_from_slice(&(path.len() as u16).to_le_bytes()); pos+=2;
             buf[pos..pos+path.len()].copy_from_slice(path); pos+=path.len();
             buf[pos..pos+4].copy_from_slice(&(data.len() as u32).to_le_bytes()); pos+=4;
@@ -4463,7 +4593,7 @@ pub fn read_file_for_task(
             count=count.saturating_add(1);
         }
         buf[4..6].copy_from_slice(&count.to_le_bytes());
-        pos
+        Ok(pos)
     }
 
     /// Persists the mutable /data inode tree together with the payloads it names.
@@ -4501,9 +4631,26 @@ pub fn read_file_for_task(
                 continue;
             }
             let path = inode.path.as_bytes();
-            if path.len() > 255 || pos + 8 + 1 + 2 + path.len() + 4 + 32 + 4 + 4 + 2 + 2 + 24 > buf.len() { continue; }
+            let kind = match inode.file_type {
+                FileType::Directory => 1u8,
+                FileType::RegularFile => 2u8,
+                // WHY this is an error and not a skip: the record header
+                // already carries the inode id, and a skipped record would
+                // leave a hole in the count while later records still
+                // encode. A persistent path that is neither a directory nor
+                // a regular file cannot be represented faithfully.
+                _ => return Err(FsError::TableFull),
+            };
+            if path.len() > MAX_PATH_LEN
+                || pos + 8 + 1 + 2 + path.len() + 4 + 32 + 4 + 4 + 2 + 2 + 24 > buf.len()
+            {
+                // WHY fail rather than continue: a partial metadata half
+                // published as a complete tree is the same silent drop this
+                // encoder is being changed to prevent. The count is written
+                // only after the loop, so refusing here publishes nothing.
+                return Err(FsError::PersistenceUnavailable);
+            }
             buf[pos..pos + 8].copy_from_slice(&inode.id.0.to_le_bytes()); pos += 8;
-            let kind = match inode.file_type { FileType::Directory => 1u8, FileType::RegularFile => 2u8, _ => continue };
             buf[pos] = kind; pos += 1;
             buf[pos..pos + 2].copy_from_slice(&(path.len() as u16).to_le_bytes()); pos += 2;
             buf[pos..pos + path.len()].copy_from_slice(path); pos += path.len();
@@ -4520,7 +4667,9 @@ pub fn read_file_for_task(
         }
         for (alias, inode_id) in &self.hard_links {
             let path = alias.as_bytes();
-            if path.len() > 255 || pos + 11 + path.len() > buf.len() { continue; }
+            if path.len() > MAX_PATH_LEN || pos + 11 + path.len() > buf.len() {
+                return Err(FsError::PersistenceUnavailable);
+            }
             buf[pos..pos+8].copy_from_slice(&inode_id.0.to_le_bytes()); pos += 8;
             buf[pos] = 3; pos += 1;
             buf[pos..pos+2].copy_from_slice(&(path.len() as u16).to_le_bytes()); pos += 2;
@@ -4532,8 +4681,8 @@ pub fn read_file_for_task(
             if artifact.status != ArtifactStatus::Published { continue; }
             let path = inode.path.as_bytes();
             let backing = inode.payload_storage_path.as_bytes();
-            if path.len() > 255
-                || backing.len() > 255
+            if path.len() > MAX_PATH_LEN
+                || backing.len() > MAX_PATH_LEN
                 || !backing.starts_with(ARTIFACT_SPILL_PREFIX.as_bytes())
             {
                 // WHY the encoding fails here: an artifact whose envelope
@@ -4543,7 +4692,7 @@ pub fn read_file_for_task(
                 return Err(FsError::IntegrityViolation);
             }
             if pos + 8 + 1 + 1 + 8 + 8 + 32 + 2 + backing.len() + 2 + path.len() > buf.len() {
-                return Err(FsError::TableFull);
+                return Err(FsError::PersistenceUnavailable);
             }
             buf[pos..pos + 8].copy_from_slice(&inode.id.0.to_le_bytes()); pos += 8;
             // Record kind 4 identifies the artifact envelope. The lifecycle
@@ -6462,7 +6611,8 @@ mod tests {
         let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
         let metadata_len = source.encode_metadata_snapshot(&mut metadata).expect("the metadata snapshot encodes");
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
-        let data_len = source.encode_data_snapshot(&mut data);
+        let data_len = source.encode_data_snapshot(&mut data)
+            .expect("the tree fits the snapshot");
         assert_eq!(&metadata[..4], b"IVM3");
         assert_eq!(&data[..4], b"DTA1");
         assert!(metadata_len > 6, "the /storage directory must be persisted");
@@ -6516,12 +6666,13 @@ mod tests {
         }
         source.create_file("/storage/photos/screenshot_536730.ppm", &payload, false);
 
-        let spilled = source.store_spilled_payloads();
+        let spilled = source.store_spilled_payloads().expect("spill store should accept the payload");
         assert_eq!(spilled.len(), 1, "a 2.9 MiB payload is spilled, not dropped");
 
         // The snapshot still fits: it names the payload, it does not carry it.
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
-        let len = source.encode_data_snapshot_with(&mut data, &spilled);
+        let len = source.encode_data_snapshot_with(&mut data, &spilled)
+            .expect("the spilled tree fits the snapshot");
         assert!(len <= DATA_SNAPSHOT_LIMIT, "the snapshot still fits ({} bytes)", len);
         assert!(
             len < 6 + 2 + 48 + 4,
@@ -6549,7 +6700,7 @@ mod tests {
         source.create_file("/storage/downloads/at_limit.bin", &at_limit, false);
         source.create_file("/storage/downloads/over_limit.bin", &over_limit, false);
 
-        let spilled = source.store_spilled_payloads();
+        let spilled = source.store_spilled_payloads().expect("spill store should accept the payload");
         assert!(
             !spilled.contains(&spill_path_for("/storage/downloads/at_limit.bin")),
             "a payload that exactly fills an entry travels inside the snapshot"
@@ -6560,7 +6711,8 @@ mod tests {
         );
 
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
-        let len = source.encode_data_snapshot_with(&mut data, &spilled);
+        let len = source.encode_data_snapshot_with(&mut data, &spilled)
+            .expect("the spilled tree fits the snapshot");
         let mut restored = Vfs::with_spill_store(memory_store());
         restored.decode_data_snapshot_with(&data[..len], len, memory_store());
 
@@ -6575,38 +6727,69 @@ mod tests {
     }
 
     #[test]
-    fn vfs_a_payload_at_the_spill_ceiling_is_spilled_and_one_above_it_is_refused() {
+    fn vfs_a_payload_at_the_spill_ceiling_is_spilled_and_one_above_it_fails_the_commit() {
         let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.test_backing_device.set(Some(true));
         vfs.mkdir("/storage");
         vfs.mkdir("/storage/downloads");
         let at_limit = alloc::vec![0xA5u8; SPILL_FILE_LIMIT];
-        let over_limit = alloc::vec![0x5Au8; SPILL_FILE_LIMIT + 1];
         vfs.create_file("/storage/downloads/at_ceiling.bin", &at_limit, false);
-        vfs.create_file("/storage/downloads/above_ceiling.bin", &over_limit, false);
 
-        let spilled = vfs.store_spilled_payloads();
+        let spilled = vfs.store_spilled_payloads().expect("the at-ceiling payload is spillable");
         assert!(
             spilled.contains(&spill_path_for("/storage/downloads/at_ceiling.bin")),
             "a payload exactly at the ceiling is spilled"
         );
-        assert!(
-            !spilled.contains(&spill_path_for("/storage/downloads/above_ceiling.bin")),
-            "a payload above the ceiling is refused, not silently dropped"
-        );
-
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
-        let len = vfs.encode_data_snapshot_with(&mut data, &spilled);
+        let len = vfs
+            .encode_data_snapshot_with(&mut data, &spilled)
+            .expect("the at-ceiling tree encodes");
         let mut restored = Vfs::with_spill_store(memory_store());
         restored.decode_data_snapshot_with(&data[..len], len, memory_store());
         let at = restored
             .lookup("/storage/downloads/at_ceiling.bin")
             .expect("the payload at the ceiling is restored");
         assert_eq!(restored.inodes[&at].data.as_slice(), at_limit.as_slice());
-        assert_eq!(
-            restored.lookup("/storage/downloads/above_ceiling.bin"),
-            None,
-            "a payload the ceiling refuses must not come back as a 0-byte file"
+
+        // A payload above the ceiling cannot be represented. The commit must
+        // refuse rather than publish a tree that silently omits it.
+        vfs.create_file(
+            "/storage/downloads/above_ceiling.bin",
+            &alloc::vec![0x5Au8; SPILL_FILE_LIMIT + 1],
+            false,
         );
+        assert_eq!(
+            vfs.store_spilled_payloads(),
+            Err(FsError::PersistenceUnavailable),
+            "a payload above the ceiling must refuse the commit, not be dropped"
+        );
+        assert_eq!(
+            vfs.publish_commit(),
+            Err(FsError::PersistenceUnavailable),
+            "the commit must fail closed when a payload cannot be persisted"
+        );
+    }
+
+    #[test]
+    fn vfs_a_failed_spill_fails_the_commit_without_latching_read_only() {
+        let mut vfs = Vfs::with_spill_store(failing_spill_store());
+        vfs.test_backing_device.set(Some(true));
+        vfs.mkdir("/storage");
+        let payload_len = SNAPSHOT_FILE_LIMIT + (SPILL_FILE_LIMIT - SNAPSHOT_FILE_LIMIT) / 2;
+        let payload = alloc::vec![0x5Au8; payload_len];
+        vfs.create_file("/storage/big.bin", &payload, false);
+
+        assert_eq!(
+            vfs.publish_commit(),
+            Err(FsError::PersistenceUnavailable),
+            "a failed spill must fail the commit instead of silently omitting the payload"
+        );
+        assert!(
+            !vfs.persist_unavailable.get(),
+            "a transient spill failure must not latch the filesystem read-only"
+        );
+        // It retries on the next commit rather than answering ReadOnlyFileSystem.
+        assert_eq!(vfs.publish_commit(), Err(FsError::PersistenceUnavailable));
     }
 
     #[test]
@@ -6623,10 +6806,10 @@ mod tests {
         let first = alloc::vec![0x11u8; 1024 * 1024];
         let second = alloc::vec![0x22u8; 1024 * 1024];
         source.create_file("/storage/photos/shot.ppm", &first, false);
-        assert_eq!(source.store_spilled_payloads().len(), 1, "the payload is spilled");
+        assert_eq!(source.store_spilled_payloads().expect("spill store should accept the payload").len(), 1, "the payload is spilled");
 
         source.create_file("/storage/photos/shot.ppm", &second, false);
-        assert_eq!(source.store_spilled_payloads().len(), 1, "the payload is spilled again");
+        assert_eq!(source.store_spilled_payloads().expect("spill store should accept the payload").len(), 1, "the payload is spilled again");
 
         let name = spill_path_for("/storage/photos/shot.ppm");
         let mut stored = alloc::vec![0u8; 1024 * 1024];
@@ -6648,7 +6831,7 @@ mod tests {
             &alloc::vec![0x3Cu8; 3 * 1024 * 1024],
             false,
         );
-        let spilled = vfs.store_spilled_payloads();
+        let spilled = vfs.store_spilled_payloads().expect("spill store should accept the payload");
         assert_eq!(spilled.len(), 1);
         let name = spilled[0].clone();
         assert!(memory_file_len(&name).is_some(), "the payload reached the block store");
@@ -6671,7 +6854,7 @@ mod tests {
             &alloc::vec![0x42u8; 3 * 1024 * 1024],
             false,
         );
-        let spilled = vfs.store_spilled_payloads();
+        let spilled = vfs.store_spilled_payloads().expect("spill store should accept the payload");
         assert_eq!(spilled.len(), 1);
         let name = spilled[0].clone();
         assert!(memory_file_len(&name).is_some());
@@ -6707,7 +6890,7 @@ mod tests {
             &alloc::vec![0x9Eu8; 2 * 1024 * 1024],
             false,
         );
-        let spilled = vfs.store_spilled_payloads();
+        let spilled = vfs.store_spilled_payloads().expect("spill store should accept the payload");
         assert_eq!(spilled.len(), 1);
         let name = spilled[0].clone();
         assert!(memory_file_len(&name).is_some());
@@ -6819,7 +7002,7 @@ mod tests {
         // A persist has no resident payload to write for this inode: the bytes
         // are already on the device.
         assert!(
-            vfs.store_spilled_payloads().is_empty(),
+            vfs.store_spilled_payloads().expect("spill store should accept the payload").is_empty(),
             "a device-held file must not be re-written wholesale on every persist"
         );
     }
@@ -6844,10 +7027,11 @@ mod tests {
             written += source.write(task_id, &caps, 0, fd, &chunk).expect("chunk");
         }
 
-        let spilled = source.store_spilled_payloads();
+        let spilled = source.store_spilled_payloads().expect("spill store should accept the payload");
         assert!(spilled.is_empty(), "nothing is spilled for a file the kernel never held");
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
-        let len = source.encode_data_snapshot_with(&mut data, &spilled);
+        let len = source.encode_data_snapshot_with(&mut data, &spilled)
+            .expect("the spilled tree fits the snapshot");
         let path = b"/data/models/.staging/gemma-tiny.gguf";
         assert_eq!(
             len,
@@ -7050,6 +7234,32 @@ mod tests {
         SpillStore {
             read_at: short_read_at,
             write: base.write,
+            file_len: base.file_len,
+            remove: base.remove,
+            reserve: base.reserve,
+            write_at: base.write_at,
+            truncate: base.truncate,
+            journal: base.journal,
+            seal: base.seal,
+            open: base.open,
+        }
+    }
+
+    /// A store that refuses writes to the spill namespace but still accepts the
+    /// commit container, simulating a data disk that is full for spill files.
+    fn failing_spill_write(name: &str, data: &[u8]) -> bool {
+        if name.starts_with(SPILL_PREFIX) {
+            false
+        } else {
+            memory_write(name, data)
+        }
+    }
+
+    fn failing_spill_store() -> SpillStore {
+        let base = memory_store();
+        SpillStore {
+            write: failing_spill_write,
+            read_at: base.read_at,
             file_len: base.file_len,
             remove: base.remove,
             reserve: base.reserve,
@@ -8249,7 +8459,7 @@ mod tests {
     }
 
     #[test]
-    fn vfs_storage_snapshot_skips_oversize_file_without_truncating() {
+    fn vfs_the_encoder_refuses_to_omit_an_oversize_file() {
         let mut source = Vfs::new();
         source.mkdir("/storage");
         source.mkdir("/storage/downloads");
@@ -8261,19 +8471,14 @@ mod tests {
         source.create_file("/storage/downloads/c_small.bin", &small_after, false);
 
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
-        let len = source.encode_data_snapshot(&mut data);
-        assert_eq!(u16::from_le_bytes([data[4], data[5]]), 2, "only the two in-limit files are encoded");
-
-        let mut restored = Vfs::new();
-        restored.decode_data_snapshot(&data[..len], len);
-        assert_eq!(restored.lookup("/storage/downloads/b_oversize.bin"), None, "oversize file must be absent, not truncated");
-        let before = restored.lookup("/storage/downloads/a_small.bin").expect("small file before skipped entry");
-        assert_eq!(restored.inodes[&before].data.as_slice(), small_before.as_slice());
-        let after = restored.lookup("/storage/downloads/c_small.bin").expect("small file after skipped entry");
-        assert_eq!(restored.inodes[&after].data.as_slice(), small_after.as_slice());
-        for inode in restored.inodes.values() {
-            assert_ne!(inode.size, SNAPSHOT_FILE_LIMIT, "no snapshot entry may be truncated to the limit");
-        }
+        assert!(
+            source.encode_data_snapshot(&mut data).is_err(),
+            "the encoder must not publish a tree that omits the oversized file"
+        );
+        // WHY the small files are not asserted as present: a snapshot is one
+        // atomic container. Refusing the whole tree is the point; publishing
+        // the small ones and dropping the oversized one would be the silent
+        // truncation this test now prohibits.
     }
 
     #[test]
@@ -8288,12 +8493,13 @@ mod tests {
         let large = alloc::vec![0x5Au8; SNAPSHOT_FILE_LIMIT + 4096];
         source.create_file("/storage/downloads/big.wav", &large, false);
 
-        let spilled = source.store_spilled_payloads();
+        let spilled = source.store_spilled_payloads().expect("spill store should accept the payload");
         assert_eq!(spilled.len(), 1, "the oversized payload is spilled");
         assert_eq!(spilled[0], spill_path_for("/storage/downloads/big.wav"));
 
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
-        let len = source.encode_data_snapshot_with(&mut data, &spilled);
+        let len = source.encode_data_snapshot_with(&mut data, &spilled)
+            .expect("the spilled tree fits the snapshot");
         assert_eq!(u16::from_le_bytes([data[4], data[5]]), 1, "the spilled payload is recorded once");
         assert!(
             len < 6 + 2 + 32 + 4 + 16,
@@ -8321,7 +8527,8 @@ mod tests {
         // that is not there.
         let names = alloc::vec![spill_path_for("/storage/downloads/gone.bin")];
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
-        let len = source.encode_data_snapshot_with(&mut data, &names);
+        let len = source.encode_data_snapshot_with(&mut data, &names)
+            .expect("the caller-supplied spill list encodes");
 
         let mut restored = Vfs::with_spill_store(memory_store());
         restored.decode_data_snapshot_with(&data[..len], len, memory_store());
@@ -8410,7 +8617,8 @@ mod tests {
         let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
         let metadata_len = source.encode_metadata_snapshot(&mut metadata).expect("the metadata snapshot encodes");
         let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
-        let data_len = source.encode_data_snapshot(&mut data);
+        let data_len = source.encode_data_snapshot(&mut data)
+            .expect("the tree fits the snapshot");
 
         let mut restored = Vfs::new();
         restored.decode_metadata_snapshot(&metadata[..metadata_len], metadata_len, 3);
@@ -8422,44 +8630,296 @@ mod tests {
     }
 
     #[test]
-    fn vfs_snapshot_budget_exhaustion_is_deterministic_and_whole_file() {
-        let mut source = Vfs::new();
+    fn vfs_a_full_data_snapshot_budget_fails_the_commit_and_keeps_the_last_good_container() {
+        let mut source = Vfs::with_spill_store(memory_store());
+        source.test_backing_device.set(Some(true));
         source.mkdir("/storage");
         source.mkdir("/storage/downloads");
-        let file_count = 8usize;
-        for i in 0..file_count {
-            let path = alloc::format!("/storage/downloads/chunk{}.bin", i);
-            let payload = alloc::vec![0x40u8 + i as u8; SNAPSHOT_FILE_LIMIT];
+
+        // WHY 7168-byte payloads: four fit in the 32 KiB data half, and adding
+        // a fifth does not. The exact limit is not the point; a tree the half
+        // cannot hold must refuse rather than drop a suffix.
+        let payload_len = SNAPSHOT_FILE_LIMIT - 1024;
+        for i in 0..4usize {
+            let path = alloc::format!("/storage/downloads/chunk{i}.bin");
+            let payload = alloc::vec![0x40u8.wrapping_add(i as u8); payload_len];
             source.create_file(&path, &payload, false);
         }
+        assert_eq!(source.publish_commit(), Ok(()), "the four-file tree commits");
 
-        let mut first = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
-        let mut second = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
-        let first_len = source.encode_data_snapshot(&mut first);
-        let second_len = source.encode_data_snapshot(&mut second);
-        assert_eq!(first_len, second_len, "budget exhaustion must be deterministic");
-        assert_eq!(&first[..first_len], &second[..second_len], "identical trees encode identical snapshots");
-
-        let encoded = u16::from_le_bytes([first[4], first[5]]) as usize;
-        assert!(encoded > 0 && encoded < file_count, "budget must drop a suffix, encoded {}", encoded);
-
-        let mut restored = Vfs::new();
-        restored.decode_data_snapshot(&first[..first_len], first_len);
-        let mut restored_count = 0usize;
-        for i in 0..file_count {
-            let path = alloc::format!("/storage/downloads/chunk{}.bin", i);
-            match restored.lookup(&path) {
-                Some(id) => {
-                    let inode = restored.inodes.get(&id).expect("restored inode");
-                    let expected = alloc::vec![0x40u8 + i as u8; SNAPSHOT_FILE_LIMIT];
-                    assert_eq!(inode.data.as_slice(), expected.as_slice(), "restored entry must be whole");
-                    assert_eq!(inode.size, SNAPSHOT_FILE_LIMIT);
-                    restored_count += 1;
-                }
-                None => assert!(i >= encoded, "only a deterministic suffix may be dropped"),
-            }
+        // Four more push the tree past the data half. The commit must refuse
+        // instead of publishing a container with a suffix dropped.
+        for i in 4..8usize {
+            let path = alloc::format!("/storage/downloads/chunk{i}.bin");
+            let payload = alloc::vec![0x40u8.wrapping_add(i as u8); payload_len];
+            source.create_file(&path, &payload, false);
         }
-        assert_eq!(restored_count, encoded, "the header count must match restored entries");
+        assert_eq!(
+            source.publish_commit(),
+            Err(FsError::PersistenceUnavailable),
+            "a tree the data half cannot hold must refuse the commit"
+        );
+
+        // The last good container is still the four-file one: a reset must not
+        // observe a truncated tree presented as complete.
+        let published = source
+            .load_commit_container()
+            .expect("the last good container is still published");
+        let meta_len = Vfs::commit_meta_len(&published);
+        let data_start = COMMIT_HEADER_LEN + meta_len;
+        let data_len = published.len() - data_start;
+        let mut restored = Vfs::new();
+        restored.decode_data_snapshot(&published[data_start..], data_len);
+        for i in 0..4usize {
+            let path = alloc::format!("/storage/downloads/chunk{i}.bin");
+            assert!(
+                restored.lookup(&path).is_some(),
+                "the last good container still carries chunk{i}"
+            );
+        }
+        for i in 4..8usize {
+            let path = alloc::format!("/storage/downloads/chunk{i}.bin");
+            assert!(
+                restored.lookup(&path).is_none(),
+                "the refused commit must not publish chunk{i}"
+            );
+        }
+    }
+
+    #[test]
+    fn vfs_a_failed_commit_keeps_the_previous_spilled_payload() {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.test_backing_device.set(Some(true));
+        vfs.mkdir("/storage/fail_closed_probe");
+        vfs.mkdir("/storage/fail_closed_probe/downloads");
+
+        let original = alloc::vec![0x11u8; 20_000];
+        vfs.create_file("/storage/fail_closed_probe/downloads/big.bin", &original, false);
+        assert_eq!(vfs.publish_commit(), Ok(()), "the large file commits and spills");
+
+        // WHY the pre-check: the claim under test is that a *later* failed
+        // commit leaves the previous spill intact. If the first commit's own
+        // spill were already unreadable, the test would be measuring the
+        // wrong thing, so establish the baseline before mutating anything.
+        {
+            let plain = vfs.load_commit_container().expect("the first container is published");
+            let meta_len = Vfs::commit_meta_len(&plain);
+            let data_start = COMMIT_HEADER_LEN + meta_len;
+            let data_len = plain.len() - data_start;
+            let mut baseline = Vfs::with_spill_store(memory_store());
+            baseline.decode_data_snapshot(&plain[data_start..], data_len);
+            baseline.rebuild_children();
+            let baseline_big = baseline
+                .lookup("/storage/fail_closed_probe/downloads/big.bin")
+                .expect("big.bin in the first container");
+            assert_eq!(
+                baseline.inodes[&baseline_big].data.as_slice(),
+                original.as_slice(),
+                "the first commit's spill must round-trip before the failure is induced"
+            );
+        }
+
+        // A pending modification of the large file plus enough small files to
+        // push the data half past its budget. The commit must fail during the
+        // encode phase, before writing any spill, so the previous container
+        // still points at the original spill. WHY this matters: spilling first
+        // and encoding second would overwrite the original spill and the
+        // last-good container would restore the new bytes (or, for a length
+        // change, an empty file).
+        let big_id = vfs
+            .lookup("/storage/fail_closed_probe/downloads/big.bin")
+            .expect("big.bin");
+        let modified: Vec<u8> = (0u8..=255).cycle().take(original.len()).collect();
+        {
+            let inode = vfs.inodes.get_mut(&big_id).expect("big inode");
+            inode.data = InodeData::Dynamic(modified.clone());
+            inode.size = modified.len();
+            inode.sha256_digest = Sha256::digest(&modified);
+        }
+        vfs.bump_data_generation();
+        vfs.bump_metadata_generation();
+        for i in 0..6usize {
+            let path = alloc::format!("/storage/fail_closed_probe/downloads/filler{i}.bin");
+            let payload = alloc::vec![0x40u8.wrapping_add(i as u8); 7000];
+            vfs.create_file(&path, &payload, false);
+        }
+
+        assert_eq!(
+            vfs.publish_commit(),
+            Err(FsError::PersistenceUnavailable),
+            "the over-budget tree must refuse before spilling the modified payload"
+        );
+
+        // The last good container still carries the original big.bin bytes.
+        let plain = vfs
+            .load_commit_container()
+            .expect("the previous container is still published");
+        let meta_len = Vfs::commit_meta_len(&plain);
+        let data_start = COMMIT_HEADER_LEN + meta_len;
+        let data_len = plain.len() - data_start;
+        let mut restored = Vfs::with_spill_store(memory_store());
+        restored.decode_data_snapshot(&plain[data_start..], data_len);
+        restored.rebuild_children();
+        let restored_big = restored
+            .lookup("/storage/fail_closed_probe/downloads/big.bin")
+            .expect("big.bin in the last good container");
+        assert_eq!(
+            restored.inodes[&restored_big].data.as_slice(),
+            original.as_slice(),
+            "a failed commit must not replace the spilled payload the last-good container references"
+        );
+    }
+
+    #[test]
+    fn vfs_a_metadata_overflow_fails_closed_and_keeps_the_last_good_container() {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.test_backing_device.set(Some(true));
+        vfs.mkdir("/storage");
+        vfs.mkdir("/storage/downloads");
+        vfs.create_file("/storage/downloads/keep.bin", b"keep", false);
+        assert_eq!(vfs.publish_commit(), Ok(()), "the small tree commits");
+
+        // WHY 450 one-byte files: the data half (tiny inline entries) still
+        // fits, but the inode records exceed the 32 KiB metadata half. The
+        // commit must refuse during the metadata encode, before publishing or
+        // spilling, and the previous container must remain the last good one.
+        for i in 0..450usize {
+            let path = alloc::format!("/storage/many/file{i:03}.bin");
+            vfs.create_file(&path, b"x", false);
+        }
+        assert_eq!(
+            vfs.publish_commit(),
+            Err(FsError::PersistenceUnavailable),
+            "a metadata half that cannot hold every inode must refuse the commit"
+        );
+
+        let plain = vfs
+            .load_commit_container()
+            .expect("the last good container is still published");
+        let meta_len = Vfs::commit_meta_len(&plain);
+        let data_start = COMMIT_HEADER_LEN + meta_len;
+        let data_len = plain.len() - data_start;
+        let mut restored = Vfs::new();
+        restored.decode_metadata_snapshot(&plain[COMMIT_HEADER_LEN..data_start], meta_len, 3);
+        restored.decode_data_snapshot(&plain[data_start..], data_len);
+        restored.rebuild_children();
+        assert!(
+            restored.lookup("/storage/downloads/keep.bin").is_some(),
+            "the last good container still carries keep.bin"
+        );
+        for i in [0usize, 224, 449] {
+            let path = alloc::format!("/storage/many/file{i:03}.bin");
+            assert!(
+                restored.lookup(&path).is_none(),
+                "the refused commit must not publish many/file{i}"
+            );
+        }
+    }
+
+    #[test]
+    fn vfs_an_integrity_violation_commit_does_not_latch_read_only() {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.test_backing_device.set(Some(true));
+        vfs.mkdir("/storage");
+        vfs.create_file("/storage/data.bin", b"good payload", false);
+        assert_eq!(vfs.publish_commit(), Ok(()));
+
+        // A size with no backing bytes: the encoder must refuse, and the
+        // refusal must not latch the filesystem read-only.
+        let id = vfs.lookup("/storage/data.bin").expect("data.bin");
+        {
+            let inode = vfs.inodes.get_mut(&id).expect("inode");
+            inode.size = 1024;
+            inode.data = InodeData::Dynamic(Vec::new());
+        }
+        vfs.bump_data_generation();
+        vfs.bump_metadata_generation();
+        assert_eq!(
+            vfs.publish_commit(),
+            Err(FsError::IntegrityViolation),
+            "a size without bytes must refuse the commit"
+        );
+        assert!(
+            !vfs.persist_unavailable.get(),
+            "an integrity refusal must not latch the filesystem read-only"
+        );
+
+        // Clear the condition and commit again: the filesystem is still
+        // usable and recovers.
+        let data = alloc::vec![0x5Au8; 1024];
+        {
+            let inode = vfs.inodes.get_mut(&id).expect("inode");
+            inode.data = InodeData::Dynamic(data.clone());
+            inode.size = data.len();
+            inode.sha256_digest = Sha256::digest(&data);
+        }
+        vfs.bump_data_generation();
+        vfs.bump_metadata_generation();
+        assert_eq!(
+            vfs.publish_commit(),
+            Ok(()),
+            "the filesystem recovers after the condition clears"
+        );
+        assert!(!vfs.persist_unavailable.get());
+    }
+
+    #[test]
+    fn vfs_unlink_accumulates_on_persistence_unavailable_and_shrinks_the_tree() {
+        let mut vfs = Vfs::with_spill_store(memory_store());
+        vfs.test_backing_device.set(Some(true));
+        vfs.mkdir("/storage");
+        vfs.mkdir("/storage/downloads");
+
+        // WHY 7168-byte payloads: four fit in the data half, five do not.
+        for i in 0..4usize {
+            let path = alloc::format!("/storage/downloads/keep{i}.bin");
+            let payload = alloc::vec![0x40u8.wrapping_add(i as u8); 7168];
+            vfs.create_file(&path, &payload, false);
+        }
+        assert_eq!(vfs.publish_commit(), Ok(()), "the four-file tree commits");
+
+        for i in 4..8usize {
+            let path = alloc::format!("/storage/downloads/extra{i}.bin");
+            let payload = alloc::vec![0x50u8.wrapping_add(i as u8); 7168];
+            vfs.create_file(&path, &payload, false);
+        }
+
+        // WHY the first three must fail but keep the deletion: rolling back
+        // every unlink would make an over-budget tree undeletable. The RAM
+        // deletions accumulate until the tree fits, then the next commit
+        // succeeds. The fourth removal leaves four files, so it commits.
+        for i in 4..7usize {
+            let path = alloc::format!("/storage/downloads/extra{i}.bin");
+            assert_eq!(
+                vfs.unlink(&path),
+                Err(FsError::PersistenceUnavailable),
+                "unlink extra{i} from an over-budget tree must report the refusal"
+            );
+            assert!(
+                vfs.lookup(&path).is_none(),
+                "the deletion of extra{i} must be applied in RAM even though the commit was refused"
+            );
+        }
+        let last = "/storage/downloads/extra7.bin";
+        assert_eq!(vfs.unlink(last), Ok(()), "the final removal brings the tree under the budget");
+        assert!(vfs.lookup(last).is_none(), "the final extra must be gone in RAM");
+
+        assert_eq!(vfs.publish_commit(), Ok(()), "after accumulating the deletions the tree commits");
+        let plain = vfs.load_commit_container().expect("the new container is published");
+        let meta_len = Vfs::commit_meta_len(&plain);
+        let data_start = COMMIT_HEADER_LEN + meta_len;
+        let data_len = plain.len() - data_start;
+        let mut restored = Vfs::with_spill_store(memory_store());
+        restored.decode_data_snapshot(&plain[data_start..], data_len);
+        restored.rebuild_children();
+        for i in 4..8usize {
+            let path = alloc::format!("/storage/downloads/extra{i}.bin");
+            assert!(restored.lookup(&path).is_none(), "accumulated extra{i} must not be committed");
+        }
+        for i in 0..4usize {
+            let path = alloc::format!("/storage/downloads/keep{i}.bin");
+            assert!(restored.lookup(&path).is_some(), "keep{i} must survive the accumulation");
+        }
     }
 
     #[test]
