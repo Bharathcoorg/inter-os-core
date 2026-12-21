@@ -1811,6 +1811,13 @@ fn verify_package_bytes_in(
         RappError::DigestMismatch | RappError::SignatureInvalid | RappError::PublisherUntrusted | RappError::PublisherRevoked | RappError::PackageRevoked | RappError::InvalidPublisherKey | RappError::PackageDigestMismatch | RappError::EnvelopeRejected(_) => SyscallResult::IntegrityViolation,
         _ => SyscallResult::InvalidArguments,
     })?;
+    if !crate::package::rapp::arch_matches_device(manifest.arch) {
+        // A validly signed package for another architecture must not be
+        // presented as installable. The registry refuses it too; refusing
+        // here keeps the Discover card from offering a package that could
+        // never install, and keeps the refusal attributable.
+        return Err(SyscallResult::NotSupported);
+    }
     Ok((manifest, file_buf))
 }
 
@@ -5300,6 +5307,14 @@ pub fn sys_package_install(_cap_slot: usize, pkg_id: &str, user_consent: bool) -
     }
 
     authorize_manifest_for_install(&verified)?;
+
+    if !crate::package::rapp::arch_matches_device(verified.arch) {
+        // Same boundary as verification and staging: a validly signed package
+        // for another architecture must not reach the durable registry. The
+        // check is before the blob put and before stage_verified, so no
+        // partial install is possible.
+        return Err(SyscallResult::NotSupported);
+    }
 
     {
         let reg = crate::package::REVOCATION_REGISTRY.lock();

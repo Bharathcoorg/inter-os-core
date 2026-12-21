@@ -119,8 +119,8 @@ impl TrustState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RappArch { X86_64=0, Aarch64=1, Riscv64=2, Wasm=3 }
 impl RappArch { pub fn from_u16(v:u16)->Option<Self>{match v{0=>Some(Self::X86_64),1=>Some(Self::Aarch64),2=>Some(Self::Riscv64),3=>Some(Self::Wasm),_=>None}} }
 
@@ -186,6 +186,24 @@ pub fn is_valid_package_id(package_id: &str) -> bool {
         && !package_id.contains('/')
         && !package_id.contains('\\')
         && !package_id.contains("..")
+}
+
+/// Whether a manifest's architecture can execute on the kernel this binary
+/// is built for.
+///
+/// WHY this is not only a launch-time check: a package signed by a trusted
+/// publisher but built for another architecture would otherwise be accepted
+/// into the durable registry, advance that package id's version floor, and
+/// then refuse to launch. The device should refuse it where the decision is
+/// made, before a record is committed. Wasm is architecture-independent and
+/// runs in the browser, so it remains installable on every native target.
+pub(crate) fn arch_matches_device(arch: RappArch) -> bool {
+    match arch {
+        RappArch::Wasm => true,
+        RappArch::X86_64 => cfg!(target_arch = "x86_64"),
+        RappArch::Aarch64 => cfg!(target_arch = "aarch64"),
+        RappArch::Riscv64 => cfg!(target_arch = "riscv64"),
+    }
 }
 
 fn fixed_utf8(data:&[u8])->Result<String,RappError>{

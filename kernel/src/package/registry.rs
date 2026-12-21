@@ -70,6 +70,8 @@ pub enum RegistryRefusal {
     SignerMismatch,
     /// No Android application UID is available.
     UidExhausted,
+    /// The manifest's architecture cannot execute on this kernel.
+    UnsupportedArch,
     /// The package provides weaker signature protection than the device policy
     /// or the previously installed package requires (e.g. classical-only downgrade
     /// of a hybrid post-quantum package).
@@ -637,6 +639,9 @@ impl PackageRegistry {
         // not a publisher.
         if manifest.publisher_key == [0u8; 32] {
             return Err(RegistryRefusal::MissingPublisher);
+        }
+        if !crate::package::rapp::arch_matches_device(manifest.arch) {
+            return Err(RegistryRefusal::UnsupportedArch);
         }
         if crate::package::first_party_package(&manifest.package_id).is_some() {
             return Err(RegistryRefusal::FirstPartyConflict);
@@ -1632,6 +1637,56 @@ mod tests {
         );
 
         crate::package::REVOCATION_REGISTRY.lock().trusted_keys.remove(&signer);
+    }
+
+    #[test]
+    fn stage_verified_refuses_another_arch_but_accepts_wasm() {
+        let signer = [0x94u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        // WHY the host arch is read at runtime: the registry is a kernel
+        // concept, and this test must not assume the host it is built and
+        // run on. The "good" package uses the actual target; the "wrong"
+        // package uses a different native arch.
+        let host_arch = if cfg!(target_arch = "x86_64") {
+            crate::package::RappArch::X86_64
+        } else if cfg!(target_arch = "aarch64") {
+            crate::package::RappArch::Aarch64
+        } else {
+            crate::package::RappArch::Riscv64
+        };
+        let other_arch = match host_arch {
+            crate::package::RappArch::X86_64 => crate::package::RappArch::Aarch64,
+            crate::package::RappArch::Aarch64 => crate::package::RappArch::Riscv64,
+            crate::package::RappArch::Riscv64 => crate::package::RappArch::X86_64,
+            crate::package::RappArch::Wasm => crate::package::RappArch::X86_64,
+        };
+
+        let mut good = manifest_for("com.example.goodarch", signer);
+        good.arch = host_arch;
+        assert!(
+            registry.stage_verified(&good).is_ok(),
+            "the kernel's own architecture must remain installable"
+        );
+
+        let mut wrong_arch = manifest_for("com.example.wrongarch", signer);
+        wrong_arch.arch = other_arch;
+        assert_eq!(
+            registry.stage_verified(&wrong_arch).unwrap_err(),
+            RegistryRefusal::UnsupportedArch
+        );
+        assert!(
+            registry.entries().iter().all(|e| e.package_id != "com.example.wrongarch"),
+            "a wrong-architecture package must not enter the durable registry"
+        );
+
+        let mut wasm = manifest_for("com.example.wasm", signer);
+        wasm.arch = crate::package::RappArch::Wasm;
+        assert!(
+            registry.stage_verified(&wasm).is_ok(),
+            "Wasm is architecture-independent and must remain installable"
+        );
     }
 
     #[test]

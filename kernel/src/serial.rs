@@ -1154,6 +1154,10 @@ fn handle_rapp_command(s: &str) -> bool {
             serial_println!("[RAPP_STAGE] REJECT manifest requires a platform publisher");
             return true;
         }
+        if !crate::package::rapp::arch_matches_device(verified.arch) {
+            serial_println!("[RAPP_STAGE] REJECT architecture does not match this kernel");
+            return true;
+        }
         let staged = {
             let mut vfs = crate::fs::VFS.lock();
             vfs.install_package_blob(&verified.package_id, &state.bytes)
@@ -1176,6 +1180,7 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    #[cfg(feature = "debug-control-plane")]
     if verb.eq_ignore_ascii_case("RAPP_COMMIT") {
         let mut transfer = RAPP_TRANSFER.lock();
         let Some(state) = transfer.take() else { serial_println!("[RAPP_HOST] REJECT no transfer"); return true; };
@@ -1190,6 +1195,10 @@ fn handle_rapp_command(s: &str) -> bool {
         };
         if crate::syscall::authorize_manifest_for_install(&verified).is_err() {
             serial_println!("[RAPP_HOST] REJECT manifest requires a platform publisher");
+            return true;
+        }
+        if !crate::package::rapp::arch_matches_device(verified.arch) {
+            serial_println!("[RAPP_HOST] REJECT architecture does not match this kernel");
             return true;
         }
         let previous_entry = {
@@ -1233,6 +1242,12 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("RAPP_COMMIT") {
+        serial_println!("[RAPP_HOST] REJECT legacy commit: production install control requires the debug-control-plane feature");
+        return true;
+    }
+
     if verb.eq_ignore_ascii_case("RAPP_LAUNCH") {
         let Some(id) = parts.next() else { return true; };
         match crate::syscall::dev_launch_verified_rapp(id) {
@@ -1251,12 +1266,19 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    #[cfg(feature = "debug-control-plane")]
     if verb.eq_ignore_ascii_case("RAPP_UNINSTALL") {
         let Some(id) = parts.next() else { return true; };
         match crate::syscall::dev_uninstall_verified_rapp(id) {
             Ok(()) => serial_println!("[RAPP_HOST] UNINSTALLED id={}", id),
             Err(err) => serial_println!("[RAPP_HOST] UNINSTALL_FAILED id={} error={:?}", id, err),
         }
+        return true;
+    }
+
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("RAPP_UNINSTALL") {
+        serial_println!("[RAPP_HOST] REJECT uninstall: production uninstall control requires the debug-control-plane feature");
         return true;
     }
 
@@ -3578,6 +3600,40 @@ mod tests {
         assert!(
             !lines.iter().any(|l| l.contains("[FILE_READ]")),
             "READ_FILE produced a handler reply in a production build: {:?}",
+            lines
+        );
+    }
+
+    /// Production exclusion for the legacy COM1 package commit/uninstall path.
+    ///
+    /// WHY this is its own case: `RAPP_COMMIT` used to install straight from
+    /// the console, bypassing the staging namespace and the person's install
+    /// decision, and `RAPP_UNINSTALL` was an unauthenticated destructive
+    /// verb. Both are compiled out of default builds. The test starts a real
+    /// transfer first so the assertion is not satisfied by the unrelated
+    /// "no transfer" refusal.
+    #[cfg(not(feature = "debug-control-plane"))]
+    #[test]
+    fn production_build_refuses_legacy_commit_and_uninstall() {
+        capture_clear();
+        handle_serial_command(b"RAPP_BEGIN com.example.production 8");
+        handle_serial_command(b"RAPP_CHUNK 0 0011223344556677");
+        handle_serial_command(b"RAPP_COMMIT");
+        let lines = capture_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("REJECT legacy commit")
+                && l.contains("debug-control-plane feature")),
+            "RAPP_COMMIT was not refused by name in a production build: {:?}",
+            lines
+        );
+
+        capture_clear();
+        handle_serial_command(b"RAPP_UNINSTALL com.example.production");
+        let lines = capture_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("REJECT uninstall")
+                && l.contains("debug-control-plane feature")),
+            "RAPP_UNINSTALL was not refused by name in a production build: {:?}",
             lines
         );
     }
