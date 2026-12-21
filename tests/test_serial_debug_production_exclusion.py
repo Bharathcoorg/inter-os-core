@@ -523,6 +523,31 @@ def test_production_release_binary_excludes_console_power_control():
     )
 
 
+def test_legacy_commit_and_uninstall_are_cfg_gated_in_source():
+    """RAPP_COMMIT installed straight from the console, bypassing staging and
+    the person's decision, and RAPP_UNINSTALL was an unauthenticated
+    destructive verb. Both need a debug arm and a production refusal arm that
+    names the feature it requires."""
+    lines = SERIAL_RS.read_text(encoding="utf-8").splitlines()
+    for verb in ("RAPP_COMMIT", "RAPP_UNINSTALL"):
+        gates = _gate_lines_for_verb(lines, verb)
+        assert CFG_GATE in gates, (
+            f"{verb} has no #[cfg(feature = \"debug-control-plane\")] arm"
+        )
+        assert CFG_NOT_GATE in gates, (
+            f"{verb} has no production refusal arm: a default image would "
+            f"still install/uninstall from the unauthenticated COM1 line"
+        )
+    text = SERIAL_RS.read_text(encoding="utf-8")
+    prod = text.split("mod tests {", 1)[0]
+    assert "production install control requires the debug-control-plane feature" in prod, (
+        "the RAPP_COMMIT production refusal does not name the feature it needs"
+    )
+    assert "production uninstall control requires the debug-control-plane feature" in prod, (
+        "the RAPP_UNINSTALL production refusal does not name the feature it needs"
+    )
+
+
 def test_apk_stage_vfs_is_cfg_gated_in_source():
     """WHY: APK_STAGE_VFS stages an arbitrary guest VFS path into the candidate
     artifact store over COM1 and must remain compiled out of production images
