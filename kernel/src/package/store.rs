@@ -789,19 +789,25 @@ impl PackageBlobStore {
                     let fname = Self::pkg_data_file_name_for_digest(&expected_digest);
                     let Ok(actual_len) = self.backing_file_len(&fname) else {
                         crate::serial_println!(
-                            "[PACKAGE] restore rejected: missing block-backed payload for '{}'",
+                            "[PACKAGE] restore skipped: missing block-backed payload for '{}'",
                             id
                         );
-                        return;
+                        // WHY skip instead of aborting the whole restore: the
+                        // journal record is still structurally sound; one
+                        // missing content-addressed file must not make every
+                        // installed package unlaunchable. The affected id is
+                        // simply absent, so its launch fails closed while the
+                        // other entries restore.
+                        continue;
                     };
                     if actual_len != dl as u64 {
                         crate::serial_println!(
-                            "[PACKAGE] restore rejected: size mismatch on block-backed payload for '{}' (expected {}, got {})",
+                            "[PACKAGE] restore skipped: size mismatch on block-backed payload for '{}' (expected {}, got {})",
                             id,
                             dl,
                             actual_len
                         );
-                        return;
+                        continue;
                     }
                     (
                         PackagePayload::BlockBacked {
@@ -1632,6 +1638,38 @@ mod tests {
         assert_eq!(restored_small.read_all_verified().unwrap(), small);
 
         assert!(store2.remove("pkg.large.restore").unwrap());
+    }
+
+    #[test]
+    fn pkg2_restore_skips_a_missing_block_backed_payload_and_keeps_the_others() {
+        let mut store1 = PackageBlobStore::new();
+        store1.set_persist_for_test(1);
+
+        let missing = alloc::vec![0x11u8; MAX_BLOB_SIZE + 777];
+        let missing_digest = crate::crypto::Sha256::digest(&missing);
+        let present = alloc::vec![0x22u8; MAX_BLOB_SIZE + 888];
+        let present_digest = crate::crypto::Sha256::digest(&present);
+        store1.put_verified("pkg.ca.missing", (1, 0, 0), missing_digest, &missing).unwrap();
+        store1.put_verified("pkg.ca.present", (1, 0, 0), present_digest, &present).unwrap();
+
+        let journal = store1.mock_journal.borrow().clone().expect("PKG2 journal must be written");
+        let missing_name = PackageBlobStore::pkg_data_file_name_for_digest(&missing_digest);
+        TEST_BACKING_FILES.lock().remove(&missing_name);
+
+        let mut store2 = PackageBlobStore::new();
+        store2.set_persist_for_test(1);
+        *store2.mock_journal.borrow_mut() = Some(journal);
+        store2.restore();
+
+        assert!(
+            store2.get("pkg.ca.present").is_some(),
+            "one missing block-backed payload must not abort the whole restore"
+        );
+        assert!(
+            store2.get("pkg.ca.missing").is_none(),
+            "the id whose backing file is absent must not be restored"
+        );
+        assert_eq!(store2.get("pkg.ca.present").unwrap().read_all_verified().unwrap(), present);
     }
 
     #[test]
