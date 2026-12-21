@@ -602,6 +602,16 @@ pub fn init() {
                 "[WARN] Vault persistence check skipped: no block device for the vault region."
             );
         }
+        // WHY this is a skip, not a panic: an undersized-but-mountable disk has
+        // no vault region (`vault_base_lba` returns None), so sealing cannot
+        // address a block. Panic would make the device unbootable on a
+        // legitimate disk; the vault simply stays uninitialised and every vault
+        // operation still fails closed.
+        Err(VaultError::InvalidBlockIndex) => {
+            crate::serial_println!(
+                "[WARN] Vault persistence check skipped: the vault has no addressable region on this disk."
+            );
+        }
         Err(e) => panic!("vault persistence check failed: {:?}", e),
     }
 
