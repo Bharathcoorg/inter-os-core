@@ -10194,8 +10194,31 @@ pub fn dev_launch_app(app_id: &str) -> Result<crate::task::TaskId, SyscallResult
             .map_err(|_| SyscallResult::IntegrityViolation)?;
         let verified = crate::package::parse_rapp(&blob_bytes)
             .map_err(|_| SyscallResult::IntegrityViolation)?;
-        if verified.package_id != app_id || verified.version != blob.version {
-            return Err(SyscallResult::IntegrityViolation);
+        // WHY the registry is authoritative here too: the dev bridge must not
+        // resurrect a staged, rolled-back or uninstalled blob, and a blob planted
+        // by a cap-41 writer must still be bound to the active record's signer
+        // and payload digest. Without this, any blob in the store was executable.
+        let registered = crate::package::PACKAGE_REGISTRY.lock().entries().iter()
+            .find(|e| e.package_id == app_id
+                && e.version == blob.version
+                && matches!(e.state, crate::package::PackageState::Active))
+            .cloned();
+        let bound = registered.as_ref().map_or(false, |r| {
+            rapp_blob_matches_registry(
+                &verified.package_id,
+                verified.version,
+                verified.publisher_key,
+                verified.payload_digest,
+                verified.payload_len,
+                r,
+            )
+        });
+        if !bound {
+            serial_println!(
+                "[PACKAGE] dev bridge refused to launch '{}': no active registry record with a matching signer/digest",
+                app_id
+            );
+            return Err(SyscallResult::PermissionDenied);
         }
         let payload_end = verified.payload_offset.checked_add(verified.payload_len)
             .ok_or(SyscallResult::InvalidArguments)?;
@@ -10372,6 +10395,26 @@ fn first_party_process_name(app_id: &str) -> Option<&'static str> {
     })
 }
 
+/// WHY this exists: the blob store is a separate authority from the registry.
+/// A cap-41 holder can write a blob for an id/version it did not sign (syscall
+/// 170), so launch must bind the parsed manifest to the active registry record
+/// by signer and payload digest, not only by id/version. The APK path already
+/// performs both checks; the native RAPP path now matches it.
+fn rapp_blob_matches_registry(
+    package_id: &str,
+    version: (u16, u16, u16),
+    publisher_key: [u8; 32],
+    payload_digest: [u8; 32],
+    payload_len: usize,
+    registered: &crate::package::registry::PackageEntry,
+) -> bool {
+    package_id == registered.package_id
+        && version == registered.version
+        && publisher_key == registered.signer_identity
+        && payload_digest == registered.code_digest
+        && payload_len > 0
+}
+
 fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::task::TaskId, SyscallResult> {
     // The persistent registry is the launch authority. A package blob or
     // native built-in is not executable merely because a caller knows its ID.
@@ -10481,7 +10524,18 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
                 .map_err(|_| SyscallResult::IntegrityViolation)?;
             let verified = crate::package::parse_rapp(&blob_bytes)
                 .map_err(|_| SyscallResult::IntegrityViolation)?;
-            if verified.package_id != app_id || verified.version != blob.version || verified.payload_len == 0 {
+            if !rapp_blob_matches_registry(
+                &verified.package_id,
+                verified.version,
+                verified.publisher_key,
+                verified.payload_digest,
+                verified.payload_len,
+                &registered,
+            ) {
+                serial_println!(
+                    "[PACKAGE] launch refused (authenticity/integrity): stored blob does not match the registry record for '{}'",
+                    app_id
+                );
                 return Err(SyscallResult::IntegrityViolation);
             }
             if !crate::package::PACKAGE_REGISTRY.lock().launch_allowed(app_id, blob.version) {
@@ -10530,9 +10584,14 @@ fn launch_registered_package(app_id: &str, parent_id: TaskId) -> Result<crate::t
                 verify_package_bytes_in(&vfs, &cap_table, read_slot, &path)
             };
             if let Ok((verified, rapp)) = verified_and_bytes {
-                if verified.package_id == app_id
-                    && verified.payload_len > 0
-                    && crate::package::PACKAGE_REGISTRY.lock().launch_allowed(app_id, verified.version)
+                if rapp_blob_matches_registry(
+                    &verified.package_id,
+                    verified.version,
+                    verified.publisher_key,
+                    verified.payload_digest,
+                    verified.payload_len,
+                    &registered,
+                ) && crate::package::PACKAGE_REGISTRY.lock().launch_allowed(app_id, registered.version)
                 {
                     let payload_end = verified.payload_offset
                         .checked_add(verified.payload_len)
@@ -10695,6 +10754,81 @@ pub fn sys_window_list(out_buf:&mut [u8])->Result<usize,SyscallResult>{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WHY this test: the blob store is a separate authority from the registry,
+    /// and syscall 170 lets a cap-41 holder write a same-id/same-version blob
+    /// signed by a different trusted publisher. Launch must refuse it unless
+    /// the manifest's signer and payload digest match the active registry
+    /// record; the APK path already bound both, and the RAPP path now must too.
+    #[test]
+    fn native_launch_binds_blob_signer_and_digest_to_the_registry_record() {
+        use crate::package::registry::{PackageEntry, PackageKind, PackageState};
+        use alloc::string::ToString;
+        use alloc::vec::Vec;
+
+        let registered = PackageEntry {
+            package_id: "org.example.launch".to_string(),
+            generation: 1,
+            state: PackageState::Active,
+            version: (1, 0, 0),
+            kind: PackageKind::NativeRapp,
+            app_uid: 1000,
+            code_digest: [0x11; 32],
+            version_code: 1,
+            min_sdk: 1,
+            target_sdk: 1,
+            signer_identity: [0x22; 32],
+            principal_id: 1,
+            protection: interos_pqc::ProtectionLevel::ClassicalOnly,
+            capabilities: Vec::new(),
+            intents: Vec::new(),
+        };
+
+        assert!(rapp_blob_matches_registry(
+            "org.example.launch",
+            (1, 0, 0),
+            [0x22; 32],
+            [0x11; 32],
+            128,
+            &registered,
+        ));
+
+        // Same id/version, different trusted signer: the cross-signer takeover.
+        assert!(!rapp_blob_matches_registry(
+            "org.example.launch",
+            (1, 0, 0),
+            [0x33; 32],
+            [0x11; 32],
+            128,
+            &registered,
+        ));
+        // Same signer, different payload digest.
+        assert!(!rapp_blob_matches_registry(
+            "org.example.launch",
+            (1, 0, 0),
+            [0x22; 32],
+            [0x44; 32],
+            128,
+            &registered,
+        ));
+        // Wrong version or empty payload.
+        assert!(!rapp_blob_matches_registry(
+            "org.example.launch",
+            (2, 0, 0),
+            [0x22; 32],
+            [0x11; 32],
+            128,
+            &registered,
+        ));
+        assert!(!rapp_blob_matches_registry(
+            "org.example.launch",
+            (1, 0, 0),
+            [0x22; 32],
+            [0x11; 32],
+            0,
+            &registered,
+        ));
+    }
 
     #[test]
     fn candidate_owner_requires_an_explicit_platform_grant() {
