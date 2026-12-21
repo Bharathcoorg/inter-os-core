@@ -5,12 +5,128 @@
 //!
 //! Owns the physical placement policy for the InterFS region so the filesystem
 //! cannot overlap the boot area or the persistent metadata journal.
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
-use crate::storage::block::{BlockDevice, SECTOR_SIZE};
+use core::sync::atomic::{AtomicBool, Ordering};
+use crate::storage::block::{BlockDevice, BlockDeviceError};
+use interos_kernel_core::console::ConsoleSink;
+use interos_kernel_core::storage::filesystem as core_fs;
+use super::core_device::CoreDeviceAdapter;
+
+#[cfg(test)]
+use super::interfs::InterFs;
+
+// WHY the two InterFS copies are pinned at compile time: the core copy is the
+// runtime implementation and the x86 copy still serves FSCK/tests. The on-disk
+// format constants must not drift between them; a drift would compile silently
+// and corrupt existing disks. (The full byte-level diff is a separate contract.)
+const _: () = {
+    assert!(interos_kernel_core::storage::interfs::FS_VERSION == super::interfs::FS_VERSION);
+    assert!(interos_kernel_core::storage::interfs::MAX_PATH == super::interfs::MAX_PATH);
+    assert!(interos_kernel_core::storage::interfs::INODE_SECTORS == super::interfs::INODE_SECTORS);
+    assert!(interos_kernel_core::storage::interfs::MIN_REGION_SECTORS == super::interfs::MIN_REGION_SECTORS);
+    let core_magic = interos_kernel_core::storage::interfs::FS_MAGIC;
+    let x86_magic = super::interfs::FS_MAGIC;
+    assert!(core_magic[0] == x86_magic[0]
+        && core_magic[1] == x86_magic[1]
+        && core_magic[2] == x86_magic[2]
+        && core_magic[3] == x86_magic[3]);
+};
+
+/// Forwards core console lines to the x86 serial port.
+///
+/// WHY: the core filesystem/boot guard report refusals and measurements through
+/// the core console seam. On x86 that seam must be installed or those notices
+/// are dropped, which would hide exactly the boot-area/space refusals operators
+/// need. This sink bridges to the existing serial printer.
+struct SerialConsole;
+
+impl ConsoleSink for SerialConsole {
+    fn write_line(&self, line: &str) {
+        crate::serial_println!("{}", line);
+    }
+}
+
+static SERIAL_CONSOLE: SerialConsole = SerialConsole;
+static CORE_CONSOLE_READY: AtomicBool = AtomicBool::new(false);
+
+fn ensure_core_console() {
+    if !CORE_CONSOLE_READY.swap(true, Ordering::Relaxed) {
+        interos_kernel_core::console::install_console(&SERIAL_CONSOLE);
+    }
+}
+
+/// Forwards the x86 kernel's own image extent to the core boot guard.
+///
+/// WHY: the core filesystem's guard must decide against the same running image
+/// the x86 guard decides against. The core guard has its own installed-source
+/// seam; without it, its default extent is not the x86 image and every write
+/// that overlaps the boot area is refused (or, worse, allowed). This adapter
+/// reads the x86 `current_image()` and presents it in the core's identical
+/// `ImageExtent` shape.
+struct X86ImageExtentSource;
+
+impl interos_kernel_core::storage::boot_guard::ImageExtentSource for X86ImageExtentSource {
+    fn image_extent(&self) -> Option<interos_kernel_core::storage::boot_guard::ImageExtent> {
+        crate::storage::boot_guard::current_image().map(|e| {
+            interos_kernel_core::storage::boot_guard::ImageExtent {
+                hdr_vaddr: e.hdr_vaddr,
+                vaddr_start: e.vaddr_start,
+                vaddr_end: e.vaddr_end,
+                paddr_start: e.paddr_start,
+                paddr_end: e.paddr_end,
+                file_bytes: e.file_bytes,
+            }
+        })
+    }
+}
+
+static X86_IMAGE_SOURCE: X86ImageExtentSource = X86ImageExtentSource;
+static CORE_BOOT_READY: spin::Mutex<bool> = spin::Mutex::new(false);
+
+fn ensure_core_boot_source() {
+    ensure_core_console();
+    let mut ready = CORE_BOOT_READY.lock();
+    if !*ready {
+        interos_kernel_core::storage::boot_guard::install_image_extent_source(&X86_IMAGE_SOURCE);
+        *ready = true;
+    }
+}
+
+/// Maps the core filesystem error onto the x86 InterFS error type.
+///
+/// WHY a mapping instead of a shared alias: the x86 tree still has its own
+/// `interfs::FsBackendError` (and its own `BlockDeviceError`) for the rest of
+/// the x86 storage stack. The variants are identical one-for-one; mapping them
+/// keeps the facade's public error type unchanged while the implementation
+/// moves to the core.
+fn map_fs_error(err: interos_kernel_core::storage::interfs::FsBackendError) -> FsBackendError {
+    use interos_kernel_core::storage::block::BlockDeviceError as CoreBlockDeviceError;
+    match err {
+        interos_kernel_core::storage::interfs::FsBackendError::Io(err) => {
+            FsBackendError::Io(match err {
+                CoreBlockDeviceError::DeviceNotFound => BlockDeviceError::DeviceNotFound,
+                CoreBlockDeviceError::DeviceFault => BlockDeviceError::DeviceFault,
+                CoreBlockDeviceError::Timeout => BlockDeviceError::Timeout,
+                CoreBlockDeviceError::ReadError => BlockDeviceError::ReadError,
+                CoreBlockDeviceError::WriteError => BlockDeviceError::WriteError,
+                CoreBlockDeviceError::LbaOutOfRange => BlockDeviceError::LbaOutOfRange,
+                CoreBlockDeviceError::InvalidBuffer => BlockDeviceError::InvalidBuffer,
+            })
+        }
+        interos_kernel_core::storage::interfs::FsBackendError::InvalidFormat => FsBackendError::InvalidFormat,
+        interos_kernel_core::storage::interfs::FsBackendError::NoSpace => FsBackendError::NoSpace,
+        interos_kernel_core::storage::interfs::FsBackendError::TooManyFiles => FsBackendError::TooManyFiles,
+        interos_kernel_core::storage::interfs::FsBackendError::FileNotFound => FsBackendError::FileNotFound,
+        interos_kernel_core::storage::interfs::FsBackendError::InvalidPath => FsBackendError::InvalidPath,
+        interos_kernel_core::storage::interfs::FsBackendError::FileTooLarge => FsBackendError::FileTooLarge,
+        interos_kernel_core::storage::interfs::FsBackendError::CorruptMetadata => FsBackendError::CorruptMetadata,
+        interos_kernel_core::storage::interfs::FsBackendError::UnsupportedVersion => FsBackendError::UnsupportedVersion,
+        interos_kernel_core::storage::interfs::FsBackendError::BootDeviceProtected => FsBackendError::BootDeviceProtected,
+        interos_kernel_core::storage::interfs::FsBackendError::ReadOnly => FsBackendError::ReadOnly,
+        interos_kernel_core::storage::interfs::FsBackendError::IntegrityViolation => FsBackendError::IntegrityViolation,
+    }
+}
 use crate::drivers::ATA_PRIMARY;
-use super::boot_guard::{self, SectorRange, WriteVerdict};
-use super::interfs::{FsBackendError, FsLayout, InterFs, SpaceReport};
+use super::interfs::{FsBackendError, FsLayout, SpaceReport};
 /// Leave the first 4096 sectors to the bootloader/partition/device-specific area.
 pub const BLOCK_FS_BASE_LBA: u32 = 4096;
 /// Sectors the persistent journal occupies at the disk tail.
@@ -94,13 +210,13 @@ fn region_for_layout(total: u32, layout: FilesystemLayout) -> Result<u32, FsBack
 /// The sectors the canonical InterFS region occupies on a device of `total`.
 ///
 /// WHY one function and not a per-caller computation: every data-file operation
-/// in this module -- load, store, reserve, truncate, length, remove, the two
-/// ranged variants and the provision-manifest read -- runs the same three steps,
-/// region then `guard_region` then one `InterFs::mount_region`. A caller that
-/// worked the region out itself would be a second, unguarded way into it, and one
-/// that mounted per chunk of a long write would re-read the allocation bitmap
-/// each time -- 3,071 sectors on the demo disk -- which under emulated IDE is not
-/// slow, it is unreachable.
+/// The region size a `total_sectors` device presents, for the tests that need
+/// the policy without a device.
+///
+/// WHY test-only: production resolves the region inside the core implementation
+/// from the same layout policy, so keeping a device-free copy here would be a
+/// second policy to drift.
+#[cfg(test)]
 fn filesystem_region_sectors(total: u32) -> Result<u32, FsBackendError> {
     region_for_layout(total, FilesystemLayout::canonical())
 }
@@ -132,7 +248,13 @@ pub fn max_data_file_bytes(total_sectors: u32) -> Option<u64> {
 
 /// The largest file the filesystem on `device` can ever hold, in bytes.
 pub fn max_data_file_bytes_with_device(device: &dyn BlockDevice) -> u64 {
-    max_data_file_bytes(device.sector_count()).unwrap_or(0)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    // WHY the pure geometry function instead of the device-taking one: this
+    // entry point takes a shared reference, and the core device-taking function
+    // needs a mutable adapter. The bound is pure geometry, so the total and the
+    // vault base are all it needs.
+    core_fs::max_data_file_bytes(device.sector_count(), vault_base).unwrap_or(0)
 }
 
 /// The largest file the data device this kernel is running on can hold.
@@ -156,143 +278,28 @@ pub fn max_data_file_bytes_on_device() -> Option<u64> {
     Some(max_data_file_bytes_with_device(device))
 }
 
-/// Says, on the console the operator reads, what the disk was measured to hold.
-///
-/// WHY the numbers are printed and not only returned: a refusal to store a model
-/// is reached from a streaming writer that has already spent its time copying,
-/// and the one thing that decides its next move is whether it asked for more than
-/// the format can express or merely more than this disk currently has in one run.
-/// Both are bytes; a bare `NoSpace` makes the reader guess. `boot_guard` already
-/// announces its refusals this way, and a device-verified capacity claim belongs
-/// on the same channel as the device-verified refusal.
-fn announce_space_refusal(scope: &str, path: &str, report: &SpaceReport) {
-    crate::serial_println!(
-        "[INTERFS] {} refuses {}: asked {} bytes, largest contiguous extent available is {} bytes, {} bytes free in total, data region {} bytes.",
-        scope, path, report.asked_bytes, report.largest_free_run_bytes,
-        report.free_bytes, report.data_region_bytes
-    );
-    if report.asked_bytes > report.data_region_bytes {
-        crate::serial_println!(
-            "[INTERFS] the ask exceeds what one InterFS extent can describe on this device; no amount of free space would take it."
-        );
-    } else {
-        crate::serial_println!(
-            "[INTERFS] the disk holds the bytes but not in one run; the model is refused rather than promised a multi-extent file this format does not have."
-        );
-    }
-}
-
-/// Decides whether the InterFS region of `device` may be written at all.
-///
-/// WHY this runs before the mount attempt and not only around the format: the
-/// region is written on every subsequent `store_data_file`, and `mount_region`
-/// itself publishes a superblock when it recovers an interrupted transaction.
-/// Guarding only `format_region` would have left a filesystem formatted by an
-/// earlier boot as a live way to overwrite the kernel image.
-///
-/// WHY the caller supplies the device and the range and the guard derives both
-/// facts itself: the range comes from the layout policy above, the image extent
-/// from the running kernel's program headers, and the boot area from the
-/// device's own partition table. Nothing here consults a fixed sector number,
-/// so repacking the image moves the protection with it.
-pub(super) fn guard_region(
-    device: &mut dyn BlockDevice,
-    base_lba: u32,
-    region_sectors: u32,
-    scope: &str,
-) -> Result<(), FsBackendError> {
-    let Some(target) = SectorRange::new(base_lba, region_sectors) else {
-        return Err(FsBackendError::NoSpace);
-    };
-    match boot_guard::evaluate_device_writes(device, target) {
-        WriteVerdict::Permitted => Ok(()),
-        WriteVerdict::Refused(refusal) => {
-            let mut sector = [0u8; crate::storage::block::SECTOR_SIZE];
-            // WHY re-read LBA 0 for the notice: the refusal path needs the same
-            // boot area the decision used, and a failed read is itself a
-            // refusal reason, so a failure here yields no boot area rather than
-            // a fabricated one.
-            let boot = if device.read_sector(0, &mut sector).is_ok() {
-                Some(boot_guard::parse_boot_area(&sector))
-            } else {
-                None
-            };
-            boot_guard::announce_refusal(scope, device, target, boot.as_ref(), refusal);
-            Err(FsBackendError::BootDeviceProtected)
-        }
-    }
-}
 
 /// Mount the canonical InterFS region, formatting it only when no valid
 /// filesystem exists. Formatting is deliberately bounded away from the boot
 /// area and journal tail, and is refused outright when the bound is not enough
 /// to clear the device the kernel booted from.
 pub fn init_block_filesystem_with_device(device: &mut dyn BlockDevice) -> Result<(), FsBackendError> {
-    init_block_filesystem_with_layout(device, FilesystemLayout::canonical())
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::init_block_filesystem_with_device(&mut adapter, vault_base).map_err(map_fs_error)
 }
 
-/// States, on the console the boot log is taken from, how large a file the
-/// filesystem the platform just read can hold.
-///
-/// WHY this is reported at boot: the question a model payload raises is not
-/// "is there a loader" but "how large a file can this device be given", and an
-/// answer that is only available by reading the allocator source is an answer
-/// nobody acting on the device can check. The number comes from the superblock
-/// the mount already read, so it states what was observed on this disk rather
-/// than what the geometry would predict for a disk of this size -- which on a
-/// device that has been resized are different things, and the difference is the
-/// part worth printing.
-///
-/// WHY no free-space figure appears here: the longest contiguous free run needs
-/// a full pass over the allocation bitmap, 3,071 sector reads on the demo disk.
-/// Boot is not the place to spend that on every start, and the number changes
-/// the moment anything is written. It is measured by
-/// `reserve_data_file_checked_with_device`, on the ask that acts on it.
-fn announce_observed_capacity<D: BlockDevice + ?Sized>(scope: &str, fs: &InterFs<'_, D>) {
-    crate::serial_println!(
-        "[INTERFS] {} region: {} data sectors, {} bytes -- the largest file one InterFS extent can hold on this device.",
-        scope, fs.capacity_sectors(), fs.capacity_bytes()
-    );
-}
 
 pub fn init_block_filesystem_with_layout(device: &mut dyn BlockDevice, layout: FilesystemLayout) -> Result<(), FsBackendError> {
-    let region = region_for_layout(device.sector_count(), layout)?;
-    guard_region(device, layout.base_lba, region, "InterFS format")?;
-    // WHY this device's placements are forgotten first: the mount below may
-    // format the region, and a cached placement from before the format names
-    // sectors that hold something else now.
-    forget_all_placements(device);
-    match InterFs::mount_region(device, layout.base_lba, region) {
-        Ok(fs) => {
-            // A device that grew since the filesystem was formatted keeps the
-            // filesystem it has; the sectors past it are simply not part of
-            // this filesystem. A device that shrank would cut it in half, and
-            // the mount refuses that before it gets here.
-            if fs.region_sectors() > region {
-                return Err(FsBackendError::CorruptMetadata);
-            }
-            announce_observed_capacity("mounted", &fs);
-            Ok(())
-        }
-        Err(FsBackendError::InvalidFormat) => {
-            let fs = InterFs::format_region(device, layout.base_lba, region)?;
-            announce_observed_capacity("formatted", &fs);
-            Ok(())
-        }
-        Err(FsBackendError::UnsupportedVersion) => {
-            // The region holds a filesystem this build cannot read. It is not
-            // mounted and not interpreted -- reading another version's fields
-            // as this version's would return another format's files as if
-            // they were this one's -- and the region is formatted afresh.
-            crate::serial_println!(
-                "[INTERFS] the filesystem on this device was written in another format version; the region is being reformatted."
-            );
-            let fs = InterFs::format_region(device, layout.base_lba, region)?;
-            announce_observed_capacity("reformatted", &fs);
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    let core_layout = core_fs::FilesystemLayout {
+        base_lba: layout.base_lba,
+        tail_reserved_sectors: layout.tail_reserved_sectors,
+    };
+    core_fs::init_block_filesystem_with_layout(&mut adapter, core_layout, vault_base).map_err(map_fs_error)
 }
 
 pub fn init_block_filesystem() -> Result<(), FsBackendError> {
@@ -302,71 +309,12 @@ pub fn init_block_filesystem() -> Result<(), FsBackendError> {
 }
 
 pub fn load_data_file_with_device(device: &mut dyn BlockDevice, path: &str, out: &mut [u8]) -> Result<usize, FsBackendError> {
-    let region = filesystem_region_sectors(device.sector_count())?;
-    // WHY the read-only mount: reading a file must not republish the
-    // superblock. The mount skips the recovery write when there is no
-    // interrupted transaction, and when there is one the recovery goes through
-    // the guarded path inside `mount_readonly_region`, so the boot area is
-    // still protected.
-    let mut fs = InterFs::mount_readonly_region(device, BLOCK_FS_BASE_LBA, region)?;
-    fs.read_file(path, out)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::load_data_file_with_device(&mut adapter, path, out, vault_base).map_err(map_fs_error)
 }
 
-/// The placement the filesystem published for one file.
-#[derive(Clone)]
-struct CachedPlacement {
-    /// The path this placement answers for.
-    path: String,
-    /// The first sector of the file's extent, relative to the data region.
-    start_sector: u32,
-    /// The sectors the file's extent holds.
-    capacity: u32,
-    /// The length the file's inode publishes.
-    file_size: u64,
-    /// The geometry of the region this placement was resolved against.
-    ///
-    /// WHY the geometry belongs to the placement and not to the cache: a
-    /// placement names sectors, and sectors mean nothing without the region's
-    /// shape. One cache that held one geometry would answer for a device it
-    /// was not resolved against, and the bytes it named would be at the wrong
-    /// place.
-    layout: FsLayout,
-    /// The sector count of the device this placement was resolved against.
-    ///
-    /// WHY the device is named and not only its geometry: two devices can
-    /// carry the same region size, and a placement resolved against one of
-    /// them names sectors that hold something else on the other.
-    device_sectors: u32,
-}
-
-/// The cached view of the block filesystem's published placements.
-///
-/// WHY this exists: a payload is read in chunks, and resolving a path to its
-/// placement means mounting the filesystem and walking its inode table. A
-/// model file is read in thousands of chunks, and the walk cost more than the
-/// bytes it fetched -- a measured model read moved about nine megabytes a
-/// second while the device itself moved a hundred.
-///
-/// WHY it holds placements and not the bytes: the placement is what the
-/// filesystem published, and the bytes are what the device holds. The cache
-/// answers the first question; the device answers the second.
-///
-/// WHY a write forgets it: the cache holds what the filesystem last
-/// published, and a write changes what the filesystem publishes.
-struct MetadataCache {
-    /// The placements this cache has resolved.
-    placements: Vec<CachedPlacement>,
-}
-
-/// The most placements the cache holds.
-///
-/// WHY a bound: the cache is a shortcut for the files a device reads
-/// repeatedly, not a second copy of the filesystem. A device with more files
-/// than this reads the rest from the medium.
-const METADATA_CACHE_PLACEMENTS: usize = 16;
-
-/// The cached view of the block filesystem's published placements.
-static METADATA_CACHE: spin::Mutex<Option<MetadataCache>> = spin::Mutex::new(None);
 
 /// Fills the cache with a path's placement.
 ///
@@ -393,27 +341,10 @@ pub fn prime_placement_with_device(
     device: &mut dyn BlockDevice,
     path: &str,
 ) -> Result<(), FsBackendError> {
-    if cached_placement(device, path).is_none() {
-        resolve_placement(device, path)?;
-    }
-    Ok(())
-}
-///
-/// WHY the path and not the whole cache: a write to one file does not move
-/// another file, and the files a device reads most are the ones a write
-/// touches least.
-///
-/// WHY the device is named and not only the path: two devices can carry the
-/// same path, and a write on one of them does not change what the other
-/// published.
-fn forget_placement(device: &dyn BlockDevice, path: &str) {
-    let total = device.sector_count();
-    let mut cache = METADATA_CACHE.lock();
-    if let Some(cache) = cache.as_mut() {
-        cache.placements.retain(|placement| {
-            placement.path != path || placement.device_sectors != total
-        });
-    }
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::prime_placement_with_device(&mut adapter, path, vault_base).map_err(map_fs_error)
 }
 
 /// How many placements the cache currently holds.
@@ -422,143 +353,13 @@ fn forget_placement(device: &dyn BlockDevice, path: &str) {
 /// served from the cache or from the medium, and a measurement that cannot see
 /// it cannot tell the two apart.
 pub fn cached_placement_count() -> usize {
-    METADATA_CACHE.lock().as_ref().map(|cache| cache.placements.len()).unwrap_or(0)
+    // WHY the core cache: the live read/write paths run on it after the
+    // device-free read delegation, so reporting the x86 half would show zero
+    // while reads are actually cached.
+    core_fs::cached_placement_count()
 }
 
-/// Forgets every cached placement resolved against one device.
-///
-/// WHY the device and not the whole cache: a format or a recovery on one
-/// device republishes that device's inodes, and the placements resolved
-/// against it name sectors the format or the recovery replaced. The
-/// placements of a different device were resolved against a filesystem that
-/// did not move, and throwing them away would cost every reader on it a walk
-/// of the inode table it did not need to pay again.
-fn forget_all_placements(device: &dyn BlockDevice) {
-    let total = device.sector_count();
-    let mut cache = METADATA_CACHE.lock();
-    if let Some(cache) = cache.as_mut() {
-        cache.placements.retain(|placement| placement.device_sectors != total);
-    }
-}
 
-/// The placement already cached for a path, or nothing if the cache does not
-/// hold one.
-///
-/// WHY the cache lock is dropped before a device read: the device read is the
-/// slow part, and holding the cache across it would make a read of a model
-/// file hold every other caller out of the cache.
-fn cached_placement(
-    device: &mut dyn BlockDevice,
-    path: &str,
-) -> Option<(FsLayout, CachedPlacement)> {
-    let total = device.sector_count();
-    // WHY the geometry is checked before the entry is used: a device that
-    // changed shape has different sectors, and a placement resolved against
-    // the old one names bytes that are not the file any more.
-    let region = filesystem_region_sectors(total).ok()?;
-    let cache = METADATA_CACHE.lock();
-    let cache = cache.as_ref()?;
-    cache
-        .placements
-        .iter()
-        .find(|entry| entry.path == path && entry.device_sectors == total)
-        .and_then(|entry| {
-            // WHY the layout is checked against the region and not just the
-            // device: the entry carries the geometry it was resolved against,
-            // and a geometry that does not fit the device now is a geometry
-            // for a disk this one is not.
-            if entry.layout.data_start + entry.layout.data_sectors > region {
-                return None;
-            }
-            Some((entry.layout, entry.clone()))
-        })
-}
-
-/// Resolves a path to the placement the filesystem published for it.
-fn resolve_placement(
-    device: &mut dyn BlockDevice,
-    path: &str,
-) -> Result<(FsLayout, CachedPlacement), FsBackendError> {
-    if let Some(found) = cached_placement(device, path) {
-        return Ok(found);
-    }
-    let region = filesystem_region_sectors(device.sector_count())?;
-    let mut fs = InterFs::mount_readonly_region(device, BLOCK_FS_BASE_LBA, region)?;
-    let recovered = fs.recovered();
-    let (start_sector, file_size, sectors) = fs.placement_of(path)?;
-    let layout = fs.layout();
-    drop(fs);
-    if recovered {
-        // WHY this device's cache goes: a recovery republishes an inode, and
-        // the cached placements were resolved against the state it replaced.
-        forget_all_placements(device);
-    }
-    let placement = CachedPlacement {
-        path: path.to_string(),
-        start_sector,
-        capacity: sectors,
-        file_size,
-        layout,
-        device_sectors: device.sector_count(),
-    };
-    let mut cache = METADATA_CACHE.lock();
-    let cache = cache.get_or_insert_with(|| MetadataCache { placements: alloc::vec![] });
-    // WHY the entry is replaced and not merged: the placement that just came
-    // back from the medium is the one the filesystem publishes now, and the
-    // one beside it was resolved before whatever changed it did.
-    cache.placements.retain(|entry| {
-        entry.path != path || entry.device_sectors != placement.device_sectors
-    });
-    cache.placements.push(placement.clone());
-    while cache.placements.len() > METADATA_CACHE_PLACEMENTS {
-        cache.placements.remove(0);
-    }
-    Ok((layout, placement))
-}
-
-/// Reads bytes out of a placement the filesystem published.
-///
-/// WHY this reads the device directly: the placement already says where the
-/// file's bytes are, and the filesystem's own read path would mount the
-/// filesystem and resolve the path again to arrive at the same sector.
-fn read_placement(
-    device: &mut dyn BlockDevice,
-    layout: &FsLayout,
-    placement: &CachedPlacement,
-    offset: u64,
-    out: &mut [u8],
-) -> Result<usize, FsBackendError> {
-    if offset >= placement.file_size || out.is_empty() {
-        return Ok(0);
-    }
-    let available = (placement.file_size - offset) as usize;
-    let take = core::cmp::min(available, out.len());
-    let base = BLOCK_FS_BASE_LBA + layout.data_start + placement.start_sector;
-    let mut copied = 0usize;
-    while copied < take {
-        let absolute = offset + copied as u64;
-        let sector_index = (absolute / SECTOR_SIZE as u64) as u32;
-        let within = (absolute % SECTOR_SIZE as u64) as usize;
-        let lba = base + sector_index;
-        if within == 0 {
-            let aligned = (take - copied) / SECTOR_SIZE * SECTOR_SIZE;
-            if aligned > 0 {
-                device.read(lba, &mut out[copied..copied + aligned])?;
-                copied += aligned;
-                continue;
-            }
-        }
-        // The bytes that cross a sector boundary are copied out of the one
-        // sector that holds them, so the content the caller receives is the
-        // same either way.
-        let part = core::cmp::min(SECTOR_SIZE - within, take - copied);
-        let mut sector = [0u8; SECTOR_SIZE];
-        device.read_sector(lba, &mut sector)?;
-        out[copied..copied + part].copy_from_slice(&sector[within..within + part]);
-        copied += part;
-    }
-    Ok(copied)
-}
 
 pub fn load_data_file(path: &str, out: &mut [u8]) -> Result<usize, FsBackendError> {
     let mut guard = ATA_PRIMARY.lock();
@@ -566,29 +367,16 @@ pub fn load_data_file(path: &str, out: &mut [u8]) -> Result<usize, FsBackendErro
     load_data_file_with_device(device, path, out)
 }
 
-fn store_data_file_with_device_inner(device: &mut dyn BlockDevice, path: &str, data: &[u8]) -> Result<(), FsBackendError> {
-    let region = filesystem_region_sectors(device.sector_count())?;
-    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
-    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    let outcome = match fs.write_file(path, data) {
-        Ok(()) => Ok(()),
-        Err(FsBackendError::FileNotFound) => { fs.create_file(path, data)?; Ok(()) }
-        Err(e) => Err(e),
-    };
-    // WHY the placement is forgotten whatever the outcome: a refused write may
-    // still have moved an extent, and a cached placement that names the wrong
-    // sectors is worse than a placement that has to be resolved again.
-    forget_placement(device, path);
-    outcome
-}
 
 /// Stores a whole data file on `device`.
 ///
 /// Artifact backing payloads are excluded from this generic API. Use
 /// `store_artifact_file_with_device` for that reserved namespace.
 pub fn store_data_file_with_device(device: &mut dyn BlockDevice, path: &str, data: &[u8]) -> Result<(), FsBackendError> {
-    reject_artifact_payload_path(path)?;
-    store_data_file_with_device_inner(device, path, data)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::store_data_file_with_device(&mut adapter, path, data, vault_base).map_err(map_fs_error)
 }
 
 /// Stores a whole data file.
@@ -604,8 +392,10 @@ pub fn store_data_file(path: &str, data: &[u8]) -> Result<(), FsBackendError> {
 
 /// Stores a whole artifact backing payload on `device`.
 pub(crate) fn store_artifact_file_with_device(device: &mut dyn BlockDevice, path: &str, data: &[u8]) -> Result<(), FsBackendError> {
-    require_artifact_payload_path(path)?;
-    store_data_file_with_device_inner(device, path, data)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::store_artifact_file_with_device(&mut adapter, path, data, vault_base).map_err(map_fs_error)
 }
 
 /// Stores a whole artifact backing payload.
@@ -616,18 +406,6 @@ pub(crate) fn store_artifact_file(path: &str, data: &[u8]) -> Result<(), FsBacke
     store_artifact_file_with_device(device, path, data)
 }
 
-fn reserve_data_file_with_device_inner(
-    device: &mut dyn BlockDevice,
-    path: &str,
-    capacity: u64,
-) -> Result<(), FsBackendError> {
-    let region = filesystem_region_sectors(device.sector_count())?;
-    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
-    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    let outcome = fs.reserve_stream(path, capacity);
-    forget_placement(device, path);
-    outcome
-}
 
 /// Reserves room for `capacity` bytes in a data file, creating it if needed.
 ///
@@ -654,8 +432,10 @@ pub fn reserve_data_file_with_device(
     path: &str,
     capacity: u64,
 ) -> Result<(), FsBackendError> {
-    reject_artifact_payload_path(path)?;
-    reserve_data_file_with_device_inner(device, path, capacity)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::reserve_data_file_with_device(&mut adapter, path, capacity, vault_base).map_err(map_fs_error)
 }
 
 /// Reserves room for an artifact backing payload on `device`.
@@ -664,8 +444,10 @@ pub(crate) fn reserve_artifact_file_with_device(
     path: &str,
     capacity: u64,
 ) -> Result<(), FsBackendError> {
-    require_artifact_payload_path(path)?;
-    reserve_data_file_with_device_inner(device, path, capacity)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::reserve_artifact_file_with_device(&mut adapter, path, capacity, vault_base).map_err(map_fs_error)
 }
 
 /// Reserves room for an artifact backing payload.
@@ -713,174 +495,27 @@ pub fn reserve_data_file_checked_with_device(
     path: &str,
     capacity: u64,
 ) -> Result<SpaceReport, FsBackendError> {
+    ensure_core_boot_source();
+    // WHY the namespace refusal comes first: an artifact path is ReadOnly
+    // regardless of size, and the operator must see that rather than a size
+    // refusal that would mask the reserved namespace.
     reject_artifact_payload_path(path)?;
-    let region = filesystem_region_sectors(device.sector_count())?;
-    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
-    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    let report = fs.space_report(capacity)?;
-    if !report.fits() {
-        announce_space_refusal("reserve", path, &report);
-        return Err(if capacity > report.data_region_bytes {
-            FsBackendError::FileTooLarge
-        } else {
-            FsBackendError::NoSpace
-        });
-    }
-    fs.reserve_stream(path, capacity)?;
-    Ok(report)
+    // WHY no capacity pre-check here: the core reserve measures the same data
+    // region and returns FileTooLarge at the same bound, but after the boot
+    // guard. Keeping the pre-check would mask a boot-device protection refusal
+    // with a size refusal for an oversize ask on the running image's disk.
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    let report = core_fs::reserve_data_file_checked_with_device(&mut adapter, path, capacity, vault_base)
+        .map_err(map_fs_error)?;
+    Ok(SpaceReport {
+        asked_bytes: report.asked_bytes,
+        largest_free_run_bytes: report.largest_free_run_bytes,
+        free_bytes: report.free_bytes,
+        data_region_bytes: report.data_region_bytes,
+    })
 }
 
-fn store_data_file_range_with_device_inner(
-    device: &mut dyn BlockDevice,
-    path: &str,
-    offset: u64,
-    data: &[u8],
-) -> Result<usize, FsBackendError> {
-    // WHY the fast path runs first: the write that repeats is the one a large
-    // payload is copied through, and each of its chunks lands in an extent
-    // that was reserved once. The general path below is kept for a write that
-    // grows the file, creates it, or finds the placement has become stale.
-    if data.is_empty() {
-        return Ok(0);
-    }
-    // WHY the general path is used for anything that is not an append into an
-    // existing reservation: it grows the file, creates it, and records the
-    // transaction that makes a crash recoverable. The fast path only moves
-    // bytes inside an extent that is already there.
-    let append = match cached_placement(device, path) {
-        Some((layout, placement)) => {
-            let capacity = (placement.capacity as u64).saturating_mul(SECTOR_SIZE as u64);
-            let end = offset.checked_add(data.len() as u64).ok_or(FsBackendError::FileTooLarge)?;
-            if offset >= placement.file_size && end <= capacity {
-                Some((layout, placement, end))
-            } else {
-                None
-            }
-        }
-        None => None,
-    };
-    if let Some((layout, placement, end)) = append {
-        let written = write_placement(device, &layout, &placement, offset, data)?;
-        // WHY the length is published per chunk and not once at the end:
-        // the length is the file's commit point, and a crash between a
-        // chunk's bytes and its length leaves the file at the last published
-        // size rather than the size the caller reached. The reservation's
-        // extent is already there, so this is one inode write and not a
-        // second pass over the payload.
-        publish_placed_length(device, path, &placement, end)?;
-        // WHY the cached length is advanced only after the publish succeeded:
-        // the publish compares the medium's length against the length the
-        // cache holds, and the cache is what tells it what the medium
-        // published before this chunk. A cache that still named the length
-        // from before the copy would refuse the second chunk of every copy --
-        // the medium would say 64 KiB and the cache would say zero -- and a
-        // copy that stops at its first chunk is a publication of a truncated
-        // payload.
-        //
-        // WHY it is advanced and not set: the length only ever grows here,
-        // and a cache that went backwards would name a length the medium has
-        // already passed.
-        advance_placement_length(device, path, end);
-        return Ok(written);
-    }
-    let region = filesystem_region_sectors(device.sector_count())?;
-    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
-    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    let outcome = fs.write_at(path, offset, data);
-    forget_placement(device, path);
-    outcome
-}
-
-/// Writes `data` at `offset` inside an already-reserved data file.
-///
-/// WHY this is not the general write: a payload the device copies whole is
-/// copied in chunks, and each chunk through the general path re-mounts the
-/// filesystem, re-reads the superblock and re-walks the inode table to reach
-/// a placement the copy is not changing. The reservation already said where
-/// the bytes go and how many are coming; this writes them and then moves the
-/// extent into the cache, which is the only part of the placement that
-/// changed.
-///
-/// WHY the reservation is re-read rather than trusted from the caller: the
-/// reservation is on the medium, and a caller that has not read it back is
-/// guessing.
-fn write_placement(
-    device: &mut dyn BlockDevice,
-    layout: &FsLayout,
-    placement: &CachedPlacement,
-    offset: u64,
-    data: &[u8],
-) -> Result<usize, FsBackendError> {
-    if data.is_empty() {
-        return Ok(0);
-    }
-    let mut sector = [0u8; SECTOR_SIZE];
-    let base = BLOCK_FS_BASE_LBA + layout.data_start + placement.start_sector;
-
-    let mut written = 0usize;
-    while written < data.len() {
-        let absolute = offset + written as u64;
-        let sector_index = (absolute / SECTOR_SIZE as u64) as u32;
-        let within = (absolute % SECTOR_SIZE as u64) as usize;
-        let lba = base + sector_index;
-        // Whole sectors go out in one command, exactly as the general write
-        // path does; the device splits what it cannot carry.
-        if within == 0 {
-            let aligned = (data.len() - written) / SECTOR_SIZE * SECTOR_SIZE;
-            if aligned > 0 {
-                device.write(lba, &data[written..written + aligned])?;
-                written += aligned;
-                continue;
-            }
-        }
-        let take = core::cmp::min(SECTOR_SIZE - within, data.len() - written);
-        device.read_sector(lba, &mut sector)?;
-        sector[within..within + take].copy_from_slice(&data[written..written + take]);
-        device.write_sector(lba, &sector)?;
-        written += take;
-    }
-    Ok(written)
-}
-
-/// Advances the cached length of a file whose bytes were published.
-///
-/// WHY this is separate from the publish and runs after it: the publish is
-/// the commit, and the cache is a view of what the medium has published. A
-/// cache that claimed a length the medium never accepted would let the next
-/// chunk write into an extent the filesystem believes is a different length,
-/// and the commit that follows would refuse it -- after the bytes were
-/// already on the medium.
-///
-/// WHY it only ever grows: a file's published length does not shrink through
-/// this path, and a cache that went backwards would name a length the medium
-/// has already passed.
-fn advance_placement_length(device: &dyn BlockDevice, path: &str, new_size: u64) {
-    let total = device.sector_count();
-    let mut cache = METADATA_CACHE.lock();
-    let Some(cache) = cache.as_mut() else { return; };
-    if let Some(placement) = cache
-        .placements
-        .iter_mut()
-        .find(|p| p.path == path && p.device_sectors == total)
-    {
-        if new_size > placement.file_size {
-            placement.file_size = new_size;
-        }
-    }
-}
-
-/// Publishes a new length for a file whose bytes were written in place.
-fn publish_placed_length(
-    device: &mut dyn BlockDevice,
-    path: &str,
-    placement: &CachedPlacement,
-    new_size: u64,
-) -> Result<(), FsBackendError> {
-    let region = filesystem_region_sectors(device.sector_count())?;
-    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
-    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    fs.publish_length(path, &(placement.start_sector, placement.file_size), new_size)
-}
 
 /// Publishes the length a streamed write reached.
 ///
@@ -894,15 +529,12 @@ fn publish_placed_length(
 /// the medium carries the file at the length it had before the stream began,
 /// which is the crash rule the general write path uses.
 pub fn publish_stream_length(path: &str, new_size: u64) -> Result<(), FsBackendError> {
+    ensure_core_boot_source();
     let mut guard = ATA_PRIMARY.lock();
     let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
-    let region = filesystem_region_sectors(device.sector_count())?;
-    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
-    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    let placement = fs.placement_of(path)?;
-    let result = fs.publish_length(path, &(placement.0, placement.1), new_size);
-    forget_placement(device, path);
-    result
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::publish_stream_length_with_device(&mut adapter, path, new_size, vault_base).map_err(map_fs_error)
 }
 
 /// Writes `data` at `offset` inside a data file, growing the file if needed.
@@ -926,8 +558,10 @@ pub fn store_data_file_range_with_device(
     offset: u64,
     data: &[u8],
 ) -> Result<usize, FsBackendError> {
-    reject_artifact_payload_path(path)?;
-    store_data_file_range_with_device_inner(device, path, offset, data)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::store_data_file_range_with_device(&mut adapter, path, offset, data, vault_base).map_err(map_fs_error)
 }
 
 /// Writes `data` at `offset` inside an artifact backing payload on `device`.
@@ -937,8 +571,10 @@ pub(crate) fn store_artifact_file_range_with_device(
     offset: u64,
     data: &[u8],
 ) -> Result<usize, FsBackendError> {
-    require_artifact_payload_path(path)?;
-    store_data_file_range_with_device_inner(device, path, offset, data)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::store_artifact_file_range_with_device(&mut adapter, path, offset, data, vault_base).map_err(map_fs_error)
 }
 
 /// Writes `data` at `offset` inside an artifact backing payload.
@@ -956,10 +592,17 @@ pub(crate) fn store_artifact_file_range(path: &str, offset: u64, data: &[u8]) ->
 /// chunk meant mounting the filesystem and walking its inode table again and
 /// again -- for a model file, once for every sixty-four kibibytes read.
 pub fn load_data_file_range(path: &str, offset: u64, out: &mut [u8]) -> Result<usize, FsBackendError> {
+    // WHY this delegates to the core instead of using the x86 placement cache:
+    // the write path (`store_data_file*` / `prime_placement`) already runs on
+    // the core cache. A device-free read that used the x86 cache could serve a
+    // stale extent after a core-side write/format, which is the exact incoherence
+    // the split introduced. One cache, one implementation.
+    ensure_core_boot_source();
     let mut guard = ATA_PRIMARY.lock();
     let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
-    let (layout, placement) = resolve_placement(device, path)?;
-    read_placement(device, &layout, &placement, offset, out)
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::load_data_file_range_with_device(&mut adapter, path, offset, out, vault_base).map_err(map_fs_error)
 }
 
 /// Reads up to `out.len()` bytes from a data file on `device` at `offset`.
@@ -969,23 +612,12 @@ pub fn load_data_file_range_with_device(
     offset: u64,
     out: &mut [u8],
 ) -> Result<usize, FsBackendError> {
-    let region = filesystem_region_sectors(device.sector_count())?;
-    let mut fs = InterFs::mount_readonly_region(device, BLOCK_FS_BASE_LBA, region)?;
-    fs.read_at(path, offset, out)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::load_data_file_range_with_device(&mut adapter, path, offset, out, vault_base).map_err(map_fs_error)
 }
 
-fn truncate_data_file_with_device_inner(
-    device: &mut dyn BlockDevice,
-    path: &str,
-    new_size: u64,
-) -> Result<(), FsBackendError> {
-    let region = filesystem_region_sectors(device.sector_count())?;
-    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
-    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    let outcome = fs.truncate_file(path, new_size);
-    forget_placement(device, path);
-    outcome
-}
 
 /// Resizes a data file to `new_size` bytes, keeping the bytes it still holds.
 ///
@@ -1012,8 +644,10 @@ pub fn truncate_data_file_with_device(
     path: &str,
     new_size: u64,
 ) -> Result<(), FsBackendError> {
-    reject_artifact_payload_path(path)?;
-    truncate_data_file_with_device_inner(device, path, new_size)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::truncate_data_file_with_device(&mut adapter, path, new_size, vault_base).map_err(map_fs_error)
 }
 
 /// Resizes an artifact backing payload on `device`.
@@ -1022,8 +656,10 @@ pub(crate) fn truncate_artifact_file_with_device(
     path: &str,
     new_size: u64,
 ) -> Result<(), FsBackendError> {
-    require_artifact_payload_path(path)?;
-    truncate_data_file_with_device_inner(device, path, new_size)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::truncate_artifact_file_with_device(&mut adapter, path, new_size, vault_base).map_err(map_fs_error)
 }
 
 /// Resizes an artifact backing payload.
@@ -1052,26 +688,12 @@ pub fn data_file_len_with_device(
     device: &mut dyn BlockDevice,
     path: &str,
 ) -> Result<u64, FsBackendError> {
-    let region = filesystem_region_sectors(device.sector_count())?;
-    let mut fs = InterFs::mount_readonly_region(device, BLOCK_FS_BASE_LBA, region)?;
-    fs.file_len(path)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::data_file_len_with_device(&mut adapter, path, vault_base).map_err(map_fs_error)
 }
 
-fn remove_data_file_with_device_inner(
-    device: &mut dyn BlockDevice,
-    path: &str,
-) -> Result<(), FsBackendError> {
-    let region = filesystem_region_sectors(device.sector_count())?;
-    guard_region(device, BLOCK_FS_BASE_LBA, region, "InterFS write")?;
-    let mut fs = InterFs::mount_region(device, BLOCK_FS_BASE_LBA, region)?;
-    let outcome = match fs.delete_file(path) {
-        Ok(()) => Ok(()),
-        Err(FsBackendError::FileNotFound) => Ok(()),
-        Err(e) => Err(e),
-    };
-    forget_placement(device, path);
-    outcome
-}
 
 /// Removes a data file and the blocks it held.
 ///
@@ -1097,8 +719,10 @@ pub fn remove_data_file_with_device(
     device: &mut dyn BlockDevice,
     path: &str,
 ) -> Result<(), FsBackendError> {
-    reject_artifact_payload_path(path)?;
-    remove_data_file_with_device_inner(device, path)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::remove_data_file_with_device(&mut adapter, path, vault_base).map_err(map_fs_error)
 }
 
 /// Removes an artifact backing payload on `device` and the blocks it held.
@@ -1106,8 +730,10 @@ pub(crate) fn remove_artifact_file_with_device(
     device: &mut dyn BlockDevice,
     path: &str,
 ) -> Result<(), FsBackendError> {
-    require_artifact_payload_path(path)?;
-    remove_data_file_with_device_inner(device, path)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::remove_artifact_file_with_device(&mut adapter, path, vault_base).map_err(map_fs_error)
 }
 
 /// Removes an artifact backing payload and the blocks it held.
@@ -1169,9 +795,10 @@ pub fn load_provision_manifest_with_device(
     device: &mut dyn BlockDevice,
     out: &mut [u8],
 ) -> Result<usize, FsBackendError> {
-    let region = filesystem_region_sectors(device.sector_count())?;
-    let mut fs = InterFs::mount_readonly_region(device, BLOCK_FS_BASE_LBA, region)?;
-    fs.read_at(PROVISION_MANIFEST_PATH, 0, out)
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    core_fs::load_provision_manifest_with_device(&mut adapter, out, vault_base).map_err(map_fs_error)
 }
 
 #[cfg(test)]

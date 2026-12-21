@@ -79,6 +79,14 @@ interos-ota = { path = "../crates/interos-ota" }
 # crate enters the constrained core.
 interos-pqc = { path = "../crates/interos-pqc", features = ["alloc"] }
 interos-fdt = { path = "../crates/interos-fdt" }
+# WHY this dependency: the architecture-neutral core (journal, block device
+# contract, crypto primitives) is consumed by the AArch64 and RISC-V kernels;
+# x86 consumes it for the InterFS/filesystem layer it is about to share. It is
+# first-party and `no_std`, so no third-party crate enters the constrained
+# core. The x86 ATA driver keeps its own `BlockDevice` trait and multi-sector
+# fast path; `storage::core_device::CoreDeviceAdapter` bridges the two without
+# changing `AtaDrive`.
+interos-kernel-core = { path = "../kernel-aarch64/kernel-core" }
 
 [build-dependencies]
 sha2 = "0.10.9"

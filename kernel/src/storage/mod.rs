@@ -11,6 +11,7 @@ pub mod interfs;
 pub mod filesystem;
 pub mod encrypted;
 pub mod block;
+pub(crate) mod core_device;
 pub mod volume;
 pub mod layout;
 

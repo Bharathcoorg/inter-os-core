@@ -22,15 +22,22 @@
 //! driver exactly once at boot.
 //!
 //! What still lives in the x86 tree and is not here, because it is not part of
-//! this subsystem: `interfs.rs` (the on-disk filesystem, 670 lines that talk to
-//! the same block device), `vault.rs`, `encrypted.rs`, `verified.rs`,
+//! this subsystem: `vault.rs`, `encrypted.rs`, `verified.rs`,
 //! `crashdump.rs` and `filesystem.rs`. Those are the next candidates, and they
-//! will move through this same seam — the InterFS backend takes the same
-//! `BlockDevice` trait, so `interfs.rs` already inherits the abstraction without
-//! being rewritten.
+//! will move through this same seam. `interfs.rs` (the on-disk filesystem) is
+//! also in the core as the shared implementation: it is pure `BlockDevice`
+//! logic with no ATA or port dependency. The x86 tree still builds its own copy
+//! until the `filesystem.rs` switch lands, because the core `InterFs` is generic
+//! over the core `BlockDevice` trait while the x86 entry points and test mocks
+//! use the x86 trait; the switch adapter (`storage::core_device`) and the
+//! filesystem facades land together, and the two copies are kept diffable in the
+//! meantime. The remaining x86-only pieces are the ATA-bound device entry
+//! points and the vault layout.
 
 pub mod block;
 pub mod boot_guard;
+pub mod interfs;
+pub mod filesystem;
 pub mod persistent;
 pub mod virtio_blk;
 
@@ -38,6 +45,21 @@ pub use block::{BlockDevice, BlockDeviceError, BlockDeviceInfo, BlockDeviceKind,
 pub use boot_guard::{
     announce_refusal, evaluate_device_writes, evaluate_writes, parse_boot_area, refuse_notice,
     BootArea, ImageExtent, Refusal, RefusalNotice, SectorRange, WriteVerdict,
+};
+pub use interfs::{
+    FsBackendError, FsCheckReport, FsLayout, InterFs, SpaceReport, FS_MAGIC, FS_VERSION,
+    INODE_SECTORS, MAX_PATH, MIN_REGION_SECTORS,
+};
+pub use filesystem::{
+    max_data_file_bytes, max_data_file_bytes_with_device,
+    load_data_file_range_with_device, load_data_file_with_device,
+    load_provision_manifest_with_device, prime_placement_with_device,
+    remove_artifact_file_with_device, remove_data_file_with_device,
+    reserve_artifact_file_with_device, reserve_data_file_checked_with_device,
+    reserve_data_file_with_device, store_artifact_file_range_with_device,
+    store_artifact_file_with_device, store_data_file_range_with_device,
+    store_data_file_with_device, publish_stream_length_with_device, truncate_artifact_file_with_device,
+    truncate_data_file_with_device, FilesystemLayout,
 };
 pub use persistent::{
     commit, commit_kind, load_latest, load_latest_kind, set_journal_auth_key, PersistentError,

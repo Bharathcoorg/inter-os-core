@@ -15,7 +15,7 @@ SDHCI = ROOT / "kernel/src/drivers/sdhci.rs"
 STORAGE = ROOT / "kernel/src/storage/mod.rs"
 PERSISTENT = ROOT / "kernel/src/storage/persistent.rs"
 VFS = ROOT / "kernel/src/fs/vfs.rs"
-INTERFS = ROOT / "kernel/src/storage/interfs.rs"
+INTERFS = ROOT / "kernel-aarch64/kernel-core/src/storage/interfs.rs"
 FILESYSTEM = ROOT / "kernel/src/storage/filesystem.rs"
 
 

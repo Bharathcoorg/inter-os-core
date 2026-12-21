@@ -14,7 +14,7 @@ def test_userspace_process_registration_is_parent_atomic():
 
 
 def test_storage_truncate_uses_transactional_write_path():
-    source = (ROOT / "kernel/src/storage/interfs.rs").read_text(encoding="utf-8")
+    source = (ROOT / "kernel-aarch64/kernel-core/src/storage/interfs.rs").read_text(encoding="utf-8")
     assert "pub fn truncate_file" in source
     # WHY the assertion is on the transaction and not on a call spelling: the
     # intent of the contract is that a truncate commits its change through the
@@ -314,7 +314,7 @@ def test_vfs_persists_ownership_and_mode_metadata():
     assert "pub fn chown" in source
 
 def test_interfs_integrity_checker_validates_bitmap_and_extents():
-    source = (ROOT / "kernel/src/storage/interfs.rs").read_text(encoding="utf-8")
+    source = (ROOT / "kernel-aarch64/kernel-core/src/storage/interfs.rs").read_text(encoding="utf-8")
     assert "pub fn check_integrity" in source
     assert "marked != referenced[block as usize]" in source
 
