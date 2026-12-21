@@ -3,15 +3,39 @@
 
 use alloc::vec::Vec;
 use alloc::string::{String, ToString};
+use crate::content::intent::{IntentDeclaration, IntentKind};
 use crate::package::dependency::{PackagePolicy, PackageVersion};
 use crate::package::transaction::{InstallStage, InstallTransaction};
 use spin::Mutex;
 
 const MAX_ENTRIES: usize = 32;
+/// Upper bound on the uninstalled-package version floors that can be persisted
+/// and restored. Every install re-stamps a package's floor, so the bound can
+/// only fill with distinct identifiers; when it is full a new floor drops the
+/// oldest rather than growing the journal image without bound.
+const MAX_FLOORS: usize = 64;
+/// Fixed bytes of a PRG6 floor record after the `package_id[32]`: version
+/// (`u16` x 3).
+const FLOOR_RECORD_SIZE: usize = 32 + 6;
+/// Bytes of a PRG6 header before the entries: `PRG6` + count + next uid +
+/// next principal + protection.
+///
+/// WHY the header stays the same 18 bytes as PRG5: the PRG6 entry layout is
+/// published by the authority-tracking format (records still begin at offset
+/// 18), so the floor count is written after the entry section, in the 1-byte
+/// `FLOOR_SECTION_TAG` placed between the last entry and the floor records,
+/// not inside the header. A PRG6 image that ends right after its entries has
+/// no floor section and restores with zero floors.
+const PRG6_HEADER_SIZE: usize = 18;
+/// Marks the presence of the floor section that follows the PRG6 entries.
+const FLOOR_SECTION_TAG: u8 = 0xF1;
 const RECORD_SIZE_V1: usize = 48;
 const RECORD_SIZE_V2: usize = 84;
 const RECORD_SIZE_V3: usize = 140;
 const RECORD_SIZE_V4: usize = 141;
+/// Fixed bytes of a PRG6 entry after the V4 record: capability mask (8) plus
+/// intent count (1).
+const RECORD_AUTHORITY_HEADER: usize = 8 + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageState { Staged, Active, RolledBack }
@@ -76,6 +100,26 @@ pub enum RegistryRefusal {
     /// or the previously installed package requires (e.g. classical-only downgrade
     /// of a hybrid post-quantum package).
     ProtectionDowngrade,
+    /// The package identifier was previously installed at a higher (or
+    /// different) version and uninstalled; reinstalling below the recorded
+    /// anti-rollback floor is refused so a replayed older signed `.rapp`
+    /// cannot be accepted after uninstall.
+    ///
+    /// WHY a floor and not the live record: uninstall removes the active
+    /// record so the app stops being launchable, and a registry that forgot
+    /// the uninstalled version would accept any signed version for the now
+    /// unknown identifier -- including an old one replayed from storage.
+    FloorRetained,
+    /// An update would grant the package capabilities or intent handlers that
+    /// the currently installed record did not hold.
+    ///
+    /// WHY this is refused rather than accepted: an update signed by the same
+    /// publisher is a new artifact, and a new artifact that silently widens
+    /// what the package may reach turns every routine "update" tap into an
+    /// unreviewed privilege and intent-resolution expansion. Authority may
+    /// shrink or stay equal on update; gaining authority requires a fresh
+    /// install decision, not an overwrite.
+    AuthorityExpansion,
 }
 
 fn protection_satisfies(
@@ -109,6 +153,107 @@ fn decode_protection_level(byte: u8) -> Option<interos_pqc::ProtectionLevel> {
         2 => Some(interos_pqc::ProtectionLevel::Hybrid),
         _ => None,
     }
+}
+
+/// Answers whether an identifier is a disguised spelling of a first-party
+/// system package id.
+///
+/// WHY the conflict identity is normalized while the stored identifier is not:
+/// without this, `Org.Interos.Settings` or `org.interos.settings ` would pass
+/// the exact-match check and install beside `org.interos.settings` as a
+/// separate, visually confusable app. `is_valid_package_id` does not reject
+/// surrounding whitespace, so it must be folded into the conflict identity
+/// together with ASCII case. The identifier actually recorded, looked up in
+/// the blob store, and checked against the CRL remains the exact verified
+/// string: only the "is this a system package name?" question is normalized.
+fn is_first_party_conflict(package_id: &str) -> bool {
+    let candidate = package_id.trim();
+    crate::package::FIRST_PARTY_PACKAGES
+        .iter()
+        .any(|pkg| pkg.package_id.eq_ignore_ascii_case(candidate))
+}
+
+/// Canonical (sorted, de-duplicated) capability ids of a verified manifest.
+fn canonical_capabilities(capabilities: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for &cap in capabilities {
+        if !out.contains(&cap) {
+            out.push(cap);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Canonical intent declarations of a verified manifest.
+///
+/// WHY empty values are dropped: `IntentRegistry::register` ignores a
+/// declaration with an empty value, so an empty declaration is not authority
+/// the package can exercise and must not count as one in the subset check.
+fn canonical_intents(intents: &[IntentDeclaration]) -> Vec<IntentDeclaration> {
+    let mut out: Vec<IntentDeclaration> = Vec::new();
+    for decl in intents {
+        if decl.value.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing| existing.kind == decl.kind && existing.value == decl.value)
+        {
+            out.push(decl.clone());
+        }
+    }
+    out.sort_by(|a, b| {
+        a.kind
+            .as_raw()
+            .cmp(&b.kind.as_raw())
+            .then_with(|| a.value.cmp(&b.value))
+    });
+    out
+}
+
+/// An update's recorded authority must be a subset of the installed record's.
+fn authority_within_installed(
+    capabilities: &[u16],
+    intents: &[IntentDeclaration],
+    installed_capabilities: &[u16],
+    installed_intents: &[IntentDeclaration],
+) -> bool {
+    capabilities
+        .iter()
+        .all(|cap| installed_capabilities.contains(cap))
+        && intents.iter().all(|decl| {
+            installed_intents
+                .iter()
+                .any(|installed| installed.kind == decl.kind && installed.value == decl.value)
+        })
+}
+
+/// Packs child capability ids into the durable 64-bit authority mask.
+///
+/// WHY 64 bits is exact for verified manifests: `parse_rapp` admits only ids
+/// `1..=32` and the extension ids `40`, `41`, `42`, all below 64. An id
+/// outside that range has no bit and makes the encode fail closed rather than
+/// silently dropping recorded authority.
+fn capability_mask(capabilities: &[u16]) -> Option<u64> {
+    let mut mask = 0u64;
+    for &cap in capabilities {
+        if cap >= 64 {
+            return None;
+        }
+        mask |= 1u64 << cap;
+    }
+    Some(mask)
+}
+
+fn capabilities_from_mask(mask: u64) -> Vec<u16> {
+    let mut out = Vec::new();
+    for cap in 0..64u16 {
+        if mask & (1u64 << cap) != 0 {
+            out.push(cap);
+        }
+    }
+    out
 }
 
 /// Answers whether the publisher key that signed a registry record is still
@@ -148,10 +293,36 @@ pub struct PackageEntry {
     pub signer_identity: [u8; 32],
     pub principal_id: u64,
     pub protection: interos_pqc::ProtectionLevel,
+    /// Capability ids the currently installed verified manifest declared.
+    ///
+    /// WHY recorded on the entry: the registry only keeps one record per id,
+    /// so the staged candidate replaces the record of the version it would
+    /// replace; the authority of the installed version has to be captured
+    /// before that overwrite so an update cannot silently widen it, including
+    /// after the registry has been restored from the journal.
+    pub capabilities: Vec<u16>,
+    /// Intent handlers the currently installed verified manifest declared.
+    pub intents: Vec<IntentDeclaration>,
+}
+
+/// A per-package-id anti-rollback high-water mark that outlives uninstall.
+///
+/// WHY the floor is keyed only by package_id and not by kind or signer: the
+/// identifier is the install identity the registry resolves (one authoritative
+/// record per id), so the floor is the highest version ever accepted for that
+/// id, whatever the state it was removed from. It carries only the version:
+/// the floor is an anti-rollback bound, not an install record, and it never
+/// makes an uninstalled package launchable.
+#[derive(Debug, Clone)]
+pub struct VersionFloor {
+    pub package_id: String,
+    pub version: (u16, u16, u16),
 }
 
 pub struct PackageRegistry {
     entries: Vec<PackageEntry>,
+    /// Uninstalled-package anti-rollback floors, ordered oldest first (insertion).
+    floors: Vec<VersionFloor>,
     generation: u64,
     next_android_uid: u32,
     next_principal_id: u64,
@@ -175,6 +346,7 @@ impl PackageRegistry {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            floors: Vec::new(),
             generation: 0,
             next_android_uid: 10000,
             next_principal_id: 10000,
@@ -251,15 +423,42 @@ impl PackageRegistry {
         candidate
     }
 
-    fn encode(&self, out: &mut [u8]) -> usize {
+    /// Encodes the registry as a PRG6 image, returning the byte length written.
+    ///
+    /// WHY PRG6 and not PRG5: PRG5 records no authority, so after a reboot an
+    /// update could not be told apart from a first install and the subset rule
+    /// would have to be abandoned or guessed. PRG6 keeps the V4 fixed record
+    /// layout (so the protection byte keeps its offset) and appends the
+    /// recorded capability mask and intent declarations next to each record. A
+    /// record whose authority cannot fit the image is refused (`None`) rather
+    /// than written truncated, because a truncated authority set would
+    /// misdescribe the installed package and silently re-open expansion.
+    ///
+    /// WHY the uninstalled-package floors follow the entries: a floor has to
+    /// survive the reboot that follows an uninstall, so it cannot live only in
+    /// the in-memory `floors` vector. They sit behind a tagged section after
+    /// the last entry; a PRG6 image without that section is still accepted as
+    /// a v6.0 image with zero floors (backward compatible with the format
+    /// that PRG6 published before floors existed), and PRG1..PRG5 restore the
+    /// same way they always did.
+    fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let count = self.entries.len().min(MAX_ENTRIES);
-        out[0..4].copy_from_slice(b"PRG5");
+        if out.len() < PRG6_HEADER_SIZE {
+            return None;
+        }
+        if self.floors.len() > MAX_FLOORS {
+            return None;
+        }
+        out[0..4].copy_from_slice(b"PRG6");
         out[4] = count as u8;
         out[5..9].copy_from_slice(&self.next_android_uid.to_le_bytes());
         out[9..17].copy_from_slice(&self.next_principal_id.to_le_bytes());
         out[17] = encode_protection_level(self.minimum_protection);
-        let mut pos = 18usize;
+        let mut pos = PRG6_HEADER_SIZE;
         for e in self.entries.iter().take(count) {
+            if pos + RECORD_SIZE_V4 + RECORD_AUTHORITY_HEADER > out.len() {
+                return None;
+            }
             let id = e.package_id.as_bytes();
             let take = id.len().min(32);
             out[pos..pos + 32].fill(0);
@@ -297,8 +496,76 @@ impl PackageRegistry {
             pos += 8;
             out[pos] = encode_protection_level(e.protection);
             pos += 1;
+
+            let mask = capability_mask(&e.capabilities)?;
+            out[pos..pos + 8].copy_from_slice(&mask.to_le_bytes());
+            pos += 8;
+
+            let mut intent_count = 0usize;
+            for decl in e.intents.iter().filter(|decl| !decl.value.is_empty()) {
+                intent_count += 1;
+            }
+            if intent_count > crate::package::rapp::RAPP_MAX_INTENTS {
+                return None;
+            }
+            out[pos] = intent_count as u8;
+            pos += 1;
+            for decl in e.intents.iter().filter(|decl| !decl.value.is_empty()) {
+                let value = decl.value.as_bytes();
+                if value.len() > crate::package::rapp::RAPP_MAX_INTENT_VALUE_LEN {
+                    return None;
+                }
+                if pos + 2 + value.len() > out.len() {
+                    return None;
+                }
+                out[pos] = match decl.kind {
+                    IntentKind::Mime => 0,
+                    IntentKind::Scheme => 1,
+                    IntentKind::Action => 2,
+                };
+                out[pos + 1] = value.len() as u8;
+                out[pos + 2..pos + 2 + value.len()].copy_from_slice(value);
+                pos += 2 + value.len();
+            }
         }
-        pos
+        // The uninstalled-package anti-rollback floors, oldest first, after a
+        // 1-byte tag and a 1-byte count. WHY the section is tagged rather
+        // than always present: a PRG6 image written before floor tracking
+        // ends right after the entries (trailing == 0) and restores with zero
+        // floors; an image with a section must account for every byte after
+        // the tag exactly, or it is corrupt and fails closed.
+        // Only uninstalled ids are persisted as floors: a live record is
+        // itself the anti-rollback bound, and the restore path rejects a
+        // floor for an id that also has a live record. Persisting the in-memory
+        // floor stamped at install time for a live id would make the image it
+        // just wrote unsatisfiable on restore.
+        let uninstalled_floors: Vec<&VersionFloor> = self
+            .floors
+            .iter()
+            .filter(|floor| self.entries.iter().all(|entry| entry.package_id != floor.package_id))
+            .collect();
+        if !uninstalled_floors.is_empty() {
+            if pos + 2 > out.len() {
+                return None;
+            }
+            out[pos] = FLOOR_SECTION_TAG;
+            out[pos + 1] = uninstalled_floors.len() as u8;
+            pos += 2;
+            for floor in uninstalled_floors.iter() {
+                if pos + FLOOR_RECORD_SIZE > out.len() {
+                    return None;
+                }
+                let id = floor.package_id.as_bytes();
+                let take = id.len().min(32);
+                out[pos..pos + 32].fill(0);
+                out[pos..pos + take].copy_from_slice(&id[..take]);
+                pos += 32;
+                out[pos..pos + 2].copy_from_slice(&floor.version.0.to_le_bytes()); pos += 2;
+                out[pos..pos + 2].copy_from_slice(&floor.version.1.to_le_bytes()); pos += 2;
+                out[pos..pos + 2].copy_from_slice(&floor.version.2.to_le_bytes()); pos += 2;
+            }
+        }
+        Some(pos)
     }
 
     fn restore(&mut self) -> RegistryRestoreStatus {
@@ -335,16 +602,17 @@ impl PackageRegistry {
     fn restore_from_image(&mut self, buf: &[u8]) -> bool {
         let len = buf.len();
         if len < 5 { return false; }
+        let is_v6 = len >= PRG6_HEADER_SIZE && &buf[..4] == b"PRG6";
         let is_v5 = len >= 18 && &buf[..4] == b"PRG5";
         let is_v4 = len >= 17 && &buf[..4] == b"PRG4";
         let is_v3 = len >= 17 && &buf[..4] == b"PRG3";
         let is_v2 = &buf[..4] == b"PRG2";
         let is_v1 = &buf[..4] == b"PRG1";
-        if !is_v1 && !is_v2 && !is_v3 && !is_v4 && !is_v5 { return false; }
+        if !is_v1 && !is_v2 && !is_v3 && !is_v4 && !is_v5 && !is_v6 { return false; }
 
         let count = buf[4] as usize;
         if count == 0 || count > MAX_ENTRIES { return false; }
-        let (mut next_android_uid, mut next_principal_id, restored_min_protection, mut pos) = if is_v5 {
+        let (mut next_android_uid, mut next_principal_id, restored_min_protection, mut pos) = if is_v6 || is_v5 {
             let min_prot = match decode_protection_level(buf[17]) {
                 Some(p) => p,
                 None => return false,
@@ -386,7 +654,11 @@ impl PackageRegistry {
         let mut max_generation = 0u64;
 
         for i in 0..count {
-            if pos + record_size > len { return false; }
+            if is_v6 {
+                if pos + RECORD_SIZE_V4 + RECORD_AUTHORITY_HEADER > len { return false; }
+            } else if pos + record_size > len {
+                return false;
+            }
             let raw_id = &buf[pos..pos + 32];
             let end = raw_id.iter().position(|b| *b == 0).unwrap_or(32);
             let id = match core::str::from_utf8(&raw_id[..end]).ok() {
@@ -413,7 +685,7 @@ impl PackageRegistry {
             let minor = u16::from_le_bytes([buf[pos],buf[pos+1]]); pos += 2;
             let patch = u16::from_le_bytes([buf[pos],buf[pos+1]]); pos += 2;
 
-            let (kind, app_uid, code_digest, version_code, min_sdk, target_sdk, signer_identity, principal_id, protection) = if is_v3 || is_v4 || is_v5 {
+            let (kind, app_uid, code_digest, version_code, min_sdk, target_sdk, signer_identity, principal_id, protection) = if is_v3 || is_v4 || is_v5 || is_v6 {
                 let k = match buf[pos] {
                     1 => PackageKind::AndroidApk,
                     _ => PackageKind::NativeRapp,
@@ -441,7 +713,7 @@ impl PackageRegistry {
                     buf[pos+4], buf[pos+5], buf[pos+6], buf[pos+7],
                 ]);
                 pos += 8;
-                let prot = if is_v4 || is_v5 {
+                let prot = if is_v4 || is_v5 || is_v6 {
                     let p = match decode_protection_level(buf[pos]) {
                         Some(p) => p,
                         None => return false,
@@ -478,6 +750,48 @@ impl PackageRegistry {
                 )
             };
 
+            // PRG6 appends the recorded authority. Legacy PRG1..PRG5 records
+            // carry none: an update to such an entry is treated as requesting
+            // authority the device never recorded, and is refused until the
+            // package is reinstalled through a path that records it.
+            let (capabilities, intents) = if is_v6 {
+                let mask = u64::from_le_bytes([
+                    buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3],
+                    buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7],
+                ]);
+                pos += 8;
+                let intent_count = buf[pos] as usize;
+                pos += 1;
+                if intent_count > crate::package::rapp::RAPP_MAX_INTENTS {
+                    return false;
+                }
+                let mut intents: Vec<IntentDeclaration> = Vec::with_capacity(intent_count);
+                for _ in 0..intent_count {
+                    if pos + 2 > len { return false; }
+                    let kind = match IntentKind::from_raw(buf[pos] as u64) {
+                        Some(k) => k,
+                        None => return false,
+                    };
+                    let value_len = buf[pos + 1] as usize;
+                    pos += 2;
+                    if value_len == 0
+                        || value_len > crate::package::rapp::RAPP_MAX_INTENT_VALUE_LEN
+                        || pos + value_len > len
+                    {
+                        return false;
+                    }
+                    let value = match core::str::from_utf8(&buf[pos..pos + value_len]) {
+                        Ok(v) => v.to_string(),
+                        Err(_) => return false,
+                    };
+                    pos += value_len;
+                    intents.push(IntentDeclaration { kind, value });
+                }
+                (capabilities_from_mask(mask), intents)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
             max_generation = max_generation.max(generation);
             if app_uid >= 10000 && app_uid < 20000 {
                 next_android_uid = next_android_uid.max(app_uid.saturating_add(1));
@@ -497,12 +811,66 @@ impl PackageRegistry {
                 signer_identity,
                 principal_id,
                 protection,
+                capabilities,
+                intents,
             });
+        }
+
+        // PRG6 floor section. An image that ends right after the entries has
+        // no floor section (the PRG6 layout that preceded floor tracking): it
+        // restores with zero floors. An image that carries one must begin
+        // with the tag, carry a count that agrees with the trailing bytes,
+        // and account for every remaining byte exactly, or it is refused as
+        // corrupt.
+        let mut floors: Vec<VersionFloor> = Vec::new();
+        if is_v6 && pos < len {
+            if pos + 2 > len || buf[pos] != FLOOR_SECTION_TAG {
+                return false;
+            }
+            let floor_count = buf[pos + 1] as usize;
+            pos += 2;
+            if floor_count == 0 || floor_count > MAX_FLOORS {
+                return false;
+            }
+            if len - pos != floor_count * FLOOR_RECORD_SIZE {
+                return false;
+            }
+            for _ in 0..floor_count {
+                if pos + FLOOR_RECORD_SIZE > len {
+                    return false;
+                }
+                let raw_id = &buf[pos..pos + 32];
+                let end = raw_id.iter().position(|b| *b == 0).unwrap_or(32);
+                let id = match core::str::from_utf8(&raw_id[..end]).ok() {
+                    Some(v) if crate::package::rapp::is_valid_package_id(v) => v,
+                    _ => return false,
+                };
+                pos += 32;
+                let major = u16::from_le_bytes([buf[pos], buf[pos + 1]]); pos += 2;
+                let minor = u16::from_le_bytes([buf[pos], buf[pos + 1]]); pos += 2;
+                let patch = u16::from_le_bytes([buf[pos], buf[pos + 1]]); pos += 2;
+                let version = (major, minor, patch);
+                // One floor per id: a duplicate id in the floor section is a
+                // malformed image, not a "take the last one" instruction.
+                if floors.iter().any(|f| f.package_id == id) {
+                    return false;
+                }
+                // There is no uninstalled floor for a package that currently
+                // has a live record: its own record is the anti-rollback bound.
+                if entries.iter().any(|entry| entry.package_id == id) {
+                    return false;
+                }
+                floors.push(VersionFloor {
+                    package_id: id.to_string(),
+                    version,
+                });
+            }
         }
         if pos != len {
             return false;
         }
         self.entries = entries;
+        self.floors = floors;
         self.generation = max_generation;
         self.next_android_uid = next_android_uid;
         self.next_principal_id = next_principal_id;
@@ -520,7 +888,9 @@ impl PackageRegistry {
             _ => {}
         }
         let mut buf = [0u8; 8192];
-        let len = self.encode(&mut buf);
+        let Some(len) = self.encode(&mut buf) else {
+            return Err(());
+        };
         #[cfg(test)]
         if let Some(ref journal) = self.test_journal {
             return journal.lock().commit(&buf[..len]);
@@ -550,6 +920,11 @@ impl PackageRegistry {
                     signer_identity: [0u8; 32],
                     principal_id: uid as u64,
                     protection: interos_pqc::ProtectionLevel::Hybrid,
+                    // First-party records are seeded from the image, not
+                    // staged from a manifest, and no manifest may take a
+                    // first-party id over, so they hold no updateable authority.
+                    capabilities: Vec::new(),
+                    intents: Vec::new(),
                 });
                 added = true;
             }
@@ -568,6 +943,14 @@ impl PackageRegistry {
         match status {
             RegistryRestoreStatus::Restored => {
                 let mut migrated = false;
+                // A restored image must not carry a floor for an id that also
+                // has a live record (the record is the stronger bound). Drop
+                // such a floor rather than let a later uninstall overwrite a
+                // higher floor. The check is after the mutation so the common
+                // case stays cheap.
+                self.floors.retain(|floor| {
+                    self.entries.iter().all(|entry| entry.package_id != floor.package_id)
+                });
                 for entry in self.entries.iter_mut() {
                     if entry.generation == 0
                         && matches!(entry.state, PackageState::Staged)
@@ -609,6 +992,44 @@ impl PackageRegistry {
         }
     }
 
+    /// The persisted anti-rollback floor for an uninstalled package identifier.
+    fn floor_version(&self, package_id: &str) -> Option<(u16, u16, u16)> {
+        self.floors
+            .iter()
+            .find(|floor| floor.package_id == package_id)
+            .map(|floor| floor.version)
+    }
+
+    /// Raises the floor for `package_id` to at least `version`.
+    ///
+    /// WHY every accepted version raises the floor and not only `uninstall`:
+    /// a crash between a durable `stage_verified`/`register_verified_apk` and
+    /// a later `uninstall` must not leave a journal image whose floor is lower
+    /// than a version the registry already accepted. Updating the floor at
+    /// every acceptance keeps the bound monotonic: `uninstall` drops the live
+    /// record, and the floor that remains is already the highest accepted
+    /// version. An uninstalled id therefore cannot be reinstalled below the
+    /// version it reached.
+    fn record_version_floor(&mut self, package_id: &str, version: (u16, u16, u16)) {
+        if let Some(floor) = self.floors.iter_mut().find(|f| f.package_id == package_id) {
+            if version > floor.version {
+                floor.version = version;
+            }
+            return;
+        }
+        if self.floors.len() >= MAX_FLOORS {
+            // Bounded state: drop the oldest floor. The floor for a package
+            // the user recently installed or uninstalled stays; an ancient
+            // id past the bound loses its replay bound rather than the
+            // journal image growing without limit.
+            self.floors.remove(0);
+        }
+        self.floors.push(VersionFloor {
+            package_id: package_id.to_string(),
+            version,
+        });
+    }
+
     pub fn dependencies_satisfied(&self, policy: &PackagePolicy) -> bool {
         policy.validate() && policy.dependencies.iter().all(|dep| {
             self.entries.iter().find(|entry| entry.package_id == dep.package_id)
@@ -643,7 +1064,7 @@ impl PackageRegistry {
         if !crate::package::rapp::arch_matches_device(manifest.arch) {
             return Err(RegistryRefusal::UnsupportedArch);
         }
-        if crate::package::first_party_package(&manifest.package_id).is_some() {
+        if is_first_party_conflict(&manifest.package_id) {
             return Err(RegistryRefusal::FirstPartyConflict);
         }
         if !protection_satisfies(manifest.protection, self.minimum_protection) {
@@ -664,15 +1085,39 @@ impl PackageRegistry {
             }
         }
 
+        let new_capabilities = canonical_capabilities(&manifest.capabilities);
+        let new_intents = canonical_intents(&manifest.intents);
+
         let old = self.entries.clone();
+        let old_floors = self.floors.clone();
         let old_gen = self.generation;
         let old_pid = self.next_principal_id;
         let existing = self.entries.iter().position(|entry| entry.package_id == manifest.package_id);
         if existing.is_none() && self.entries.len() >= MAX_ENTRIES { return Err(RegistryRefusal::RegistryFull); }
 
+        // WHY the uninstalled floor is checked before any state is touched: an
+        // uninstalled package id has no live record, so the version it reached
+        // is known only from the persisted floor. A manifest below that floor
+        // is the replay case the floor exists for; equal or newer versions are
+        // ordinary reinstalls (the equal-version case still goes through signer
+        // and digest rules, but the old record's digest is gone, so the floor
+        // allows exactly the version the device already accepted).
+        if existing.is_none() {
+            if let Some(floor) = self.floor_version(&manifest.package_id) {
+                if manifest.version < floor {
+                    crate::serial_println!(
+                        "[PACKAGE] staging rejected: version {}.{}.{} is below uninstalled floor for '{}'",
+                        manifest.version.0, manifest.version.1, manifest.version.2,
+                        manifest.package_id
+                    );
+                    return Err(RegistryRefusal::FloorRetained);
+                }
+            }
+        }
+
         if let Some(idx) = existing {
             let previous = self.entries[idx].clone();
-            if crate::package::first_party_package(&manifest.package_id).is_some() {
+            if is_first_party_conflict(&manifest.package_id) {
                 return Err(RegistryRefusal::FirstPartyConflict);
             }
             if previous.kind != PackageKind::NativeRapp {
@@ -691,9 +1136,41 @@ impl PackageRegistry {
                 if previous.code_digest != manifest.payload_digest {
                     return Err(RegistryRefusal::DigestMismatch);
                 }
+                if !authority_within_installed(
+                    &new_capabilities,
+                    &new_intents,
+                    &previous.capabilities,
+                    &previous.intents,
+                ) {
+                    crate::serial_println!(
+                        "[PACKAGE] update rejected: authority expansion for '{}' (same version)",
+                        manifest.package_id
+                    );
+                    return Err(RegistryRefusal::AuthorityExpansion);
+                }
                 if matches!(previous.state, PackageState::Staged | PackageState::Active) {
                     return Ok(());
                 }
+            } else if !authority_within_installed(
+                &new_capabilities,
+                &new_intents,
+                &previous.capabilities,
+                &previous.intents,
+            ) {
+                // WHY only a subset: staging an update overwrites the record of
+                // the installed version, and the installed version's recorded
+                // authority is what the person granted when they installed it.
+                // A signed update that adds a capability or an intent handler
+                // would widen what the package may reach without any new
+                // install decision, so it is refused here and must be installed
+                // as a fresh authority grant instead.
+                crate::serial_println!(
+                    "[PACKAGE] update rejected: authority expansion for '{}' ({} -> {})",
+                    manifest.package_id,
+                    previous.version.0,
+                    manifest.version.0
+                );
+                return Err(RegistryRefusal::AuthorityExpansion);
             }
             self.generation = self.generation.saturating_add(1);
             let uid = self.entries[idx].app_uid;
@@ -713,6 +1190,8 @@ impl PackageRegistry {
                 signer_identity: manifest.publisher_key,
                 principal_id: pid,
                 protection: manifest.protection,
+                capabilities: new_capabilities,
+                intents: new_intents,
             };
         } else {
             let uid = self.allocate_native_uid()?;
@@ -733,11 +1212,18 @@ impl PackageRegistry {
                 signer_identity: manifest.publisher_key,
                 principal_id: pid,
                 protection: manifest.protection,
+                capabilities: new_capabilities,
+                intents: new_intents,
             });
         }
 
+        // The highest accepted version is the floor that survives uninstall;
+        // keep it stamped on the same commit as the record itself.
+        self.record_version_floor(&manifest.package_id, manifest.version);
+
         if self.persist().is_err() {
             self.entries = old;
+            self.floors = old_floors;
             self.generation = old_gen;
             self.next_principal_id = old_pid;
             return Err(RegistryRefusal::PersistenceFailed);
@@ -770,6 +1256,15 @@ impl PackageRegistry {
         if signer_is_revoked(&previous.signer_identity) {
             return Err(RegistryRefusal::RevokedPublisher);
         }
+        // The uninstalled floor guards activation too: a record can be present
+        // (staged, restored from an older image) at a version below the id's
+        // recorded high-water mark, and promoting it would be the same
+        // rollback the staging path refuses.
+        if let Some(floor) = self.floor_version(package_id) {
+            if previous.version < floor {
+                return Err(RegistryRefusal::FloorRetained);
+            }
+        }
         if version < previous.version {
             return Err(RegistryRefusal::VersionRejected);
         }
@@ -784,6 +1279,7 @@ impl PackageRegistry {
         }
 
         let old = self.entries.clone();
+        let old_floors = self.floors.clone();
         let next_generation = self.generation.saturating_add(1);
         let mut transaction = InstallTransaction::new(idx as u32, previous.state, next_generation);
         transaction.stage();
@@ -799,6 +1295,7 @@ impl PackageRegistry {
         if !transaction.committed() || self.persist().is_err() {
             transaction.rollback();
             self.entries = old;
+            self.floors = old_floors;
             self.generation = self.entries.iter().map(|entry| entry.generation).max().unwrap_or(0);
             return Err(RegistryRefusal::PersistenceFailed);
         }
@@ -906,10 +1403,17 @@ impl PackageRegistry {
             return Err(());
         }
         let old = self.entries.clone();
+        let old_floors = self.floors.clone();
         let old_generation = self.generation;
+        // The record leaves the active/launchable set, but its version stays as
+        // the anti-rollback floor for the id: without it a replayed older
+        // signed package would be accepted as a fresh id right after uninstall.
+        let removed_version = self.entries[idx].version;
+        self.record_version_floor(package_id, removed_version);
         self.entries.remove(idx);
         if self.persist().is_err() {
             self.entries = old;
+            self.floors = old_floors;
             self.generation = old_generation;
             return Err(());
         }
@@ -942,7 +1446,22 @@ impl PackageRegistry {
             .find(|e| e.package_id == package_id)
             .map(|e| {
                 let publisher_allowed = match e.kind {
-                    PackageKind::NativeRapp => crate::package::publisher_may_launch(&e.signer_identity),
+                    PackageKind::NativeRapp => {
+                        // WHY a zero signer is only launchable for a
+                        // first-party id: the zero signer is how the image
+                        // seeds first-party records (no publisher key at
+                        // all), and `publisher_may_launch` exempts it for
+                        // that reason. A NativeRapp record with a zero
+                        // signer whose id is not first-party is a corrupt,
+                        // legacy, or forged record -- without this gate its
+                        // zero signer would be treated as trusted and the
+                        // record would launch. A real publisher's key is
+                        // never the all-zero key (`stage_verified` refuses
+                        // it as MissingPublisher).
+                        crate::package::publisher_may_launch(&e.signer_identity)
+                            && (e.signer_identity != [0u8; 32]
+                                || crate::package::first_party_package(&e.package_id).is_some())
+                    }
                     PackageKind::AndroidApk => {
                         if e.signer_identity == [0u8; 32] {
                             false
@@ -1007,17 +1526,31 @@ impl PackageRegistry {
         }
 
         // Prevent Android APK from impersonating first-party system packages
-        if crate::package::first_party_package(package_id).is_some() {
+        if is_first_party_conflict(package_id) {
             crate::serial_println!("[PACKAGE] registration rejected: cannot overwrite first-party system package '{}'", package_id);
             return Err(RegistryRefusal::FirstPartyConflict);
         }
 
         let old_entries = self.entries.clone();
+        let old_floors = self.floors.clone();
         let old_gen = self.generation;
         let old_uid = self.next_android_uid;
         let old_pid = self.next_principal_id;
 
         let existing = self.entries.iter().position(|e| e.package_id == package_id);
+        // An identifier that was uninstalled keeps its version floor: an APK
+        // registered for that id may not go below it either.
+        if existing.is_none() {
+            if let Some(floor) = self.floor_version(package_id) {
+                if version < floor {
+                    crate::serial_println!(
+                        "[PACKAGE] registration rejected: version {}.{}.{} is below uninstalled floor for '{}'",
+                        version.0, version.1, version.2, package_id
+                    );
+                    return Err(RegistryRefusal::FloorRetained);
+                }
+            }
+        }
         let (app_uid, principal_id) = if let Some(idx) = existing {
             let prev = &self.entries[idx];
             // Cannot overwrite a non-Android package with an Android APK
@@ -1066,6 +1599,11 @@ impl PackageRegistry {
             signer_identity,
             principal_id,
             protection: interos_pqc::ProtectionLevel::ClassicalOnly,
+            // Android APK records carry no RAPP manifest authority; the APK
+            // path enforces its permissions through the Android runtime, not
+            // through the RAPP capability/intent tables.
+            capabilities: Vec::new(),
+            intents: Vec::new(),
         };
 
         if let Some(idx) = existing {
@@ -1073,10 +1611,12 @@ impl PackageRegistry {
         } else {
             self.entries.push(new_entry);
         }
+        self.record_version_floor(package_id, version);
 
         if self.persist().is_err() {
             // Restore snapshot on persistence error (transactional rollback)
             self.entries = old_entries;
+            self.floors = old_floors;
             self.generation = old_gen;
             self.next_android_uid = old_uid;
             self.next_principal_id = old_pid;
@@ -1123,6 +1663,8 @@ impl PackageRegistry {
             signer_identity: [0u8; 32],
             principal_id: uid as u64,
             protection: interos_pqc::ProtectionLevel::ClassicalOnly,
+            capabilities: Vec::new(),
+            intents: Vec::new(),
         });
     }
 
@@ -1150,6 +1692,8 @@ impl PackageRegistry {
             signer_identity,
             principal_id: uid as u64,
             protection: interos_pqc::ProtectionLevel::ClassicalOnly,
+            capabilities: Vec::new(),
+            intents: Vec::new(),
         });
     }
 
@@ -1178,6 +1722,8 @@ impl PackageRegistry {
             signer_identity,
             principal_id: uid as u64,
             protection: interos_pqc::ProtectionLevel::ClassicalOnly,
+            capabilities: Vec::new(),
+            intents: Vec::new(),
         });
     }
 
@@ -1766,6 +2312,8 @@ mod tests {
             signer_identity: [0x55u8; 32],
             principal_id: 2050,
             protection: interos_pqc::ProtectionLevel::ClassicalOnly,
+            capabilities: Vec::new(),
+            intents: Vec::new(),
         };
         assert!(registry.restore_entry(replacement).is_err());
         assert_eq!(registry.generation, 7);
@@ -1785,6 +2333,8 @@ mod tests {
             signer_identity: [0x55u8; 32],
             principal_id: 2051,
             protection: interos_pqc::ProtectionLevel::ClassicalOnly,
+            capabilities: Vec::new(),
+            intents: Vec::new(),
         };
         assert!(registry.restore_entry(new_entry).is_err());
         assert!(registry.entries().iter().all(|e| e.package_id != "com.example.added"));
@@ -1807,12 +2357,14 @@ mod tests {
             signer_identity: [0x77u8; 32],
             principal_id: u64::MAX,
             protection: interos_pqc::ProtectionLevel::Hybrid,
+            capabilities: Vec::new(),
+            intents: Vec::new(),
         });
         registry.next_principal_id = u64::MAX;
 
-        // Encode to PRG4 and restore: must not panic on u64::MAX + 1.
+        // Encode to PRG6 and restore: must not panic on u64::MAX + 1.
         let mut buf = [0u8; 8192];
-        let len = registry.encode(&mut buf);
+        let len = registry.encode(&mut buf).expect("test registry must encode");
         let mut restored = PackageRegistry::new();
         assert!(restored.restore_from_image(&buf[..len]));
         assert_eq!(restored.entries()[0].principal_id, u64::MAX);
@@ -1836,7 +2388,7 @@ mod tests {
         // Simulate restored=false with full entries; backfill must not exceed MAX_ENTRIES.
         registry.restored = false;
         let mut buf = [0u8; 8192];
-        let len = registry.encode(&mut buf);
+        let len = registry.encode(&mut buf).expect("test registry must encode");
         let mut target = PackageRegistry::new();
         assert!(target.restore_from_image(&buf[..len]));
         assert_eq!(target.entries().len(), MAX_ENTRIES);
@@ -1927,10 +2479,10 @@ mod tests {
             RegistryRefusal::ProtectionDowngrade
         );
 
-        // Persist (PRG5) and restore into a fresh registry: Hybrid policy must survive.
+        // Persist (PRG6) and restore into a fresh registry: Hybrid policy must survive.
         let mut buf = [0u8; 8192];
-        let len = registry.encode(&mut buf);
-        assert_eq!(&buf[..4], b"PRG5");
+        let len = registry.encode(&mut buf).expect("test registry must encode");
+        assert_eq!(&buf[..4], b"PRG6");
 
         let mut restored = PackageRegistry::new();
         restored.persist_mode.set(1);
@@ -2374,7 +2926,7 @@ mod tests {
             boot1.stage_verified(&v2).expect("v2 stages");
 
             let mut buf = [0u8; 8192];
-            let len = boot1.encode(&mut buf);
+            let len = boot1.encode(&mut buf).expect("test registry must encode");
             buf[..len].to_vec()
         };
 
@@ -2502,7 +3054,7 @@ mod tests {
             .unwrap();
         classical_reg.activate("com.example.weak_app").unwrap();
         let mut buf = [0u8; 8192];
-        let len = classical_reg.encode(&mut buf);
+        let len = classical_reg.encode(&mut buf).expect("test registry must encode");
 
         assert!(hybrid_reg.restore_from_image(&buf[..len]));
         assert_eq!(hybrid_reg.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
@@ -2527,6 +3079,8 @@ mod tests {
             signer_identity: [0u8; 32],
             principal_id: 1002,
             protection: interos_pqc::ProtectionLevel::Hybrid,
+            capabilities: Vec::new(),
+            intents: Vec::new(),
         });
         reg.set_minimum_protection(interos_pqc::ProtectionLevel::Hybrid);
 
@@ -2549,5 +3103,520 @@ mod tests {
         rebooted.seed();
         assert_eq!(rebooted.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
         assert_eq!(rebooted.entries().len(), crate::package::FIRST_PARTY_PACKAGES.len());
+    }
+
+    /// An update may keep or shrink the installed capability set, never add to it.
+    ///
+    /// WHY the refusal must leave the installed record untouched: staging an
+    /// update overwrites the single record for the id, so a refused expansion
+    /// that had already replaced the record would leave the device running a
+    /// description of the refused version while the old one is still what was
+    /// granted. The old version, digest, state and authority must all survive.
+    #[test]
+    fn update_refuses_added_capability_and_preserves_installed_state() {
+        let signer = [0xC1u8; 32];
+        let _trust = TrustedKeyGuard::new(signer, "com.example.caps");
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        let mut v1 = manifest_for("com.example.caps", signer);
+        v1.capabilities = alloc::vec![9, 15];
+        v1.payload_digest = [0x10u8; 32];
+        registry.stage_verified(&v1).expect("v1 with capabilities stages");
+        registry.activate("com.example.caps").expect("v1 activates");
+        let installed = registry
+            .entries()
+            .iter()
+            .find(|e| e.package_id == "com.example.caps")
+            .unwrap();
+        assert_eq!(installed.capabilities, alloc::vec![9, 15]);
+        assert_eq!(installed.state, PackageState::Active);
+        assert!(registry.launch_allowed("com.example.caps", (1, 0, 0)));
+
+        // Adding a capability the installed version did not declare is refused.
+        let mut v2_expand = manifest_for("com.example.caps", signer);
+        v2_expand.version = (2, 0, 0);
+        v2_expand.capabilities = alloc::vec![9, 15, 10];
+        v2_expand.payload_digest = [0x20u8; 32];
+        assert_eq!(
+            registry.stage_verified(&v2_expand).unwrap_err(),
+            RegistryRefusal::AuthorityExpansion
+        );
+        // The refused update leaves the old entry, its active state, its digest
+        // and its recorded authority exactly as they were.
+        let after_refusal = registry
+            .entries()
+            .iter()
+            .find(|e| e.package_id == "com.example.caps")
+            .unwrap();
+        assert_eq!(after_refusal.version, (1, 0, 0));
+        assert_eq!(after_refusal.state, PackageState::Active);
+        assert_eq!(after_refusal.code_digest, [0x10u8; 32]);
+        assert_eq!(after_refusal.capabilities, alloc::vec![9, 15]);
+        assert!(registry.launch_allowed("com.example.caps", (1, 0, 0)));
+
+        // An equal set (order and duplicates are not authority) still stages.
+        let mut v2_equal = manifest_for("com.example.caps", signer);
+        v2_equal.version = (2, 0, 0);
+        v2_equal.capabilities = alloc::vec![15, 9, 9];
+        v2_equal.payload_digest = [0x20u8; 32];
+        registry.stage_verified(&v2_equal).expect("equal capability set stages");
+        registry.activate("com.example.caps").expect("v2 activates");
+        assert_eq!(registry.entries()[0].capabilities, alloc::vec![9, 15]);
+
+        // A strict subset is allowed and becomes the new recorded authority.
+        let mut v3_subset = manifest_for("com.example.caps", signer);
+        v3_subset.version = (3, 0, 0);
+        v3_subset.capabilities = alloc::vec![9];
+        v3_subset.payload_digest = [0x30u8; 32];
+        registry.stage_verified(&v3_subset).expect("strict subset stages");
+        registry.activate("com.example.caps").expect("v3 activates");
+        assert_eq!(registry.entries()[0].capabilities, alloc::vec![9]);
+    }
+
+    /// Re-staging the exact same version and digest stays an idempotent no-op,
+    /// while a same-version manifest that widens authority is refused.
+    #[test]
+    fn same_version_same_digest_restage_is_idempotent_but_widening_is_refused() {
+        let signer = [0xC2u8; 32];
+        let _trust = TrustedKeyGuard::new(signer, "com.example.idempotent");
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        let mut v1 = manifest_for("com.example.idempotent", signer);
+        v1.capabilities = alloc::vec![9];
+        v1.intents = alloc::vec![IntentDeclaration::new(IntentKind::Mime, "image/png")];
+        v1.payload_digest = [0x41u8; 32];
+        assert!(registry.stage_verified(&v1).is_ok());
+        assert!(registry.stage_verified(&v1).is_ok(), "same version + digest re-stage is idempotent");
+        registry.activate("com.example.idempotent").unwrap();
+        assert!(registry.stage_verified(&v1).is_ok(), "same version + digest over Active is idempotent");
+        assert!(registry.launch_allowed("com.example.idempotent", (1, 0, 0)));
+
+        let mut widened = v1.clone();
+        widened.capabilities = alloc::vec![9, 10];
+        assert_eq!(
+            registry.stage_verified(&widened).unwrap_err(),
+            RegistryRefusal::AuthorityExpansion
+        );
+        let entry = registry
+            .entries()
+            .iter()
+            .find(|e| e.package_id == "com.example.idempotent")
+            .unwrap();
+        assert_eq!(entry.capabilities, alloc::vec![9]);
+        assert_eq!(entry.state, PackageState::Active);
+    }
+
+    /// Intent handlers follow the same subset rule as capabilities: adding a
+    /// handler or retargeting a kind to a value not installed before is refused.
+    #[test]
+    fn update_refuses_added_or_retargeted_intent_and_accepts_equal_or_subset_intents() {
+        let signer = [0xC3u8; 32];
+        let _trust = TrustedKeyGuard::new(signer, "com.example.intents");
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        let png = IntentDeclaration::new(IntentKind::Mime, "image/png");
+        let https = IntentDeclaration::new(IntentKind::Scheme, "https");
+        let wallpaper = IntentDeclaration::new(IntentKind::Action, "org.interos.action.set_wallpaper");
+
+        let mut v1 = manifest_for("com.example.intents", signer);
+        v1.intents = alloc::vec![png.clone(), https.clone()];
+        v1.payload_digest = [0x51u8; 32];
+        registry.stage_verified(&v1).expect("v1 intents stage");
+        registry.activate("com.example.intents").expect("v1 activates");
+        assert_eq!(
+            registry.entries()[0].intents,
+            alloc::vec![png.clone(), https.clone()]
+        );
+
+        // Adding a handler that was not installed before is refused.
+        let mut v2_add = manifest_for("com.example.intents", signer);
+        v2_add.version = (2, 0, 0);
+        v2_add.intents = alloc::vec![png.clone(), https.clone(), wallpaper.clone()];
+        v2_add.payload_digest = [0x52u8; 32];
+        assert_eq!(
+            registry.stage_verified(&v2_add).unwrap_err(),
+            RegistryRefusal::AuthorityExpansion
+        );
+        let entry = registry
+            .entries()
+            .iter()
+            .find(|e| e.package_id == "com.example.intents")
+            .unwrap();
+        assert_eq!(entry.version, (1, 0, 0));
+        assert_eq!(entry.state, PackageState::Active);
+        assert_eq!(entry.intents, alloc::vec![png.clone(), https.clone()]);
+
+        // Changing what an existing kind resolves to is also an expansion.
+        let mut v2_retarget = manifest_for("com.example.intents", signer);
+        v2_retarget.version = (2, 0, 0);
+        v2_retarget.intents = alloc::vec![
+            png.clone(),
+            IntentDeclaration::new(IntentKind::Scheme, "http"),
+        ];
+        v2_retarget.payload_digest = [0x52u8; 32];
+        assert_eq!(
+            registry.stage_verified(&v2_retarget).unwrap_err(),
+            RegistryRefusal::AuthorityExpansion
+        );
+
+        // An equal set (in another order, with a duplicate) still stages.
+        let mut v2_equal = manifest_for("com.example.intents", signer);
+        v2_equal.version = (2, 0, 0);
+        v2_equal.intents = alloc::vec![https.clone(), png.clone(), https.clone()];
+        v2_equal.payload_digest = [0x53u8; 32];
+        registry.stage_verified(&v2_equal).expect("equal intent set stages");
+        registry.activate("com.example.intents").expect("v2 activates");
+        assert_eq!(
+            registry.entries()[0].intents,
+            alloc::vec![png.clone(), https.clone()]
+        );
+
+        // A strict subset is allowed.
+        let mut v3_subset = manifest_for("com.example.intents", signer);
+        v3_subset.version = (3, 0, 0);
+        v3_subset.intents = alloc::vec![png.clone()];
+        v3_subset.payload_digest = [0x54u8; 32];
+        registry.stage_verified(&v3_subset).expect("intent subset stages");
+        registry.activate("com.example.intents").expect("v3 activates");
+        assert_eq!(registry.entries()[0].intents, alloc::vec![png]);
+    }
+
+    /// The anti-rollback downgrade refusal is unchanged by the authority rule,
+    /// even when the older manifest also shrinks the capability set.
+    #[test]
+    fn downgrade_is_still_refused_even_with_smaller_authority() {
+        let signer = [0xC4u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        let mut v2 = manifest_for("com.example.downgrade", signer);
+        v2.version = (2, 0, 0);
+        v2.capabilities = alloc::vec![9, 15];
+        v2.payload_digest = [0x61u8; 32];
+        registry.stage_verified(&v2).expect("v2 stages");
+        registry.activate("com.example.downgrade").expect("v2 activates");
+
+        let mut v1 = manifest_for("com.example.downgrade", signer);
+        v1.version = (1, 9, 0);
+        v1.capabilities = alloc::vec![9];
+        v1.payload_digest = [0x60u8; 32];
+        assert_eq!(
+            registry.stage_verified(&v1).unwrap_err(),
+            RegistryRefusal::VersionRejected
+        );
+        assert_eq!(registry.entries()[0].version, (2, 0, 0));
+        assert_eq!(registry.entries()[0].capabilities, alloc::vec![9, 15]);
+    }
+
+    /// The recorded authority survives a registry image round trip, so the
+    /// subset rule is not skipped or guessed after a reboot.
+    #[test]
+    fn recorded_authority_survives_restore_and_still_refuses_expansion() {
+        let signer = [0xC5u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+        let png = IntentDeclaration::new(IntentKind::Mime, "image/png");
+
+        let mut v1 = manifest_for("com.example.persisted_authority", signer);
+        v1.capabilities = alloc::vec![9];
+        v1.intents = alloc::vec![png.clone()];
+        v1.payload_digest = [0x71u8; 32];
+        registry.stage_verified(&v1).expect("v1 stages");
+        registry.activate("com.example.persisted_authority").expect("v1 activates");
+
+        let mut buf = [0u8; 8192];
+        let len = registry.encode(&mut buf).expect("registry must encode");
+        assert_eq!(&buf[..4], b"PRG6");
+        let mut restored = PackageRegistry::new();
+        restored.persist_mode.set(1);
+        assert!(restored.restore_from_image(&buf[..len]));
+        let entry = restored
+            .entries()
+            .iter()
+            .find(|e| e.package_id == "com.example.persisted_authority")
+            .unwrap();
+        assert_eq!(entry.capabilities, alloc::vec![9]);
+        assert_eq!(entry.intents, alloc::vec![png.clone()]);
+
+        let mut v2_expand = manifest_for("com.example.persisted_authority", signer);
+        v2_expand.version = (2, 0, 0);
+        v2_expand.capabilities = alloc::vec![9, 10];
+        v2_expand.intents = alloc::vec![png];
+        v2_expand.payload_digest = [0x72u8; 32];
+        assert_eq!(
+            restored.stage_verified(&v2_expand).unwrap_err(),
+            RegistryRefusal::AuthorityExpansion
+        );
+
+        let mut v2_subset = manifest_for("com.example.persisted_authority", signer);
+        v2_subset.version = (2, 0, 0);
+        v2_subset.capabilities = alloc::vec![9];
+        v2_subset.payload_digest = [0x72u8; 32];
+        restored.stage_verified(&v2_subset).expect("subset update after restore stages");
+    }
+
+    /// First-party conflict identity is case- and surrounding-whitespace-insensitive.
+    ///
+    /// WHY: `Org.Interos.Settings` and `org.interos.settings ` are distinct
+    /// valid identifiers by `is_valid_package_id`, but they read as the system
+    /// package to a person. They must be refused with the existing first-party
+    /// conflict error and leave no record behind.
+    #[test]
+    fn case_and_whitespace_variants_of_first_party_ids_are_refused() {
+        let signer = [0xC6u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        for spelling in [
+            "org.interos.settings",
+            "Org.Interos.Settings",
+            "ORG.INTEROS.SETTINGS",
+            "org.interos.settings ",
+            " org.interos.settings",
+            " Org.Interos.Settings ",
+        ] {
+            assert!(
+                crate::package::rapp::is_valid_package_id(spelling),
+                "test precondition: {:?} must be a valid package id shape",
+                spelling
+            );
+            let manifest = manifest_for(spelling, signer);
+            assert_eq!(
+                registry.stage_verified(&manifest).unwrap_err(),
+                RegistryRefusal::FirstPartyConflict,
+                "spelling {:?} must be refused as a first-party conflict",
+                spelling
+            );
+        }
+        assert!(
+            registry.entries().is_empty(),
+            "a refused first-party spelling must leave no record behind"
+        );
+
+        // The Android APK path applies the same conflict identity.
+        let _trust = TrustedKeyGuard::new(signer, "com.example.first_party_case_apk");
+        let digest = crate::crypto::Sha256::digest(b"first-party-case-apk");
+        for spelling in ["Org.Interos.Settings", "org.interos.settings "] {
+            assert_eq!(
+                registry
+                    .register_verified_apk(spelling, (1, 0, 0), 1, 21, 34, digest, signer)
+                    .unwrap_err(),
+                RegistryRefusal::FirstPartyConflict,
+                "APK spelling {:?} must be refused as a first-party conflict",
+                spelling
+            );
+        }
+        assert!(registry.entries().is_empty());
+    }
+
+    /// Only the conflict identity is normalized: a non-first-party id that
+    /// differs by case from another third-party id still installs as itself,
+    /// and the stored identifier keeps its exact casing.
+    #[test]
+    fn non_first_party_case_variants_still_install_with_exact_ids() {
+        let signer = [0xC7u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        let mut lower = manifest_for("com.example.caseapp", signer);
+        lower.payload_digest = [0x81u8; 32];
+        let mut upper = manifest_for("Com.Example.CaseApp", signer);
+        upper.payload_digest = [0x82u8; 32];
+        let mut spaced = manifest_for("com.example.caseapp ", signer);
+        spaced.payload_digest = [0x83u8; 32];
+
+        registry.stage_verified(&lower).expect("lower-case id installs");
+        registry.stage_verified(&upper).expect("case-variant non-first-party id installs");
+        registry.stage_verified(&spaced).expect("trailing-space non-first-party id installs");
+
+        let ids: Vec<&str> = registry.entries().iter().map(|e| e.package_id.as_str()).collect();
+        assert!(ids.contains(&"com.example.caseapp"));
+        assert!(ids.contains(&"Com.Example.CaseApp"), "the stored id must keep its exact casing");
+        assert!(ids.contains(&"com.example.caseapp "), "the stored id must keep its exact spacing");
+    }
+
+    // ---------------------------------------------------------------
+    // F4: uninstall must not erase the anti-rollback floor
+    // ---------------------------------------------------------------
+
+    /// Builds a signed native RAPP manifest at a chosen version.
+    fn versioned_manifest(package_id: &str, publisher_key: [u8; 32], version: (u16, u16, u16)) -> crate::package::RappManifest {
+        let mut m = manifest_for(package_id, publisher_key);
+        m.version = version;
+        m.payload_digest = crate::crypto::Sha256::digest(package_id.as_bytes());
+        m
+    }
+
+    /// v2 install -> uninstall -> v1 replay is refused with the floor refusal,
+    /// the uninstalled app stays out of the active set, and no record or blob
+    /// path is left for v1.
+    ///
+    /// WHY: uninstall removes the live record so the app is no longer
+    /// launchable. A registry that forgot the version would then accept any
+    /// signed version for the now-unknown identifier, including an old one
+    /// replayed from storage. The floor is what turns "unknown id" into
+    /// "this id has already been at v2".
+    #[test]
+    fn uninstall_retains_floor_and_refuses_replayed_older_version() {
+        let signer = [0xD1u8; 32];
+        let package_id = "com.example.floor_replay";
+        let _trust = TrustedKeyGuard::new(signer, "com.example.floor_reuse");
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        let v2 = versioned_manifest(package_id, signer, (2, 0, 0));
+        let v1 = versioned_manifest(package_id, signer, (1, 0, 0));
+
+        registry.stage_verified(&v2).expect("v2 stages");
+        registry.activate(package_id).expect("v2 activates");
+        assert!(registry.launch_allowed(package_id, (2, 0, 0)));
+
+        registry.uninstall(package_id).expect("v2 uninstalls");
+        assert!(
+            registry.entries().iter().all(|e| e.package_id != package_id),
+            "uninstall must remove the app from the active/launchable set"
+        );
+        assert!(
+            !registry.launch_allowed(package_id, (2, 0, 0)),
+            "an uninstalled package must not remain launchable"
+        );
+
+        // The replayed older signed package must be refused, not installed.
+        assert_eq!(
+            registry.stage_verified(&v1).unwrap_err(),
+            RegistryRefusal::FloorRetained,
+            "a replayed version below the uninstalled floor must be refused"
+        );
+        // The refused replay must leave the old state intact: still uninstalled,
+        // still nothing launchable.
+        assert!(
+            registry.entries().iter().all(|e| e.package_id != package_id),
+            "a refused replay must leave no record behind"
+        );
+        assert!(
+            !registry.launch_allowed(package_id, (1, 0, 0)),
+            "a refused replay must not make the old version launchable"
+        );
+    }
+
+    /// Uninstalling pushes the floor to the removed version; a newer install
+    /// above the floor still works and is launchable.
+    #[test]
+    fn uninstall_floor_allows_reinstall_above_the_removed_version() {
+        let signer = [0xD2u8; 32];
+        let package_id = "com.example.floor_higher";
+        let _trust = TrustedKeyGuard::new(signer, "com.example.floor_higher");
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        let v2 = versioned_manifest(package_id, signer, (2, 0, 0));
+        let v3 = versioned_manifest(package_id, signer, (3, 0, 0));
+        registry.stage_verified(&v2).expect("v2 stages");
+        registry.activate(package_id).expect("v2 activates");
+        registry.uninstall(package_id).expect("v2 uninstalls");
+
+        registry.stage_verified(&v3).expect("v3 above the floor must install");
+        registry.activate(package_id).expect("v3 activates");
+        assert!(registry.launch_allowed(package_id, (3, 0, 0)));
+        assert!(
+            registry.entries().iter().any(|e| e.package_id == package_id && e.version == (3, 0, 0)),
+            "the higher reinstall must record v3"
+        );
+    }
+
+    /// Decided behavior, pinned: reinstalling the SAME version that was
+    /// uninstalled is allowed (equal to the floor), because the floor is a
+    /// lower bound, not a strict "must be greater" rule. The reinstall must
+    /// pass the ordinary signer/digest rules and become active again.
+    #[test]
+    fn uninstall_floor_allows_reinstall_of_the_same_version() {
+        let signer = [0xD3u8; 32];
+        let package_id = "com.example.floor_same";
+        let _trust = TrustedKeyGuard::new(signer, "com.example.floor_same");
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        let v2 = versioned_manifest(package_id, signer, (2, 0, 0));
+        registry.stage_verified(&v2).expect("v2 stages");
+        registry.activate(package_id).expect("v2 activates");
+        registry.uninstall(package_id).expect("v2 uninstalls");
+
+        registry
+            .stage_verified(&v2)
+            .expect("reinstalling the same version equals the floor and is allowed");
+        registry.activate(package_id).expect("same-version reinstall activates");
+        assert!(registry.launch_allowed(package_id, (2, 0, 0)));
+    }
+
+    /// The floor is durable: it survives a restart from the journal, so a
+    /// reboot between uninstall and replay does not drop the bound.
+    #[test]
+    fn uninstall_floor_survives_restart_and_still_refuses_replay() {
+        let signer = [0xD4u8; 32];
+        let package_id = "com.example.floor_reboot";
+        let _trust = TrustedKeyGuard::new(signer, "com.example.floor_reboot");
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x41u8; 32])));
+        let v2 = versioned_manifest(package_id, signer, (2, 0, 0));
+        let v1 = versioned_manifest(package_id, signer, (1, 0, 0));
+
+        {
+            let mut boot1 = registry_with_journal(&journal);
+            boot1.seed();
+            boot1.stage_verified(&v2).expect("v2 stages");
+            boot1.activate(package_id).expect("v2 activates");
+            boot1.uninstall(package_id).expect("v2 uninstalls");
+        }
+
+        let mut boot2 = registry_with_journal(&journal);
+        boot2.seed();
+        assert!(
+            boot2.entries().iter().all(|e| e.package_id != package_id),
+            "uninstalled package must not resurrect from the journal"
+        );
+        assert_eq!(
+            boot2.stage_verified(&v1).unwrap_err(),
+            RegistryRefusal::FloorRetained,
+            "the uninstalled floor must survive a restart and refuse replay"
+        );
+    }
+
+    // ---------------------------------------------------------------
+    // F7: zero signer is launchable only for first-party NativeRapp
+    // ---------------------------------------------------------------
+
+    /// A non-first-party NativeRapp record with a zero signer (corrupt,
+    /// legacy, or forged) must not launch: the zero signer is trusted only
+    /// because the image seeds first-party records with it.
+    #[test]
+    fn zero_signer_native_rapp_non_first_party_is_not_launchable() {
+        let package_id = "com.example.zero_signer_forged";
+        let mut registry = PackageRegistry::new();
+        registry.insert_active_for_test(package_id, (1, 0, 0));
+        assert_eq!(
+            registry.entries()[0].signer_identity,
+            [0u8; 32],
+            "test precondition: insert_active_for_test seeds a zero signer"
+        );
+        assert!(
+            !registry.launch_allowed(package_id, (1, 0, 0)),
+            "a non-first-party NativeRapp record with a zero signer must not launch"
+        );
+    }
+
+    /// The first-party zero-signer record keeps launching per the existing
+    /// rule, matching the seeded `org.interos.settings` behavior.
+    #[test]
+    fn zero_signer_native_rapp_first_party_still_launches() {
+        let package_id = "org.interos.settings";
+        let mut registry = PackageRegistry::new();
+        registry.insert_active_for_test(package_id, (1, 0, 0));
+        assert_eq!(registry.entries()[0].signer_identity, [0u8; 32]);
+        assert!(
+            registry.launch_allowed(package_id, (1, 0, 0)),
+            "the first-party zero-signer record must remain launchable"
+        );
     }
 }
