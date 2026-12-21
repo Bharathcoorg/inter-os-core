@@ -1102,6 +1102,8 @@ pub struct StoreApp {
     staged_count: usize,
     /// How many staged rows the listing held, shown or not.
     staged_total: usize,
+    /// Whether the platform's listing ended mid-entry (cut tail).
+    listing_truncated: bool,
     /// Whether the platform answered the last staged listing.
     discover: DiscoverStatus,
     /// The row the confirmation card is drawn for, or `None`.
@@ -1137,6 +1139,7 @@ impl StoreApp {
             staged: [StagedRow::empty(); MAX_PACKAGES],
             staged_count: 0,
             staged_total: 0,
+            listing_truncated: false,
             discover: DiscoverStatus::NotListed,
             pending: None,
             library_pending: None,
@@ -1191,6 +1194,11 @@ impl StoreApp {
     /// How many staged rows Discover holds.
     pub const fn staged_count(&self) -> usize {
         self.staged_count
+    }
+
+    /// How many staged rows the last listing held, shown or not.
+    pub const fn staged_total(&self) -> usize {
+        self.staged_total
     }
 
     /// The held staged rows, in the order the listing reported them.
@@ -1326,6 +1334,10 @@ impl StoreApp {
         let outcome = parse_staged_listing(payload, &mut self.staged);
         self.staged_count = outcome.shown;
         self.staged_total = outcome.total;
+        // WHY: a listing that fills the platform's 4 KiB buffer and does not
+        // end on a newline is cut; the next entry may be entirely missing.
+        // The app must not present that as a complete list with a true total.
+        self.listing_truncated = payload.len() >= 4096 && !matches!(payload.last(), Some(b'\n'));
         self.discover = DiscoverStatus::Listed;
         for row in &mut self.staged[..outcome.shown] {
             row.id_len = 0;
@@ -1822,6 +1834,19 @@ impl StoreApp {
         self.staged_total > self.staged_count
     }
 
+    /// Whether the platform's listing itself ended mid-entry.
+    ///
+    /// WHY this is separate from `staged_truncated`: the array bound cuts whole
+    /// rows and can still report their true total, but a 4 KiB listing cut
+    /// mid-line hides the fact that more entries may follow. The count line
+    /// must not then claim a total the app could not see. This detects a cut
+    /// tail (the kernel's listing buffer filled and the last line is not
+    /// newline-terminated); a boundary-exact cut needs a kernel-side status
+    /// flag and is a documented follow-up.
+    pub const fn listing_truncated(&self) -> bool {
+        self.listing_truncated
+    }
+
     /// Discover's count line: how many staged packages there are, and
     /// -- when the bound cut the list -- how many of them are shown.
     /// The same honest rule as the Library's count line, applied to the
@@ -1829,7 +1854,11 @@ impl StoreApp {
     pub fn write_discover_count_line(&self, out: &mut [u8]) -> usize {
         let mut n = 0usize;
         n += format_u32(self.staged_count as u32, &mut out[n..]);
-        if self.staged_truncated() {
+        if self.listing_truncated() {
+            // WHY: the platform cut the listing, so any total would be a
+            // guess. Say how many rows were drawn and that the list was cut.
+            push_bytes(out, &mut n, b" staged packages shown (listing truncated)");
+        } else if self.staged_truncated() {
             push_bytes(out, &mut n, b" of ");
             n += format_u32(self.staged_total as u32, &mut out[n..]);
             push_bytes(out, &mut n, b" staged packages shown");
@@ -3178,6 +3207,48 @@ mod tests {
         // separate question the app asks separately.
         assert!(!rows[0].verified);
         assert_eq!(rows[0].id_len, 0);
+    }
+
+    #[test]
+    fn the_staged_count_line_discloses_a_cut_listing() {
+        // 24 valid rows, 190 skipped non-package rows, and a 30-byte tail with
+        // no newline: the listing fills the platform's 4 KiB buffer and is cut.
+        let mut payload = [0u8; 4096];
+        let mut len = 0usize;
+        let row = b"p00.rapp|10|file\n";
+        let skip = b"notes.txt|1|file\n";
+        assert_eq!(row.len(), 17);
+        assert_eq!(skip.len(), 17);
+        for _ in 0..24 {
+            payload[len..len + row.len()].copy_from_slice(row);
+            len += row.len();
+        }
+        while len + skip.len() < 4096 - 16 {
+            payload[len..len + skip.len()].copy_from_slice(skip);
+            len += skip.len();
+        }
+        let tail = b"cut.rapp|123";
+        assert!(tail.len() < 4096 - len, "the cut tail must fit");
+        payload[len..len + tail.len()].copy_from_slice(tail);
+        len += tail.len();
+        while len < 4096 {
+            payload[len] = b'0';
+            len += 1;
+        }
+        assert_eq!(len, 4096);
+
+        let mut app = StoreApp::new();
+        app.load_discover_from_listing(&payload[..len]);
+        assert!(app.listing_truncated(), "a 4 KiB listing without a trailing newline is cut");
+        assert_eq!(app.staged_count(), 24);
+        assert_eq!(app.staged_total(), 24, "the cut must not invent a larger total");
+
+        let mut line = [0u8; 160];
+        let n = app.write_discover_count_line(&mut line);
+        assert!(
+            line[..n].windows(b"listing truncated".len()).any(|w| w == b"listing truncated"),
+            "count line must disclose the cut"
+        );
     }
 
     #[test]
