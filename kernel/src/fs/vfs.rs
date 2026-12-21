@@ -64,7 +64,18 @@ const DATA_ENTRY_EXTERNAL: u32 = 0x8000_0000;
 /// first meaning stays the one a record without the second flag has.
 const DATA_ENTRY_STREAMED: u32 = 0x4000_0000;
 /// The prefix of every block-backed payload name.
+///
+/// A payload the kernel spilled at commit generation `g` is stored at
+/// `<prefix><16 hex of sha256(path)>g<g in hex>`; a payload written at
+/// generation 0 (the naming every container before `VFC2` used, and the name a
+/// device-held file still uses while the kernel streams chunks straight to the
+/// device) is stored at `<prefix><16 hex of sha256(path)>` with no suffix.
+/// The generation is what keeps a commit from rewriting a file the previous
+/// container still references: see [`spill_path_for_generation`].
 const SPILL_PREFIX: &str = "/data/.vfs.s.";
+/// Marker separating the path digest from the commit generation in a spill
+/// name. A name without it is a generation-0 name and stays readable.
+const SPILL_GENERATION_MARKER: char = 'g';
 /// The prefix of every content-addressed published-artifact payload.
 const ARTIFACT_SPILL_PREFIX: &str = "/data/.vfs.a.";
 /// The namespace whose files live on the device instead of in the kernel heap.
@@ -123,7 +134,19 @@ const SHARED_DIR_MODE: u16 = 0o775;
 const COMMIT_SNAPSHOT_PATH: &str = "/data/.vfs.commit";
 /// Magic of the combined container: `VFC1`, then the metadata half's length.
 const COMMIT_MAGIC: &[u8; 4] = b"VFC1";
+/// Magic of a version-2 container: `VFC2`, then the metadata half's length and
+/// the spill generation the data half's external entries were written under.
+const COMMIT_MAGIC_V2: &[u8; 4] = b"VFC2";
+/// Header of a `VFC1` container: magic, then the metadata half's length.
 const COMMIT_HEADER_LEN: usize = 8;
+/// Header of a `VFC2` container: the `VFC1` fields, then the spill generation.
+///
+/// WHY the generation lives in the container header and not in each external
+/// data entry: the entries are already a fixed format every restore reads, and
+/// stamping a generation into each one would either break older readers or
+/// force a second entry format. One number per container is enough, because a
+/// commit writes every spill it names under that same generation.
+const COMMIT_HEADER_LEN_V2: usize = 16;
 
 /// Unique Inode identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -945,6 +968,42 @@ pub struct Vfs {
     /// copy the device holds. Removing the source before that commit leaves a
     /// payload the device cannot restore and cannot retry from.
     pending_artifact_cleanup: Mutex<Vec<String>>,
+    /// The generation the last durable commit named its spilled payloads under.
+    ///
+    /// WHY a second counter beside `data_generation`: the dirty-tracking
+    /// generation says "the tree changed"; a spill generation has to name the
+    /// bytes on the device and must never be reused while a container that
+    /// references it can still be read. It advances once per published
+    /// container, and is persisted in the container header so the next boot
+    /// keeps advancing past every generation the device holds.
+    commit_generation: Mutex<u64>,
+    /// The generation the commit attempt now encoding is using.
+    ///
+    /// WHY it is separate from `commit_generation`: the counter advances when a
+    /// commit begins and the encoder has to see the number that was chosen for
+    /// this attempt without taking the mutex (the commit holds `&self` and the
+    /// encoder runs inside it). Cleared when the attempt finishes, so an
+    /// encoder called outside a commit sees generation 0 and only accepts the
+    /// path-derived names. `Cell` rather than the mutex: the VFS is already
+    /// serialised by its own lock, and this is one word.
+    encoding_generation: core::cell::Cell<u64>,
+    /// Containers restored from the device this boot, by spill generation.
+    ///
+    /// WHY the restore keeps this list: a restore has to read spilled payloads
+    /// under the generation the container names, not under the generation the
+    /// running kernel will commit next. Keeping the list also lets the negative
+    /// test prove that a container from generation `g` reads generation `g`
+    /// and not the generation a later commit happens to be at.
+    #[cfg(test)]
+    test_restored_generations: core::cell::RefCell<Vec<u64>>,
+    /// The last container this instance published, in plaintext (test builds).
+    ///
+    /// WHY: a test proving a failed commit left the last-good tree intact must
+    /// read the container its own VFS wrote, not re-read a process-global
+    /// commit path that a parallel test can replace. The field is test-only so
+    /// production pays nothing for it.
+    #[cfg(test)]
+    last_container: core::cell::RefCell<Vec<u8>>,
     pub data_generation: core::cell::Cell<u64>,
     pub persisted_data_generation: core::cell::Cell<u64>,
     pub metadata_generation: core::cell::Cell<u64>,
@@ -1150,6 +1209,12 @@ impl Vfs {
             storage_generation: 0,
             spill: SpillStore::device(),
             pending_artifact_cleanup: Mutex::new(Vec::new()),
+            commit_generation: Mutex::new(0),
+            encoding_generation: core::cell::Cell::new(0),
+            #[cfg(test)]
+            test_restored_generations: core::cell::RefCell::new(Vec::new()),
+            #[cfg(test)]
+            last_container: core::cell::RefCell::new(Vec::new()),
             data_generation: core::cell::Cell::new(0),
             persisted_data_generation: core::cell::Cell::new(0),
             metadata_generation: core::cell::Cell::new(0),
@@ -1177,6 +1242,12 @@ impl Vfs {
             storage_generation: 0,
             spill: SpillStore::device(),
             pending_artifact_cleanup: Mutex::new(Vec::new()),
+            commit_generation: Mutex::new(0),
+            encoding_generation: core::cell::Cell::new(0),
+            #[cfg(test)]
+            test_restored_generations: core::cell::RefCell::new(Vec::new()),
+            #[cfg(test)]
+            last_container: core::cell::RefCell::new(Vec::new()),
             data_generation: core::cell::Cell::new(0),
             persisted_data_generation: core::cell::Cell::new(0),
             metadata_generation: core::cell::Cell::new(0),
@@ -1215,6 +1286,12 @@ impl Vfs {
             storage_generation: 0,
             spill,
             pending_artifact_cleanup: Mutex::new(Vec::new()),
+            commit_generation: Mutex::new(0),
+            encoding_generation: core::cell::Cell::new(0),
+            #[cfg(test)]
+            test_restored_generations: core::cell::RefCell::new(Vec::new()),
+            #[cfg(test)]
+            last_container: core::cell::RefCell::new(Vec::new()),
             data_generation: core::cell::Cell::new(0),
             persisted_data_generation: core::cell::Cell::new(0),
             metadata_generation: core::cell::Cell::new(0),
@@ -4279,6 +4356,42 @@ pub fn read_file_for_task(
         }
     }
 
+    /// The generation the current commit attempt is encoding under.
+    ///
+    /// WHY a field and not a parameter through the encoder: the data encoder
+    /// has to tell whether a spilled file was planned for the generation this
+    /// container will name. Threading the number through an encoder that only
+    /// otherwise sees the inode table would put the generation in two places;
+    /// the field names the one commit's number, and the encoder reads it.
+    /// Zero means no commit is in progress -- the test encoders are called
+    /// directly and only accept the generation-0 names.
+    fn encoding_generation(&self) -> u64 {
+        self.encoding_generation.get()
+    }
+
+    /// The generation the next published container will name its spills under.
+    ///
+    /// WHY it is advanced before anything is written: the worker has to encode
+    /// the external entries before it can write the container, and every entry
+    /// names a spill file. The generation has to be chosen when the plan is
+    /// made, and it must be one no container already referenced. The field
+    /// only moves forward: it is raised from the restored container's header
+    /// and from every published container, and it is persisted in that
+    /// container so the next boot does not restart at one and overwrite the
+    /// generation the device's own last-good container names.
+    ///
+    /// WHY it does not return the number: the caller reads it back from
+    /// [`Self::encoding_generation`], so a commit that fails and leaves the
+    /// field set cannot let a later encoder assume a generation no attempt
+    /// planned under. Every entry point that sets it clears it on exit.
+    fn begin_commit_generation(&self) {
+        let mut generation = self.commit_generation.lock();
+        let next = generation.wrapping_add(1);
+        let next = if next == 0 { 1 } else { next };
+        *generation = next;
+        self.encoding_generation.set(next);
+    }
+
     /// Writes the combined container, advancing both persisted generations only
     /// once the whole of it is down.
     fn publish_commit_attempt(&self) -> Result<(), FsError> {
@@ -4294,6 +4407,37 @@ pub fn read_file_for_task(
         if !data_dirty && !meta_dirty {
             return Ok(());
         }
+        // Pick the generation this container's spilled payloads will live
+        // under. Nothing is written anywhere under it until both halves have
+        // encoded and every spill has landed, so the generation the previous
+        // container names is never touched by this commit. The attempt always
+        // clears `encoding_generation` on the way out: a pending generation
+        // that outlived a failed attempt would let a later direct encoder
+        // accept a name nothing wrote.
+        let outcome = self.publish_commit_attempt_inner(data_dirty);
+        self.encoding_generation.set(0);
+        outcome
+    }
+
+    /// The body of [`Self::publish_commit_attempt`], after the dirty checks.
+    fn publish_commit_attempt_inner(&self, data_dirty: bool) -> Result<(), FsError> {
+        self.begin_commit_generation();
+        let commit_generation = self.encoding_generation();
+        // Capture what the currently published container names before it is
+        // replaced: after the write below (or after a reboot), the old
+        // container's data half is gone and the spill files it referenced can
+        // no longer be identified. A device with no container yet has nothing
+        // to release, and a container that cannot be validated cannot be
+        // trusted to name its own payloads, so nothing is released on its
+        // behalf.
+        let superseded_spills = self
+            .load_commit_container()
+            .map(|published| {
+                let previous_start = published_data_start(&published);
+                let previous_generation = published_generation(&published);
+                Self::spill_names_referenced_by(&published[previous_start..], previous_generation)
+            })
+            .unwrap_or_default();
         // PLAN the external payloads without writing them, then encode BOTH
         // halves. Only after both encodings succeed are any payloads written,
         // so an encode failure (budget, metadata overflow, un-spillable
@@ -4301,10 +4445,10 @@ pub fn read_file_for_task(
         // container still references. WHY: spilling first and encoding
         // second let a failed commit clobber a payload the last-good tree
         // still needed.
-        let spill_plan = self.plan_spilled_payloads()?;
+        let spill_plan = self.plan_spilled_payloads_for(commit_generation)?;
         let spill_names: Vec<String> = spill_plan.iter().map(|(name, _)| name.clone()).collect();
 
-        let capacity = COMMIT_HEADER_LEN + METADATA_SNAPSHOT_LIMIT + DATA_SNAPSHOT_LIMIT;
+        let capacity = COMMIT_HEADER_LEN_V2 + METADATA_SNAPSHOT_LIMIT + DATA_SNAPSHOT_LIMIT;
         let mut plain = Vec::new();
         plain.try_reserve(capacity).map_err(|_| FsError::TableFull)?;
         plain.resize(capacity, 0u8);
@@ -4312,31 +4456,49 @@ pub fn read_file_for_task(
         // grow into the other's window would produce a container no restore
         // buffer is sized for.
         let meta_len = self.encode_metadata_snapshot(
-            &mut plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN + METADATA_SNAPSHOT_LIMIT],
+            &mut plain[COMMIT_HEADER_LEN_V2..COMMIT_HEADER_LEN_V2 + METADATA_SNAPSHOT_LIMIT],
         )?;
-        let data_start = COMMIT_HEADER_LEN + meta_len;
+        let data_start = COMMIT_HEADER_LEN_V2 + meta_len;
         let data_len = self.encode_data_snapshot_with(
             &mut plain[data_start..data_start + DATA_SNAPSHOT_LIMIT],
             &spill_names,
         )?;
         let total = data_start + data_len;
-        plain[..4].copy_from_slice(COMMIT_MAGIC);
+        // The container header names the generation the external entries are
+        // read back under. It goes into the sealed container, so a restore
+        // gets the generation that goes with the bytes it restores and never
+        // has to guess from the currently running kernel.
+        plain[..4].copy_from_slice(COMMIT_MAGIC_V2);
         plain[4..COMMIT_HEADER_LEN].copy_from_slice(&(meta_len as u32).to_le_bytes());
+        plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN_V2]
+            .copy_from_slice(&commit_generation.to_le_bytes());
 
-        // Both halves are encoded and name the planned payloads. Only now
-        // write them, so the journal and container never name a payload that
-        // is not down. WHY the split: a spill write that fails after earlier
-        // new spills were written can still clobber old bytes (generation-
-        // named spills are the follow-up that removes even that); an encode
-        // failure cannot, which is the ordering this change fixes.
+        // Both halves are encoded and name the planned payloads under their own
+        // generation. Only now write them, so the journal and container never
+        // name a payload that is not down. WHY the generation is what closes
+        // the remaining window: every spill goes to a name no earlier container
+        // references, so a spill write that fails after earlier new spills
+        // landed, or a power cut between the spills and the container write,
+        // leaves the last-good container's own generation untouched.
         self.write_spilled_payloads(&spill_plan)?;
 
         // The legacy journal keeps the data half alone, for a restore that finds
-        // no container. It is written before the commit point, so a reset here
-        // leaves the previous container authoritative and complete.
+        // no container. Its entries carry the spill generation in an explicit
+        // 8-byte prefix: kind-4 records written before that prefix carried none
+        // and are read as generation 0, which is the path-derived name those
+        // containers used.
         if data_dirty {
+            let mut journal_plain = Vec::new();
+            if journal_plain
+                .try_reserve(8 + (total - data_start))
+                .is_err()
+            {
+                return Err(FsError::TableFull);
+            }
+            journal_plain.extend_from_slice(&commit_generation.to_le_bytes());
+            journal_plain.extend_from_slice(&plain[data_start..total]);
             let mut sealed = Vec::new();
-            if !(self.spill.seal)(&plain[data_start..total], &mut sealed) {
+            if !(self.spill.seal)(&journal_plain, &mut sealed) {
                 return Err(FsError::IntegrityViolation);
             }
             if !(self.spill.journal)(&sealed) {
@@ -4352,6 +4514,11 @@ pub fn read_file_for_task(
         // publication that is its commit point. Both halves become visible
         // together or not at all.
         if !(self.spill.write)(COMMIT_SNAPSHOT_PATH, &container) {
+            // The generation this attempt wrote is abandoned, not published:
+            // no durable record names its spills. Leaving them is harmless
+            // (nothing reads a generation no container names) and removing
+            // them would be a lie to a device that may have them partially
+            // written. The next commit picks a fresh generation.
             return Err(FsError::IntegrityViolation);
         }
         self.persisted_data_generation.set(self.data_generation.get());
@@ -4363,7 +4530,61 @@ pub fn read_file_for_task(
         for name in pending.drain(..) {
             let _ = (self.spill.remove)(&name);
         }
+        drop(pending);
+        // The previous container's generation is released the same way: now
+        // that the new container is durable, no restore can name the spills
+        // the old container referenced. A failure to remove one is harmless:
+        // a leftover spill of an old generation is unreferenced bytes, not a
+        // payload any container names.
+        //
+        // The names released are the previous container's, captured before the
+        // write replaced it, not this container's: removing a name the new
+        // container itself references would delete the payload that was just
+        // made durable.
+        self.reclaim_superseded_spills(superseded_spills);
+        #[cfg(test)]
+        {
+            // WHY test-only: the suite needs to read the container its own VFS
+            // instance published, without re-reading the process-global commit
+            // path that a parallel test can replace.
+            *self.last_container.borrow_mut() = plain[..total].to_vec();
+        }
         Ok(())
+    }
+
+    /// Removes the previous commit's spill files after a new container is down.
+    ///
+    /// WHY the list is passed in and not stored on the VFS: it describes the
+    /// container that was just replaced, and only this publish is entitled to
+    /// release it. A failed publish leaves the list unused and the old spills
+    /// in place for the container that still names them.
+    fn reclaim_superseded_spills(&self, names: Vec<String>) {
+        for name in names {
+            let _ = (self.spill.remove)(&name);
+        }
+    }
+
+    /// The spill names a container's data half names, as paths rewritten for
+    /// one generation.
+    ///
+    /// WHY the container's own data half and not the RAM inode table: a payload
+    /// the previous container spilled may not exist in the new tree at all
+    /// (the file was unlinked, or shrunk and now travels inline), so its path
+    /// cannot be looked up. Decoding the data half that actually published
+    /// gives back exactly the paths its external entries named, and rewriting
+    /// them under the generation the same header named gives the files to
+    /// release.
+    fn spill_names_referenced_by(data_half: &[u8], generation: u64) -> Vec<String> {
+        let mut names = Vec::new();
+        for_each_data_entry(data_half, |path, external, streamed, _| {
+            if external && !streamed {
+                let name = spill_path_for_generation(path, generation);
+                if !names.iter().any(|existing| existing == &name) {
+                    names.push(name);
+                }
+            }
+        });
+        names
     }
 
     /// Writes every oversized payload to the block store and returns the
@@ -4381,7 +4602,21 @@ pub fn read_file_for_task(
     /// writes anything, and the encoder needs the set of external payloads.
     /// Planning first lets it do that without clobbering a payload the
     /// previous container still references.
+    #[cfg(test)]
     fn plan_spilled_payloads(&self) -> Result<Vec<(String, InodeId)>, FsError> {
+        // The helper callers -- the write-and-list tests -- do not publish a
+        // container, so they have no generation to name: generation 0 is the
+        // path-derived naming those helpers always used. The commit path calls
+        // `plan_spilled_payloads_for` with the generation its container will
+        // carry.
+        self.plan_spilled_payloads_for(0)
+    }
+
+    /// Plans the spill names for one commit generation.
+    fn plan_spilled_payloads_for(
+        &self,
+        generation: u64,
+    ) -> Result<Vec<(String, InodeId)>, FsError> {
         let mut plan = Vec::new();
         for (id, inode) in &self.inodes {
             if inode.file_type != FileType::RegularFile || !is_persistent_data_path(&inode.path) {
@@ -4403,7 +4638,7 @@ pub fn read_file_for_task(
                 // lose it on reboot while the commit reported a complete tree.
                 return Err(FsError::PersistenceUnavailable);
             }
-            plan.push((spill_path_for(&inode.path), *id));
+            plan.push((spill_path_for_generation(&inode.path, generation), *id));
         }
         Ok(plan)
     }
@@ -4445,6 +4680,7 @@ pub fn read_file_for_task(
     /// WHY this still exists: callers and tests that want the write-and-list
     /// in one step use it. The commit path plans, encodes, and then writes, so
     /// an encode failure cannot clobber a payload.
+    #[cfg(test)]
     fn store_spilled_payloads(&self) -> Result<Vec<String>, FsError> {
         let plan = self.plan_spilled_payloads()?;
         self.write_spilled_payloads(&plan)?;
@@ -4551,8 +4787,25 @@ pub fn read_file_for_task(
                 return Err(FsError::PersistenceUnavailable);
             }
             if data.len()>SNAPSHOT_FILE_LIMIT {
-                let name = spill_path_for(&inode.path);
-                if !spilled.iter().any(|s| s == &name) {
+                // The entry is the same layout every container ever wrote; the
+                // name it resolves to comes from the generation the container
+                // header carries, not from the entry. The planner named the
+                // spill under the generation this commit picked, so `spilled`
+                // carries that name. Inside a commit only that generation's
+                // name is accepted: the generation-0 name belongs to the
+                // direct test encoders (`encoding_generation == 0`) and no
+                // commit writes it, so accepting it during a commit would let a
+                // snapshot name bytes nothing landed under that generation.
+                let generation = self.encoding_generation.get();
+                let expected =
+                    spill_path_for_generation(&inode.path, generation);
+                let accepted = |s: &String| {
+                    if s == &expected {
+                        return true;
+                    }
+                    generation == 0 && s == &spill_path_for(&inode.path)
+                };
+                if !spilled.iter().any(accepted) {
                     // WHY fail: the payload is too large for an inline entry
                     // and the caller did not spill it. Emitting the entry
                     // without the bytes, or omitting the file, would both
@@ -4721,8 +4974,15 @@ pub fn read_file_for_task(
     /// the atomic unit. A tree whose payload half is torn is not a filesystem
     /// state, so a container that fails any check is refused whole and the
     /// restore falls back to the legacy pair rather than applying half of it.
+    ///
+    /// WHY both `VFC1` and `VFC2` are accepted: a device that has not written a
+    /// container since the change still holds a `VFC1` one, whose spills are
+    /// under the path-derived names; the restore resolves that as generation 0.
+    /// A container of either magic is validated the same way -- the seal and
+    /// the header checks are identical, and only the header length and the
+    /// generation field after it differ.
     fn load_commit_container(&self) -> Option<Vec<u8>> {
-        let capacity = COMMIT_HEADER_LEN + METADATA_SNAPSHOT_LIMIT + DATA_SNAPSHOT_LIMIT;
+        let capacity = COMMIT_HEADER_LEN_V2 + METADATA_SNAPSHOT_LIMIT + DATA_SNAPSHOT_LIMIT;
         let published = (self.spill.file_len)(COMMIT_SNAPSHOT_PATH)? as usize;
         if published == 0 || published > capacity + crate::storage::encrypted::ENCRYPTED_OVERHEAD {
             return None;
@@ -4733,14 +4993,21 @@ pub fn read_file_for_task(
         }
         let mut plain = alloc::vec![0u8; capacity];
         let n = (self.spill.open)(&sealed, &mut plain)?;
-        if n < COMMIT_HEADER_LEN || &plain[..4] != COMMIT_MAGIC {
+        if n < COMMIT_HEADER_LEN {
             return None;
         }
+        let header_len = if &plain[..4] == COMMIT_MAGIC {
+            COMMIT_HEADER_LEN
+        } else if n >= COMMIT_HEADER_LEN_V2 && &plain[..4] == COMMIT_MAGIC_V2 {
+            COMMIT_HEADER_LEN_V2
+        } else {
+            return None;
+        };
         let meta_len = u32::from_le_bytes([plain[4], plain[5], plain[6], plain[7]]) as usize;
         if meta_len < 6 || meta_len > METADATA_SNAPSHOT_LIMIT {
             return None;
         }
-        let data_start = COMMIT_HEADER_LEN + meta_len;
+        let data_start = header_len + meta_len;
         if data_start > n {
             return None;
         }
@@ -4748,12 +5015,20 @@ pub fn read_file_for_task(
         if data_len < 6 || data_len > DATA_SNAPSHOT_LIMIT {
             return None;
         }
-        if &plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN + 4] != b"IVM2"
-            && &plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN + 4] != b"IVM3"
+        if &plain[header_len..header_len + 4] != b"IVM2"
+            && &plain[header_len..header_len + 4] != b"IVM3"
         {
             return None;
         }
         if &plain[data_start..data_start + 4] != b"DTA1" {
+            return None;
+        }
+        // A `VFC2` header whose generation is zero names no generation-named
+        // spills; treating it as generation 0 (the path-derived names) would
+        // let a corrupted header point a restore at another container's
+        // files. The writer never emits it, so refusing it is the honest
+        // validation.
+        if header_len == COMMIT_HEADER_LEN_V2 && published_generation(&plain) == 0 {
             return None;
         }
         plain.truncate(n);
@@ -4763,6 +5038,23 @@ pub fn read_file_for_task(
     /// The metadata half's length inside a validated container.
     fn commit_meta_len(plain: &[u8]) -> usize {
         u32::from_le_bytes([plain[4], plain[5], plain[6], plain[7]]) as usize
+    }
+
+    /// The metadata half's offset inside a validated container.
+    ///
+    /// WHY it is a method: a `VFC1` container carries its metadata half
+    /// directly after the 8-byte header, a `VFC2` one after the 16-byte
+    /// header that also names the spill generation. A test that decodes a
+    /// container by hand has to use the same offset the restore does.
+    #[cfg(test)]
+    fn commit_meta_start(plain: &[u8]) -> usize {
+        published_header_len(plain)
+    }
+
+    /// The last container this instance published, in plaintext (test builds).
+    #[cfg(test)]
+    fn last_committed_container(&self) -> Vec<u8> {
+        self.last_container.borrow().clone()
     }
 
     /// Whether a container exists that the restore could not validate.
@@ -4785,12 +5077,18 @@ pub fn read_file_for_task(
         self.page_cache.borrow_mut().clear();
         if let Some(plain) = self.load_commit_container() {
             let meta_len = Self::commit_meta_len(&plain);
+            let header_len = published_header_len(&plain);
             crate::serial_println!(
                 "[VFS RESTORE] Commit container carries {} bytes of inode metadata.",
                 meta_len
             );
-            let version = if &plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN + 4] == b"IVM3" { 3 } else { 2 };
-            self.decode_metadata_snapshot(&plain[COMMIT_HEADER_LEN..COMMIT_HEADER_LEN + meta_len], meta_len, version);
+            // Learn the generation the container names before the inode tree is
+            // built. The next commit starts past it, so it cannot write spills
+            // over the generation this container's payloads live under. The
+            // data restore reads the same number from the same container.
+            self.adopt_container_generation(&plain);
+            let version = if &plain[header_len..header_len + 4] == b"IVM3" { 3 } else { 2 };
+            self.decode_metadata_snapshot(&plain[header_len..header_len + meta_len], meta_len, version);
             return;
         }
         if self.commit_container_rejected() {
@@ -5102,13 +5400,14 @@ pub fn read_file_for_task(
         // page is one read from the device.
         self.page_cache.borrow_mut().clear();
         if let Some(plain) = self.load_commit_container() {
-            let data_start = COMMIT_HEADER_LEN + Self::commit_meta_len(&plain);
+            let data_start = published_data_start(&plain);
             let data_len = plain.len() - data_start;
             crate::serial_println!(
                 "[VFS RESTORE] Commit container carries {} bytes of payload records.",
                 data_len
             );
-            self.decode_data_snapshot(&plain[data_start..], data_len);
+            let generation = published_generation(&plain);
+            self.decode_data_snapshot_at_generation(&plain[data_start..], data_len, generation);
             return;
         }
         if self.commit_container_rejected() {
@@ -5155,11 +5454,24 @@ pub fn read_file_for_task(
                 } else { return; }
             }
         };
-        if len<6 || &buf[..4]!=b"DTA1" {
+        // A journal record this kernel wrote carries an 8-byte spill
+        // generation in front of the `DTA1` half. A record written before that
+        // prefix exists is the `DTA1` half with generation 0. The magic decides
+        // which: `DTA1` is not a valid generation's first four bytes for any
+        // generation a commit writes (`0x31 0x41 0x54 0x44` little-endian is a
+        // number of millions of millions), but to be exact and not lucky the
+        // magic is checked at its own offset and the prefix is only consumed
+        // when the first four bytes are not `DTA1`.
+        let (journal_generation, half) = if &buf[..4] == b"DTA1" {
+            (0u64, &buf[..len])
+        } else if len >= 8 + 6 && &buf[8..12] == b"DTA1" {
+            (u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]), &buf[8..len])
+        } else {
             crate::serial_println!("[VFS RESTORE] Invalid data snapshot header magic.");
             return;
-        }
-        self.decode_data_snapshot(&buf, len);
+        };
+        self.adopt_spill_generation(journal_generation);
+        self.decode_data_snapshot_at_generation(half, half.len(), journal_generation);
     }
 
     /// Decodes a validated data snapshot into the inode tree.
@@ -5167,9 +5479,47 @@ pub fn read_file_for_task(
     /// Missing ancestor directories are created before the payload is written,
     /// so a data record whose directory was absent from the metadata snapshot
     /// still lands at its intended path instead of becoming an orphan inode.
+    ///
+    /// This is the generation-0 entry point: the snapshot it decodes names its
+    /// spills by the path-derived name, which is what every caller that encoded
+    /// with `encode_data_snapshot` (generation 0) wrote.
+    #[cfg(test)]
     fn decode_data_snapshot(&mut self, buf: &[u8], len: usize) {
         let store = self.spill;
         self.decode_data_snapshot_with(buf, len, store);
+    }
+
+    /// Decodes a validated data snapshot whose external entries live under
+    /// `generation`.
+    fn decode_data_snapshot_at_generation(&mut self, buf: &[u8], len: usize, generation: u64) {
+        self.adopt_spill_generation(generation);
+        let store = self.spill;
+        self.decode_data_snapshot_with_generation(buf, len, store, generation);
+    }
+
+    /// Raises the commit generation past a generation the device still names.
+    ///
+    /// WHY the restore raises it and does not set it: two containers can be
+    /// read in one boot (the metadata restore and the data restore, or the
+    /// legacy journal after a container), and the counter must end at the
+    /// highest generation any of them named. The next commit adds one, so it
+    /// writes under a generation no record the device holds mentions.
+    fn adopt_spill_generation(&self, generation: u64) {
+        if generation == 0 {
+            return;
+        }
+        let mut current = self.commit_generation.lock();
+        if generation > *current {
+            *current = generation;
+        }
+    }
+
+    /// Takes the generation a restored container names as the boot's floor.
+    fn adopt_container_generation(&self, plain: &[u8]) {
+        let generation = published_generation(plain);
+        self.adopt_spill_generation(generation);
+        #[cfg(test)]
+        self.test_restored_generations.borrow_mut().push(generation);
     }
 
     /// Decodes a validated data snapshot, reading spilled payloads from
@@ -5178,7 +5528,33 @@ pub fn read_file_for_task(
     /// WHY the store is a parameter: the restore is the half of the spill
     /// lifecycle that has to be observable without a block device, and the
     /// only code that names the device is the one that builds the store.
+    ///
+    /// This is the generation-0 form: the external entries are resolved under
+    /// the path-derived name, which is the naming every container before
+    /// `VFC2` and every direct encoder caller used. The commit restore calls
+    /// [`Self::decode_data_snapshot_with_generation`] with the generation the
+    /// container header names.
+    #[cfg(test)]
     fn decode_data_snapshot_with(&mut self, buf: &[u8], len: usize, store: SpillStore) {
+        self.decode_data_snapshot_with_generation(buf, len, store, 0);
+    }
+
+    /// Decodes a validated data snapshot whose external entries were written
+    /// under `generation`.
+    ///
+    /// WHY the generation is a parameter: an external entry carries the path
+    /// and the length, not the spill file's name. The file's name is the
+    /// path-derived digest plus the generation the container the record came
+    /// from names. Reading a record under any other generation would either
+    /// miss the payload or, worse, find another commit's payload of the same
+    /// path.
+    fn decode_data_snapshot_with_generation(
+        &mut self,
+        buf: &[u8],
+        len: usize,
+        store: SpillStore,
+        generation: u64,
+    ) {
         if len < 6 { return; }
         let count=u16::from_le_bytes([buf[4],buf[5]]) as usize;
         let mut pos=6usize;
@@ -5195,7 +5571,10 @@ pub fn read_file_for_task(
             if external && streamed {
                 // A streamed record names a payload the kernel never holds, so
                 // restoring it costs no memory: the inode takes the length the
-                // device publishes and the bytes stay where they are.
+                // device publishes and the bytes stay where they are. Its
+                // bytes are the device-held file the kernel streams to, whose
+                // backing name is the generation-0 path-derived name the
+                // streaming path has always used.
                 if !is_persistent_data_path(path) { continue; }
                 let name = spill_path_for(path);
                 let size = (store.file_len)(&name).unwrap_or(0) as usize;
@@ -5229,7 +5608,13 @@ pub fn read_file_for_task(
                     continue;
                 }
                 if !is_persistent_data_path(path) { continue; }
-                let name = spill_path_for(path);
+                // The generation the record was written under is the one the
+                // container header names (0 for a pre-`VFC2` container, which
+                // is the path-derived name). A payload written at generation
+                // `g > 0` lives at the `g`-suffixed name, so a restore of an
+                // older container reads its own generation's file and never a
+                // later commit's.
+                let name = spill_path_for_generation(path, generation);
                 match load_spilled_payload(&store, &name, dlen) {
                     Some(payload) => {
                         let parent = parent_path(path);
@@ -5727,6 +6112,96 @@ fn load_spilled_payload(store: &SpillStore, name: &str, len: usize) -> Option<Ve
     Some(payload)
 }
 
+/// Whether a validated container is the `VFC2` format.
+fn is_v2_container(plain: &[u8]) -> bool {
+    plain.len() >= COMMIT_HEADER_LEN_V2 && &plain[..4] == COMMIT_MAGIC_V2
+}
+
+/// The offset of the data half inside a validated container.
+///
+/// WHY this is a function and not `COMMIT_HEADER_LEN + meta_len` at every call
+/// site: the header length depends on the container magic, and a restore that
+/// read a `VFC2` container with the `VFC1` header length would decode the
+/// generation bytes as metadata. Every reader goes through this one place.
+fn published_header_len(plain: &[u8]) -> usize {
+    if is_v2_container(plain) {
+        COMMIT_HEADER_LEN_V2
+    } else {
+        COMMIT_HEADER_LEN
+    }
+}
+
+fn published_data_start(plain: &[u8]) -> usize {
+    published_header_len(plain)
+        + u32::from_le_bytes([plain[4], plain[5], plain[6], plain[7]]) as usize
+}
+
+/// The spill generation a validated container names.
+///
+/// WHY generation 0 for `VFC1`: every container before `VFC2` named its spills
+/// by the path-derived name, which is what generation 0 still means. Reading
+/// one of those containers therefore resolves the same names it always did.
+fn published_generation(plain: &[u8]) -> u64 {
+    if !is_v2_container(plain) {
+        return 0;
+    }
+    u64::from_le_bytes([
+        plain[COMMIT_HEADER_LEN],
+        plain[COMMIT_HEADER_LEN + 1],
+        plain[COMMIT_HEADER_LEN + 2],
+        plain[COMMIT_HEADER_LEN + 3],
+        plain[COMMIT_HEADER_LEN + 4],
+        plain[COMMIT_HEADER_LEN + 5],
+        plain[COMMIT_HEADER_LEN + 6],
+        plain[COMMIT_HEADER_LEN + 7],
+    ])
+}
+
+/// Walks the well-formed entries of a data half.
+///
+/// WHY one walker shared by the restore and the superseded-spill release: the
+/// two read the same record layout, and a second copy of the decoder would be
+/// free to drift from the restore's idea of which names a container holds. The
+/// walker stops at the first record it cannot read, exactly as the restore
+/// does, so it never reports a name the restore would not have decoded.
+fn for_each_data_entry(
+    buf: &[u8],
+    mut visit: impl FnMut(&str, bool, bool, usize),
+) {
+    if buf.len() < 6 || &buf[..4] != b"DTA1" {
+        return;
+    }
+    let count = u16::from_le_bytes([buf[4], buf[5]]) as usize;
+    let mut pos = 6usize;
+    for _ in 0..count {
+        if pos + 2 > buf.len() {
+            break;
+        }
+        let plen = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+        pos += 2;
+        if plen == 0 || plen > 255 || pos + plen + 4 > buf.len() {
+            break;
+        }
+        let path = match core::str::from_utf8(&buf[pos..pos + plen]) {
+            Ok(value) => value,
+            Err(_) => break,
+        };
+        pos += plen;
+        let raw = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        pos += 4;
+        let external = raw & DATA_ENTRY_EXTERNAL != 0;
+        let streamed = raw & DATA_ENTRY_STREAMED != 0;
+        let dlen = (raw & !(DATA_ENTRY_EXTERNAL | DATA_ENTRY_STREAMED)) as usize;
+        visit(path, external, streamed, dlen);
+        if !external {
+            if pos + dlen > buf.len() {
+                break;
+            }
+            pos += dlen;
+        }
+    }
+}
+
 /// The block-store name an oversized payload is kept at.
 ///
 /// WHY the name is a digest and not the path: the block store names a file in
@@ -5734,12 +6209,45 @@ fn load_spilled_payload(store: &SpillStore, name: &str, len: usize) -> Option<Ve
 /// of the path name the file, so the same path always resolves to the same
 /// name across boots.
 fn spill_path_for(vfs_path: &str) -> String {
+    spill_path_for_generation(vfs_path, 0)
+}
+
+/// The block-store name an oversized payload is kept at for one commit
+/// generation.
+///
+/// WHY the generation is part of the name: a commit writes each spilled
+/// payload under the generation the container it is about to publish will
+/// carry. Before the container is durable the previous container and every
+/// spill file it names stay exactly as they were, so a failed spill write, a
+/// refused container write or a power cut between them leaves the last-good
+/// container able to restore its own bytes. Writing every generation over one
+/// path-derived name is what let a later commit's spills replace the bytes
+/// the earlier container referenced.
+///
+/// Generation 0 is the name every container before `VFC2` used, and the name a
+/// device-held file still uses while it streams chunks straight to the device.
+/// A restore resolves generation 0 the same way those containers did.
+fn spill_path_for_generation(vfs_path: &str, generation: u64) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(vfs_path.as_bytes());
     let mut out = String::from(SPILL_PREFIX);
     for byte in &digest[..8] {
         out.push(HEX[(byte >> 4) as usize] as char);
         out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    if generation != 0 {
+        out.push(SPILL_GENERATION_MARKER);
+        let mut buf = [0u8; 16];
+        let mut index = buf.len();
+        let mut remaining = generation;
+        while remaining != 0 {
+            index -= 1;
+            buf[index] = HEX[(remaining & 0x0f) as usize];
+            remaining >>= 4;
+        }
+        if let Ok(text) = core::str::from_utf8(&buf[index..]) {
+            out.push_str(text);
+        }
     }
     out
 }
@@ -5875,6 +6383,12 @@ pub static VFS: Mutex<Vfs> = Mutex::new(Vfs {
     storage_generation: 0,
     spill: SpillStore::device(),
     pending_artifact_cleanup: Mutex::new(Vec::new()),
+    commit_generation: Mutex::new(0),
+    encoding_generation: core::cell::Cell::new(0),
+    #[cfg(test)]
+    test_restored_generations: core::cell::RefCell::new(Vec::new()),
+    #[cfg(test)]
+    last_container: core::cell::RefCell::new(Vec::new()),
     data_generation: core::cell::Cell::new(0),
     persisted_data_generation: core::cell::Cell::new(0),
     metadata_generation: core::cell::Cell::new(0),
@@ -6126,42 +6640,41 @@ mod tests {
 
     /// The in-memory block store the spill tests run against.
     ///
-    /// WHY a static and not a per-test value: the store is reached through
-    /// function pointers, which cannot capture, so the state has to live
-    /// somewhere the pointers can name. Every test uses paths of its own,
-    /// and the names the store holds are digests of those paths, so no two
-    /// tests touch the same file.
-    static MEMORY_STORE: Mutex<BTreeMap<String, StoredFile>> = Mutex::new(BTreeMap::new());
+    /// WHY thread-local and not one process-global map: the store is reached
+    /// through function pointers, which cannot capture, but the harness runs
+    /// each test case on its own thread, so each test gets a private store
+    /// without naming one. A single shared map let a parallel test's commit
+    /// reclaim or replace a spill this test's last-good container still
+    /// named, which made spill-survival assertions depend on scheduler timing
+    /// instead of on the guarantee under test. The read counters and the
+    /// journal a case measures are per-test for the same reason.
+    std::thread_local! {
+        static MEMORY_STORE: RefCell<BTreeMap<String, StoredFile>> =
+            RefCell::new(BTreeMap::new());
+        static MEMORY_READS: RefCell<BTreeMap<String, u64>> =
+            RefCell::new(BTreeMap::new());
+        static MEMORY_READ_BYTES: RefCell<BTreeMap<String, u64>> =
+            RefCell::new(BTreeMap::new());
+        static MEMORY_JOURNAL: RefCell<Vec<Vec<u8>>> = RefCell::new(Vec::new());
+    }
 
-    /// How many times each file was read from the in-memory store.
-    ///
-    /// WHY it is counted per file and not globally: the host test binary runs
-    /// its cases in parallel over one shared store, so a global counter would
-    /// report another test's reads.
-    static MEMORY_READS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
-
-    /// How many bytes the in-memory store handed out for each file.
-    ///
-    /// WHY bytes are counted beside reads: a read is one round trip whatever it
-    /// carried, and the cost this suite has to be able to state is the bytes the
-    /// medium moved, not the number of times it was asked.
-    static MEMORY_READ_BYTES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+    use core::cell::RefCell;
 
     /// The number of device reads the store served for one file.
     fn memory_read_count(name: &str) -> u64 {
-        MEMORY_READS.lock().get(name).copied().unwrap_or(0)
+        MEMORY_READS.with(|reads| reads.borrow().get(name).copied().unwrap_or(0))
     }
 
     /// The number of bytes the store handed out for one file.
     fn memory_read_bytes(name: &str) -> u64 {
-        MEMORY_READ_BYTES.lock().get(name).copied().unwrap_or(0)
+        MEMORY_READ_BYTES.with(|bytes| bytes.borrow().get(name).copied().unwrap_or(0))
     }
 
     /// Forgets what the store is recorded to have read, so a case measures only
     /// its own traffic.
     fn memory_reset_reads(name: &str) {
-        MEMORY_READS.lock().remove(name);
-        MEMORY_READ_BYTES.lock().remove(name);
+        MEMORY_READS.with(|reads| reads.borrow_mut().remove(name));
+        MEMORY_READ_BYTES.with(|bytes| bytes.borrow_mut().remove(name));
     }
 
     /// Writes a whole payload into the in-memory store.
@@ -6170,43 +6683,47 @@ mod tests {
     /// as a whole, and a test store that modelled an in-place rewrite would
     /// prove a guarantee the device does not make.
     fn memory_write(name: &str, data: &[u8]) -> bool {
-        let mut files = MEMORY_STORE.lock();
-        files.insert(
-            String::from(name),
-            StoredFile { bytes: data.to_vec(), published: data.len() as u64 },
-        );
+        MEMORY_STORE.with(|files| {
+            files.borrow_mut().insert(
+                String::from(name),
+                StoredFile { bytes: data.to_vec(), published: data.len() as u64 },
+            );
+        });
         true
     }
 
     /// Reads bytes at an offset from the in-memory store.
     fn memory_read_at(name: &str, offset: u64, out: &mut [u8]) -> Option<usize> {
-        {
-            let mut reads = MEMORY_READS.lock();
-            *reads.entry(String::from(name)).or_insert(0) += 1;
+        MEMORY_READS.with(|reads| {
+            *reads.borrow_mut().entry(String::from(name)).or_insert(0) += 1;
+        });
+        let read = MEMORY_STORE.with(|files| {
+            let files = files.borrow();
+            let file = files.get(name)?;
+            if offset >= file.published || out.is_empty() {
+                return Some(0);
+            }
+            let start = offset as usize;
+            let take = core::cmp::min(out.len(), file.published as usize - start);
+            out[..take].copy_from_slice(&file.bytes[start..start + take]);
+            Some(take)
+        });
+        if let Some(take) = read {
+            MEMORY_READ_BYTES.with(|bytes| {
+                *bytes.borrow_mut().entry(String::from(name)).or_insert(0) += take as u64;
+            });
         }
-        let files = MEMORY_STORE.lock();
-        let file = files.get(name)?;
-        if offset >= file.published || out.is_empty() { return Some(0); }
-        let start = offset as usize;
-        let take = core::cmp::min(out.len(), file.published as usize - start);
-        out[..take].copy_from_slice(&file.bytes[start..start + take]);
-        {
-            let mut bytes = MEMORY_READ_BYTES.lock();
-            *bytes.entry(String::from(name)).or_insert(0) += take as u64;
-        }
-        Some(take)
+        read
     }
 
     /// The published length of a file in the in-memory store.
     fn memory_file_len(name: &str) -> Option<u64> {
-        let files = MEMORY_STORE.lock();
-        files.get(name).map(|file| file.published)
+        MEMORY_STORE.with(|files| files.borrow().get(name).map(|file| file.published))
     }
 
     /// Removes a file from the in-memory store.
     fn memory_remove(name: &str) -> bool {
-        let mut files = MEMORY_STORE.lock();
-        files.remove(name);
+        MEMORY_STORE.with(|files| files.borrow_mut().remove(name));
         true
     }
 
@@ -6217,44 +6734,50 @@ mod tests {
     /// gigabyte vector to model a reservation would fail in the opposite way to
     /// the kernel it is meant to prove.
     fn memory_reserve(name: &str, _capacity: u64) -> bool {
-        let mut files = MEMORY_STORE.lock();
-        files
-            .entry(String::from(name))
-            .or_insert_with(|| StoredFile { bytes: Vec::new(), published: 0 });
+        MEMORY_STORE.with(|files| {
+            files
+                .borrow_mut()
+                .entry(String::from(name))
+                .or_insert_with(|| StoredFile { bytes: Vec::new(), published: 0 });
+        });
         true
     }
 
     /// Writes bytes at an offset, publishing the new length as the commit point.
     fn memory_write_at(name: &str, offset: u64, data: &[u8]) -> bool {
-        let mut files = MEMORY_STORE.lock();
-        let start = offset as usize;
-        let Some(file) = files.get_mut(name) else {
-            // The device refuses a range write to a file it does not have.
-            return false;
-        };
-        let end = start + data.len();
-        if file.bytes.len() < end {
-            file.bytes.resize(end, 0);
-        }
-        file.bytes[start..end].copy_from_slice(data);
-        file.published = core::cmp::max(file.published, end as u64);
-        true
+        MEMORY_STORE.with(|files| {
+            let mut files = files.borrow_mut();
+            let start = offset as usize;
+            let Some(file) = files.get_mut(name) else {
+                // The device refuses a range write to a file it does not have.
+                return false;
+            };
+            let end = start + data.len();
+            if file.bytes.len() < end {
+                file.bytes.resize(end, 0);
+            }
+            file.bytes[start..end].copy_from_slice(data);
+            file.published = core::cmp::max(file.published, end as u64);
+            true
+        })
     }
 
     /// Publishes a new length for a file, keeping the bytes inside it.
     fn memory_truncate(name: &str, new_size: u64) -> bool {
-        let mut files = MEMORY_STORE.lock();
-        let Some(file) = files.get_mut(name) else {
-            return false;
-        };
-        let size = new_size as usize;
-        if file.bytes.len() < size {
-            file.bytes.resize(size, 0);
-        } else {
-            file.bytes.truncate(size);
-        }
-        file.published = new_size;
-        true
+        MEMORY_STORE.with(|files| {
+            let mut files = files.borrow_mut();
+            let Some(file) = files.get_mut(name) else {
+                return false;
+            };
+            let size = new_size as usize;
+            if file.bytes.len() < size {
+                file.bytes.resize(size, 0);
+            } else {
+                file.bytes.truncate(size);
+            }
+            file.published = new_size;
+            true
+        })
     }
 
     /// The identity envelope used by the in-memory commit store.
@@ -6294,12 +6817,9 @@ mod tests {
         }
     }
 
-    /// The journal records the in-memory store holds, in commit order.
-    static MEMORY_JOURNAL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-
     /// Commits the data half to the in-memory journal.
     fn memory_journal(sealed: &[u8]) -> bool {
-        MEMORY_JOURNAL.lock().push(sealed.to_vec());
+        MEMORY_JOURNAL.with(|journal| journal.borrow_mut().push(sealed.to_vec()));
         true
     }
 
@@ -7259,6 +7779,56 @@ mod tests {
         let base = memory_store();
         SpillStore {
             write: failing_spill_write,
+            read_at: base.read_at,
+            file_len: base.file_len,
+            remove: base.remove,
+            reserve: base.reserve,
+            write_at: base.write_at,
+            truncate: base.truncate,
+            journal: base.journal,
+            seal: base.seal,
+            open: base.open,
+        }
+    }
+
+    /// A store whose container write is refused once the spills have landed.
+    ///
+    /// WHY this is the residual the generation-named spills close: the encode
+    /// phase and the spill writes succeed, and only the container write that
+    /// would make the new tree durable fails. Under the old naming the new
+    /// spills had already replaced the bytes the previous container named, so
+    /// the last-good container restored the wrong payload. With a generation
+    /// in the spill name the previous container's files were never opened for
+    /// writing, so the same refusal leaves the previous container's bytes
+    /// intact.
+    ///
+    /// The gate is a static flag so one Vfs instance can publish a first good
+    /// container and then have its next container write refused, which is the
+    /// only way to have a last-good container to compare against.
+    /// The container-write refusal gate for the residual test.
+    ///
+    /// WHY thread-local: the flag is switched around one test's commit, and a
+    /// process-global flag would let a parallel test's commit be refused by
+    /// this test's scheduling. The harness runs each case on its own thread,
+    /// so a per-thread flag isolates the gate without changing what it
+    /// refuses.
+    std::thread_local! {
+        static CONTAINER_WRITE_REFUSED: core::cell::Cell<bool> =
+            const { core::cell::Cell::new(false) };
+    }
+
+    fn toggled_container_write(name: &str, data: &[u8]) -> bool {
+        let refused = CONTAINER_WRITE_REFUSED.with(|refused| refused.get());
+        if name == COMMIT_SNAPSHOT_PATH && refused {
+            return false;
+        }
+        memory_write(name, data)
+    }
+
+    fn toggled_container_store() -> SpillStore {
+        let base = memory_store();
+        SpillStore {
+            write: toggled_container_write,
             read_at: base.read_at,
             file_len: base.file_len,
             remove: base.remove,
@@ -8629,6 +9199,16 @@ mod tests {
         assert_eq!(restored.inodes[&profile].data.as_slice(), b"profile bytes");
     }
 
+    /// Decodes the data half of a container the way the restore does: the
+    /// header length and the spill generation both come from the container's
+    /// own header, not from constants that only describe the newest format.
+    fn decode_published_data_half(plain: &[u8], restored: &mut Vfs) {
+        let data_start = published_data_start(plain);
+        let data_len = plain.len() - data_start;
+        let generation = published_generation(plain);
+        restored.decode_data_snapshot_at_generation(&plain[data_start..], data_len, generation);
+    }
+
     #[test]
     fn vfs_a_full_data_snapshot_budget_fails_the_commit_and_keeps_the_last_good_container() {
         let mut source = Vfs::with_spill_store(memory_store());
@@ -8665,11 +9245,8 @@ mod tests {
         let published = source
             .load_commit_container()
             .expect("the last good container is still published");
-        let meta_len = Vfs::commit_meta_len(&published);
-        let data_start = COMMIT_HEADER_LEN + meta_len;
-        let data_len = published.len() - data_start;
         let mut restored = Vfs::new();
-        restored.decode_data_snapshot(&published[data_start..], data_len);
+        decode_published_data_half(&published, &mut restored);
         for i in 0..4usize {
             let path = alloc::format!("/storage/downloads/chunk{i}.bin");
             assert!(
@@ -8696,18 +9273,18 @@ mod tests {
         let original = alloc::vec![0x11u8; 20_000];
         vfs.create_file("/storage/fail_closed_probe/downloads/big.bin", &original, false);
         assert_eq!(vfs.publish_commit(), Ok(()), "the large file commits and spills");
+        let first_container = vfs.last_committed_container();
 
         // WHY the pre-check: the claim under test is that a *later* failed
         // commit leaves the previous spill intact. If the first commit's own
         // spill were already unreadable, the test would be measuring the
         // wrong thing, so establish the baseline before mutating anything.
+        // WHY the instance's own container, not the global commit path: a
+        // parallel test can replace the global path, which made an earlier
+        // version of this test read the wrong container under --test-threads=8.
         {
-            let plain = vfs.load_commit_container().expect("the first container is published");
-            let meta_len = Vfs::commit_meta_len(&plain);
-            let data_start = COMMIT_HEADER_LEN + meta_len;
-            let data_len = plain.len() - data_start;
             let mut baseline = Vfs::with_spill_store(memory_store());
-            baseline.decode_data_snapshot(&plain[data_start..], data_len);
+            decode_published_data_half(first_container.as_slice(), &mut baseline);
             baseline.rebuild_children();
             let baseline_big = baseline
                 .lookup("/storage/fail_closed_probe/downloads/big.bin")
@@ -8750,15 +9327,17 @@ mod tests {
             "the over-budget tree must refuse before spilling the modified payload"
         );
 
-        // The last good container still carries the original big.bin bytes.
-        let plain = vfs
-            .load_commit_container()
-            .expect("the previous container is still published");
-        let meta_len = Vfs::commit_meta_len(&plain);
-        let data_start = COMMIT_HEADER_LEN + meta_len;
-        let data_len = plain.len() - data_start;
+        // The failed commit must not have replaced the last-good container the
+        // VFS instance published, and that container still carries the
+        // original big.bin bytes. Reading the instance's own container (not
+        // the process-global commit path) keeps this parallel-safe.
+        assert_eq!(
+            vfs.last_committed_container(),
+            first_container,
+            "a refused commit must not replace the last-good container"
+        );
         let mut restored = Vfs::with_spill_store(memory_store());
-        restored.decode_data_snapshot(&plain[data_start..], data_len);
+        decode_published_data_half(first_container.as_slice(), &mut restored);
         restored.rebuild_children();
         let restored_big = restored
             .lookup("/storage/fail_closed_probe/downloads/big.bin")
@@ -8767,6 +9346,250 @@ mod tests {
             restored.inodes[&restored_big].data.as_slice(),
             original.as_slice(),
             "a failed commit must not replace the spilled payload the last-good container references"
+        );
+    }
+
+    #[test]
+    fn vfs_a_committed_spilled_payload_round_trips_through_the_real_restore_path() {
+        // The generation-named spill must be what a reboot reads. A restore
+        // through `restore_metadata_snapshot` and `restore_data_snapshot` -- the
+        // exact path `init` takes -- has to resolve the external entry to the
+        // generation the container header names, not to a path-derived name that
+        // was never written.
+        let mut source = Vfs::with_spill_store(memory_store());
+        source.test_backing_device.set(Some(true));
+        source.mkdir("/storage");
+        source.mkdir("/storage/downloads");
+        let payload = alloc::vec![0x6Bu8; 20_000];
+        source.create_file("/storage/downloads/roundtrip.bin", &payload, false);
+        assert_eq!(source.publish_commit(), Ok(()), "the spilled tree commits");
+
+        // A path-derived spill was never written: the commit wrote the
+        // generation-named one, so a restore that fell back to the old name
+        // would find nothing and the file would come back empty.
+        assert!(
+            memory_file_len(&spill_path_for("/storage/downloads/roundtrip.bin")).is_none(),
+            "the commit wrote a generation-named spill, not the path-derived one"
+        );
+        let published = source
+            .load_commit_container()
+            .expect("the container is published");
+        let generation = published_generation(&published);
+        assert_ne!(generation, 0, "the container names its spill generation");
+        assert_eq!(
+            memory_file_len(&spill_path_for_generation(
+                "/storage/downloads/roundtrip.bin",
+                generation
+            )),
+            Some(payload.len() as u64),
+            "the spill landed at the generation-named path"
+        );
+
+        // Restore through the same pair of calls `init` makes.
+        let mut restored = Vfs::with_spill_store(memory_store());
+        restored.restore_metadata_snapshot();
+        restored.restore_data_snapshot();
+        restored.rebuild_children();
+        let file = restored
+            .lookup("/storage/downloads/roundtrip.bin")
+            .expect("the spilled file is restored");
+        assert_eq!(
+            restored.inodes[&file].data.as_slice(),
+            payload.as_slice(),
+            "the restored bytes are the spilled bytes the container named"
+        );
+    }
+
+    #[test]
+    fn vfs_a_failed_container_write_keeps_the_previous_spilled_payload_intact() {
+        // The residual the generation-named spills close. Unlike the encode
+        // failure above, every step that writes bytes succeeds here -- the
+        // spills land on the device -- and only the container write that would
+        // make the new tree durable is refused. Under the old naming the new
+        // spills had already replaced the files the previous container named,
+        // so the last-good container restored the modified payload. With the
+        // generation in the spill name the previous container's generation
+        // files are never opened for writing.
+        CONTAINER_WRITE_REFUSED.with(|refused| refused.set(false));
+        let mut vfs = Vfs::with_spill_store(toggled_container_store());
+        vfs.test_backing_device.set(Some(true));
+        vfs.mkdir("/storage");
+        vfs.mkdir("/storage/downloads");
+
+        let original = alloc::vec![0x11u8; 20_000];
+        vfs.create_file("/storage/downloads/big.bin", &original, false);
+        assert_eq!(vfs.publish_commit(), Ok(()), "the large file commits and spills");
+
+        // Establish that the first container's spill actually round-trips.
+        {
+            let plain = vfs.load_commit_container().expect("the first container is published");
+            let mut baseline = Vfs::with_spill_store(memory_store());
+            decode_published_data_half(&plain, &mut baseline);
+            baseline.rebuild_children();
+            let baseline_big = baseline
+                .lookup("/storage/downloads/big.bin")
+                .expect("big.bin in the first container");
+            assert_eq!(
+                baseline.inodes[&baseline_big].data.as_slice(),
+                original.as_slice(),
+                "the first commit's spill must round-trip before the failure is induced"
+            );
+        }
+
+        // Modify the spilled file in place -- the mutation the commit will try
+        // to publish -- and refuse the container write from here on.
+        let big_id = vfs.lookup("/storage/downloads/big.bin").expect("big.bin");
+        let modified: Vec<u8> = (0u8..=255).cycle().take(original.len()).collect();
+        {
+            let inode = vfs.inodes.get_mut(&big_id).expect("big inode");
+            inode.data = InodeData::Dynamic(modified.clone());
+            inode.size = modified.len();
+            inode.sha256_digest = Sha256::digest(&modified);
+        }
+        vfs.bump_data_generation();
+        vfs.bump_metadata_generation();
+        CONTAINER_WRITE_REFUSED.with(|refused| refused.set(true));
+        let result = vfs.publish_commit();
+        CONTAINER_WRITE_REFUSED.with(|refused| refused.set(false));
+        assert_eq!(
+            result,
+            Err(FsError::IntegrityViolation),
+            "a refused container write must fail the commit"
+        );
+        assert!(
+            !vfs.persist_unavailable.get(),
+            "a refused container write must not latch the filesystem read-only"
+        );
+
+        // The last-good container still carries the ORIGINAL big.bin bytes, not
+        // the modified ones the failed commit spilled under its own generation.
+        let plain = vfs
+            .load_commit_container()
+            .expect("the previous container is still published");
+        let mut restored = Vfs::with_spill_store(memory_store());
+        decode_published_data_half(&plain, &mut restored);
+        restored.rebuild_children();
+        let restored_big = restored
+            .lookup("/storage/downloads/big.bin")
+            .expect("big.bin in the last good container");
+        assert_eq!(
+            restored.inodes[&restored_big].data.as_slice(),
+            original.as_slice(),
+            "a failed container write must not let the new spills replace the payload the last-good container references"
+        );
+        assert_ne!(
+            restored.inodes[&restored_big].data.as_slice(),
+            modified.as_slice(),
+            "the last-good container must not restore the modified payload"
+        );
+
+        // The generation-named files are genuinely separate: the last-good
+        // container's generation still holds the original bytes, while the
+        // refused commit wrote the modified bytes under its own generation.
+        // That is the window the generation split is supposed to keep apart.
+        let last_good_generation = published_generation(&plain);
+        assert_ne!(
+            last_good_generation, 0,
+            "the published container names its spill generation"
+        );
+        let last_good_name =
+            spill_path_for_generation("/storage/downloads/big.bin", last_good_generation);
+        assert_eq!(
+            memory_file_len(&last_good_name),
+            Some(original.len() as u64),
+            "the last-good generation's spill is still present at its own name"
+        );
+        let mut last_good_bytes = alloc::vec![0u8; original.len()];
+        assert_eq!(
+            memory_read_at(&last_good_name, 0, &mut last_good_bytes),
+            Some(original.len()),
+            "the last-good generation's spill is readable"
+        );
+        assert_eq!(
+            last_good_bytes, original,
+            "the last-good generation's spill still holds the original bytes"
+        );
+
+        // The refused commit's generation wrote the modified bytes to its own
+        // name, leaving the last-good generation's file untouched.
+        let refused_name =
+            spill_path_for_generation("/storage/downloads/big.bin", last_good_generation + 1);
+        assert_eq!(
+            memory_file_len(&refused_name),
+            Some(modified.len() as u64),
+            "the refused commit's spill landed under the next generation's name"
+        );
+        let mut refused_bytes = alloc::vec![0u8; modified.len()];
+        assert_eq!(
+            memory_read_at(&refused_name, 0, &mut refused_bytes),
+            Some(modified.len()),
+            "the refused commit's spill is readable at its own name"
+        );
+        assert_eq!(
+            refused_bytes, modified,
+            "the refused commit's spill holds the modified bytes, in a different file"
+        );
+    }
+
+    #[test]
+    fn vfs_a_legacy_vfc1_container_still_reads_its_path_derived_spills() {
+        // A device that has not written a container since the generation change
+        // still holds a `VFC1` container, whose external entries resolve under
+        // the path-derived name (generation 0). The restore must read that
+        // container and its spill exactly as it did before, and the spill file
+        // it names must still be the file the previous kernel wrote.
+        let mut source = Vfs::with_spill_store(memory_store());
+        source.mkdir("/storage");
+        source.mkdir("/storage/downloads");
+        let payload = alloc::vec![0x5Au8; 20_000];
+        source.create_file("/storage/downloads/legacy.bin", &payload, false);
+
+        // Build the metadata and data halves through the generation-0 encoders
+        // the legacy commit used. The spill is written at the path-derived name
+        // the legacy commit used.
+        let spilled = source
+            .store_spilled_payloads()
+            .expect("the legacy spill store accepts the payload");
+        assert_eq!(spilled, alloc::vec![spill_path_for("/storage/downloads/legacy.bin")]);
+        let mut metadata = alloc::vec![0u8; METADATA_SNAPSHOT_LIMIT];
+        let meta_len = source
+            .encode_metadata_snapshot(&mut metadata)
+            .expect("the metadata half encodes");
+        let mut data = alloc::vec![0u8; DATA_SNAPSHOT_LIMIT];
+        let data_len = source
+            .encode_data_snapshot_with(&mut data, &spilled)
+            .expect("the data half encodes");
+
+        // Assemble a `VFC1` container by hand: 8-byte header, metadata half,
+        // data half, sealed with the identity envelope the test store uses.
+        let mut plain = Vec::new();
+        plain.extend_from_slice(COMMIT_MAGIC);
+        plain.extend_from_slice(&(meta_len as u32).to_le_bytes());
+        plain.extend_from_slice(&metadata[..meta_len]);
+        plain.extend_from_slice(&data[..data_len]);
+        let mut sealed = Vec::new();
+        assert!(memory_seal(&plain, &mut sealed));
+
+        let mut device = Vfs::with_spill_store(memory_store());
+        device.test_backing_device.set(Some(true));
+        assert!(memory_write(COMMIT_SNAPSHOT_PATH, &sealed));
+
+        // The restored container is the legacy one: its generation is 0, and a
+        // fresh Vfs restoring it reads the path-derived spill.
+        let plain = device
+            .load_commit_container()
+            .expect("the legacy VFC1 container validates");
+        assert!(!is_v2_container(&plain), "the container is the VFC1 format");
+        assert_eq!(published_generation(&plain), 0, "VFC1 names generation 0");
+        let mut restored = Vfs::with_spill_store(memory_store());
+        decode_published_data_half(&plain, &mut restored);
+        let file = restored
+            .lookup("/storage/downloads/legacy.bin")
+            .expect("the legacy container's spilled file is restored");
+        assert_eq!(
+            restored.inodes[&file].data.as_slice(),
+            payload.as_slice(),
+            "the legacy path-derived spill is read back unchanged"
         );
     }
 
@@ -8797,11 +9620,10 @@ mod tests {
             .load_commit_container()
             .expect("the last good container is still published");
         let meta_len = Vfs::commit_meta_len(&plain);
-        let data_start = COMMIT_HEADER_LEN + meta_len;
-        let data_len = plain.len() - data_start;
+        let meta_start = Vfs::commit_meta_start(&plain);
         let mut restored = Vfs::new();
-        restored.decode_metadata_snapshot(&plain[COMMIT_HEADER_LEN..data_start], meta_len, 3);
-        restored.decode_data_snapshot(&plain[data_start..], data_len);
+        restored.decode_metadata_snapshot(&plain[meta_start..meta_start + meta_len], meta_len, 3);
+        decode_published_data_half(&plain, &mut restored);
         restored.rebuild_children();
         assert!(
             restored.lookup("/storage/downloads/keep.bin").is_some(),
@@ -8906,11 +9728,8 @@ mod tests {
 
         assert_eq!(vfs.publish_commit(), Ok(()), "after accumulating the deletions the tree commits");
         let plain = vfs.load_commit_container().expect("the new container is published");
-        let meta_len = Vfs::commit_meta_len(&plain);
-        let data_start = COMMIT_HEADER_LEN + meta_len;
-        let data_len = plain.len() - data_start;
         let mut restored = Vfs::with_spill_store(memory_store());
-        restored.decode_data_snapshot(&plain[data_start..], data_len);
+        decode_published_data_half(&plain, &mut restored);
         restored.rebuild_children();
         for i in 4..8usize {
             let path = alloc::format!("/storage/downloads/extra{i}.bin");
