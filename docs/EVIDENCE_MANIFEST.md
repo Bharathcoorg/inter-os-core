@@ -28,6 +28,27 @@ repository. Logs are recorded by their PASS/FAIL line as printed by the tool.
 | 2026-12-21 | aa650e53 | `cargo test --manifest-path kernel/Cargo.toml` | 1393 passed, 0 failed, 1 ignored (incl. spill-survival, metadata-overflow, integrity no-latch/recovery, unlink-accumulation) | `target/full_after_accumulation_test.log` |
 | 2026-12-21 | aa650e53 | `python tests/run_all_contracts.py` | 2034/2034 passed, 0 failed; 28 script contracts; runner floor OK; 2062 accounted | `target/full_contracts_snapshot_fix.log` |
 | 2026-12-21 | aa650e53 | `cargo check --workspace` | exit 0 | `target/check_ws_after_fix.log` |
+| 2026-12-21 | 06ce7e0d,c2e3122b,5814a588 | `cargo test --manifest-path kernel/Cargo.toml` | 1412 passed, 0 failed, 1 ignored (incl. 13 registry authority/floor/zero-signer tests, 2 VFS spill/rollback tests, 1 capability predicate, 2 verify-path negatives) | `target/full_kernel_after_registry.log` |
+| 2026-12-21 | 06ce7e0d,c2e3122b,5814a588 | `python tests/run_all_contracts.py` | 2034/2034 passed, 0 failed; 28 script contracts; runner floor OK; 2062 accounted | `target/final_contracts2.log` |
+| 2026-12-21 | 06ce7e0d,c2e3122b,5814a588 | `cargo check --workspace` / `cargo test --workspace` | exit 0 / exit 0 | `target/final_check_ws.log`, `target/final_test_ws.log` |
+| 2026-12-21 | 06ce7e0d,c2e3122b,5814a588 | dev-CP build + `python tests/test_persistence.py` (INTEROS_KERNEL_IMAGE=dev control-plane image) | PASS: 3 independent QEMU sessions, byte-for-byte restore, multi-generation update, traversal/ambient negatives rejected, final FSCK CLEAN. Development control-plane image only (WRITE_FILE/FSCK/SHUTDOWN are compiled out of production). | `target/persistence_devcp_final2.log` |
+| 2026-12-21 | 06ce7e0d,c2e3122b,5814a588 | `python tools/interos.py build demo` + `python tests/verify_x86_boot.py` | PASS: real QEMU boot on the freshly rebuilt production image (not stale) | `target/boot_final3.log` |
+| 2026-12-21 | 06ce7e0d,c2e3122b,5814a588 | `python tests/verify_agent_store_update_uninstall.py` | PASS: signed v1→v2 update via the 3-button card, downgrade refused (still v2), uninstall success; 15/15 | `target/journey_final3.log` |
+| 2026-12-21 | 06ce7e0d,c2e3122b,5814a588 | `python tests/verify_agent_store_uninstall.py` | PASS: first-party uninstall refusal (REFUSED_PERMISSION), row persists, no optimistic removal | `target/refusal_final3.log` |
+
+Known residuals recorded in the commit bodies (not claimed fixed): registry
+`MAX_FLOORS=64` drops the oldest floor when full; floors are keyed by
+`package_id` across kinds; legacy PRG1-5 entries restore with empty authority
+(authority-changing update refused until reinstall, fail closed);
+`AuthorityExpansion` surfaces to userspace as `DeviceError` (no specific
+sentence yet); a PRG6 image without a floor section restores with zero floors
+(compatible with the pre-floor layout). VFS: a crash between publish and
+payload release orphans unreferenced spill bytes (no directory walk/GC in this
+change). Stage-swap: apps cannot write `/packages` (`enforce_app_path` denies
+writes there), so the app-level swap is not reachable; a privileged service
+could still rebind staged bytes, which the generation split narrows but does
+not eliminate. F2's Agent Store grant is scoped to the package-manager
+capability, not a blob-read capability (audit F2 was withdrawn on re-check).
 
 ## Boot gate (real QEMU)
 
