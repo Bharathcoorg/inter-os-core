@@ -494,23 +494,30 @@ pub fn allocate_frame() -> Option<PhysFrame<Size4KiB>> {
 }
 
 #[cfg(test)]
-static RECYCLED_FRAME_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    static RECYCLED_FRAME_COUNT: core::cell::Cell<usize> = core::cell::Cell::new(0);
+}
 
 #[cfg(test)]
 pub fn test_recycled_frame_count() -> usize {
-    RECYCLED_FRAME_COUNT.load(core::sync::atomic::Ordering::SeqCst)
+    // WHY thread-local: several tests share this counter by reading it, and the
+    // lib test harness runs them on parallel threads. A process-global made one
+    // test's absolute assertion fail when another test recycled a frame on a
+    // different thread; the counter belongs to the test that is currently
+    // executing, so each sees only its own recycles.
+    RECYCLED_FRAME_COUNT.with(|count| count.get())
 }
 
 #[cfg(test)]
 pub fn reset_test_recycled_frame_count() {
-    RECYCLED_FRAME_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+    RECYCLED_FRAME_COUNT.with(|count| count.set(0));
 }
 
 /// Recycles a task-owned physical frame after its address space is destroyed.
 pub fn recycle_frame(frame: PhysFrame<Size4KiB>) {
     #[cfg(test)]
     {
-        RECYCLED_FRAME_COUNT.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        RECYCLED_FRAME_COUNT.with(|count| count.set(count.get() + 1));
     }
     if let Some(allocator) = FRAME_ALLOCATOR.lock().as_mut() {
         allocator.recycle_frame(frame);
