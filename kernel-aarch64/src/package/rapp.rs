@@ -824,12 +824,38 @@ pub fn build_signed_test_package_v2(
     payload: &[u8],
     seed: u8,
 ) -> Vec<u8> {
+    build_signed_test_package_v2_with_version(
+        package_id,
+        arch,
+        capabilities,
+        payload,
+        (1, 0, 0),
+        seed,
+    )
+}
+
+/// Like [`build_signed_test_package_v2`], but with an explicit version.
+///
+/// WHY this exists: the lifecycle self-test (Step 4) must build a *lower*
+/// version of an already-installed id to prove the anti-rollback floor refuses
+/// the replay, and the version-floor rules compare full `(major, minor,
+/// patch)` triples. The version is a plain input to the builder — it sits
+/// inside the signed region like every other manifest byte, so a self-test
+/// package with any version is exactly as authentic as one at 1.0.0.
+pub fn build_signed_test_package_v2_with_version(
+    package_id: &str,
+    arch: RappArch,
+    capabilities: &[u16],
+    payload: &[u8],
+    version: (u16, u16, u16),
+    seed: u8,
+) -> Vec<u8> {
     let secret = [seed; 32];
     let pub_key = crate::crypto::ed25519_public_key(&secret);
     let mut pkg = build_rapp_v2(
         package_id,
         &pub_key,
-        (1, 0, 0),
+        version,
         arch,
         capabilities,
         payload,

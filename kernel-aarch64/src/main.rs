@@ -471,6 +471,13 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     // selftest below reports exactly what the installed backend can answer.
     package::install();
     package::boot_selftest();
+    // 8a''. Restore the durable package state (registry image on journal
+    // kind 1, payloads on kind 5) and then prove the capability-41
+    // install/uninstall/list lifecycle against the real journal — leaving the
+    // device exactly as this boot found it (the self-test re-commits the
+    // pre-test registry image and withdraws its trust root).
+    package::restore_durable_state();
+    package::lifecycle::boot_selftest();
     storage::report_journal_rollback_floor();
     // Prove the whole storage vertical against the device that just bound:
     // commit one record and read it back. On a second boot over the same disk

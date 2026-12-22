@@ -31,6 +31,13 @@
 // AArch64 sides of the same package subsystem: this file persists verified
 // payloads, `rapp` decides which payloads are authentic enough to persist.
 pub mod rapp;
+// The durable package registry (Step 4): the authoritative record of what
+// this device launches, on journal kind 1 (the x86 registry's kind, free on
+// this architecture). `registry` owns the record and its transitions;
+// `lifecycle` owns the capability-41-gated install/uninstall transactions and
+// their boot self-test.
+pub mod registry;
+pub mod lifecycle;
 
 use interos_kernel_core::package::store::{
     install_package_store_backend, package_store_backend, PackageStoreBackend, PackageStoreError,
@@ -45,8 +52,9 @@ use interos_kernel_core::storage::{SECTOR_SIZE, SLOT_SECTORS};
 /// (`src/vfs.rs`) and kind 9 is the verified-boot rollback-floor selftest
 /// (`src/storage.rs`), the two kinds that collide with the x86 table if reused
 /// here. The core journal pins every kind to its own slot pair, so kind 5 gets
-/// addresses no other AArch64 record can touch. The package *registry* (x86
-/// kind 1) is a later step and gets its own kind decision then.
+/// addresses no other AArch64 record can touch. The package *registry* takes
+/// kind 1 — the x86 registry's kind, also free on this architecture — see
+/// [`registry::JOURNAL_KIND_PACKAGE_REGISTRY`].
 pub const JOURNAL_KIND_PACKAGE_BLOB: u8 = 5;
 
 /// The payload capacity this backend advertises to the store.
@@ -179,6 +187,56 @@ pub fn install() -> bool {
             );
             false
         }
+    }
+}
+
+/// Restores the durable package state at boot: the blob-store payloads from
+/// the newest kind-5 record and the registry from the newest kind-1 image.
+///
+/// Called once during boot after [`install`] (so the store's backend seam is
+/// in place) and before any package-lifecycle surface is exercised. Both
+/// restores are fail-closed and independent: a missing record restores empty
+/// (the shipped state), and a corrupt or unreadable registry image leaves the
+/// registry empty and latches durable writes off inside
+/// [`registry::PackageRegistry::restore`] rather than letting a later mutation
+/// silently overwrite media this boot could not read.
+pub fn restore_durable_state() {
+    // Payloads: the core store reads the newest kind-5 record through the
+    // installed backend. An absent or unreadable record restores empty; the
+    // store does not distinguish the two outwardly, so the line below states
+    // the pass, not a fabricated count.
+    interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock().restore();
+    crate::kprintln!(
+        "[OK] package store: durable payload restore pass complete over journal kind {} (an absent or unreadable record restores empty).",
+        JOURNAL_KIND_PACKAGE_BLOB
+    );
+
+    // Registry: the newest kind-1 image, with the fail-closed rules the
+    // registry module documents.
+    use registry::RegistryRestoreStatus;
+    let (status, entries, floors) = {
+        let mut registry = crate::package::registry::PACKAGE_REGISTRY.lock();
+        let status = registry.restore();
+        (status, registry.entry_count(), registry.floor_count())
+    };
+    match status {
+        RegistryRestoreStatus::Restored => crate::kprintln!(
+            "[OK] package registry: restored {} record(s) and {} version floor(s) from journal kind {}.",
+            entries,
+            floors,
+            registry::JOURNAL_KIND_PACKAGE_REGISTRY
+        ),
+        RegistryRestoreStatus::Absent => crate::kprintln!(
+            "[OK] package registry: no registry image committed on this device yet; starting empty (fail-closed: nothing is installed or launchable until a verified package is installed)."
+        ),
+        RegistryRestoreStatus::CorruptRecord => crate::kprintln!(
+            "[WARN] package registry: the kind-{} image is corrupt; the registry starts empty and durable package writes are refused until reboot (a corrupt image is never silently overwritten).",
+            registry::JOURNAL_KIND_PACKAGE_REGISTRY
+        ),
+        RegistryRestoreStatus::StorageError => crate::kprintln!(
+            "[WARN] package registry: the kind-{} image could not be read; the registry starts empty and durable package writes are refused until reboot.",
+            registry::JOURNAL_KIND_PACKAGE_REGISTRY
+        ),
     }
 }
 

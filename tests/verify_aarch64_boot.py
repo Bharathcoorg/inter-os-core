@@ -39,6 +39,23 @@ REQUIRED_SIGNALS = [
     "[OK] kernel-core journal: virtio-blk bound",
     "[OK] kernel-core journal selftest: commit generation",
     "[OK] Cross-Boot VFS Persistence:",
+    # Step 4 package lifecycle (capability-41 install/uninstall on the real
+    # journal). These are deterministic on every boot: the arm refusal proves
+    # zero ambient authority, the [TEST] line proves the full
+    # stage->put->activate transaction, and the refusal lines prove the
+    # anti-rollback floor, digest and arch gates all fail closed.
+    "[OK] package store: durable payload restore pass complete over journal kind 5",
+    "--- [Testing AArch64 package lifecycle: capability-41 install/uninstall/list] ---",
+    "[OK] package lifecycle: syscall arm PackageInstall refused an uncredentialed caller (-13) before any candidate was read.",
+    "[OK] package lifecycle: install refused without capability 41 (PackageInstall)",
+    "[OK] package lifecycle: uninstall refused without capability 41 (PackageInstall).",
+    "[TEST] package lifecycle: signed v2 package installed (stage->put->activate on the real journal) and listed Active with its payload in the blob store VERIFIED.",
+    "[OK] package lifecycle: a manifest declaring capability 41 from a non-system publisher is refused by the platform-publisher gate",
+    "[OK] package lifecycle: uninstall removed the registry record and the durable payload",
+    "[OK] package lifecycle: a replayed older version below the uninstalled floor is refused (anti-rollback)",
+    "[OK] package lifecycle: a tampered package is refused on the recomputed digest before any durable write.",
+    "[OK] package lifecycle: a correctly signed x86_64 package is refused by the device arch gate",
+    "[OK] package lifecycle: the self-test trust root is withdrawn for the rest of this boot",
     "[TEST] AArch64 Architectural Timer:",
     "[TEST] GICv3 Robustness: Bounds enforcement, truncated window rejection, and SPI routing validation VERIFIED.",
     "[TEST] AArch64 Sovereign TRNG: Generated 32 random bytes from firmware-seeded pool VERIFIED.",

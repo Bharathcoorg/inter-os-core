@@ -65,6 +65,12 @@ pub enum CapabilityType {
     ProcessThreads,
     InferenceService,
     SearchService,
+    /// The package-manager authority: install/uninstall device-wide packages
+    /// through the capability-41-gated lifecycle syscalls (27/120). Mirrors the
+    /// x86 `PackageInstall` (41); like x86, no application is minted this — the
+    /// authority belongs to the package/update service alone, and on AArch64
+    /// that service does not exist yet, so every caller is refused fail-closed.
+    PackageInstall,
 }
 
 impl CapabilityType {
@@ -93,6 +99,7 @@ impl CapabilityType {
             32 => Some(CapabilityType::SearchService),
             33 => Some(CapabilityType::DisplayServer),
             38 => Some(CapabilityType::CryptoEntropyRead),
+            41 => Some(CapabilityType::PackageInstall),
             42 => Some(CapabilityType::SurfaceCreate),
             _ => None,
         }
