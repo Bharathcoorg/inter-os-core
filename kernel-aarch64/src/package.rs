@@ -202,9 +202,9 @@ pub fn install() -> bool {
 /// silently overwrite media this boot could not read.
 ///
 /// The publisher trust roots and CRL (journal kinds 3 and 2) are restored by
-/// [`restore_trust_state`], which runs after this pass and before any
-/// lifecycle or registry surface — the registry restore itself never consults
-/// trust.
+/// [`restore_trust_state`], which runs **before** this pass: no registry or
+/// lifecycle surface observes a trust state that is not yet final. The
+/// registry restore itself never consults trust.
 pub fn restore_durable_state() {
     // Payloads: the core store reads the newest kind-5 record through the
     // installed backend. An absent or unreadable record restores empty; the
@@ -249,9 +249,11 @@ pub fn restore_durable_state() {
 /// publisher trust roots from the newest kind-3 image and the revocation list
 /// from the newest kind-2 image.
 ///
-/// Called once during boot after [`restore_durable_state`] and **before** any
-/// lifecycle or registry surface runs, so the lifecycle self-test and every
-/// install path see the restored trust decisions. Both restores are independent
+/// Called once during boot **before** [`restore_durable_state`] and any
+/// lifecycle or registry surface runs, so the registry restore, the lifecycle
+/// self-test and every install path see the restored trust decisions — the
+/// x86 order, where `REVOCATION_REGISTRY.seed()` precedes the package
+/// registry restore. Both restores are independent
 /// and fail-closed with the registry's rules: an absent image leaves the store
 /// empty (the shipped state — an empty store trusts nobody), and a corrupt or
 /// unreadable image restores nothing and latches durable trust mutations off

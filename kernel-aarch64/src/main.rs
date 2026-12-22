@@ -471,16 +471,20 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     // selftest below reports exactly what the installed backend can answer.
     package::install();
     package::boot_selftest();
-    // 8a''. Restore the durable package state (registry image on journal
-    // kind 1, payloads on kind 5).
-    package::restore_durable_state();
-    // 8a'''. Restore the durable publisher trust state (owner-installed trust
-    // roots on journal kind 3, CRL on kind 2) BEFORE any lifecycle or registry
-    // surface runs, so the lifecycle self-test and every install path see the
-    // restored trust decisions. The registry restore itself does not consult
-    // trust; the RAPP parser self-test above deliberately ran on the pristine
-    // store so its fail-closed-default proof stays unconditional.
+    // 8a''. Restore the durable publisher trust state (owner-installed trust
+    // roots on journal kind 3, CRL on kind 2) BEFORE any registry or lifecycle
+    // surface runs, so the registry restore, the lifecycle self-test and every
+    // install path see the restored trust decisions. This is the x86 order:
+    // `REVOCATION_REGISTRY.seed()` precedes the package registry restore, so
+    // no package surface can ever observe a trust state that is not yet final.
+    // The RAPP parser self-test above deliberately ran on the pristine store
+    // so its fail-closed-default proof stays unconditional.
     package::restore_trust_state();
+    // 8a'''. Restore the durable package state (registry image on journal
+    // kind 1, payloads on kind 5). The registry restore itself never consults
+    // trust; it runs after the trust restore so the ordering invariant above
+    // holds for every surface, not only the ones that read trust today.
+    package::restore_durable_state();
     // 8a''''. Prove the capability-41 install/uninstall/list lifecycle against
     // the real journal — leaving the device exactly as this boot found it (the
     // self-test re-commits the pre-test registry image, withdraws its in-memory
