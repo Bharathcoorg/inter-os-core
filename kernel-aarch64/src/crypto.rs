@@ -448,6 +448,42 @@ pub fn verify_crypto_subsystem() {
     );
 }
 
+/// Why a typed Ed25519 verification was refused.
+///
+/// WHY the two reasons are distinct: a publisher key that does not decode is
+/// a malformed container (or a malformed trust record), while a key that
+/// decodes but does not verify over the message is a forged or tampered
+/// container. Callers that report on the fault — the RAPP parser's refusal
+/// vocabulary — need to tell the two apart; a boolean cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ed25519VerifyError {
+    /// The public key bytes are not a valid Ed25519 point encoding.
+    InvalidKey,
+    /// The key is valid but the signature does not verify over the message.
+    InvalidSignature,
+}
+
+/// Typed Ed25519 verification over the same ed25519-dalek backend as
+/// [`verify_ed25519_signature`].
+///
+/// WHY this exists beside the boolean: the RAPP package parser
+/// (`package::rapp`) must report an undecodable publisher key differently
+/// from a signature that does not verify, and both report through the one
+/// crypto seam so the verification backend stays in exactly one place.
+pub fn verify_ed25519_signature_checked(
+    message: &[u8],
+    public_key: &[u8; 32],
+    signature: &[u8; 64],
+) -> Result<(), Ed25519VerifyError> {
+    use ed25519_dalek::{Signature, VerifyingKey};
+
+    let key =
+        VerifyingKey::from_bytes(public_key).map_err(|_| Ed25519VerifyError::InvalidKey)?;
+    let sig = Signature::from_bytes(signature);
+    key.verify_strict(message, &sig)
+        .map_err(|_| Ed25519VerifyError::InvalidSignature)
+}
+
 /// Verifies a detached Ed25519 signature using a caller-supplied trusted
 /// publisher public key. OTA trust decisions must remain asymmetric.
 pub fn verify_ed25519_signature(
@@ -455,13 +491,7 @@ pub fn verify_ed25519_signature(
     public_key: &[u8; 32],
     signature: &[u8; 64],
 ) -> bool {
-    use ed25519_dalek::{Signature, VerifyingKey};
-
-    let Ok(key) = VerifyingKey::from_bytes(public_key) else {
-        return false;
-    };
-    let sig = Signature::from_bytes(signature);
-    key.verify_strict(message, &sig).is_ok()
+    verify_ed25519_signature_checked(message, public_key, signature).is_ok()
 }
 
 /// Signs a message with an Ed25519 private key. Only an offline publisher or

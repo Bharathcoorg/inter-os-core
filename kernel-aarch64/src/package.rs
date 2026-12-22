@@ -26,6 +26,12 @@
 //! * `record_capacity` is derived from the journal's own slot geometry, so the
 //!   bound this backend advertises is the bound `commit_kind` enforces.
 
+// The RAPP package parser and classical Ed25519 verifier (Step 3 of the
+// cross-arch parity plan). It lives beside the store glue because both are
+// AArch64 sides of the same package subsystem: this file persists verified
+// payloads, `rapp` decides which payloads are authentic enough to persist.
+pub mod rapp;
+
 use interos_kernel_core::package::store::{
     install_package_store_backend, package_store_backend, PackageStoreBackend, PackageStoreError,
 };
@@ -241,4 +247,10 @@ pub fn boot_selftest() {
             len
         ),
     }
+
+    // The parser/verifier half of the package subsystem: prove the classical
+    // RAPP path (v2 accept, tamper refusal, arch gate, explicit v5 hybrid
+    // refusal, revocation) against the installed crypto seam. Runs after the
+    // store probe so the two halves report in dependency order.
+    rapp::boot_selftest();
 }
