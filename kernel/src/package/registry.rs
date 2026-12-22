@@ -1397,7 +1397,18 @@ impl PackageRegistry {
             // Bounded state: drop the oldest floor. The floor for a package
             // the user recently installed or uninstalled stays; an ancient
             // id past the bound loses its replay bound rather than the
-            // journal image growing without limit.
+            // journal image growing without limit. WHY the eviction is
+            // logged: the tradeoff is silent otherwise -- an evicted id can
+            // be re-staged at any version, and an operator diagnosing a
+            // replay acceptance needs the journal to name the id whose bound
+            // was dropped.
+            if let Some(dropped) = self.floors.first() {
+                crate::serial_println!(
+                    "[PACKAGE] Anti-rollback floor table is full ({} entries): evicted the oldest floor for '{}'. That id has no replay bound until it is staged again.",
+                    self.floors.len(),
+                    dropped.package_id
+                );
+            }
             self.floors.remove(0);
         }
         self.floors.push(VersionFloor {
@@ -4261,6 +4272,97 @@ mod tests {
             RegistryRefusal::FloorRetained,
             "the uninstalled floor must survive a restart and refuse replay"
         );
+    }
+
+    // ---------------------------------------------------------------
+    // F4b: the floor table is bounded, and its eviction is observable
+    // ---------------------------------------------------------------
+
+    /// WHY this test: the floor table is capped at `MAX_FLOORS`, and a full
+    /// table drops the oldest replay floor to keep the journal image bounded.
+    /// That tradeoff was neither tested nor observable. The test pins it: 64
+    /// install->activate->uninstall cycles each leave one floor; the 65th
+    /// staging finds the table full and evicts the oldest floor. The journal
+    /// image stays inside the record bound and restores exactly the capped
+    /// floor set, and re-staging the evicted id's old version is then accepted
+    /// -- its replay bound is gone. The eviction policy itself is not changed
+    /// here; its consequence is pinned.
+    #[test]
+    fn floor_table_bound_evicts_oldest_and_keeps_the_journal_image_bounded() {
+        let signer = [0xD5u8; 32];
+        let _trust = TrustedKeyGuard::new(signer, "com.example.floor_bound");
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x42u8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        // WHY the boot seed: a PRG6 image with zero entries is refused as
+        // corrupt on restore, so the journal always carries the first-party
+        // records; the floor bound is what this test measures, not the
+        // entry count.
+        registry.seed();
+
+        let id_at = |i: usize| alloc::format!("com.example.floor_bound.{:02}", i);
+
+        // 64 cycles fill the table; the 65th staging (i == MAX_FLOORS) finds
+        // it full and evicts the oldest floor (id 00).
+        for i in 0..(MAX_FLOORS + 1) {
+            let id = id_at(i);
+            let v1 = versioned_manifest(&id, signer, (1, 0, 0));
+            registry
+                .stage_verified(&v1)
+                .unwrap_or_else(|e| panic!("id {} must stage: {:?}", id, e));
+            registry
+                .activate(&id)
+                .unwrap_or_else(|e| panic!("id {} must activate: {:?}", id, e));
+            registry
+                .uninstall(&id)
+                .expect("an installed, dependency-free package uninstalls");
+        }
+
+        assert_eq!(
+            registry.floors.len(),
+            MAX_FLOORS,
+            "the floor table stays at its bound instead of growing"
+        );
+        assert!(
+            registry.floor_version(&id_at(0)).is_none(),
+            "the oldest floor must have been evicted when the table was full"
+        );
+        assert!(
+            registry.floor_version(&id_at(MAX_FLOORS)).is_some(),
+            "the newest floor is kept"
+        );
+
+        // The journal image stays bounded: every commit above fit the
+        // journal's record limit, and the committed image is far inside it.
+        let image_len = {
+            let j = journal.lock();
+            j.slots[j.latest_slot_idx()].payload.len()
+        };
+        assert!(
+            image_len <= 8192,
+            "the journal image must stay within the record bound, got {} bytes",
+            image_len
+        );
+
+        // A restart restores exactly the capped floor set; the evicted id's
+        // floor did not survive.
+        let mut rebooted = registry_with_journal(&journal);
+        rebooted.seed();
+        assert_eq!(
+            rebooted.floors.len(),
+            MAX_FLOORS,
+            "the restored floor set is the capped bound"
+        );
+        assert!(
+            rebooted.floor_version(&id_at(0)).is_none(),
+            "the evicted id's floor must not resurrect from the journal"
+        );
+
+        // The documented tradeoff, pinned: the evicted id has no replay
+        // bound left, so re-staging its old version is accepted.
+        let evicted_old = versioned_manifest(&id_at(0), signer, (1, 0, 0));
+        rebooted
+            .stage_verified(&evicted_old)
+            .expect("an evicted id has no floor left to refuse its old version");
     }
 
     // ---------------------------------------------------------------

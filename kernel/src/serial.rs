@@ -1316,6 +1316,13 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    // WHY these verbs are gated like RAPP_STAGE*: the candidate staging
+    // pipeline is an unauthenticated COM1 supply path. An APK_STAGE_BEGIN
+    // allocates one of eight candidate sessions, and an unclaimed session
+    // cannot be discarded by any process, so a peer that allocates all eight
+    // and never commits them sticks the slots until reboot. Production
+    // refuses the whole family by name, exactly as it refuses RAPP_STAGE*.
+    #[cfg(feature = "debug-control-plane")]
     if verb.eq_ignore_ascii_case("APK_STAGE_BEGIN") {
         let Some(id) = parts.next() else { return true; };
         let Some(len) = parts.next().and_then(|v| v.parse::<usize>().ok()) else { return true; };
@@ -1331,6 +1338,12 @@ fn handle_rapp_command(s: &str) -> bool {
             }
         };
         serial_println!("[APK_HOST] READY package={} bytes={} handle={}", id, len, handle);
+        return true;
+    }
+
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("APK_STAGE_BEGIN") {
+        serial_println!("[APK_HOST] REJECT production package staging requires the debug-control-plane feature");
         return true;
     }
 
@@ -1413,6 +1426,13 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("APK_STAGE_VFS") {
+        serial_println!("[APK_HOST] REJECT production vfs staging requires the debug-control-plane feature");
+        return true;
+    }
+
+    #[cfg(feature = "debug-control-plane")]
     if verb.eq_ignore_ascii_case("APK_STAGE_CHUNK") {
         let Some(handle) = parts.next().and_then(|v| v.parse::<u32>().ok()) else { return true; };
         let Some(offset) = parts.next().and_then(|v| v.parse::<usize>().ok()) else { return true; };
@@ -1440,6 +1460,13 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("APK_STAGE_CHUNK") {
+        serial_println!("[APK_HOST] REJECT production chunk upload requires the debug-control-plane feature");
+        return true;
+    }
+
+    #[cfg(feature = "debug-control-plane")]
     if verb.eq_ignore_ascii_case("APK_STAGE_COMMIT") {
         let Some(handle) = parts.next().and_then(|v| v.parse::<u32>().ok()) else { return true; };
         let candidate_info = {
@@ -1483,6 +1510,12 @@ fn handle_rapp_command(s: &str) -> bool {
             Ok(()) => serial_println!("[APK_HOST] COMMITTED handle={} package={}", handle, candidate_info.0),
             Err(_) => serial_println!("[APK_HOST] REJECT ipc to acrd failed"),
         }
+        return true;
+    }
+
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("APK_STAGE_COMMIT") {
+        serial_println!("[APK_HOST] REJECT production stage commit requires the debug-control-plane feature");
         return true;
     }
 
@@ -3677,6 +3710,50 @@ mod tests {
                 && l.contains("debug-control-plane feature")),
             "RAPP_UNINSTALL was not refused by name in a production build: {:?}",
             lines
+        );
+    }
+
+    /// Production exclusion for the APK candidate-staging pipeline (default
+    /// build).
+    ///
+    /// WHY this is its own case: APK_STAGE_BEGIN/CHUNK/VFS/COMMIT drive the
+    /// candidate artifact store from the unauthenticated COM1 line. A peer
+    /// could allocate all eight candidate sessions and never commit them --
+    /// unclaimed sessions cannot be discarded by any process, so the slots
+    /// would stay stuck until reboot (a persistent staging-pipeline DoS).
+    /// The whole family is compiled out of default builds and refused by
+    /// name, exactly like RAPP_STAGE*. The store lock is held across the
+    /// dispatch: because the handlers are compiled out the dispatch never
+    /// re-acquires it (no deadlock), and the session count proves that no
+    /// session was allocated rather than merely that an error string appeared.
+    #[cfg(not(feature = "debug-control-plane"))]
+    #[test]
+    fn production_build_refuses_apk_stage_verbs() {
+        let store = crate::package::store::CANDIDATE_ARTIFACT_STORE.lock();
+        let before = store.active_session_count();
+        capture_clear();
+        handle_serial_command(b"APK_STAGE_BEGIN com.example.production 64");
+        handle_serial_command(b"APK_STAGE_VFS com.example.production /data/x.apk");
+        handle_serial_command(b"APK_STAGE_CHUNK 1 0 0011223344556677");
+        handle_serial_command(b"APK_STAGE_COMMIT 1");
+        let lines = capture_lines();
+        for marker in [
+            "[APK_HOST] REJECT production package staging requires the debug-control-plane feature",
+            "[APK_HOST] REJECT production vfs staging requires the debug-control-plane feature",
+            "[APK_HOST] REJECT production chunk upload requires the debug-control-plane feature",
+            "[APK_HOST] REJECT production stage commit requires the debug-control-plane feature",
+        ] {
+            assert!(
+                lines.iter().any(|l| l.contains(marker)),
+                "{} was not refused by name in a production build: {:?}",
+                marker,
+                lines
+            );
+        }
+        assert_eq!(
+            store.active_session_count(),
+            before,
+            "a production build allocated a candidate staging session"
         );
     }
 

@@ -1377,4 +1377,337 @@ mod tests {
             REVOCATION_REGISTRY.lock().trusted_keys.remove(&pub_key);
         }
     }
+
+    // ------------------------------------------------------------------
+    // Adversarial parser suite (Workstream C / G2): the real Rust parser
+    // against truncated, oversized and malformed containers.
+    //
+    // WHY this suite exists: the Python fuzz contract
+    // (tests/test_parser_fuzz_contract.py) exercises a Python model of the
+    // v2 header parser, not `parse_rapp` itself. These tests drive the real
+    // parser with genuinely signed containers and then tamper or truncate
+    // them, asserting the specific `RappError` each shape must produce. A
+    // panic anywhere in the parser fails these tests as loudly as a wrong
+    // error code.
+    // ------------------------------------------------------------------
+
+    /// Builds and genuinely signs a v3 or v4 container. The builder lays the
+    /// container out and the test signs the canonical message over the bytes
+    /// the signature field and the payload length name, exactly as the
+    /// production tool does; a container that is not authentic never reaches
+    /// the structure checks these tests pin.
+    fn sign_test_package(
+        version: u16,
+        package_id: &str,
+        caps: &[u16],
+        deps: &[Dependency],
+        intents: &[IntentDeclaration],
+        payload: &[u8],
+        seed: u8,
+    ) -> (Vec<u8>, [u8; 32]) {
+        let signing_key = SigningKey::from_bytes(&[seed; 32]);
+        let pub_key = signing_key.verifying_key().to_bytes();
+        let mut pkg = match version {
+            RAPP_FORMAT_VERSION_V3 => build_rapp_v3(
+                package_id, &pub_key, (1, 0, 0), RappArch::X86_64,
+                caps, deps, payload, &[0u8; 64],
+            ),
+            _ => build_rapp_v4(
+                package_id, &pub_key, (1, 0, 0), RappArch::X86_64,
+                caps, deps, intents, payload, &[0u8; 64],
+            ),
+        };
+        let section_len = u32::from_le_bytes([pkg[0xB4], pkg[0xB5], pkg[0xB6], pkg[0xB7]]) as usize;
+        let cap_count = u16::from_le_bytes([pkg[78], pkg[79]]) as usize;
+        let payload_offset = RAPP_V3_HEADER_SIZE + cap_count * 2 + section_len;
+        let msg = signed_message(&pkg, payload_offset, payload.len());
+        let sig = signing_key.sign(&msg);
+        pkg[RAPP_SIGNATURE_OFFSET..RAPP_SIGNATURE_OFFSET + RAPP_SIGNATURE_SIZE]
+            .copy_from_slice(&sig.to_bytes());
+        (pkg, pub_key)
+    }
+
+    /// WHY the ladder is uniform: below the capability table the parser has
+    /// not read enough bytes to name the package, and every cut at or above
+    /// it breaks a length field, so the refusal is `BufferTooShort` below
+    /// `caps_end` and `PayloadOverflow` above it -- for every single cut
+    /// length, not only the header-field boundaries. The intact container is
+    /// the control that proves the truncation, not the harness, is what
+    /// fails. A parser panic at any cut fails the test as loudly as a wrong
+    /// error code.
+    fn adversarial_truncation_ladder(pkg: &[u8], caps_end: usize, label: &str) {
+        for len in 0..pkg.len() {
+            let err = parse_rapp(&pkg[..len])
+                .expect_err(&alloc::format!("{}: truncating to {} bytes must be refused", label, len));
+            let expected = if len < caps_end {
+                RappError::BufferTooShort
+            } else {
+                RappError::PayloadOverflow
+            };
+            assert_eq!(
+                err, expected,
+                "{}: truncating to {} bytes (caps_end={})", label, len, caps_end
+            );
+        }
+        assert!(
+            parse_rapp(pkg).is_ok(),
+            "{}: the intact container must parse (the control)",
+            label
+        );
+    }
+
+    #[test]
+    fn adversarial_v2_truncation_at_every_offset_is_refused_without_panic() {
+        let (pkg, pub_key, _) = create_signed_test_package_with_id("org.interos.adv_v2", &[1, 24], 60);
+        REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "adv_v2_ladder").unwrap();
+        let cap_count = u16::from_le_bytes([pkg[78], pkg[79]]) as usize;
+        let caps_end = RAPP_HEADER_SIZE + cap_count * 2;
+        adversarial_truncation_ladder(&pkg, caps_end, "v2");
+        REVOCATION_REGISTRY.lock().trusted_keys.remove(&pub_key);
+    }
+
+    #[test]
+    fn adversarial_v3_truncation_at_every_offset_is_refused_without_panic() {
+        let payload = b"\x7fELF_USER_BINARY_SAMPLE";
+        let (pkg, pub_key) =
+            sign_test_package(RAPP_FORMAT_VERSION_V3, "org.interos.adv_v3", &[1, 24], &[], &[], payload, 61);
+        REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "adv_v3_ladder").unwrap();
+        let cap_count = u16::from_le_bytes([pkg[78], pkg[79]]) as usize;
+        let caps_end = RAPP_V3_HEADER_SIZE + cap_count * 2;
+        adversarial_truncation_ladder(&pkg, caps_end, "v3");
+        REVOCATION_REGISTRY.lock().trusted_keys.remove(&pub_key);
+    }
+
+    #[test]
+    fn adversarial_v4_truncation_at_every_offset_is_refused_without_panic() {
+        let payload = b"\x7fELF_USER_BINARY_SAMPLE";
+        let (pkg, pub_key) =
+            sign_test_package(RAPP_FORMAT_VERSION_V4, "org.interos.adv_v4", &[1, 24], &[], &[], payload, 62);
+        REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "adv_v4_ladder").unwrap();
+        let cap_count = u16::from_le_bytes([pkg[78], pkg[79]]) as usize;
+        let caps_end = RAPP_V3_HEADER_SIZE + cap_count * 2;
+        adversarial_truncation_ladder(&pkg, caps_end, "v4");
+        REVOCATION_REGISTRY.lock().trusted_keys.remove(&pub_key);
+    }
+
+    #[test]
+    fn adversarial_header_field_tampering_is_refused_with_specific_errors() {
+        // WHY no re-signing: the bound checks run before any signature work,
+        // so a tampered container is refused by the field that lies, not by
+        // the signature over the tampered bytes. That ordering is part of
+        // what these assertions pin.
+        let (pkg, pub_key, _) = create_signed_test_package_with_id("org.interos.adv_fields", &[1], 63);
+        REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "adv_fields").unwrap();
+
+        // cap_count = 0xFFFF: above the 1024 bound.
+        let mut bad = pkg.clone();
+        bad[78] = 0xFF;
+        bad[79] = 0xFF;
+        assert_eq!(parse_rapp(&bad).unwrap_err(), RappError::TooManyCapabilities);
+
+        // payload_len = u32::MAX: the payload end is unreachable.
+        let mut bad = pkg.clone();
+        bad[0xB0..0xB4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse_rapp(&bad).unwrap_err(), RappError::PayloadOverflow);
+
+        // Zero publisher key: "signed by nobody" is refused before the
+        // signature is consulted.
+        let mut bad = pkg.clone();
+        bad[40..72].fill(0);
+        assert_eq!(parse_rapp(&bad).unwrap_err(), RappError::InvalidPublisherKey);
+
+        // Trailing garbage: the container must end exactly at the payload.
+        let mut bad = pkg.clone();
+        bad.push(0x00);
+        assert_eq!(parse_rapp(&bad).unwrap_err(), RappError::PayloadOverflow);
+
+        REVOCATION_REGISTRY.lock().trusted_keys.remove(&pub_key);
+
+        // v3/v4: the signed section length is checked too, the payload bound
+        // is the same, and trailing garbage hits the same exact-end rule.
+        for (version, seed) in [(RAPP_FORMAT_VERSION_V3, 64u8), (RAPP_FORMAT_VERSION_V4, 65)] {
+            let (pkg, _) = sign_test_package(
+                version, "org.interos.adv_section", &[1], &[], &[], b"section-payload-1234", seed,
+            );
+
+            let mut bad = pkg.clone();
+            bad[0xB4..0xB8].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert_eq!(
+                parse_rapp(&bad).unwrap_err(),
+                RappError::PayloadOverflow,
+                "v{} section_len = u32::MAX",
+                version
+            );
+
+            let mut bad = pkg.clone();
+            bad[0xB0..0xB4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert_eq!(
+                parse_rapp(&bad).unwrap_err(),
+                RappError::PayloadOverflow,
+                "v{} payload_len = u32::MAX",
+                version
+            );
+
+            let mut bad = pkg.clone();
+            bad.push(0x00);
+            assert_eq!(
+                parse_rapp(&bad).unwrap_err(),
+                RappError::PayloadOverflow,
+                "v{} trailing garbage",
+                version
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_package_ids_are_refused_or_truncated_by_design() {
+        let signing_key = SigningKey::from_bytes(&[66u8; 32]);
+        let pub_key = signing_key.verifying_key().to_bytes();
+        let payload = b"\x7fELF_USER_BINARY_SAMPLE";
+
+        // Invalid UTF-8 in the id field, with no NUL to truncate at: the
+        // parser cannot name the package and refuses it. The id check runs
+        // before any signature work.
+        let mut pkg = build_rapp(
+            "org.interos.adv_utf8", &pub_key, (1, 0, 0), RappArch::X86_64, &[1], payload, &[0u8; 64],
+        );
+        pkg[8..40].fill(0xFF);
+        assert_eq!(parse_rapp(&pkg).unwrap_err(), RappError::InvalidPackageId);
+
+        // A NUL that truncates the id to an invalid identifier ("..") is
+        // refused by the same validator.
+        let mut pkg = build_rapp(
+            "org.interos.adv_nul", &pub_key, (1, 0, 0), RappArch::X86_64, &[1], payload, &[0u8; 64],
+        );
+        pkg[8..40].fill(0);
+        pkg[8] = b'.';
+        pkg[9] = b'.';
+        assert_eq!(parse_rapp(&pkg).unwrap_err(), RappError::InvalidPackageId);
+
+        // WHY the third case is pinned as accepted: the fixed-width id field
+        // is NUL-terminated by design, so a NUL inside the field truncates
+        // the id and the truncated id is what the device acts on. "a" is a
+        // valid identifier, so a genuinely signed container over those bytes
+        // parses as the truncated id -- no panic, and no ambiguity about
+        // which id the manifest carries.
+        let mut pkg = build_rapp(
+            "a", &pub_key, (1, 0, 0), RappArch::X86_64, &[1], payload, &[0u8; 64],
+        );
+        let payload_offset = RAPP_HEADER_SIZE + 2;
+        let msg = signed_message(&pkg, payload_offset, payload.len());
+        let sig = signing_key.sign(&msg);
+        pkg[RAPP_SIGNATURE_OFFSET..RAPP_SIGNATURE_OFFSET + RAPP_SIGNATURE_SIZE]
+            .copy_from_slice(&sig.to_bytes());
+        REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "adv_nul_truncated").unwrap();
+        let manifest = parse_rapp(&pkg).expect("the NUL-truncated id 'a' is a valid identifier");
+        assert_eq!(manifest.package_id, "a");
+        REVOCATION_REGISTRY.lock().trusted_keys.remove(&pub_key);
+    }
+
+    #[test]
+    fn adversarial_dependency_id_with_nul_is_refused() {
+        // WHY this is a separate case: the dependency table has no NUL
+        // truncation -- its ids are length-prefixed, so an embedded NUL
+        // reaches `is_valid_package_id` and is refused. The refusal happens
+        // after authentication, so the container must be genuinely signed.
+        let dep = Dependency {
+            package_id: String::from("com\0dep"),
+            requirement: VersionRequirement::Exact(PackageVersion::new(1, 0, 0)),
+        };
+        let (pkg, pub_key) = sign_test_package(
+            RAPP_FORMAT_VERSION_V3,
+            "org.interos.adv_dep_nul",
+            &[1],
+            &[dep],
+            &[],
+            b"\x7fELF_USER_BINARY_SAMPLE",
+            67,
+        );
+        REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "adv_dep_nul").unwrap();
+        assert_eq!(parse_rapp(&pkg).unwrap_err(), RappError::InvalidDependency);
+        REVOCATION_REGISTRY.lock().trusted_keys.remove(&pub_key);
+    }
+
+    #[test]
+    fn adversarial_capability_ids_33_and_43_are_refused_in_v3_and_v4() {
+        // WHY v3/v4: the v2 parser's refusal of these ids is already pinned
+        // by `parse_rapp_refuses_every_id_the_manifest_may_not_declare`.
+        // The capability check runs after authentication, so the container
+        // must be genuinely signed and its publisher trusted.
+        for id in [33u16, 43] {
+            for (version, seed) in [(RAPP_FORMAT_VERSION_V3, 68u8), (RAPP_FORMAT_VERSION_V4, 69)] {
+                let (pkg, pub_key) = sign_test_package(
+                    version,
+                    "org.interos.adv_cap",
+                    &[id],
+                    &[],
+                    &[],
+                    b"\x7fELF_USER_BINARY_SAMPLE",
+                    seed,
+                );
+                REVOCATION_REGISTRY.lock().grant_trust_root(pub_key, "adv_cap").unwrap();
+                assert_eq!(
+                    parse_rapp(&pkg).unwrap_err(),
+                    RappError::UnknownCapability,
+                    "v{} must refuse capability id {}",
+                    version, id
+                );
+                REVOCATION_REGISTRY.lock().trusted_keys.remove(&pub_key);
+            }
+        }
+    }
+
+    #[test]
+    fn adversarial_v5_truncated_and_oversized_envelope_are_refused() {
+        let signing_key = SigningKey::from_bytes(&[70u8; 32]);
+        let pub_key = signing_key.verifying_key().to_bytes();
+        let payload = b"v5-payload-bytes!!!";
+        const ENVELOPE_LEN: usize = 64;
+        let (prefix, package_digest) = build_rapp_v5_prefix(
+            "org.interos.adv_v5",
+            &pub_key,
+            (1, 0, 0),
+            RappArch::X86_64,
+            &[1],
+            &[],
+            &[],
+            payload,
+            ENVELOPE_LEN,
+        );
+        let mut container = prefix;
+        container[RAPP_V5_PACKAGE_DIGEST_OFFSET..RAPP_V5_PACKAGE_DIGEST_OFFSET + RAPP_V5_PACKAGE_DIGEST_LEN]
+            .copy_from_slice(&package_digest);
+        // A placeholder envelope of the declared length: structurally the
+        // container is complete and both digests agree, so the refusal must
+        // come from the envelope parser, not from a length field.
+        container.extend_from_slice(&[0xAAu8; ENVELOPE_LEN]);
+
+        // The control: the intact container reaches envelope verification.
+        assert!(matches!(
+            parse_rapp(&container).unwrap_err(),
+            RappError::EnvelopeRejected(_)
+        ));
+
+        let cap_count = u16::from_le_bytes([container[78], container[79]]) as usize;
+        let caps_end = RAPP_V5_HEADER_SIZE + cap_count * 2;
+        // Truncation at every offset: below the capability table the v5
+        // header is short; every cut at or above it breaks a length field.
+        for len in 0..container.len() {
+            let err = parse_rapp(&container[..len])
+                .expect_err("a truncated v5 container must be refused");
+            let expected = if len < caps_end {
+                RappError::BufferTooShort
+            } else {
+                RappError::PayloadOverflow
+            };
+            assert_eq!(err, expected, "truncating the v5 container to {} bytes", len);
+        }
+
+        // Oversized envelope: the declared length cannot fit, so the
+        // container cannot end exactly at the envelope.
+        let mut oversized = container.clone();
+        oversized[RAPP_V5_ENVELOPE_LEN_OFFSET..RAPP_V5_ENVELOPE_LEN_OFFSET + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse_rapp(&oversized).unwrap_err(), RappError::PayloadOverflow);
+    }
 }

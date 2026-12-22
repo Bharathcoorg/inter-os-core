@@ -5327,6 +5327,24 @@ fn authorize_package_manager(caps: &crate::capability::CapabilityTable) -> Resul
     }
 }
 
+/// The package-id gate shared by the install and uninstall syscall entries.
+///
+/// WHY a shared entry validator: both entries used to hand-roll the same
+/// empty/length/separator/traversal checks, and the hand-rolled form drifted
+/// from `is_valid_package_id` -- it did not refuse an embedded NUL, so a
+/// NUL-embedded id reached the path builder and the registry before some
+/// downstream manifest mismatch or registry miss failed closed. The entries
+/// now delegate to the parser's validator, so the id a syscall accepts is
+/// exactly the id the RAPP parser, the registry and the VFS package namespace
+/// accept.
+fn validate_package_syscall_id(pkg_id: &str) -> Result<(), SyscallResult> {
+    if crate::package::rapp::is_valid_package_id(pkg_id) {
+        Ok(())
+    } else {
+        Err(SyscallResult::InvalidArguments)
+    }
+}
+
 pub fn sys_package_install(_cap_slot: usize, pkg_id: &str, user_consent: bool) -> Result<(), SyscallResult> {
     if !user_consent { return Err(SyscallResult::PermissionDenied); }
 
@@ -5339,14 +5357,7 @@ pub fn sys_package_install(_cap_slot: usize, pkg_id: &str, user_consent: bool) -
     };
     authorize_package_manager(&cap_table)?;
 
-    if pkg_id.is_empty()
-        || pkg_id.len() > crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN
-        || pkg_id.contains('/')
-        || pkg_id.contains('\\')
-        || pkg_id.contains("..")
-    {
-        return Err(SyscallResult::InvalidArguments);
-    }
+    validate_package_syscall_id(pkg_id)?;
 
     let path = alloc::format!("/packages/{}.rapp", pkg_id);
     let vfs = VFS.lock();
@@ -5839,10 +5850,7 @@ pub fn sys_package_uninstall(_cap_slot: usize, pkg_id: &str, user_consent: bool)
         (task.id, task.cap_table.clone())
     };
     authorize_package_manager(&cap_table)?;
-    if pkg_id.is_empty() || pkg_id.len() > crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN
-        || pkg_id.contains('/') || pkg_id.contains('\\') || pkg_id.contains("..") {
-        return Err(SyscallResult::InvalidArguments);
-    }
+    validate_package_syscall_id(pkg_id)?;
     if crate::package::first_party_package(pkg_id).is_some() {
         return Err(SyscallResult::PermissionDenied);
     }
@@ -10906,6 +10914,63 @@ mod tests {
             candidate_owner_for(TaskId(44), &platform_caps).unwrap(),
             CandidateOwner::System
         );
+    }
+
+    /// WHY this test: the install and uninstall syscall entries used to
+    /// hand-roll the package-id check (empty / length / `/` / `\` / `..`) and
+    /// the hand-rolled form omitted the embedded-NUL refusal that
+    /// `is_valid_package_id` carries. A NUL-embedded id failed closed today
+    /// (downstream manifest mismatch / registry miss), but the drift was at
+    /// the entry, so the entry gate is pinned directly: both
+    /// `sys_package_install` and `sys_package_uninstall` delegate their id
+    /// check to `validate_package_syscall_id`, and that gate refuses exactly
+    /// what the parser's validator refuses -- including the NUL case the old
+    /// hand-rolled check let through.
+    #[test]
+    fn package_syscall_entry_validator_refuses_nul_and_malformed_ids() {
+        use crate::package::rapp::is_valid_package_id;
+
+        let mut long_id = alloc::string::String::new();
+        for _ in 0..(crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN + 1) {
+            long_id.push('a');
+        }
+
+        for pkg_id in [
+            // The NUL cases the hand-rolled check missed.
+            "com.example\0app",
+            "\0",
+            "com\0",
+            // The cases the hand-rolled check did cover, so the delegate
+            // cannot be looser than what it replaced.
+            "",
+            "../escape",
+            "a/../b",
+            "a/b",
+            "a\\b",
+            // The bound is the parser's 32-byte bound, not 128.
+            long_id.as_str(),
+        ] {
+            assert_eq!(
+                validate_package_syscall_id(pkg_id),
+                Err(SyscallResult::InvalidArguments),
+                "id {:?} must be refused at the install/uninstall entry",
+                pkg_id
+            );
+            assert!(
+                !is_valid_package_id(pkg_id),
+                "the entry gate and the parser's validator disagree about {:?}",
+                pkg_id
+            );
+        }
+
+        // A well-formed id passes the entry gate (the syscall then proceeds
+        // to its authority checks), and the 32-byte bound is inclusive.
+        assert_eq!(validate_package_syscall_id("com.example.app"), Ok(()));
+        let mut at_bound = alloc::string::String::new();
+        for _ in 0..crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN {
+            at_bound.push('a');
+        }
+        assert_eq!(validate_package_syscall_id(&at_bound), Ok(()));
     }
 
     /// Pins the `FsStat` userspace ABI.

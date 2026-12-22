@@ -15,6 +15,17 @@ use crate::crypto::hmac::HmacSha256;
 /// Maximum number of hardware key slots.
 pub const MAX_KEY_SLOTS: usize = 16;
 
+/// Maximum number of credential entries the keystore table holds.
+///
+/// WHY a cap: `entries` grows with every distinct (principal, slot, alias)
+/// triple and nothing else bounded the table. No production caller reaches
+/// `store_credential` today (the derive syscall is denied and the self-tests
+/// are bounded), but a future syscall path would otherwise let a caller grow
+/// kernel heap without limit. The cap is consulted after de-duplication, so
+/// overwriting an existing triple keeps working at the bound and only a
+/// genuinely new credential is refused.
+pub const MAX_KEYSTORE_ENTRIES: usize = 64;
+
 /// Legacy v1 record magic of the persisted storage root, at the head of the record.
 pub const SEED_RECORD_MAGIC: [u8; 4] = *b"IKS1";
 
@@ -108,6 +119,10 @@ pub enum KeystoreError {
     SeedUnavailable,
     /// A persisted record was found but cannot be interpreted as this format.
     RecordUnusable,
+    /// The credential table is at [`MAX_KEYSTORE_ENTRIES`] and no new entry
+    /// may be added. Overwriting an existing (principal, slot, alias) triple
+    /// is not refused by this error.
+    EntryLimitReached,
 }
 
 /// Outcome of a journal-backed storage-root recovery.
@@ -813,6 +828,14 @@ impl SecureKeystore {
                 && &e.alias[..e.alias_len] == &alias[..copy_len])
         });
 
+        // WHY the cap is consulted after de-duplication: replacing an existing
+        // (principal, slot, alias) credential must keep working when the table
+        // is full -- only a genuinely new entry is refused, so the bound cannot
+        // lock a caller out of rotating its own credentials.
+        if self.entries.len() >= MAX_KEYSTORE_ENTRIES {
+            return Err(KeystoreError::EntryLimitReached);
+        }
+
         self.entries.push(KeystoreEntry {
             slot: slot_idx,
             principal_id,
@@ -1371,6 +1394,52 @@ mod tests {
         // Each principal round-trips only its own material.
         assert_eq!(ks.retrieve_credential_as(1000, KeySlot::AppSlot(5), "tok").unwrap(), b"alice-secret");
         assert_eq!(ks.retrieve_credential_as(2000, KeySlot::AppSlot(5), "tok").unwrap(), b"bob-secret");
+    }
+
+    /// WHY this test: the credential table used to push unboundedly -- every
+    /// distinct (principal, slot, alias) triple grew kernel heap with no
+    /// bound. No production caller reaches `store_credential` today, but a
+    /// future syscall path would have turned the table into a DoS. The cap
+    /// refuses the entry beyond [`MAX_KEYSTORE_ENTRIES`] while still allowing
+    /// an existing triple to be overwritten at the bound, so the limit cannot
+    /// lock a caller out of rotating its own credentials.
+    #[test]
+    fn credential_table_cap_refuses_beyond_the_bound() {
+        let mut ks = SecureKeystore::new();
+        ks.adopt_device_seed(nonzero_seed(0xF1));
+
+        for i in 0..MAX_KEYSTORE_ENTRIES {
+            ks.store_credential_as(
+                i as u64,
+                KeySlot::AppSlot((i % 16) as u8),
+                &alloc::format!("cap-{}", i),
+                b"material",
+            )
+            .unwrap_or_else(|e| panic!("entry {} must store under the cap: {:?}", i, e));
+        }
+        assert_eq!(ks.entries.len(), MAX_KEYSTORE_ENTRIES);
+
+        // A 65th distinct triple is refused, and the refusal changes nothing.
+        assert_eq!(
+            ks.store_credential_as(999, KeySlot::AppSlot(0), "cap-over", b"material"),
+            Err(KeystoreError::EntryLimitReached),
+        );
+        assert_eq!(ks.entries.len(), MAX_KEYSTORE_ENTRIES);
+        assert_eq!(
+            ks.retrieve_credential_as(999, KeySlot::AppSlot(0), "cap-over"),
+            Err(KeystoreError::EntryNotFound),
+        );
+
+        // Overwriting an existing triple at the bound still works...
+        assert_eq!(
+            ks.store_credential_as(0, KeySlot::AppSlot(0), "cap-0", b"rotated"),
+            Ok(()),
+        );
+        assert_eq!(ks.entries.len(), MAX_KEYSTORE_ENTRIES);
+        assert_eq!(
+            ks.retrieve_credential_as(0, KeySlot::AppSlot(0), "cap-0").unwrap(),
+            b"rotated",
+        );
     }
 
     #[test]

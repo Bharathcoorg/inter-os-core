@@ -2242,7 +2242,15 @@ impl Vfs {
     /// cannot install, and a failed install can never leave a launchable
     /// partial behind.
     pub fn install_package_blob(&mut self, package_id: &str, content: &[u8]) -> Result<InodeId, FsError> {
-        if package_id.is_empty() || package_id.len() > 128 || package_id.contains('/') || package_id.contains('\\') || package_id.contains("..") {
+        // WHY the parser's validator: this writer puts bytes into the same
+        // namespace the install syscall reads by id, so the id it accepts must
+        // be exactly the id the RAPP parser, the registry and the syscall
+        // entry accept -- bounded length, no path separators, no traversal and
+        // no embedded NUL. The hand-rolled check this replaced was looser
+        // (128-byte bound, no NUL refusal); the only production caller passes
+        // a parser-verified id, so this is defense in depth, not a behavior
+        // change.
+        if !crate::package::rapp::is_valid_package_id(package_id) {
             return Err(FsError::InvalidPath);
         }
         let path = alloc::format!("/packages/{}.rapp", package_id);
@@ -12964,6 +12972,31 @@ mod protected_enforcement_tests {
         assert!(matches!(vfs.install_package_blob("../escape", b"x"), Err(FsError::InvalidPath)));
         assert!(matches!(vfs.install_package_blob("a/b", b"x"), Err(FsError::InvalidPath)));
         assert!(matches!(vfs.install_package_blob("", b"x"), Err(FsError::InvalidPath)));
+
+        // WHY these two: the writer is bounded by the parser's own id
+        // validator, which is stricter than the hand-rolled check it
+        // replaced. An id over RAPP_MAX_PACKAGE_ID_LEN (32) bytes and an id
+        // with an embedded NUL are both refused before any inode is touched,
+        // and the 32-byte bound itself is inclusive.
+        let mut over_bound = String::new();
+        for _ in 0..(crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN + 1) {
+            over_bound.push('a');
+        }
+        assert!(matches!(
+            vfs.install_package_blob(&over_bound, b"x"),
+            Err(FsError::InvalidPath)
+        ));
+        assert!(matches!(
+            vfs.install_package_blob("com.example\0app", b"x"),
+            Err(FsError::InvalidPath)
+        ));
+        let mut at_bound = String::new();
+        for _ in 0..crate::package::rapp::RAPP_MAX_PACKAGE_ID_LEN {
+            at_bound.push('a');
+        }
+        vfs.install_package_blob(&at_bound, b"x")
+            .expect("the 32-byte bound is inclusive");
+        assert!(vfs.lookup(&alloc::format!("/packages/{}.rapp", at_bound)).is_some());
 
         let first = b"PKG1 first artifact";
         vfs.install_package_blob("org.interos.first", first).expect("stage");
