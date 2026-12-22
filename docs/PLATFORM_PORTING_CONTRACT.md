@@ -41,3 +41,14 @@ In accordance with the [Platform Reality Contract](PLATFORM_REALITY_CONTRACT.md)
 - QEMU virtual devices are explicitly classified as `Emulated`.
 - Unsupported hardware peripherals remain `Unavailable` until a verified physical driver backend is attached.
 - Public platform documentation must describe only reproducible, public-source technical architectures.
+
+---
+
+## 6. Package Lifecycle Porting
+
+The verified package lifecycle — signature-verified install, monotonic update, downgrade refusal, and uninstall of signed `.rapp` / APK packages (the Agent Store flow) — is architecture-neutral policy owned by the shared core (`interos-kernel-core`), not by any single kernel tree. Porting it to a new architecture follows the same seam discipline as storage and console:
+
+- **The core owns the engine.** The package blob store (PKG1/PKG2 records, rollback/reclaim, quotas), package-id validation, and the journal record kinds are core-owned. An architecture supplies a block device and binds the journal; it never reimplements the store. AArch64 installs the core store backend onto the seam at boot (journal kind 5) and fails its content-addressed filesystem operations closed until an InterFS mount exists.
+- **Signature verification stays architecture-side.** The constrained core embeds no third-party signature crate. Classical Ed25519 — and later the device-owned post-quantum policy — is provided by each architecture's own crypto and reached by the core through a declared seam, so a new architecture adopts verification without a core dependency-approval cycle.
+- **Fail closed, never fake.** An architecture that has not installed the store backend or a verification provider refuses package operations and reports them unavailable; it does not silently accept, fabricate, or commit a digest that points nowhere.
+- **Parity is per-architecture and evidenced.** x86_64 carries the accepted lifecycle end-to-end (QEMU-verified). AArch64 and RISC-V reach it incrementally — core store backend, then parser/verifier, then capability-gated syscalls, then a supply path and a lifecycle journey — each step proven by an architecture build and boot before the next. Until an architecture has the full chain it does not claim the Agent Store lifecycle, and the RAPP v5 hybrid envelope is refused (not mis-parsed) wherever the post-quantum verifier does not yet fit the task stack.
