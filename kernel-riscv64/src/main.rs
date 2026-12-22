@@ -10,6 +10,7 @@
 #![no_main]
 
 pub mod capability;
+pub mod crypto;
 pub mod ipc;
 pub mod entry;
 pub mod sbi;
@@ -26,6 +27,7 @@ pub mod services;
 pub mod allocator;
 pub mod storage;
 pub mod display;
+pub mod package;
 pub mod pcie;
 pub mod settings;
 pub mod vfs;
@@ -154,6 +156,19 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
     storage::install_boot_guard_extent();
     storage::bind_journal_device();
     storage::diagnose_bound_device();
+    // 2c-1. Package subsystem (Agent Store cross-architecture parity): install
+    // the package blob-store backend onto the core store's seam over the
+    // journal device that just bound (kind 5, the package-blob kind, free on
+    // this architecture), run the read-only backend + RAPP verifier selftest,
+    // restore durable payloads, then prove the write path with a state-neutral
+    // put/read-back/remove round-trip on top of the restored state. Installed
+    // after the bind so the first store operation ever served meets a bound
+    // journal; the round-trip runs after the restore so a removal's whole-image
+    // persist can never clobber a restored blob.
+    package::install();
+    package::boot_selftest();
+    package::restore_durable_state();
+    package::boot_store_roundtrip_selftest();
     storage::report_journal_rollback_floor();
     if let Err(err) = storage::journal_selftest() {
         println!("[BOOT] persistent storage selftest FAILED: {:?}.", err);

@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
+
+//! RISC-V glue for the shared kernel core's package blob store.
+//!
+//! The core (`interos_kernel_core::package::store`) owns the PKG1/PKG2 record
+//! format, the rollback/reclaim logic and the quotas; it reaches the machine
+//! through exactly one seam: a `PackageStoreBackend` function table installed
+//! once at boot. With no backend installed every store operation fails closed,
+//! so installing this module's table is the whole cost of giving RISC-V
+//! durable package payloads.
+//!
+//! WHAT THIS GLUE MAPS:
+//! * `commit_record` / `load_record` route to the core journal
+//!   (`storage::persistent::commit_kind` / `load_latest_kind`) on journal kind
+//!   5, the package-blob kind. The journal's two-slot alternating pair,
+//!   payload-before-header publish order, keyed record tag and boot-device
+//!   guard are all the core journal's, not reimplemented here.
+//! * The six content-addressed filesystem operations fail closed with
+//!   `Unavailable`: PKG2 block-backed payloads need an InterFS mount on the
+//!   journal-bound device, and RISC-V does not have one yet (its VFS is
+//!   in-RAM with a DTA1 snapshot on kind 4). The inline lifecycle (payloads up
+//!   to `MAX_BLOB_SIZE`) needs only the journal record and is fully served; a
+//!   block-backed put fails closed inside the store instead of committing a
+//!   digest that points nowhere.
+//! * `record_capacity` is derived from the journal's own slot geometry, so the
+//!   bound this backend advertises is the bound `commit_kind` enforces.
+//!
+//! WHAT IS DELIBERATELY NOT HERE YET: the package registry and the
+//! capability-41 install/uninstall lifecycle (journal kind 1 on the x86 and
+//! AArch64 kernels). Those are later steps of the cross-arch parity plan; the
+//! RISC-V kernel restores durable payloads but launches nothing from them
+//! until the registry lands, and says so in the boot log.
+
+extern crate alloc;
+
+// The RAPP package parser and classical Ed25519 verifier (the RISC-V port of
+// the AArch64 Step 3 wrapper). It lives beside the store glue because both are
+// RISC-V sides of the same package subsystem: this file persists verified
+// payloads, `rapp` decides which payloads are authentic enough to persist.
+pub mod rapp;
+
+use interos_kernel_core::package::store::{
+    install_package_store_backend, package_store_backend, PackageStoreBackend, PackageStoreError,
+};
+use interos_kernel_core::storage::persistent::{self, PersistentError};
+use interos_kernel_core::storage::{SECTOR_SIZE, SLOT_SECTORS};
+
+/// The journal record kind the package blob store commits to on this architecture.
+///
+/// WHY kind 5: the x86 package engine uses kind 5 for its PKG records, and on
+/// RISC-V kind 5 has no other user — kind 4 is the VFS DTA1 snapshot
+/// (`src/vfs.rs`) and kind 9 is the verified-boot rollback-floor selftest
+/// (`src/storage.rs`), the two kinds that collide with the x86 table if reused
+/// here. The core journal pins every kind to its own slot pair (kinds 1..=13
+/// are legal, `persistent::JOURNAL_MIN_KIND`/`JOURNAL_MAX_KIND`), so kind 5
+/// gets addresses no other RISC-V record can touch. The package *registry*
+/// (x86 kind 1) is a later step and gets its own kind decision then.
+pub const JOURNAL_KIND_PACKAGE_BLOB: u8 = 5;
+
+/// The payload capacity this backend advertises to the store.
+///
+/// WHY derived and not a literal: one journal slot holds `SLOT_SECTORS - 1`
+/// payload sectors (the header owns sector 0), and that expression *is* the
+/// journal's `PAYLOAD_CAPACITY`. Deriving it here means the capacity the store
+/// sizes its PKG1/PKG2 records to can never drift from the capacity the journal
+/// enforces — the exact drift (65472 vs 65024) that made the x86 engine promise
+/// a band it could never commit. The core's installer refuses any capacity
+/// above the journal's, so a wrong value here fails at install, not at first
+/// use.
+pub const PACKAGE_RECORD_CAPACITY: usize = ((SLOT_SECTORS - 1) as usize) * SECTOR_SIZE;
+
+/// Maps a journal verdict onto the store's error vocabulary.
+///
+/// WHY the variants are enumerated and not a wildcard: `Unavailable` means
+/// "the platform cannot serve the operation", which is precisely what the
+/// journal answers when no block device is bound. Every other journal verdict
+/// — a corrupt record, an oversized payload, an I/O failure, a boot-device
+/// write refusal — is a refusal by a backend that *could* serve, and the store
+/// must hear `Failed`. Enumerating the variants makes a new `PersistentError`
+/// variant fail this match at compile time instead of being silently folded
+/// into one bucket or the other.
+fn map_journal_error(err: PersistentError) -> PackageStoreError {
+    match err {
+        PersistentError::Unavailable => PackageStoreError::Unavailable,
+        PersistentError::Corrupt
+        | PersistentError::TooLarge
+        | PersistentError::Io
+        | PersistentError::BootDeviceProtected => PackageStoreError::Failed,
+    }
+}
+
+/// Commits one PKG1/PKG2 record to journal kind 5.
+fn commit_record(payload: &[u8]) -> Result<(), PackageStoreError> {
+    persistent::commit_kind(payload, JOURNAL_KIND_PACKAGE_BLOB)
+        .map(|_generation| ())
+        .map_err(map_journal_error)
+}
+
+/// Loads the newest digest-valid PKG1/PKG2 record from journal kind 5.
+fn load_record(buf: &mut [u8]) -> Result<Option<(u64, usize)>, PackageStoreError> {
+    persistent::load_latest_kind(buf, JOURNAL_KIND_PACKAGE_BLOB).map_err(map_journal_error)
+}
+
+// The six content-addressed filesystem operations, all failing closed.
+//
+// WHY `Unavailable` and not `Failed`: RISC-V has no persistent block
+// filesystem mounted on the journal-bound device, so the platform genuinely
+// cannot serve these operations — `Unavailable` is that answer, and it is the
+// same answer the journal gives with no device bound. `Failed` would claim a
+// backend that exists refused the work. The store treats both as a refusal;
+// what matters here is that no operation ever *succeeds* against a filesystem
+// that does not exist. These become real when the RISC-V InterFS mount lands.
+
+fn fs_reserve(_path: &str, _capacity: u64) -> Result<(), PackageStoreError> {
+    Err(PackageStoreError::Unavailable)
+}
+
+fn fs_write_range(
+    _path: &str,
+    _offset: u64,
+    _data: &[u8],
+) -> Result<usize, PackageStoreError> {
+    Err(PackageStoreError::Unavailable)
+}
+
+fn fs_truncate(_path: &str, _new_size: u64) -> Result<(), PackageStoreError> {
+    Err(PackageStoreError::Unavailable)
+}
+
+fn fs_load_range(
+    _path: &str,
+    _offset: u64,
+    _out: &mut [u8],
+) -> Result<usize, PackageStoreError> {
+    Err(PackageStoreError::Unavailable)
+}
+
+fn fs_len(_path: &str) -> Result<u64, PackageStoreError> {
+    Err(PackageStoreError::Unavailable)
+}
+
+fn fs_remove(_path: &str) -> Result<(), PackageStoreError> {
+    Err(PackageStoreError::Unavailable)
+}
+
+/// The RISC-V function table for the core blob store's seam.
+///
+/// Plain `fn` pointers and a `usize`: the table is `Copy`, holds no device,
+/// lock or architecture state, and can be installed into the core's static
+/// exactly once.
+pub fn riscv64_package_store_backend() -> PackageStoreBackend {
+    PackageStoreBackend {
+        commit_record,
+        load_record,
+        fs_reserve,
+        fs_write_range,
+        fs_truncate,
+        fs_load_range,
+        fs_len,
+        fs_remove,
+        record_capacity: PACKAGE_RECORD_CAPACITY,
+    }
+}
+
+/// Installs the RISC-V backend onto the core blob store's seam.
+///
+/// Called once during boot, after the journal's block device is bound
+/// (`storage::bind_journal_device`). The core refuses a second install and
+/// refuses an invalid capacity, so a boot path cannot silently redirect the
+/// store to another device; this function reports the refusal rather than
+/// pretending success.
+///
+/// Returns whether the backend is now installed.
+pub fn install() -> bool {
+    match install_package_store_backend(riscv64_package_store_backend()) {
+        Ok(()) => {
+            crate::println!(
+                "[OK] package store: RISC-V backend installed (journal kind {}, record capacity {} bytes).",
+                JOURNAL_KIND_PACKAGE_BLOB,
+                PACKAGE_RECORD_CAPACITY
+            );
+            true
+        }
+        Err(()) => {
+            crate::println!(
+                "[WARN] package store: backend install refused (a backend is already installed, or the advertised capacity is outside the journal's band)."
+            );
+            false
+        }
+    }
+}
+
+/// Restores the durable package payloads at boot: the blob store from the
+/// newest kind-5 record.
+///
+/// Called once during boot after [`install`] (so the store's backend seam is
+/// in place). The restore is fail-closed: a missing record restores empty
+/// (the shipped state), and a corrupt or unreadable record leaves the store
+/// empty rather than letting a later mutation silently overwrite media this
+/// boot could not read.
+///
+/// WHAT IS NOT RESTORED HERE: there is no RISC-V package registry yet (a
+/// later step of the parity plan), so a restored payload is durable but not
+/// launchable, and the boot log says exactly that instead of implying a
+/// catalogue exists.
+pub fn restore_durable_state() {
+    // Payloads: the core store reads the newest kind-5 record through the
+    // installed backend. An absent or unreadable record restores empty; the
+    // store does not distinguish the two outwardly, so the line below states
+    // the pass, not a fabricated count.
+    interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock().restore();
+    crate::println!(
+        "[OK] package store: durable payload restore pass complete over journal kind {} (an absent or unreadable record restores empty).",
+        JOURNAL_KIND_PACKAGE_BLOB
+    );
+    crate::println!(
+        "[OK] package store: no package registry exists on RISC-V yet; restored payloads are durable but nothing is launchable from them until the registry step lands."
+    );
+}
+
+/// Boot selftest signal lines for the installed backend.
+///
+/// WHAT THIS PROVES: the backend is installed; its advertised capacity matches
+/// the journal's; the kind-5 read path runs through the bound block device and
+/// reports exactly what is committed there (or that nothing is); and the
+/// content-addressed filesystem operations fail closed.
+///
+/// WHAT IT DELIBERATELY DOES NOT DO: it does not commit a record. A selftest
+/// commit on kind 5 would publish a generation whose magic is not PKG1/PKG2,
+/// and `PackageBlobStore::restore()` reads the *newest* generation — a
+/// selftest record would hide the real one at the next boot. The commit path
+/// through the same journal and the same device is proven every boot by
+/// `storage::journal_selftest()` on kind 9, and the kind-5 slot pair is pinned
+/// by the core journal's own tests. The read path is probed here because it is
+/// the half that is kind-specific.
+///
+/// The write path *is* proven on RISC-V, but as a separate, state-neutral
+/// phase ([`boot_store_roundtrip_selftest`]) that runs after
+/// [`restore_durable_state`]: a store-level put/read-back/remove on top of the
+/// restored state, which is the discipline the AArch64 lifecycle self-test
+/// uses, so the whole-image persist of a removal can never clobber a restored
+/// blob.
+pub fn boot_selftest() {
+    let Some(backend) = package_store_backend() else {
+        crate::println!(
+            "[WARN] package store: no backend is installed; package payload persistence is unavailable."
+        );
+        return;
+    };
+    if backend.record_capacity != PACKAGE_RECORD_CAPACITY {
+        crate::println!(
+            "[WARN] package store: installed record capacity {} disagrees with the journal's {}.",
+            backend.record_capacity,
+            PACKAGE_RECORD_CAPACITY
+        );
+    }
+
+    // Read-only probe of the kind-5 record through the installed backend: no
+    // sector is written, so the journal is left exactly as this boot found it.
+    let mut buf = alloc::vec![0u8; backend.record_capacity];
+    match backend.load_record(&mut buf) {
+        Ok(Some((generation, len))) => crate::println!(
+            "[OK] package store: kind-5 blob record recovered through the installed backend (generation {}, {} bytes).",
+            generation,
+            len
+        ),
+        Ok(None) => crate::println!(
+            "[OK] package store: backend installed; no package blob record committed on this device yet."
+        ),
+        Err(err) => crate::println!(
+            "[WARN] package store: backend installed, but the kind-5 read was refused ({:?}).",
+            err
+        ),
+    }
+
+    // The fail-closed contract: with no InterFS mount, a filesystem probe must
+    // be refused, not answered. This is the guarantee a future block-backed
+    // put relies on — a payload that cannot be persisted durably fails closed
+    // instead of committing a digest that points nowhere.
+    match backend.fs_len("/data/.pkg.selftest-probe") {
+        Err(PackageStoreError::Unavailable) => crate::println!(
+            "[OK] package store: block-backed filesystem operations fail closed (Unavailable) until a RISC-V InterFS mount exists."
+        ),
+        Err(err) => crate::println!(
+            "[WARN] package store: filesystem probe returned an unexpected refusal ({:?}).",
+            err
+        ),
+        Ok(len) => crate::println!(
+            "[WARN] package store: filesystem probe unexpectedly succeeded ({} bytes); the fail-closed contract regressed.",
+            len
+        ),
+    }
+
+    // The parser/verifier half of the package subsystem: prove the classical
+    // RAPP path (v2 accept, tamper refusal, arch gate, explicit v5 hybrid
+    // refusal, revocation) against the installed crypto seam. Runs after the
+    // store probe so the two halves report in dependency order.
+    rapp::boot_selftest();
+}
+
+/// The package id the write-path self-test commits under. Namespaced under
+/// the first-party namespace and unmistakably a self-test id, so a record that
+/// survives a failed proof can never be mistaken for an installed package
+/// (and no registry exists to mistake it for anyway).
+const ROUNDTRIP_SELFTEST_ID: &str = "org.interos.selftest.roundtrip";
+
+/// Walks a PKG1 image and returns `(blob count, payload of `wanted` if present)`.
+///
+/// The entry grammar is the one `PackageBlobStore::persist` writes and
+/// `restore` reads: per entry a one-byte id length, the id, six version bytes,
+/// a four-byte payload length and the payload. The walk consumes the image
+/// exactly — trailing bytes are a refusal, not a tolerance — because a record
+/// this self-test cannot parse deterministically is a record it must not
+/// claim to have verified.
+fn walk_pkg1_image<'a>(rec: &'a [u8], wanted: &str) -> Result<(usize, Option<&'a [u8]>), &'static str> {
+    if rec.len() < 5 {
+        return Err("record shorter than the PKG1 header");
+    }
+    if &rec[..4] != b"PKG1" {
+        return Err("record is not a PKG1 image");
+    }
+    let n = rec[4] as usize;
+    let mut p = 5usize;
+    let mut found: Option<&[u8]> = None;
+    for _ in 0..n {
+        if p >= rec.len() {
+            return Err("truncated entry header");
+        }
+        let id_len = rec[p] as usize;
+        p += 1;
+        if id_len == 0 || id_len > interos_kernel_core::package::rapp::RAPP_MAX_PACKAGE_ID_LEN {
+            return Err("invalid entry id length");
+        }
+        if p.checked_add(id_len + 10).map(|end| end > rec.len()).unwrap_or(true) {
+            return Err("truncated entry header");
+        }
+        let id = core::str::from_utf8(&rec[p..p + id_len]).map_err(|_| "non-UTF8 entry id")?;
+        p += id_len;
+        let payload_len =
+            u32::from_le_bytes([rec[p + 6], rec[p + 7], rec[p + 8], rec[p + 9]]) as usize;
+        p += 10;
+        if p.checked_add(payload_len).map(|end| end > rec.len()).unwrap_or(true) {
+            return Err("truncated entry payload");
+        }
+        if id == wanted {
+            found = Some(&rec[p..p + payload_len]);
+        }
+        p += payload_len;
+    }
+    if p != rec.len() {
+        return Err("trailing bytes after the last entry");
+    }
+    Ok((n, found))
+}
+
+/// Boot self-test of the package store's WRITE path: one state-neutral
+/// put / read-back / digest-verify / remove round-trip through the installed
+/// backend onto the real journal device.
+///
+/// WHY this exists beside the read-only [`boot_selftest`]: the read-only probe
+/// proves the kind-5 read path, and `storage::journal_selftest()` on kind 9
+/// proves the journal's commit path — but nothing else on this architecture
+/// proves that a *store-level* payload survives the trip through the installed
+/// backend onto the device and back. This is the fallback proof for the
+/// dispatch that landed the backend before the VFS-backed candidate staging
+/// the AArch64 lifecycle self-test eventually used: the RISC-V VFS exposes no
+/// content-addressed filesystem primitives (its filesystem operations fail
+/// closed, exactly as documented above), so the round-trip is proven directly
+/// at the store seam instead.
+///
+/// WHY it is state-neutral: the test blob is removed again, and `remove`
+/// re-commits the whole store image — which, because this runs AFTER
+/// [`restore_durable_state`], is the image this boot restored plus the test
+/// blob minus the test blob, i.e. exactly the image this boot found. On a
+/// device with nothing committed (the QEMU acceptance disk), the post-removal
+/// image is an empty PKG1 record. Every failure path after the commit attempts
+/// the same removal and reports the cleanup honestly; a refusal is stated, not
+/// hidden.
+///
+/// WHAT IT DELIBERATELY DOES NOT DO: it does not stage a candidate artifact,
+/// it does not touch the (nonexistent) RISC-V registry, and it does not walk a
+/// PKG2 image — a block-backed record can only exist once an InterFS mount
+/// exists, and until then the self-test says so instead of guessing.
+pub fn boot_store_roundtrip_selftest() {
+    let Some(backend) = package_store_backend() else {
+        crate::println!(
+            "[WARN] package store: round-trip selftest skipped — no backend is installed."
+        );
+        return;
+    };
+    if !interos_kernel_core::storage::persistent::is_block_device_bound() {
+        crate::println!(
+            "[WARN] package store: round-trip selftest skipped — no block device is bound; the write path cannot reach media."
+        );
+        return;
+    }
+
+    // A small RISC-V ELF-marker payload: ELF magic plus an explicit RISC-V
+    // self-test marker, far below MAX_BLOB_SIZE so the commit is always the
+    // inline PKG1 path.
+    let payload: &[u8] = b"\x7fELF_RISCV64_PACKAGE_BLOB_ROUNDTRIP_SELFTEST";
+    let expected_digest = interos_kernel_core::crypto::Sha256::digest(payload);
+
+    // 1. PUT: the store commits a PKG1 image containing the test blob through
+    //    the installed backend — the real journal, the real device. A refusal
+    //    here is the honest answer about the write path on this boot; nothing
+    //    has been committed, so there is nothing to clean up.
+    let put_ok = {
+        let mut store = interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock();
+        store.put(ROUNDTRIP_SELFTEST_ID, (1, 0, 0), payload).is_ok()
+    };
+    if !put_ok {
+        crate::println!(
+            "[WARN] package store: round-trip selftest: the kind-{} commit was refused; the write path is unproven on this boot.",
+            JOURNAL_KIND_PACKAGE_BLOB
+        );
+        return;
+    }
+
+    // From here on the test blob is committed; step 4 removes it again, and
+    // every refusal below is reported as it is — the store rolls its own
+    // in-RAM state back on a refused persist, so RAM and device stay
+    // consistent even on the failure paths.
+
+    // 2. READ BACK: the newest kind-5 record through the installed backend,
+    //    walked with the store's own PKG1 grammar. The payload bytes must come
+    //    back byte-for-byte, and the digest the store recorded for the blob
+    //    must be the digest of the bytes that are actually on the device.
+    let readback_ok = {
+        let mut buf = alloc::vec![0u8; backend.record_capacity];
+        match backend.load_record(&mut buf) {
+            Ok(Some((generation, len))) => match walk_pkg1_image(&buf[..len], ROUNDTRIP_SELFTEST_ID)
+            {
+                Ok((blob_count, Some(device_payload))) => {
+                    if device_payload != payload {
+                        crate::println!(
+                            "[WARN] package store: round-trip selftest: the device read-back disagrees with the committed payload; durable round-trip regressed."
+                        );
+                        false
+                    } else {
+                        // Digest verification through the store's own record of
+                        // the blob: what the store says it committed must be
+                        // the digest of what the device holds.
+                        let store_digest = interos_kernel_core::package::store::PACKAGE_BLOB_STORE
+                            .lock()
+                            .get(ROUNDTRIP_SELFTEST_ID)
+                            .map(|blob| blob.code_digest);
+                        match store_digest {
+                            Some(digest) if digest == expected_digest => {
+                                crate::println!(
+                                    "[OK] package store: round-trip selftest: put committed {} bytes under '{}' to journal kind {} (generation {}).",
+                                    payload.len(),
+                                    ROUNDTRIP_SELFTEST_ID,
+                                    JOURNAL_KIND_PACKAGE_BLOB,
+                                    generation
+                                );
+                                crate::println!(
+                                    "[OK] package store: round-trip selftest: the kind-{} record read back from the device carries the committed payload byte-for-byte ({} bytes; {} blob(s) in the image; SHA-256 matches the store digest).",
+                                    JOURNAL_KIND_PACKAGE_BLOB,
+                                    device_payload.len(),
+                                    blob_count
+                                );
+                                true
+                            }
+                            Some(_) => {
+                                crate::println!(
+                                    "[WARN] package store: round-trip selftest: the store digest disagrees with the digest of the payload the device holds."
+                                );
+                                false
+                            }
+                            None => {
+                                crate::println!(
+                                    "[WARN] package store: round-trip selftest: the committed blob is not in the store after the commit."
+                                );
+                                false
+                            }
+                        }
+                    }
+                }
+                Ok((_, None)) => {
+                    crate::println!(
+                        "[WARN] package store: round-trip selftest: the kind-{} record read back does not carry the committed test blob.",
+                        JOURNAL_KIND_PACKAGE_BLOB
+                    );
+                    false
+                }
+                Err(reason) => {
+                    crate::println!(
+                        "[WARN] package store: round-trip selftest: the kind-{} record could not be walked ({}); the read-back is unproven.",
+                        JOURNAL_KIND_PACKAGE_BLOB,
+                        reason
+                    );
+                    false
+                }
+            },
+            Ok(None) => {
+                crate::println!(
+                    "[WARN] package store: round-trip selftest: the record vanished after the commit."
+                );
+                false
+            }
+            Err(err) => {
+                crate::println!(
+                    "[WARN] package store: round-trip selftest: the kind-{} read-back was refused ({:?}).",
+                    JOURNAL_KIND_PACKAGE_BLOB,
+                    err
+                );
+                false
+            }
+        }
+    };
+
+    // 3. STORE-LEVEL GET + VERIFIED READ: the seam the future launch path will
+    //    use. `read_all_verified` recomputes the payload digest through the
+    //    store's own verification, so this is the digest check the installer
+    //    will rely on, exercised here against the just-committed blob.
+    let verified_read_ok = {
+        let store = interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock();
+        match store.read_all_verified(ROUNDTRIP_SELFTEST_ID) {
+            Ok(bytes) if bytes == payload => {
+                crate::println!(
+                    "[OK] package store: round-trip selftest: store get + read_all_verified returned the payload with the matching SHA-256 digest."
+                );
+                true
+            }
+            Ok(_) => {
+                crate::println!(
+                    "[WARN] package store: round-trip selftest: read_all_verified returned different bytes than the committed payload."
+                );
+                false
+            }
+            Err(()) => {
+                crate::println!(
+                    "[WARN] package store: round-trip selftest: read_all_verified refused the committed blob."
+                );
+                false
+            }
+        }
+    };
+
+    // 4. REMOVE: the cleanup that makes the proof state-neutral. The removal
+    //    re-commits the whole image; because this runs after the restore, that
+    //    image is the one this boot started with.
+    let removed_ok = {
+        let mut store = interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock();
+        match store.remove(ROUNDTRIP_SELFTEST_ID) {
+            Ok(true) => {
+                // Confirm against the device that the test blob is gone from
+                // the committed image, and report what the image holds now.
+                let mut buf = alloc::vec![0u8; backend.record_capacity];
+                match backend.load_record(&mut buf) {
+                    Ok(Some((generation, len))) => match walk_pkg1_image(&buf[..len], ROUNDTRIP_SELFTEST_ID)
+                    {
+                        Ok((blob_count, None)) => {
+                            crate::println!(
+                                "[OK] package store: round-trip selftest: remove committed the post-removal image (generation {}); the test blob is gone and {} restored blob(s) remain committed.",
+                                generation,
+                                blob_count
+                            );
+                            true
+                        }
+                        Ok((_, Some(_))) => {
+                            crate::println!(
+                                "[WARN] package store: round-trip selftest: the test blob is still in the committed image after remove."
+                            );
+                            false
+                        }
+                        Err(reason) => {
+                            crate::println!(
+                                "[WARN] package store: round-trip selftest: the post-removal image could not be walked ({}).",
+                                reason
+                            );
+                            false
+                        }
+                    },
+                    other => {
+                        crate::println!(
+                            "[WARN] package store: round-trip selftest: the post-removal record could not be read ({:?}).",
+                            other.err()
+                        );
+                        false
+                    }
+                }
+            }
+            Ok(false) => {
+                crate::println!(
+                    "[WARN] package store: round-trip selftest: remove found no test blob to remove; the store and the device disagree."
+                );
+                false
+            }
+            Err(()) => {
+                crate::println!(
+                    "[WARN] package store: round-trip selftest: remove was refused; the test blob remains committed on kind {} until a later boot.",
+                    JOURNAL_KIND_PACKAGE_BLOB
+                );
+                false
+            }
+        }
+    };
+
+    if readback_ok && verified_read_ok && removed_ok {
+        crate::println!(
+            "[OK] package store: round-trip selftest: the write path is proven end-to-end on journal kind {} (put -> device -> read-back -> digest -> remove).",
+            JOURNAL_KIND_PACKAGE_BLOB
+        );
+    }
+}

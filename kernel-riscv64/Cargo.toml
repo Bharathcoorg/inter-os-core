@@ -9,6 +9,12 @@ description = "RISC-V 64 Sovereign Smartphone Physical Microkernel Payload for I
 [dependencies]
 spin = "0.9.8"
 linked_list_allocator = "0.10.6"
+# WHY this crate family: the RAPP package verifier (package::rapp) verifies
+# classical Ed25519 signatures, and kernel-aarch64 already depends on exactly
+# this crate with exactly these features — adding the same dependency here is
+# the sanctioned parity decision (no new crate family, no core-crate change),
+# so a package verifies on both architectures over one backend.
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc"] }
 interos-kernel-core = { path = "../kernel-aarch64/kernel-core" }
 interos-fdt = { path = "../crates/interos-fdt" }
 

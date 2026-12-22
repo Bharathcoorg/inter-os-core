@@ -39,6 +39,26 @@ REQUIRED_SIGNALS = [
     "[STORAGE] virtio-blk bound at MMIO",
     "[STORAGE] journal selftest: commit generation",
     "[OK] Cross-Boot VFS Persistence:",
+    # Workstream E steps 1-2: the package blob-store backend on journal kind 5
+    # and the RAPP parser / classical Ed25519 verifier port. These are
+    # deterministic on every boot: the backend install, the fail-closed
+    # filesystem probe, the verifier's empty-trust default, the accept path,
+    # the digest/signature/arch/v5/revocation refusals, the publisher-gate
+    # table, the restore pass, and the state-neutral store round-trip proof.
+    "[OK] package store: RISC-V backend installed (journal kind 5, record capacity 65024 bytes).",
+    "[OK] package store: block-backed filesystem operations fail closed (Unavailable) until a RISC-V InterFS mount exists.",
+    "--- [Testing RAPP package parser & classical Ed25519 verifier] ---",
+    "[OK] RAPP verifier: no publisher trust root installed, so an authentic signed container is refused (publisher_untrusted).",
+    "[TEST] RAPP parser: signed v2 container (arch riscv64, Ed25519, owner-installed publisher root) verified; protection reported classical_only VERIFIED.",
+    "[OK] RAPP verifier: tampered payload refused on the recomputed digest (digest_mismatch), before any trust question is asked.",
+    "[OK] RAPP verifier: tampered manifest byte inside the signed region refused on the Ed25519 signature (signature_invalid).",
+    "[OK] RAPP arch gate: a correctly signed x86_64 package is admitted by the classical parser and refused by the device gate (unsupported_arch).",
+    "[OK] RAPP verifier: v5 hybrid (Ed25519 + ML-DSA) container refused explicitly at the version dispatch (hybrid_envelope_unsupported)",
+    "[OK] RAPP revocation: a revoked package id is refused ahead of the signature (package_revoked).",
+    "[OK] RAPP revocation: a revoked publisher key is refused ahead of the signature (publisher_revoked); revocation wins over the installed trust root.",
+    "[OK] RAPP publisher gate: capability 41 (package.install) is platform-publisher-gated",
+    "[OK] package store: durable payload restore pass complete over journal kind 5 (an absent or unreadable record restores empty).",
+    "[OK] package store: round-trip selftest: the write path is proven end-to-end on journal kind 5 (put -> device -> read-back -> digest -> remove).",
     "Spawning Userspace PID 1 (init) in U-Mode",
     "[PID1] Inter OS userspace init started in Ring 3.",
     "[PID1] Service stop lifecycle contract exercised.",
