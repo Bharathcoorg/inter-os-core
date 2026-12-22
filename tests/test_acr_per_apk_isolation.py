@@ -3,14 +3,23 @@
 
 """ACR Real Per-APK Process & Address-Space Isolation Contract.
 
-WHAT THIS FILE IS FOR:
-Guarantees that each Android APK runs in its own genuine InterOS process/task:
+WHAT THIS FILE IS (evidence class: SOURCE CONTRACT):
+This suite reads kernel/daemon source text and pins that the isolation
+invariants are ENCODED in it. It does not execute APKs and proves nothing
+about runtime behavior by itself — the runtime side is proven by the QEMU
+journeys (tests/verify_acr_x86.py: spawn, per-app page tables, crash
+containment of a child fault), whose recorded passes live in
+docs/EVIDENCE_MANIFEST.md. Re-filed per the harsh ACR audit (ACR-10): the
+previous docstring promised runtime guarantees a source-string audit cannot
+make.
+
+The invariants it pins as encoded in source:
 1. spawn_android_app_process allocates a dedicated TaskPageTable (independent CR3 frame).
 2. The kernel assigns a genuine TaskId, scoped capabilities, and sets Android UID (10000 + TaskId).
 3. VFS storage sandbox is isolated to /data/data/<package_name>.
 4. Synthetic userspace TaskIds (0x8000_0000_0000_0000 | pid) are completely eradicated.
 5. AcrManager associates APK instances with kernel-assigned TaskIds.
-6. Memory and fault isolation: Distinct address spaces prevent cross-app memory corruption,
+6. Memory and fault isolation: distinct address spaces prevent cross-app memory corruption,
    and an app crash does not terminate other APKs or the acrd coordinator daemon.
 """
 
@@ -157,10 +166,25 @@ def test_classpath_properties_reach_the_vm_only_through_the_manager():
 
 def test_acrd_is_coordinator_and_registers_package():
     service_lib = read_source("userspace/system-service/src/lib.rs")
-    # acrd registers verified APK into kernel registry with complete security metadata
+    # acrd registers verified APK into kernel registry with complete security
+    # metadata, via the digest-bound INST candidate path
     assert "std::package_register_apk_ext(" in service_lib
-    # acrd stores package artifact in kernel repository
-    assert "std::package_artifact_store(" in service_lib
+    # ACR-09 remediation: the unauthenticated inline "ACR\0" (0x0052_4341)
+    # install arm was REMOVED — it parsed, stored and registered an inline
+    # APK with no sender check while acrd holds PackageInstall (a confused
+    # deputy reachable by a hostile child's parent-targeted IpcSend cap), and
+    # nothing in the tree or its history ever sent the payload magic to acrd.
+    # The verified provisioning path stages the candidate in the kernel store
+    # (serial APK_STAGE_CHUNK/COMMIT flow), digest-binds it, and acrd reads
+    # it back and verifies against the expected digest before the atomic
+    # commit and registration. Pin that digest-bound check — it is the
+    # stronger invariant the old raw-artifact-store assertion stood in for —
+    # and pin the removed arm's absence. The negative scan covers the
+    # production region only (split at the in-crate regression test module,
+    # whose own string literals contain the needle).
+    production = service_lib.split("mod acr09_inline_install_removal_tests")[0]
+    assert "expected_candidate_digest" in production
+    assert "0x0052_4341 =>" not in production
     # acrd requests process spawn from kernel
     assert "std::app_launch(&apk.manifest.package_name)" in service_lib
     # acrd sends LNCH descriptor to child task

@@ -1559,79 +1559,44 @@ pub fn run_acr() -> ! {
                                 }
                             }
                         }
-                        // "ACR\0" (0x0052_4341) APK install/launch request (inline staging fallback)
-                        0x0052_4341 => {
-                            let _ = std::log("[acrd] processing APK launch request in Ring-3");
-                            if len > 8 {
-                                let surface_id = u32::from_le_bytes([rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7]]);
-                                let apk_slice = &rx_buf[8..len];
-                                if let Ok(apk) = interos_android_format::apk::ApkPackage::parse_for_registration(apk_slice) {
-                                    if apk.is_signed {
-                                        let Some(ref signing_details) = apk.signing_details else {
-                                            let _ = std::log("[acrd] REJECT APK lacks verified signing details");
-                                            continue;
-                                        };
-                                        let signer_identity = signing_details.primary_cert_fingerprint;
-                                        if signer_identity == [0u8; 32] {
-                                            let _ = std::log("[acrd] REJECT APK has zero-valued signer certificate fingerprint");
-                                            continue;
-                                        }
-                                        let code_digest = std::crypto::Sha256::digest(apk_slice);
-                                        let version_code = apk.manifest.version_code as u64;
-                                        let min_sdk = 21u32;
-                                        let target_sdk = apk.manifest.target_sdk;
-
-                                        let _ = std::package_artifact_store(&apk.manifest.package_name, apk_slice, false);
-                                        let cand_handle = std::candidate_artifact_store(0, apk_slice, false).unwrap_or(0);
-
-                                        // Register verified APK in kernel registry with complete security metadata
-                                        let major = (version_code >> 32) as u16;
-                                        let minor = (version_code >> 16) as u16;
-                                        let patch = version_code as u16;
-                                        if let Ok(app_uid) = std::package_register_apk_ext(
-                                            &apk.manifest.package_name,
-                                            (major, minor, patch),
-                                            version_code,
-                                            min_sdk,
-                                            target_sdk,
-                                            &code_digest,
-                                            &signer_identity,
-                                            cand_handle,
-                                        ) {
-                                            let _ = std::log("[acrd] verified and registered Android package with stable UID");
-                                            if let Ok(task_id) = std::app_launch(&apk.manifest.package_name) {
-                                                let _ = std::log("[acrd] spawned isolated Android child task");
-                                                coordinator.register_app(
-                                                    &apk.manifest.package_name,
-                                                    task_id,
-                                                    app_uid,
-                                                    interos_acr::manager::report_package_components(&apk),
-                                                    apk.manifest.permissions.clone(),
-                                                );
-                                                // Construct compact bounded 54-byte LNCH descriptor:
-                                                // magic "LNCH" (4) + version (2) + surface_id (4) + memory_quota (4) + target_sdk (4) + app_uid (4) + code_digest (32) = 54 bytes
-                                                let mut lnch = [0u8; 54];
-                                                lnch[0..4].copy_from_slice(b"LNCH");
-                                                lnch[4..6].copy_from_slice(&1u16.to_le_bytes());
-                                                lnch[6..10].copy_from_slice(&surface_id.to_le_bytes());
-                                                lnch[10..14].copy_from_slice(&(128 * 1024 * 1024u32).to_le_bytes());
-                                                lnch[14..18].copy_from_slice(&target_sdk.to_le_bytes());
-                                                lnch[18..22].copy_from_slice(&app_uid.to_le_bytes());
-                                                lnch[22..54].copy_from_slice(&code_digest);
-
-                                                let _ = std::ipc_send(task_id, 0x0052_4341, &lnch);
-
-                                                let mut resp = [0u8; 16];
-                                                resp[0..4].copy_from_slice(&0x0052_4341u32.to_le_bytes());
-                                                resp[4..8].copy_from_slice(&app_uid.to_le_bytes());
-                                                resp[8..16].copy_from_slice(&task_id.to_le_bytes());
-                                                let _ = std::ipc_send(sender, msg_type, &resp);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        // ACR-09 remediation (harsh ACR audit): the inline
+                        // "ACR\0" (0x0052_4341) APK install/launch arm was
+                        // REMOVED from this dispatch.
+                        //
+                        // WHY removed rather than sender-authenticated: it was
+                        // the one acrd arm that parsed, stored, and registered
+                        // an inline APK with no task_identity_query sender
+                        // check, while every sibling path authenticates. This
+                        // dispatch keys on the payload magic, so any task that
+                        // can deliver an IPC message to acrd -- including a
+                        // hostile APK child, whose only IpcSend capability
+                        // targets its parent acrd (kernel/src/task/user.rs,
+                        // spawn_android_app_process) -- could make acrd spend
+                        // its PackageInstall capability (syscalls 170/171
+                        // authorize the calling task) to store and register an
+                        // attacker-supplied artifact: a confused deputy. A
+                        // sender check would have guarded an interface with no
+                        // caller: nothing in this tree (kernel, apps, tools,
+                        // tests, host crates) sends the "ACR\0" payload magic
+                        // to acrd, and the git history shows the arm was born
+                        // receiver-only.
+                        //
+                        // The verified install path lives elsewhere and is
+                        // unchanged:
+                        //   - the out-of-band "INST" arm above (0x5453_4E49),
+                        //     fed only by the kernel serial APK_STAGE_COMMIT
+                        //     flow (kernel/src/serial.rs), which stages the
+                        //     candidate artifact, binds its SHA-256 digest,
+                        //     and claims it for acrd before the message is
+                        //     sent;
+                        //   - the host-side AcrManager::install_and_launch API
+                        //     (crates/interos-acr/src/manager.rs) used by host
+                        //     verification;
+                        //   - the "LNCH" launch descriptor acrd sends to a
+                        //     spawned child after kernel-verified
+                        //     registration, which the child authenticates
+                        //     against parent-acrd identity, uid, and code
+                        //     digest in run_acr_app_runtime.
                         // "COMP" (0x504D_4F43) Cross-app component IPC routing:
                         // [magic(4)][kind(1)][pkg_len(1)][comp_len(2 LE)][pkg_utf8][comp_utf8]
                         0x504D_4F43 => {
@@ -17541,6 +17506,77 @@ mod acr_component_ipc_tests {
         assert!(!index.has_document(b"/storage/notes/remove.txt"));
         assert!(index.has_document(b"/storage/notes/added.txt"));
         assert!(!index.has_document(b"/vault/excluded.txt"));
+    }
+}
+
+/// ACR-09 regression pin: acrd must never carry the unauthenticated inline
+/// "ACR\0" install arm again.
+///
+/// WHY a source-level pin: `run_acr()` is an infinite `no_main` daemon loop
+/// that blocks on the kernel's IPC receive syscall, so a host unit test
+/// cannot drive it the way the cases in `acr_component_ipc_tests` drive the
+/// extracted pure functions; reading this file's own shipped source with
+/// `include_str!` is the convention this crate already uses to test shipped
+/// source (see `tokenizer.rs` and `gguf.rs`). The case pins the deletion
+/// itself and the verified paths that replace it, so a re-introduction of
+/// the arm fails the suite.
+///
+/// WHY the scan stops at this module's declaration: every needle below
+/// appears in this module as a string literal, so scanning the whole file
+/// would let the pin satisfy itself against its own bytes. Everything up
+/// to the module declaration is the production dispatch and its remediation
+/// comment -- exactly the region the invariant is about.
+#[cfg(test)]
+mod acr09_inline_install_removal_tests {
+    #[test]
+    fn acrd_dispatch_no_longer_carries_the_unauthenticated_inline_acr_install_arm() {
+        let source = include_str!("lib.rs");
+        let (production, _) = source
+            .split_once("mod acr09_inline_install_removal_tests")
+            .expect("this pin module must exist in the file it pins");
+
+        // Negative: the inline install match arm must be gone. Before the
+        // ACR-09 remediation this file carried an arm for the "ACR\0"
+        // payload magic that parsed, stored, and registered an inline APK
+        // with no task_identity_query sender check. This dispatch keys on
+        // the payload magic, so any task able to deliver an IPC message to
+        // acrd -- including a hostile APK child, whose only IpcSend
+        // capability targets its parent acrd -- could make acrd spend its
+        // PackageInstall capability on an attacker-supplied artifact.
+        assert!(
+            !production.contains("0x0052_4341 =>"),
+            "ACR-09 regression: the unauthenticated inline \"ACR\\0\" install arm is back; \
+             it must stay removed -- the verified paths are the out-of-band INST arm \
+             (0x5453_4E49), the host-side AcrManager::install_and_launch, and the \
+             parent-authenticated LNCH launch descriptor"
+        );
+
+        // The remediation marker stays in the source next to the dispatch.
+        assert!(
+            production.contains("ACR-09 remediation"),
+            "ACR-09 remediation comment must document why the inline arm was removed"
+        );
+
+        // Positive controls: the verified out-of-band install arm remains,
+        // the acrd->child envelopes (whose receivers authenticate the
+        // sender) remain, and the parent-acrd sender authentication the
+        // sibling child handlers use remains.
+        assert!(
+            production.contains("0x5453_4E49 =>"),
+            "the verified out-of-band INST install arm must remain"
+        );
+        assert!(
+            production.contains("0x0052_4341, &lnch"),
+            "the acrd->child LNCH launch envelope must remain"
+        );
+        assert!(
+            production.contains("0x0052_4341, &child_frame"),
+            "the acrd->child component route envelope must remain"
+        );
+        assert!(
+            production.contains("sender != self_id.parent_id"),
+            "the child runtime's parent-acrd sender authentication must remain"
+        );
     }
 }
 
