@@ -318,6 +318,84 @@ fn get_caller_identity_and_caps() -> Result<(u32, crate::capability::CapabilityT
     }
 }
 
+/// The declared inference-service slot: `services::ServiceId::Inference`
+/// (12), the image slot `images::service_image(12)` ("aid") and the x86_64
+/// canonical inference service id. This kernel declares the aid slot without
+/// starting the service; the inference gate below must exist before it does,
+/// so that the first day aid runs, `ai.inference` is already the only way in.
+const INFERENCE_SERVICE_ID: u8 = crate::services::ServiceId::Inference as u8;
+
+/// Whether `recipient` is the inference service — the declared AI slot.
+///
+/// WHY the classification is by destination and never by `msg_type`: the x86
+/// reference learned this the hard way (kernel/src/syscall/mod.rs, the
+/// `is_inference` account) — keying the inference check on the message kind
+/// let a caller set the kind and name ANY task, because the service disjuncts
+/// never consulted the destination. The kind of a message is not authority
+/// over the task that receives it.
+///
+/// WHY two disjuncts and why either one classifies the recipient:
+/// * the service registry is authoritative while the service runs — a PID
+///   registered as service 12 IS the inference service;
+/// * the task table is authoritative even while the service is only declared
+///   or mid-restart — a task spawned as the inference service carries its
+///   service identity whether or not the registry record still names it.
+/// Over-classification is the safe direction: a recipient wrongly called
+/// "inference" is refused without `ai.inference`, never admitted by omission.
+/// An unclassifiable recipient (no task, or a task that claims no service
+/// identity) is an ordinary task-to-task send and is governed by the ordinary
+/// `IpcSend` rule alone — it is not a send to a declared AI slot.
+fn recipient_is_inference_service(recipient: u32) -> bool {
+    if crate::services::service_pid(INFERENCE_SERVICE_ID) == Some(recipient) {
+        return true;
+    }
+    let sched = SCHEDULER.lock();
+    sched
+        .tasks
+        .iter()
+        .any(|t| t.id == recipient && t.is_service && t.service_id == Some(INFERENCE_SERVICE_ID))
+}
+
+/// Authorizes operations multiplexed through the inference service — the x86
+/// `authorize_inference_operation` decision table, adapted to this kernel's
+/// capability table. The base `InferenceService` check lives in the
+/// `SYS_IPC_SEND` arm; this helper enforces the additional authority carried
+/// by retrieval and installation verbs.
+///
+/// WHY `SRCH` is refused outright here: x86 narrows it to `SearchService` +
+/// the content-index read authority, and this kernel's capability table
+/// carries NEITHER class — there is nothing to grant and no search service
+/// declared in this kernel's registry. A retrieval verb sent to the inference
+/// service is therefore refused fail-closed rather than admitted by omission
+/// on the base capability. When the search service is ported here, the
+/// authority classes must arrive with it.
+///
+/// WHY the model-management verbs (`MDIN`/`MDUN`/`MDLD`/`MDUL`) are refused
+/// outright here: x86 narrows them to `AiResourceDiscovery`, the platform's
+/// own authority over the model namespace. This kernel has no such capability
+/// type, so a model-namespace verb sent to the inference service is refused
+/// fail-closed. When the model lifecycle is ported here, the authority class
+/// must arrive with it.
+fn authorize_inference_operation(caps: &CapabilityTable, msg_type: u32) -> Result<(), i64> {
+    match &msg_type.to_be_bytes() {
+        b"SRCH" => Err(-13),
+        b"INSL" => {
+            if caps.authorize_capability(CapabilityType::FileSystemWrite, Rights::WRITE) {
+                Ok(())
+            } else {
+                Err(-13)
+            }
+        }
+        b"MDIN" | b"MDUN" | b"MDLD" | b"MDUL" => Err(-13),
+        // WHY the fall-through admits: x86's table admits every other verb
+        // through the inference capability alone (reading which models the
+        // device holds, asking a question, cancelling). `ai.inference` was
+        // already required by the base check before this helper runs, so the
+        // fall-through carries no ambient authority.
+        _ => Ok(()),
+    }
+}
+
 /// Dispatches an incoming system call from the given trap frame.
 pub fn dispatch_syscall(tf: &mut TrapFrame) {
     let num = tf.regs[17]; // a7
@@ -403,9 +481,46 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                 match get_caller_identity_and_caps() {
                     Err(err) => err,
                     Ok((curr_id, caps)) => {
-                        // Fail closed BEFORE copying the user buffer when the
-                        // caller lacks IpcSend/INVOKE on the recipient.
-                        if caps
+                        // Zero ambient authority: a send classified as
+                        // inference/AI — a send whose destination is the
+                        // declared inference service — requires the explicit
+                        // `ai.inference` capability (x86_64 `sys_ipc_send`
+                        // parity, audit finding F2). Every application on
+                        // this kernel is minted an untargeted IpcSend/INVOKE
+                        // at launch, so without this gate any app could
+                        // address the aid slot with a plain IPC grant. The
+                        // classification is by destination, never by message
+                        // kind, and it runs before a single candidate byte is
+                        // read (the same deny-before-copy discipline as the
+                        // rule below).
+                        let inference_refusal = if recipient_is_inference_service(recipient) {
+                            if !caps.authorize_capability(
+                                crate::capability::CapabilityType::InferenceService,
+                                crate::capability::Rights::READ,
+                            ) && !caps.authorize_capability(
+                                crate::capability::CapabilityType::InferenceService,
+                                crate::capability::Rights::INVOKE,
+                            ) {
+                                // No ai.inference, no inference service.
+                                Some(-13)
+                            } else {
+                                // `ai.inference` permits a model to be asked
+                                // a question. It is not authority over the
+                                // shared content index, the model namespace or
+                                // the device filesystem; those verbs travel to
+                                // the same broker, so the message kind narrows
+                                // the authority only after the destination has
+                                // been proven to be aid.
+                                authorize_inference_operation(&caps, msg_type).err()
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(refusal) = inference_refusal {
+                            refusal
+                        } else if caps
+                            // Fail closed BEFORE copying the user buffer when
+                            // the caller lacks IpcSend/INVOKE on the recipient.
                             .check_targeted(
                                 crate::capability::CapabilityType::IpcSend,
                                 crate::capability::Rights::INVOKE,

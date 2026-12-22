@@ -66,6 +66,11 @@ REQUIRED_SIGNALS = [
     "[TEST] package trust durability: a durable revocation survives the re-restore and wins over the restored root (revocation is never lost to a committed root).",
     "[OK] package trust durability: a corrupt kind-3 image latches a fresh trust restore fail-closed (CorruptRecord): trust reads empty, durable trust mutations refused, and the restore path leaves the unreadable image in place.",
     "[OK] package lifecycle: the pre-self-test trust and CRL images are restored; the durability proof leaves no durable trace on the device.",
+    # F2 remediation: the zero-ambient-authority inference-service IPC gate.
+    # The line emits only after both assert gates pass (uncredentialed send
+    # refused -EACCES, then ai.inference admitted), so it is a real observed
+    # negative+positive case on every boot.
+    "[TEST] AArch64 inference-service IPC gate: uncredentialed send to the inference service refused (-EACCES), ai.inference admitted VERIFIED.",
     "[TEST] AArch64 Architectural Timer:",
     "[TEST] GICv3 Robustness: Bounds enforcement, truncated window rejection, and SPI routing validation VERIFIED.",
     "[TEST] AArch64 Sovereign TRNG: Generated 32 random bytes from firmware-seeded pool VERIFIED.",

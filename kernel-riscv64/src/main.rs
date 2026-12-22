@@ -238,6 +238,145 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
     capability::run_raw_abi_selftest();
     println!("[TEST] RISC-V Capability Raw-ABI Alignment: canonical raws resolve to the same authority, RISC-V-absent types fail closed (VERIFIED).");
 
+    // 4b-3. Inference-service IPC gate (zero ambient authority, x86_64/AArch64
+    //       parity): a send classified as inference/AI requires ai.inference
+    //       (InferenceService). Every application is minted an untargeted
+    //       IpcSend/INVOKE at launch, so without this gate any app could
+    //       address the declared aid slot (service 12) with a plain IPC grant.
+    //       The boot context holds no task, so the probe builds the smallest
+    //       honest caller context: a synthetic aid-shaped target (re-labelled
+    //       service 12) and a synthetic caller holding only the plain IpcSend
+    //       grant. WHY synthetic tasks and not the real aid image: starting
+    //       the service here would change the boot narrative and leave a
+    //       running service behind; the gate classifies on the task table's
+    //       service identity, which a never-started service can exercise just
+    //       as well. WHY a synthetic TrapFrame: this architecture's dispatch
+    //       entry is `dispatch_syscall(&mut TrapFrame)` (a7 carries the number,
+    //       a0..a4 the args, the answer comes back in a0/x10) — the same
+    //       probe shape the package lifecycle self-test runs. The probe
+    //       restores the task table, the current index and the pid allocator
+    //       exactly, so every later section sees the state it would have seen
+    //       without this probe.
+    {
+        // Snapshot the scheduler state the probe must restore exactly.
+        let (pre_len, pre_idx, pre_next_pid) = {
+            let sched = task::SCHEDULER.lock();
+            (sched.tasks.len(), sched.current_task_idx, sched.next_pid)
+        };
+
+        // The synthetic aid-shaped target: an idle task re-labelled as the
+        // declared inference service (id 12).
+        let aid_pid = {
+            let mut sched = task::SCHEDULER.lock();
+            let aid_pid = sched.spawn_user_process(
+                99,
+                "aid_gate_probe_target",
+                0,
+                0,
+                None,
+                capability::CapabilityTable::new(),
+            );
+            assert!(aid_pid > 0, "aid gate probe: synthetic target spawn failed");
+            if let Some(t) = sched.tasks.iter_mut().find(|t| t.id == aid_pid) {
+                t.is_service = true;
+                t.service_id = Some(crate::services::ServiceId::Inference as u8);
+            }
+            aid_pid
+        };
+
+        // The synthetic caller: only the plain untargeted IpcSend/INVOKE grant
+        // an ordinary application is minted at launch (untargeted matches any
+        // recipient — that is the ambient authority this gate closes).
+        let caller_pid = {
+            let mut sched = task::SCHEDULER.lock();
+            let mut caps = capability::CapabilityTable::new();
+            let _ = caps.mint(
+                capability::CapabilityType::IpcSend,
+                capability::Rights::INVOKE,
+                None,
+            );
+            let caller_pid =
+                sched.spawn_user_process(99, "aid_gate_probe_caller", 0, 0, None, caps);
+            assert!(caller_pid > 0, "aid gate probe: synthetic caller spawn failed");
+            caller_pid
+        };
+
+        // Make the caller the dispatch context (the trap path would arrive
+        // here with this task running).
+        {
+            let mut sched = task::SCHEDULER.lock();
+            let pos = sched
+                .tasks
+                .iter()
+                .position(|t| t.id == caller_pid)
+                .expect("caller task present");
+            sched.current_task_idx = pos;
+        }
+
+        // Deny: a send to the inference service without ai.inference. The
+        // caller holds the plain IpcSend grant, so the refusal can only come
+        // from the inference gate.
+        let mut probe = crate::trap::TrapFrame::default();
+        probe.regs[17] = crate::syscall::SYS_IPC_SEND; // a7: syscall number
+        probe.regs[10] = aid_pid as usize; // a0: recipient
+        probe.regs[11] = 0; // a1: msg_type
+        probe.regs[12] = 0; // a2: addr (no payload)
+        probe.regs[13] = 0; // a3: len
+        crate::syscall::dispatch_syscall(&mut probe);
+        let deny_res = probe.regs[10] as isize;
+        assert_eq!(
+            deny_res, -13,
+            "SYS_IPC_SEND to the inference service without ai.inference must return -EACCES (got {deny_res})"
+        );
+
+        // Allow: add ai.inference to the same caller. The send must now be
+        // admitted (an empty payload answers 0).
+        {
+            let mut sched = task::SCHEDULER.lock();
+            if let Some(pos) = sched.tasks.iter().position(|t| t.id == caller_pid) {
+                let _ = sched.tasks[pos].cap_table.mint(
+                    capability::CapabilityType::InferenceService,
+                    capability::Rights::READ,
+                    None,
+                );
+            }
+        }
+        let mut allow_probe = crate::trap::TrapFrame::default();
+        allow_probe.regs[17] = crate::syscall::SYS_IPC_SEND;
+        allow_probe.regs[10] = aid_pid as usize;
+        allow_probe.regs[11] = 0;
+        allow_probe.regs[12] = 0;
+        allow_probe.regs[13] = 0;
+        crate::syscall::dispatch_syscall(&mut allow_probe);
+        let allow_res = allow_probe.regs[10] as isize;
+        assert_eq!(
+            allow_res, 0,
+            "SYS_IPC_SEND to the inference service with ai.inference must be admitted (got {allow_res})"
+        );
+
+        // Restore the scheduler exactly: reap both synthetic tasks, release
+        // their mailboxes, and put the task table, current index and pid
+        // allocator back as this probe found them.
+        {
+            let mut sched = task::SCHEDULER.lock();
+            for pid in [aid_pid, caller_pid] {
+                if let Some(pos) = sched.tasks.iter().position(|t| t.id == pid) {
+                    sched.remove_task_at(pos);
+                }
+            }
+            sched.current_task_idx = pre_idx;
+            sched.next_pid = pre_next_pid;
+            assert_eq!(
+                sched.tasks.len(),
+                pre_len,
+                "aid gate probe must leave no task behind"
+            );
+        }
+        crate::ipc::IPC_ROUTER.lock().unregister_task(aid_pid);
+        crate::ipc::IPC_ROUTER.lock().unregister_task(caller_pid);
+        println!("[TEST] RISC-V inference-service IPC gate: uncredentialed send to the inference service refused (-EACCES), ai.inference admitted VERIFIED.");
+    }
+
     // 4c. Test Task Scheduler Lifecycle & Removal Consistency
     task::test_task_lifecycle();
 

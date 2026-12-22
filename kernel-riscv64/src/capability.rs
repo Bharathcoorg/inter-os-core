@@ -59,6 +59,15 @@ pub enum CapabilityType {
     /// authority belongs to the package/update service alone, and on RISC-V
     /// that service does not exist yet, so every caller is refused fail-closed.
     PackageInstall,
+    /// Permission to communicate with the on-device AI inference service (`aid`).
+    ///
+    /// Mirrors the x86_64 `InferenceService` at the canonical raw 31 (the RAPP
+    /// manifest ladder id). The `SYS_IPC_SEND` inference gate requires it for
+    /// every send classified as inference/AI — a plain `IpcSend` grant is not
+    /// authority over the AI service (x86_64/AArch64 parity, audit finding F2).
+    /// No application on this kernel is minted it by the launch path; the
+    /// authority belongs to whoever is deliberately granted `ai.inference`.
+    InferenceService,
 }
 
 impl CapabilityType {
@@ -78,13 +87,19 @@ impl CapabilityType {
     ///   lifecycle's capability-41 gate (syscalls 27/120). Like x86, no
     ///   application is minted it, so every caller is refused fail-closed
     ///   until the package/update service exists.
+    /// - raw 31 (x86_64 `InferenceService`) resolves to the RISC-V
+    ///   `InferenceService` type carrying the same authority: the
+    ///   `SYS_IPC_SEND` inference gate (x86_64/AArch64 parity, audit finding
+    ///   F2). Like x86, no application is minted it by the launch path; the
+    ///   `SYS_IPC_SEND` gate refuses every send classified as inference/AI
+    ///   from a caller that does not hold it.
     /// - every other raw — including the x86_64 types the RISC-V enum does
-    ///   not have (e.g. 31 `InferenceService`, 32 `SearchService`,
-    ///   33 `AgentTask`, 34 `VoiceService`) — returns `None` so callers
-    ///   (CapLookup, CapHandleLookup) fail closed instead of answering from
-    ///   an unrelated type. Raw 33 previously resolved to `DisplayServer`
-    ///   here: a userspace AgentTask lookup would have been answered from
-    ///   the DisplayServer authority.
+    ///   not have (e.g. 32 `SearchService`, 33 `AgentTask`,
+    ///   34 `VoiceService`) — returns `None` so callers (CapLookup,
+    ///   CapHandleLookup) fail closed instead of answering from an unrelated
+    ///   type. Raw 33 previously resolved to `DisplayServer` here: a
+    ///   userspace AgentTask lookup would have been answered from the
+    ///   DisplayServer authority.
     pub fn from_raw(val: u64) -> Option<Self> {
         match val {
             1 => Some(CapabilityType::SerialOutput),
@@ -99,6 +114,7 @@ impl CapabilityType {
             18 => Some(CapabilityType::SystemResource),    // x86_64: SystemControl
             28 => Some(CapabilityType::AudioStreamDirect), // x86_64: AudioStream
             29 => Some(CapabilityType::MemoryHeap),
+            31 => Some(CapabilityType::InferenceService), // x86_64: InferenceService
             38 => Some(CapabilityType::CryptoEntropyRead),
             41 => Some(CapabilityType::PackageInstall), // x86_64: PackageInstall
             43 => Some(CapabilityType::OtaUpdateManagement), // x86_64: OtaManagement
@@ -277,6 +293,11 @@ pub fn run_raw_abi_selftest() {
     assert_eq!(CapabilityType::from_raw(18), Some(CapabilityType::SystemResource));
     assert_eq!(CapabilityType::from_raw(28), Some(CapabilityType::AudioStreamDirect));
     assert_eq!(CapabilityType::from_raw(29), Some(CapabilityType::MemoryHeap));
+    // Raw 31 left the fail-closed list below when the SYS_IPC_SEND inference
+    // gate (x86_64/AArch64 parity, audit finding F2) gave the RISC-V enum its
+    // own InferenceService type at the canonical raw — without this the boot
+    // would panic on the stale pin.
+    assert_eq!(CapabilityType::from_raw(31), Some(CapabilityType::InferenceService));
     assert_eq!(CapabilityType::from_raw(38), Some(CapabilityType::CryptoEntropyRead));
     assert_eq!(CapabilityType::from_raw(41), Some(CapabilityType::PackageInstall));
     assert_eq!(CapabilityType::from_raw(43), Some(CapabilityType::OtaUpdateManagement));
@@ -285,10 +306,13 @@ pub fn run_raw_abi_selftest() {
     // fail closed — never resolve to an unrelated RISC-V type. Raw 33 is the
     // regression case: it used to resolve to DisplayServer here. Raw 41 left
     // this list when the package lifecycle (Step 4) gave the RISC-V enum its
-    // own PackageInstall type at the canonical raw.
+    // own PackageInstall type at the canonical raw; raw 31 left it when the
+    // inference gate gave the enum its own InferenceService type. Raw 33
+    // stays here: the x86 AgentTask planning machinery does not exist on this
+    // port, so there is no authority for the type to carry yet.
     for raw in [
-        4u64, 7, 8, 12, 13, 14, 15, 16, 24, 25, 26, 27, 30, 31, 32, 33, 34, 35, 36, 37, 39, 40,
-        42, 44,
+        4u64, 7, 8, 12, 13, 14, 15, 16, 24, 25, 26, 27, 30, 32, 33, 34, 35, 36, 37, 39, 40, 42,
+        44,
     ] {
         assert_eq!(CapabilityType::from_raw(raw), None, "raw {} must fail closed", raw);
     }
@@ -316,10 +340,13 @@ mod raw_abi_alignment_tests {
 
     #[test]
     fn riscv_absent_canonical_raws_fail_closed() {
-        // InferenceService, SearchService, VoiceService, AudioCapture and
-        // the remaining x86_64 types the RISC-V enum does not carry must
-        // never resolve; CapLookup/CapHandleLookup turn None into EINVAL.
-        for raw in [31u64, 32, 34, 35, 36, 37] {
+        // SearchService, VoiceService, AudioCapture and the remaining x86_64
+        // types the RISC-V enum does not carry must never resolve;
+        // CapLookup/CapHandleLookup turn None into EINVAL. Raw 31
+        // (InferenceService) left this list when the SYS_IPC_SEND inference
+        // gate gave the enum its own InferenceService type at the canonical
+        // raw (audit finding F2); `run_raw_abi_selftest` pins its resolution.
+        for raw in [32u64, 34, 35, 36, 37] {
             assert_eq!(CapabilityType::from_raw(raw), None, "raw {} must fail closed", raw);
         }
     }

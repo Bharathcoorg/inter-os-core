@@ -81,6 +81,11 @@ REQUIRED_SIGNALS = [
     "[OK] package lifecycle: a tampered package is refused on the recomputed digest before any durable write.",
     "[OK] package lifecycle: a correctly signed x86_64 package is refused by the device arch gate before the durable registry is touched.",
     "[OK] package lifecycle: the self-test trust root is withdrawn for the rest of this boot (RAM-only; a reboot withdraws it regardless).",
+    # F2 remediation: the zero-ambient-authority inference-service IPC gate.
+    # The line emits only after both assert gates pass (uncredentialed send
+    # refused -EACCES, then ai.inference admitted), so it is a real observed
+    # negative+positive case on every boot.
+    "[TEST] RISC-V inference-service IPC gate: uncredentialed send to the inference service refused (-EACCES), ai.inference admitted VERIFIED.",
     "Spawning Userspace PID 1 (init) in U-Mode",
     "[PID1] Inter OS userspace init started in Ring 3.",
     "[PID1] Service stop lifecycle contract exercised.",

@@ -748,6 +748,100 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         kprintln!("[TEST] AArch64 SYS_SERVICE_LIST gate (B1/B-2): unprivileged child denied (-EACCES), SystemResource READ admitted VERIFIED.");
     }
 
+    // 26d. Inference-service IPC gate (zero ambient authority, x86_64 parity):
+    //      every application is minted an untargeted IpcSend/INVOKE at launch,
+    //      so without this gate any app could address the declared aid slot
+    //      (service 12) with a plain IPC grant. Deny is proven from the boot
+    //      task holding ONLY the plain IpcSend grant on a synthetic aid-shaped
+    //      task; allow is proven by adding ai.inference (InferenceService
+    //      READ) to the same caller. Both grants are withdrawn and the
+    //      synthetic task reaped afterwards, so the probe leaves the boot task
+    //      and the task table exactly as it found them.
+    {
+        let probe_pid = {
+            let mut sched = task::SCHEDULER.lock();
+            let target_pid = sched.spawn_kernel_task_with_options(
+                "aid_gate_probe_target",
+                aid_gate_probe_idle,
+                capability::CapabilityTable::new(),
+                0,
+                0xFFFF_FFFF,
+            );
+            assert!(target_pid > 0, "aid gate probe: synthetic target spawn failed");
+            // Re-label the idle task as the declared inference service. WHY
+            // the task table and not the registry: the registry only learns a
+            // PID when the aid service starts, and starting it here would
+            // change the boot narrative; the gate classifies on both, and the
+            // task-table disjunct is the one a never-started service can
+            // exercise.
+            if let Some(t) = sched.tasks.iter_mut().find(|t| t.id == target_pid) {
+                t.is_service = true;
+                t.service_id = Some(crate::services::ServiceId::Inference as u8);
+            }
+            target_pid
+        };
+
+        // The boot task is the caller: grant it the plain IPC grant an
+        // ordinary app holds, and nothing else.
+        let ipc_id = {
+            let mut sched = task::SCHEDULER.lock();
+            let curr_idx = sched.current_task_idx;
+            sched.tasks[curr_idx]
+                .cap_table
+                .mint(capability::CapabilityType::IpcSend, capability::Rights::INVOKE, Some(probe_pid))
+        };
+        let deny_res = syscall::sys_dispatch(
+            syscall::SYS_IPC_SEND,
+            probe_pid as u64,
+            0, // msg_type
+            0, // addr: no payload
+            0, // len
+            0,
+        );
+        assert_eq!(
+            deny_res, -13,
+            "SYS_IPC_SEND to the inference service without ai.inference must return -EACCES (got {deny_res})"
+        );
+
+        // Allow: add ai.inference to the same caller. The send must now be
+        // admitted (an empty payload answers 0).
+        let ai_id = {
+            let mut sched = task::SCHEDULER.lock();
+            let curr_idx = sched.current_task_idx;
+            sched.tasks[curr_idx]
+                .cap_table
+                .mint(capability::CapabilityType::InferenceService, capability::Rights::READ, None)
+        };
+        let allow_res = syscall::sys_dispatch(
+            syscall::SYS_IPC_SEND,
+            probe_pid as u64,
+            0, // msg_type
+            0, // addr: no payload
+            0, // len
+            0,
+        );
+        assert_eq!(
+            allow_res, 0,
+            "SYS_IPC_SEND to the inference service with ai.inference must be admitted (got {allow_res})"
+        );
+
+        // Leave the boot task and the task table exactly as this probe found
+        // them: withdraw both grants and reap the synthetic target.
+        {
+            let mut sched = task::SCHEDULER.lock();
+            let curr_idx = sched.current_task_idx;
+            sched.tasks[curr_idx]
+                .cap_table
+                .entries
+                .retain(|c| c.id != ipc_id && c.id != ai_id);
+            if let Some(pos) = sched.tasks.iter().position(|t| t.id == probe_pid) {
+                sched.remove_task_at(pos);
+            }
+        }
+        crate::ipc::IPC_ROUTER.lock().unregister_task(probe_pid);
+        kprintln!("[TEST] AArch64 inference-service IPC gate: uncredentialed send to the inference service refused (-EACCES), ai.inference admitted VERIFIED.");
+    }
+
     // Verify SYS_EXIT_WITH_CODE records exit code
     let exit_res = syscall::sys_dispatch(syscall::SYS_EXIT_WITH_CODE, 0, 0, 0, 0, 0);
     assert_eq!(exit_res, 0);
@@ -3765,6 +3859,18 @@ static SVC_LIST_DENY_RESULT: core::sync::atomic::AtomicI64 =
 fn svc_list_deny_probe() -> ! {
     let r = syscall::sys_dispatch(syscall::SYS_SERVICE_LIST, 0x1000, 512, 0, 0, 0);
     SVC_LIST_DENY_RESULT.store(r, core::sync::atomic::Ordering::SeqCst);
+    loop {
+        task::yield_now();
+    }
+}
+
+// Inference-gate probe target: an idle task the self-test re-labels as the
+// declared inference service for the duration of the probe, then reaps. WHY a
+// synthetic task and not the real aid image: starting the service here would
+// change the boot narrative and leave a running service behind; the gate
+// classifies on the task table's service identity, which a never-started
+// service can exercise just as well.
+fn aid_gate_probe_idle() -> ! {
     loop {
         task::yield_now();
     }
