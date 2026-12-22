@@ -377,18 +377,21 @@ the same separation: `trusted_pq_keys` holds the application-package roots and
 `trusted_update_pq_keys` holds the update, recovery and boot-image roots, so
 an application publisher is not thereby an operating-system publisher. In
 `kernel/src/crypto/signature_envelope.rs`, `policy_for(class)` returns the
-target hybrid policy (`Ed25519` + `MlDsa65`) for all four `ArtifactClass`
-variants, and `supported_algorithms()` now reports `Ed25519`, `MlDsa65` and
-`MlDsa87` — this kernel build can verify the hybrid policy the device asks
-for. `SlhDsa128s` and `EcdsaP256Sha256` are still not implemented in the
-kernel envelope path: `KernelSignatureVerifier` refuses to verify them and
-returns `false`, and the device's own policy does not require them. The
-envelope format can name them — the policy's `allowed` set permits both — but
-a signature under either algorithm is never verified by this build and
-contributes nothing to the admission decision, and a policy that required one
-of them fails closed with no classical fallback
-(`MissingRequiredAlgorithm` when the envelope does not carry it,
-`UnsupportedRequiredAlgorithm` when it does).
+device's enforcement policy for all four `ArtifactClass` variants: the
+**strict** hybrid policy whose required set and allowed set are both exactly
+`{Ed25519, MlDsa65}` — so an envelope that smuggles an extra scheme (an
+unverified `SlhDsa128s`, `EcdsaP256Sha256` or `MlDsa87` entry) is refused
+with `AlgorithmNotPermitted` before any signature work, not ignored. The
+tolerant table remains `target_policy_for`, for host tooling that must read
+artifacts signed under the platform's wider interop set; the enforcement seam
+must not inherit its tolerance. `supported_algorithms()` reports `Ed25519`,
+`MlDsa65` and `MlDsa87` — this kernel build can verify ML-DSA-87 when a
+policy names it, and no current policy does (Section 3.4). `SlhDsa128s` and
+`EcdsaP256Sha256` are still not implemented in the kernel envelope path:
+`KernelSignatureVerifier` refuses to verify them and returns `false`, and the
+device's own policy does not require them. A policy that required one of them
+fails closed with no classical fallback (`MissingRequiredAlgorithm` when the
+envelope does not carry it, `UnsupportedRequiredAlgorithm` when it does).
 
 The device can therefore satisfy the hybrid policy, but only on a device where
 the owner installed **both** roots. Installing those roots is possible today
@@ -464,10 +467,12 @@ public key, and each entry holds a `PqTrustRoot { algorithm, public_key,
 publisher }`. A root stored for ML-DSA-65 is not a root for ML-DSA-87, and a
 signature that names one algorithm is not checked against a key installed for
 the other; the kernel re-checks that the stored bytes hash to the identifier
-they are filed under — at the moment the key is resolved for verification
-(`kernel/src/crypto/signature_envelope.rs`), not when a trust record is
-decoded, so a restored record whose filed identifier does not match its bytes
-is unusable rather than rejected at restore time. A revoked root stops being
+they are filed under — at restore time (`decode_pq_trust_record` in
+`kernel/src/package/revocation.rs` recomputes the identifier and compares it
+in constant time; a misfiled record refuses the whole image, leaving no root
+behind) and again at the moment the key is resolved for verification
+(`kernel/src/crypto/signature_envelope.rs`). A record whose filed identifier
+does not match its bytes can never become a root. A revoked root stops being
 handed out immediately: `pq_trust_root` and `update_pq_trust_root` return
 `None` for a key on the revocation list.
 
@@ -506,9 +511,20 @@ boot. The three kinds this section is about are:
 - **Kind 9 — update publisher trust store.** Owned by the update trust store
   alone (`kernel/src/package/revocation.rs`; the application publisher trust
   store has its own kind and its own magic).
-- **Kind 11 — post-quantum trust roots.** The image opens with the magic
-  `PQT1` and carries both trust domains in one record: the application
-  package roots and the update, recovery and boot-image roots.
+- **Kind 11 — post-quantum trust roots and the admission floor.** The image
+  opens with the magic `PQT2` and carries both trust domains in one record —
+  the application package roots and the update, recovery and boot-image roots
+  — together with the device's durable **admission-policy floor** (one byte:
+  ClassicalOnly or Hybrid). The floor rides in the roots' own record because
+  its only writer is the root-provisioning act: committing them together makes
+  "provisioned" and "floor raised" one fact that cannot half-land, so the
+  OTA/boot admission floor has no crash window. Legacy `PQT1` images (devices
+  provisioned before the floor existed) stay readable: the roots restore
+  exactly as they always did, and the floor their provisioning implies is
+  synthesized — any root in either domain restores a Hybrid floor, and a
+  rootless image synthesizes no floor claim. Kind 12 is the verified-boot
+  *version* floor, a different fact, which is why the admission floor lives
+  here and not in a new or a reused kind.
 - **Kind 12 — verified-boot rollback floor.** The floor used to share kind 9
   with the update publisher trust store, so the two records hid one another at
   every boot: a device with an installed update publisher key lost its
@@ -533,9 +549,9 @@ then admit.
 | Artifact | Where it is verified today | Payload binding | Authority |
 | :--- | :--- | :--- | :--- |
 | native `.rapp` | `kernel/src/package/rapp.rs` | v2-v4: SHA-256 payload digest; v5: SHA-256 digest of the covered package bytes (Section 3.5) | publisher trust store, then signature, then trust; v5 additionally requires Ed25519 **and** ML-DSA-65 over the same covered digest |
-| OTA package | `crates/interos-ota/src/package.rs` (classical manifest check), `kernel/src/ota.rs` (ring-3 staging) | Ed25519 over the signed manifest; hybrid envelope over `SHA-256(manifest.signed_bytes())` | update trust store; the kernel additionally requires Ed25519 **and** ML-DSA-65 under the `Update` policy when the device holds update post-quantum roots or the package carries an `IOSQ` envelope |
+| OTA package | `crates/interos-ota/src/package.rs` (classical manifest check), `kernel/src/ota.rs` (ring-3 staging) | Ed25519 over the signed manifest; hybrid envelope over `SHA-256(manifest.signed_bytes())` | update trust store, gated by the **durable admission floor** (the kind-11 `PQT2` record), consulted unconditionally: a ratcheted or corrupt floor requires a hybrid envelope even when no update post-quantum root is currently trusted; on a never-provisioned device the legacy triggers apply — a trusted (non-revoked) update post-quantum root, or an `IOSQ` envelope on the package. Under the hybrid path the kernel requires Ed25519 **and** ML-DSA-65 under the `Update` policy |
 | OTA metadata | `crates/interos-ota/src/state.rs` | SHA-256 over the record's own bytes, **unkeyed** | **none**: the digest detects a torn write, not a forged record; an attacker who can write the whole disk can forge a record and its digest, which `crates/interos-ota/src/lib.rs` states in the crate's own words |
-| boot image (slot package) | `kernel/src/boot/mod.rs` | SHA-256 over the package manifest; hybrid envelope over `SHA-256(manifest.signed_bytes())` | update trust store; the kernel requires Ed25519 **and** ML-DSA-65 under the `BootImage` policy when the device holds update post-quantum roots or the slot carries an `IOSQ` envelope |
+| boot image (slot package) | `kernel/src/boot/mod.rs` | SHA-256 over the package manifest; hybrid envelope over `SHA-256(manifest.signed_bytes())` | update trust store, gated by the same **durable admission floor** consulted unconditionally: a ratcheted or corrupt floor requires a hybrid envelope even with no trusted update post-quantum root; on a never-provisioned device the legacy triggers apply (a trusted, non-revoked update root, or an `IOSQ` envelope on the slot). Under the hybrid path the kernel requires Ed25519 **and** ML-DSA-65 under the `BootImage` policy |
 | boot image (task images inside the kernel) | `kernel/src/task/images.rs` | compiled into the kernel image | **no authenticity**: nothing in this path checks a signature |
 | recovery artifact | `kernel/src/recovery.rs` | a durable boot-state journal record (`BootRecord`), not a signed artifact | **none — this path verifies no signature at all** |
 | update record | `kernel/src/update.rs` — **reference seam, not production** | `SHA-256(manifest.canonical_bytes())` | **no production verifier**: the `VerifiedUpdate`/`UpdateTransaction` seam (`verify_hybrid_envelope`, `commit`) is `#[cfg(test)]`-gated and never invoked by production code — `kernel/src/update.rs` says so in its own header; no update-record artifact is admitted anywhere today |
@@ -591,7 +607,7 @@ built.
 | 4 | FIPS 205 SLH-DSA-SHA2-128s (long-lived offline roots) | Specified, not implemented; the kernel envelope path refuses to verify it, and a policy that requires it fails closed with no classical fallback |
 | 5 | Versioned hybrid envelope + device-owned policy | **Implemented and tested** (`crates/interos-pqc/src/envelope.rs`, Sections 3, 4) |
 | 6 | Kernel verification seam over the envelope | **Implemented and tested** (`kernel/src/crypto/signature_envelope.rs`; verifies Ed25519, ML-DSA-65 and ML-DSA-87 against the owner-installed roots; refuses to verify SLH-DSA-SHA2-128s and ECDSA-P256-SHA256, and fails closed for a device on which the owner installed no post-quantum root) |
-| 7 | Wire-format migration: RAPP v5, OTA v2, update record v2 | **RAPP v5 implemented and tested** (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`, `tools/interos.py`, `tests/test_rapp_hybrid_envelope_contract.py`; Section 3.5). OTA v2 and update record v2 specified, not implemented. The kernel enforces the hybrid policy on the OTA package (`kernel/src/ota.rs`) and the boot slot package (`kernel/src/boot/mod.rs`) conditionally, through an envelope carried alongside the bytes those formats already carried: the envelope check engages when the device holds an update post-quantum root or the package carries an `IOSQ` trailer, and on a device holding neither the classical-only path remains the admitted path (the staged fleet behaviour). The update record has **no production enforcement**: `kernel/src/update.rs` is a `#[cfg(test)]`-gated reference seam. What is still missing for the OTA package and the update record is a new versioned container format |
+| 7 | Wire-format migration: RAPP v5, OTA v2, update record v2 | **RAPP v5 implemented and tested** (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`, `tools/interos.py`, `tests/test_rapp_hybrid_envelope_contract.py`; Section 3.5). OTA v2 and update record v2 specified, not implemented. The kernel enforces the hybrid policy on the OTA package (`kernel/src/ota.rs`) and the boot slot package (`kernel/src/boot/mod.rs`) through the **durable admission floor** (Section 5.4), consulted unconditionally: a device whose floor is ratcheted — or whose kind-11 record could not be read, which fails closed — requires a hybrid envelope even with no trusted update post-quantum root today. Only a never-provisioned device (Absent floor, nothing ratcheted, no trailing envelope) admits the classical-only path — the staged fleet behaviour — and a provisioned device keeps hybrid-required for life: the ratchet never lowers, so revoking every root does not silently downgrade the device's admission policy. The update record has **no production enforcement**: `kernel/src/update.rs` is a `#[cfg(test)]`-gated reference seam. What is still missing for the OTA package and the update record is a new versioned container format |
 | 8 | TLS 1.3 hybrid key exchange X25519MLKEM768 | **Implemented and tested in the SDK client** (`sdk/rust/interos-std/src/tls/handshake.rs`, `0x11EC` preferred with an `X25519` `0x001D` fallback still offered; see Section 8) |
 | 9 | Boot-chain post-quantum verification (requires a boot component that can be measured) | Specified, not implemented; blocked on the absence of a repository-owned bootloader |
 | 10 | Independent review of the end-to-end path | Not started |
@@ -602,14 +618,15 @@ classical signature they carry today. Stage 7 has now landed for native
 `.rapp` packages, which are the only artifact class whose *format* carries the
 envelope. The OTA package and the boot slot package have moved onto the seam
 without a new format: each carries an `IOSQ` envelope alongside the bytes it
-already carried, and the kernel enforces the hybrid policy on it when the
-device holds the matching post-quantum roots or the package carries the
-envelope (`kernel/src/ota.rs`, `kernel/src/boot/mod.rs`). The update record
-has not moved onto any enforcement: `kernel/src/update.rs` is a
-`#[cfg(test)]`-gated reference seam, and no update-record artifact is admitted
-anywhere today. The recovery artifact has no signature verification path, and
-the OTA metadata record's digest is unkeyed, so no policy can be enforced on
-either of them until a format and a verifier exist for them.
+already carried, and the kernel's enforcement on them is keyed to the durable
+admission floor (Section 5.4), consulted unconditionally — not to the
+accidental presence of roots in RAM (`kernel/src/ota.rs`,
+`kernel/src/boot/mod.rs`). The update record has not moved onto any
+enforcement: `kernel/src/update.rs` is a `#[cfg(test)]`-gated reference seam,
+and no update-record artifact is admitted anywhere today. The recovery
+artifact has no signature verification path, and the OTA metadata record's
+digest is unkeyed, so no policy can be enforced on either of them until a
+format and a verifier exist for them.
 
 ## 8. TLS 1.3 hybrid key exchange
 
@@ -752,7 +769,7 @@ listed here so a reader can see where each implementation is exercised.
 | ML-DSA-44, ML-DSA-65, ML-DSA-87 key generation and signing | Published known-answer vectors: public key, empty-context signature and the signature over the published `context` string | C2SP/Wycheproof `testvectors_v1`, `mldsa_{44,65,87}_sign_seed_test.json` (Apache-2.0, NIST-supplied vectors) | `crates/interos-pqc/tests/mldsa_wycheproof_kat.rs` with the vector bytes in `crates/interos-pqc/tests/fixtures/mldsa_wycheproof_vectors.rs`; the implementation is `crates/interos-pqc/src/mldsa.rs` |
 | ML-DSA-44, ML-DSA-65, ML-DSA-87 verification | Published known-answer vectors: the modified signature that must be refused | C2SP/Wycheproof `testvectors_v1`, `mldsa_{44,65,87}_verify_test.json` (Apache-2.0, NIST-supplied vectors) | `crates/interos-pqc/tests/mldsa_wycheproof_kat.rs`; the modified signature is refused, and so are the published signature under the wrong context and a signature presented over another message |
 | ML-DSA-65 and ML-DSA-87 in the device envelope path | Kernel unit tests over the device-owned policy and the trust domains | first-party implementation, no external source | `kernel/src/crypto/signature_envelope.rs`: `a_hybrid_envelope_verifies_against_installed_roots`, `a_post_quantum_root_does_not_cross_the_trust_domains`, `an_uninstalled_post_quantum_root_is_refused`, `a_revoked_post_quantum_root_is_refused`, and `policy_for_requires_mldsa65_and_refuses_a_bad_post_quantum_signature` (a bad post-quantum signature is refused even when the classical one is good) |
-| Post-quantum trust roots and their persistence | Kernel unit tests over the journal image | first-party implementation, no external source | `kernel/src/package/revocation.rs`: `trusted_pq_keys` for application packages and `trusted_update_pq_keys` for update, recovery and boot-image artifacts, each keyed by the SHA-256 identifier of the public key and each holding a `PqTrustRoot { algorithm, public_key, publisher }`; both domains are journalled together under kind `11` (magic `PQT1`), and the image round-trips (`the_post_quantum_trust_image_round_trips`), a malformed image is refused (`a_malformed_post_quantum_trust_image_is_refused`), and a root of the wrong length is refused (`a_post_quantum_root_of_the_wrong_length_is_refused`) |
+| Post-quantum trust roots and their persistence | Kernel unit tests over the journal image | first-party implementation, no external source | `kernel/src/package/revocation.rs`: `trusted_pq_keys` for application packages and `trusted_update_pq_keys` for update, recovery and boot-image artifacts, each keyed by the SHA-256 identifier of the public key and each holding a `PqTrustRoot { algorithm, public_key, publisher }`; both domains are journalled together under kind `11`, and the current image (magic `PQT2`) carries the device's durable admission floor alongside them. The image round-trips (`the_post_quantum_trust_image_round_trips`), a malformed image is refused (`a_malformed_post_quantum_trust_image_is_refused`), a root of the wrong length is refused (`a_post_quantum_root_of_the_wrong_length_is_refused`), a legacy `PQT1` image restores its roots and synthesizes the floor its provisioning implies, and the floor round-trips, ratchets up and never down (`the_admission_floor_round_trips_through_the_pq_trust_image`, `the_admission_floor_ratchets_up_and_never_down`), update admission follows the floor rather than the raw root map (`update_admission_follows_the_floor_not_the_raw_root_map`), and a trust record filed under the wrong identifier is refused at decode time (`a_trust_record_filed_under_the_wrong_identifier_is_refused_at_restore`) |
 
 The repository reproduces the vector bytes in its own test files and does not
 vendor the ACVP JSON. The `tcId` values above identify the exact upstream test
