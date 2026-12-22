@@ -9862,6 +9862,56 @@ mod tests {
         );
     }
 
+    /// The symmetric hard-link case of the refused-unlink payload ordering.
+    ///
+    /// WHY this is its own test: the hard-link unlink path reclaims the
+    /// backing payload in its own branch (`unlink`'s `hard_links` arm), and
+    /// the regular path's test above does not exercise that branch. When the
+    /// hard link is the last name, the refused commit must still leave the
+    /// payload the last-good container names intact, and the rollback must
+    /// put the hard-link record back.
+    #[test]
+    fn vfs_a_refused_unlink_of_a_device_held_hard_link_preserves_the_backing_payload() {
+        let mut vfs = Vfs::with_spill_store(toggled_container_store());
+        vfs.test_backing_device.set(Some(true));
+        vfs.mkdir("/data");
+        vfs.mkdir("/data/scratch");
+        let path = "/data/scratch/keepme.bin";
+        let link = "/data/scratch/keepme.link";
+        let id = vfs.create_block_backed_file(path);
+        let task_id = TaskId(1501);
+        let caps = stream_caps(task_id);
+        let fd = vfs.allocate_fd(task_id, id, Rights::READ | Rights::WRITE).expect("fd");
+        let payload: Vec<u8> = (0u8..=255).cycle().take(20_000).collect();
+        vfs.write(task_id, &caps, 0, fd, &payload).expect("payload");
+        let name = spill_path_for(path);
+        vfs.link(path, link).expect("the hard link is created");
+        assert_eq!(vfs.publish_commit(), Ok(()), "the device-held tree commits");
+
+        // Drop the primary path so the hard link is the last name: unlinking
+        // it drives nlink to zero and takes the hard-link branch's payload
+        // reclaim with it.
+        assert!(vfs.unlink(path).is_ok(), "the primary path unlinks");
+
+        // Refuse the next container write, then unlink the hard link. The
+        // unlink's commit fails, so it must not have destroyed the payload
+        // the last-good container still names.
+        CONTAINER_WRITE_REFUSED.with(|r| r.set(true));
+        let unlink_result = vfs.unlink(link);
+        CONTAINER_WRITE_REFUSED.with(|r| r.set(false));
+        assert!(unlink_result.is_err(), "the refused commit must fail the hard-link unlink");
+
+        assert_eq!(
+            memory_file_len(&name),
+            Some(payload.len() as u64),
+            "a refused hard-link unlink must not delete the device-held backing payload"
+        );
+        assert!(
+            vfs.lookup(link).is_some(),
+            "the refused unlink must roll the hard-link record back"
+        );
+    }
+
     #[test]
     fn vfs_a_failed_container_write_keeps_the_previous_spilled_payload_intact() {
         // The residual the generation-named spills close. Unlike the encode

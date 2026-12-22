@@ -464,6 +464,15 @@ fn read_metadata_copy(
 /// durable A/B metadata read, slot selection, cryptographic verification,
 /// trial attempt decrement, automatic rollback, and milestone attestation.
 pub fn report_durable_ota_state() {
+    // WHY the floor is reported here and on every boot: it is the switch
+    // that decides whether classical OTA admission is staged or refused, and
+    // an operator diagnosing a refused update needs the device's own answer
+    // in the log, not a guess from the trust store's shape.
+    let floor_token = crate::package::REVOCATION_REGISTRY
+        .lock()
+        .pq_admission_floor_token();
+    crate::serial_println!("[OTA] admission_policy_floor={}", floor_token);
+
     let Some(mut drive) = crate::drivers::ata::ATA_STAGING.lock().take() else {
         crate::serial_println!(
             "[OTA] selected_slot=none version=0 digest=none status=no_device"
@@ -780,20 +789,22 @@ fn admit_package(
         return Err(Ring3OtaError::VersionTooOld);
     }
 
-    // Post-quantum hybrid OTA verification: when the device has an update PQ
-    // trust root installed (or when a trailing IOSQ envelope is attached),
-    // require both classical Ed25519 and post-quantum ML-DSA-65 verification
-    // under the device-owned Update policy; never accept classical-only as a
-    // fallback when PQ update roots are provisioned.
+    // Post-quantum hybrid OTA verification: the device's durable admission
+    // floor is consulted unconditionally -- a ratcheted floor (or one that
+    // could not be read) requires a hybrid envelope even when no update PQ
+    // root is currently trusted -- while trusted (non-revoked) update PQ
+    // roots and a trailing IOSQ envelope engage the same check as the legacy
+    // triggers. Never accept classical-only as a fallback when any of these
+    // is in force.
     let image_end = interos_ota::package::PACKAGE_IMAGE_OFFSET
         .checked_add(manifest.image_len as usize)
         .ok_or(Ring3OtaError::InvalidPackage)?;
-    let has_update_pq_roots = !crate::package::revocation::REVOCATION_REGISTRY
-        .lock()
-        .trusted_update_pq_keys
-        .is_empty();
     let trailing = package.get(image_end..).unwrap_or(&[]);
-    if has_update_pq_roots || !trailing.is_empty() {
+    let require_hybrid_envelope = {
+        let registry = crate::package::revocation::REVOCATION_REGISTRY.lock();
+        registry.requires_hybrid_update_admission() || !trailing.is_empty()
+    };
+    if require_hybrid_envelope {
         let envelope = interos_pqc::SignatureEnvelope::parse(trailing)
             .map_err(|_| Ring3OtaError::InvalidPackage)?;
         let signed_digest = crate::crypto::sha256::Sha256::digest(&manifest.signed_bytes());
@@ -1421,5 +1432,209 @@ pub(crate) mod tests {
 
         assert_eq!(classical_verdict, Err(Ring3OtaError::InvalidPackage));
         assert_eq!(hybrid_verdict, Ok(2));
+    }
+
+    /// An OTA package whose envelope smuggles an extra, unverified scheme is
+    /// refused on the staging path: the two genuinely good signatures do not
+    /// admit the package while a third entry names a scheme the enforced
+    /// policy does not permit.
+    ///
+    /// WHY this is the PQ-05 regression: the generic hybrid policy tolerated
+    /// an extra permitted entry because only the *required* entries are
+    /// verified, so this exact package would have been staged under the old
+    /// `policy_for`. The enforced policy refuses it with
+    /// `AlgorithmNotPermitted`, surfaced here as the staging path's own
+    /// refusal.
+    #[test]
+    fn a_smuggled_extra_signature_entry_is_refused_on_the_ota_path() {
+        let _guard = OTA_TEST_MUTEX.lock();
+        use ed25519_dalek::{Signer, SigningKey};
+        use interos_pqc::{
+            mldsa::{ml_dsa_65_keygen, ml_dsa_65_sign_deterministic},
+            SignatureAlgorithm, SignatureEntry, SignatureEnvelope, ML_DSA_65_SIGNATURE_LEN,
+        };
+        use crate::crypto::signature_envelope::key_id_for_ed25519_key;
+        use crate::package::revocation::{pq_key_id, PqTrustRoot, REVOCATION_REGISTRY};
+
+        let layout = Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        };
+        let mut dev = MemBlockDev::new(64);
+        let ed_seed = [0x8Eu8; 32];
+        let ed_sk = SigningKey::from_bytes(&ed_seed);
+        let ed_pk: [u8; 32] = ed_sk.verifying_key().to_bytes();
+        let ed_key_id = key_id_for_ed25519_key(&ed_pk);
+        let (pq_pk, pq_sk) = ml_dsa_65_keygen(&[0x8Fu8; 32]).expect("keygen");
+        let pq_id = pq_key_id(pq_pk.as_slice());
+
+        {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.trusted_update_keys
+                .insert(ed_pk, alloc::string::String::from("smuggle-ota-ed"));
+            reg.trusted_update_pq_keys.insert(
+                pq_id,
+                PqTrustRoot {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    public_key: pq_pk.as_slice().to_vec(),
+                    publisher: alloc::string::String::from("smuggle-ota-pq"),
+                },
+            );
+        }
+
+        let (classical_only_pkg, _) = signed_pkg(&ed_seed, 2, b"interos-smuggle-kernel");
+        let manifest = PackageManifest::decode(&classical_only_pkg).expect("manifest");
+        let digest = crate::crypto::sha256::Sha256::digest(&manifest.signed_bytes());
+        // A hybrid envelope whose two required signatures are genuinely good,
+        // plus a third SLH-DSA entry that nobody signed.
+        let mut env = SignatureEnvelope {
+            payload_digest: digest,
+            entries: vec![
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::Ed25519,
+                    key_id: ed_key_id,
+                    signature: vec![0u8; 64],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    key_id: pq_id,
+                    signature: vec![0u8; ML_DSA_65_SIGNATURE_LEN],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::SlhDsa128s,
+                    key_id: [0x31u8; 32],
+                    signature: vec![0x5Au8; 64],
+                },
+            ],
+        };
+        let msg = env
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
+        env.entries[0].signature = ed_sk.sign(&msg).to_bytes().to_vec();
+        env.entries[1].signature = ml_dsa_65_sign_deterministic(&pq_sk, &msg, &[])
+            .expect("mldsa65 sign")
+            .as_slice()
+            .to_vec();
+        let mut pkg = classical_only_pkg;
+        pkg.extend_from_slice(
+            &env.to_bytes()
+                .expect("the envelope writes bytes the format allows"),
+        );
+
+        let res = stage_verified_package_on_device(
+            &mut dev,
+            layout,
+            &pkg,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            |k| *k == ed_pk,
+        );
+
+        // WHY the roots are removed before the assertion: a failed assertion
+        // must not leave the device's trust state changed for every test
+        // that runs after this one.
+        {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.trusted_update_keys.remove(&ed_pk);
+            reg.trusted_update_pq_keys.remove(&pq_id);
+        }
+
+        assert_eq!(
+            res,
+            Err(Ring3OtaError::InvalidPackage),
+            "an envelope smuggling an unverified extra scheme must be refused, \
+             not admitted on its two good signatures"
+        );
+    }
+
+    /// The durable admission floor decides OTA admission: an absent floor on
+    /// a fresh device admits classical (staged), a corrupt floor fails
+    /// closed, a ratcheted Hybrid floor refuses classical even with no
+    /// trusted root, and a revoked-only root set does not wrongly engage the
+    /// legacy trigger.
+    #[test]
+    fn the_durable_admission_floor_decides_ota_admission() {
+        let _guard = OTA_TEST_MUTEX.lock();
+        use interos_pqc::{mldsa::ml_dsa_65_keygen, SignatureAlgorithm};
+        use crate::package::revocation::{
+            pq_key_id, PqAdmissionFloor, PqTrustRoot, RevocationReason, REVOCATION_REGISTRY,
+        };
+
+        let layout = Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        };
+        let mut dev = MemBlockDev::new(64);
+        let ed_seed = [0x90u8; 32];
+        let (pkg, ed_pk) = signed_pkg(&ed_seed, 2, b"interos-floor-kernel");
+        let (pq_pk, _) = ml_dsa_65_keygen(&[0x91u8; 32]).expect("keygen");
+        let pq_id = pq_key_id(pq_pk.as_slice());
+
+        let set_floor = |floor: PqAdmissionFloor| {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.pq_admission_floor = floor;
+        };
+
+        // 1. Absent floor, never provisioned: classical admission is staged
+        //    (the seed log says so).
+        set_floor(PqAdmissionFloor::Absent);
+        let fresh = package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == ed_pk);
+
+        // 2. Revoked-only root set: the raw map holds a root, but a revoked
+        //    root must not wrongly engage the gate.
+        {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.trusted_update_pq_keys.insert(
+                pq_id,
+                PqTrustRoot {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    public_key: pq_pk.as_slice().to_vec(),
+                    publisher: alloc::string::String::from("floor-revoked-test"),
+                },
+            );
+            reg.place_key_on_crl(&pq_id, RevocationReason::KeyCompromised, 90, "owner")
+                .expect("the CRL has room");
+        }
+        let revoked_only = package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == ed_pk);
+
+        // 3. Corrupt floor: fail closed.
+        set_floor(PqAdmissionFloor::Corrupt);
+        let corrupt = package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == ed_pk);
+
+        // 4. Ratcheted Hybrid floor with no trusted root: still refuses
+        //    classical -- the device moved to hybrid admission and stays.
+        set_floor(PqAdmissionFloor::Set(interos_pqc::ProtectionLevel::Hybrid));
+        let ratcheted = package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == ed_pk);
+
+        // WHY the cleanup runs before the assertions: a failed assertion must
+        // not leave the device's policy changed for every test after this.
+        set_floor(PqAdmissionFloor::Absent);
+        {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.trusted_update_pq_keys.remove(&pq_id);
+            reg.revoked_keys.remove(&pq_id);
+        }
+
+        assert_eq!(fresh, Ok(2), "an un-provisioned device admits classical OTA (staged)");
+        assert_eq!(
+            revoked_only, Ok(2),
+            "a revoked-only root set must not engage the gate"
+        );
+        assert_eq!(
+            corrupt,
+            Err(Ring3OtaError::InvalidPackage),
+            "a corrupt floor fails closed"
+        );
+        assert_eq!(
+            ratcheted,
+            Err(Ring3OtaError::InvalidPackage),
+            "a ratcheted Hybrid floor refuses classical even with no trusted root"
+        );
     }
 }

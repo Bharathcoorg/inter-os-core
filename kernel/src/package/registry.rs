@@ -188,14 +188,32 @@ fn decode_protection_level(byte: u8) -> Option<interos_pqc::ProtectionLevel> {
 /// would resolve to the squatter while it lived. Refusing the name at this
 /// single install chokepoint (reached by `stage_verified`, `register_verified_apk`
 /// and the dev-bridge commit) closes that for every install path.
+///
+/// WHY the kernel-resident task names are checked as well: the always-running
+/// kernel services (`init`, `acrd`, `storaged`, `displayd`, `keystored`, ...)
+/// and the embedded app images are the task names the kernel itself spawns,
+/// enumerated in exactly one place — `crate::task::images::ALL_USER_IMAGES`,
+/// the spawn-site table. A third-party package installed under one of those
+/// names would be permanently un-uninstallable while its task is resident:
+/// the uninstall path refuses removal of a package whose id names a live
+/// task, and a supervised service task is always live. The guard therefore
+/// DERIVES the reserved names from that table instead of carrying a second
+/// list that could drift from the spawn site, and fails closed on any name
+/// the kernel could ever spawn a task under.
 fn is_first_party_conflict(package_id: &str) -> bool {
     let candidate = package_id.trim();
-    crate::package::FIRST_PARTY_PACKAGES
+    if crate::package::FIRST_PARTY_PACKAGES
         .iter()
         .any(|pkg| {
             pkg.package_id.eq_ignore_ascii_case(candidate)
                 || pkg.process_name.eq_ignore_ascii_case(candidate)
         })
+    {
+        return true;
+    }
+    crate::task::images::ALL_USER_IMAGES
+        .iter()
+        .any(|image| image.name.eq_ignore_ascii_case(candidate))
 }
 
 /// Canonical (sorted, de-duplicated) capability ids of a verified manifest.
@@ -397,8 +415,73 @@ impl PackageRegistry {
         }
     }
 
+    /// Raises the device's minimum-protection floor, ratcheting it upward
+    /// and persisting the result.
+    ///
+    /// Returns `true` when the floor actually moved. A level the current
+    /// floor already satisfies is refused by the ratchet (the floor never
+    /// lowers — only an owner act on the provisioning channel could, and no
+    /// such act exists yet), and the return reports that too.
+    ///
+    /// WHY a failed persist keeps the RAM ratchet: the caller raises this
+    /// floor because the owner's provisioning act already committed a
+    /// post-quantum trust root durably (journal kind 11), and a journal
+    /// failure here must not make the device enforce less than that act
+    /// signalled. The floor is re-asserted from the provisioned root at the
+    /// next boot ([`Self::reassert_provisioned_floor`]), so the window in
+    /// which the floor lives only in RAM is bounded by one boot.
+    pub fn raise_minimum_protection(&mut self, level: interos_pqc::ProtectionLevel) -> bool {
+        let previous = self.minimum_protection;
+        self.set_minimum_protection(level);
+        if self.minimum_protection == previous {
+            return false;
+        }
+        if self.persist().is_err() {
+            crate::serial_println!(
+                "[PACKAGE] minimum protection floor raised in memory but the journal commit failed; the floor is re-asserted from the provisioned root at the next boot."
+            );
+        }
+        true
+    }
+
     pub const fn minimum_protection(&self) -> interos_pqc::ProtectionLevel {
         self.minimum_protection
+    }
+
+    /// Re-asserts the Hybrid floor on a device that holds a provisioned
+    /// post-quantum root. Called once per boot from the kernel's boot
+    /// sequence, after the revocation registry and this registry have both
+    /// been seeded -- never from [`Self::seed`] itself, so the seed path
+    /// stays a pure restore.
+    ///
+    /// WHY this runs at boot: the floor is raised by the same owner act that
+    /// provisions the root, but the two are committed to different journal
+    /// records (the root to kind 11, the floor to this registry's record),
+    /// and a power loss between the two commits would leave a provisioned
+    /// device with a classical floor. A device provisioned before the floor
+    /// existed is in the same state: its durable roots say "provisioned"
+    /// while its registry record still reads ClassicalOnly. The durable root
+    /// is the evidence that the owner's act happened, so the boot re-raises
+    /// the floor from it. The ratchet makes this idempotent: a device whose
+    /// floor already reads Hybrid changes nothing.
+    ///
+    /// WHY the raw maps are consulted here and not [`Self::has_trusted_update_pq_root`]:
+    /// the question is "was this device provisioned", and a root the owner
+    /// later revoked was still provisioned. The floor is a ratchet; a
+    /// revocation does not lower it.
+    pub fn reassert_provisioned_floor(&mut self) {
+        let provisioned = {
+            let crl = crate::package::REVOCATION_REGISTRY.lock();
+            !crl.trusted_pq_keys.is_empty() || !crl.trusted_update_pq_keys.is_empty()
+        };
+        if !provisioned {
+            return;
+        }
+        if self.raise_minimum_protection(interos_pqc::ProtectionLevel::Hybrid) {
+            crate::serial_println!(
+                "[PACKAGE] minimum protection floor raised to Hybrid: a post-quantum trust root is provisioned on this device."
+            );
+        }
     }
 
     /// Allocates a durable, collision-free Android application UID in range 10000..19999.
@@ -2681,6 +2764,67 @@ mod tests {
         assert_eq!(registry.stage_verified(&rapp_v2_other_signer).unwrap_err(), RegistryRefusal::SignerMismatch);
     }
 
+    /// A third-party package must not install under any name the kernel
+    /// itself spawns a task under.
+    ///
+    /// WHY the reserved set is derived from the spawn-site table: the
+    /// uninstall path refuses to remove a package whose id names a live task,
+    /// and the always-running kernel services (`init`, `acrd`, and the
+    /// supervised system daemons) are always live, so a squatter installed
+    /// under one of those names could never be uninstalled. The guard in
+    /// `is_first_party_conflict` reads `ALL_USER_IMAGES` directly, so this
+    /// test iterates the same table: a name added to the spawn site is
+    /// covered by the guard and by this test without anyone having to
+    /// remember a second list.
+    #[test]
+    fn stage_verified_refuses_every_kernel_resident_task_name() {
+        let signer = [0x94u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+
+        for image in crate::task::images::ALL_USER_IMAGES {
+            assert_eq!(
+                registry
+                    .stage_verified(&manifest_for(image.name, signer))
+                    .unwrap_err(),
+                RegistryRefusal::FirstPartyConflict,
+                "a third-party package may not install under the kernel-resident task name '{}'",
+                image.name
+            );
+        }
+
+        // Near-miss third-party ids still install: the guard is exact
+        // (case-folded, trimmed) identity, not a prefix or substring match.
+        for id in ["storagedx", "xinit", "launcherX", "acrd2", "com.example.storaged"] {
+            registry
+                .stage_verified(&manifest_for(id, signer))
+                .unwrap_or_else(|err| {
+                    panic!("'{id}' is not a kernel-resident name and must install: {err:?}")
+                });
+        }
+    }
+
+    /// The APK registration chokepoint refuses the same reserved names.
+    #[test]
+    fn register_verified_apk_refuses_kernel_resident_task_names() {
+        let signer = [0x95u8; 32];
+        crate::package::REVOCATION_REGISTRY
+            .lock()
+            .grant_trust_root(signer, "apk-squatter-test")
+            .expect("the trust store has room");
+
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+        assert_eq!(
+            registry
+                .register_verified_apk("storaged", (1, 0, 0), 1, 0, 0, [0x44u8; 32], signer)
+                .unwrap_err(),
+            RegistryRefusal::FirstPartyConflict
+        );
+
+        crate::package::REVOCATION_REGISTRY.lock().trusted_keys.remove(&signer);
+    }
+
     #[test]
     fn stage_verified_allocates_non_colliding_uid_after_uninstall() {
         let signer = [0x93u8; 32];
@@ -2921,6 +3065,165 @@ mod tests {
         let mut bad_reg2 = PackageRegistry::new();
         assert!(!bad_reg2.restore_from_image(&bad_entry));
         assert_eq!(bad_reg2.entries.len(), 0);
+    }
+
+    /// The staged-fleet story end to end: a device with no floor admits a
+    /// classical v2 first install, provisioning raises the floor, and the
+    /// same first install is then refused -- and the floor cannot be walked
+    /// back down.
+    ///
+    /// WHY this is the test the floor exists for: the per-package downgrade
+    /// checks have always been in place, but nothing in production ever
+    /// raised the floor they compare against, so a fully PQ-provisioned
+    /// device still first-installed classical-only packages for any new id.
+    #[test]
+    fn a_raised_floor_refuses_a_classical_v2_first_install_and_cannot_be_lowered() {
+        let signer = [0xA7u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+        assert_eq!(
+            registry.minimum_protection(),
+            interos_pqc::ProtectionLevel::ClassicalOnly,
+            "an un-provisioned device starts at the classical floor"
+        );
+
+        // Pre-provisioning: a classical v2 first install is admitted (staged).
+        registry
+            .stage_verified(&manifest_for("com.example.staged_fleet", signer))
+            .expect("classical stages under the ClassicalOnly floor");
+
+        // Provisioning: the floor ratchets to Hybrid.
+        assert!(
+            registry.raise_minimum_protection(interos_pqc::ProtectionLevel::Hybrid),
+            "raising the floor from ClassicalOnly must report the move"
+        );
+        assert_eq!(registry.minimum_protection(), interos_pqc::ProtectionLevel::Hybrid);
+
+        // Post-provisioning: the same kind of first install is refused.
+        assert_eq!(
+            registry
+                .stage_verified(&manifest_for("com.example.classical_first_install", signer))
+                .unwrap_err(),
+            RegistryRefusal::ProtectionDowngrade
+        );
+        // A hybrid package still installs.
+        let mut hybrid = manifest_for("com.example.hybrid_first_install", signer);
+        hybrid.protection = interos_pqc::ProtectionLevel::Hybrid;
+        registry.stage_verified(&hybrid).expect("hybrid satisfies the raised floor");
+
+        // The floor is a ratchet: a lower level is refused, and re-raising
+        // to the level already in force reports no move.
+        registry.set_minimum_protection(interos_pqc::ProtectionLevel::ClassicalOnly);
+        assert_eq!(
+            registry.minimum_protection(),
+            interos_pqc::ProtectionLevel::Hybrid,
+            "the floor must not lower once raised"
+        );
+        assert!(!registry.raise_minimum_protection(interos_pqc::ProtectionLevel::Hybrid));
+    }
+
+    /// The floor raised by [`PackageRegistry::raise_minimum_protection`]
+    /// survives the registry image round trip, and the restored registry
+    /// still refuses the classical first install.
+    #[test]
+    fn the_raised_floor_survives_a_registry_image_round_trip() {
+        let signer = [0xA8u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+        registry
+            .stage_verified(&manifest_for("com.example.floor_holder", signer))
+            .expect("the record that makes the image restorable stages");
+        assert!(registry.raise_minimum_protection(interos_pqc::ProtectionLevel::Hybrid));
+
+        let mut buf = [0u8; 8192];
+        let len = registry.encode(&mut buf).expect("the registry must encode");
+        let mut rebooted = PackageRegistry::new();
+        rebooted.persist_mode.set(1);
+        assert!(rebooted.restore_from_image(&buf[..len]), "the image must restore");
+        assert_eq!(
+            rebooted.minimum_protection(),
+            interos_pqc::ProtectionLevel::Hybrid,
+            "the floor must come back from the image"
+        );
+        assert_eq!(
+            rebooted
+                .stage_verified(&manifest_for("com.example.classical_after_reboot", signer))
+                .unwrap_err(),
+            RegistryRefusal::ProtectionDowngrade
+        );
+    }
+
+    /// A journal failure while raising the floor keeps the ratchet in memory:
+    /// the owner's provisioning act already committed the root durably, and
+    /// the device must not enforce less than that act signalled. The floor is
+    /// re-asserted from the provisioned root at the next boot.
+    #[test]
+    fn a_failed_floor_persist_keeps_the_ratchet_in_memory() {
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(2); // every persist fails
+        assert!(registry.raise_minimum_protection(interos_pqc::ProtectionLevel::Hybrid));
+        assert_eq!(
+            registry.minimum_protection(),
+            interos_pqc::ProtectionLevel::Hybrid,
+            "a failed journal commit must not roll the ratchet back out of memory"
+        );
+    }
+
+    /// The boot-time re-assert raises the Hybrid floor on a device whose
+    /// trust store holds a provisioned post-quantum root: the crash window
+    /// between the kind-11 root commit and the registry floor commit closes
+    /// at the next boot, and a device provisioned before the floor existed
+    /// converges on the same boot, because the durable root is the evidence
+    /// the owner's act happened.
+    #[test]
+    fn the_boot_reassert_raises_the_floor_from_a_provisioned_pq_root() {
+        // WHY the OTA mutex: the test reads and writes the global trust
+        // store, and the OTA admission tests read the same state. The grant
+        // is temporary and the cleanup runs before the assertions that could
+        // fail, so a failure here cannot poison later tests.
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        use interos_pqc::{mldsa::ml_dsa_65_keygen, SignatureAlgorithm};
+        let (pq_pk, _) = ml_dsa_65_keygen(&[0xA9u8; 32]).expect("ML-DSA-65 key generation");
+        let pq_key_id = {
+            use crate::package::revocation::pq_key_id;
+            pq_key_id(pq_pk.as_slice())
+        };
+
+        {
+            let mut reg = crate::package::revocation::REVOCATION_REGISTRY.lock();
+            reg.grant_pq_trust_root(true, SignatureAlgorithm::MlDsa65, pq_pk.as_slice(), "floor-reassert-test")
+                .expect("the post-quantum trust store has room");
+        }
+
+        let mut registry = PackageRegistry::new();
+        registry.seed_with_status(RegistryRestoreStatus::Absent);
+        // WHY the re-assert is called explicitly: the boot sequence calls it
+        // after seeding (see `kernel/src/main.rs`); `seed` itself stays a
+        // pure restore.
+        registry.reassert_provisioned_floor();
+        let floor = registry.minimum_protection();
+
+        {
+            let mut reg = crate::package::revocation::REVOCATION_REGISTRY.lock();
+            reg.trusted_update_pq_keys.remove(&pq_key_id);
+        }
+
+        assert_eq!(
+            floor,
+            interos_pqc::ProtectionLevel::Hybrid,
+            "a device with a provisioned post-quantum root must not boot with a classical floor"
+        );
+
+        // And the control: a device with no provisioned root keeps its
+        // classical floor -- the re-assert grants nothing on its own.
+        let mut unprovisioned = PackageRegistry::new();
+        unprovisioned.seed_with_status(RegistryRestoreStatus::Absent);
+        unprovisioned.reassert_provisioned_floor();
+        assert_eq!(
+            unprovisioned.minimum_protection(),
+            interos_pqc::ProtectionLevel::ClassicalOnly,
+            "an un-provisioned device must keep the classical floor"
+        );
     }
 
     #[test]

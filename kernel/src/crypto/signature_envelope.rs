@@ -112,8 +112,28 @@ pub fn target_policy_for(class: ArtifactClass) -> SignaturePolicy {
 /// no post-quantum trust root installed: the signature then has no key the
 /// device trusts, and the envelope is refused rather than accepted on its
 /// classical signature alone.
+///
+/// WHY THIS POLICY IS STRICT WHERE [`target_policy_for`] IS TOLERANT: the
+/// enforced policy permits exactly the algorithms it requires, so an envelope
+/// that smuggles in an extra scheme is refused (`AlgorithmNotPermitted`)
+/// rather than ignored. An ignored entry is an entry whose signature was never
+/// verified and whose key was never resolved, and tolerating one would let an
+/// artifact carry an unverified scheme past a check that claims to be hybrid.
+/// The generic hybrid policy deliberately permits several algorithms so that
+/// an envelope naming one of them is not refused merely for naming it; that
+/// tolerance exists for host tooling that has to read artifacts signed under
+/// the platform's wider interop set ([`target_policy_for`]), and the
+/// enforcement seam never inherits it.
 pub fn policy_for(class: ArtifactClass) -> SignaturePolicy {
-    target_policy_for(class)
+    match class {
+        ArtifactClass::Package
+        | ArtifactClass::Update
+        | ArtifactClass::Recovery
+        | ArtifactClass::BootImage => SignaturePolicy::new(
+            &[SignatureAlgorithm::Ed25519, SignatureAlgorithm::MlDsa65],
+            &[SignatureAlgorithm::Ed25519, SignatureAlgorithm::MlDsa65],
+        ),
+    }
 }
 
 /// Returns the device-owned [`SignaturePolicy`] enforced for a native `.rapp`
@@ -636,10 +656,119 @@ mod tests {
         registry.trusted_pq_keys.remove(&pq_key_id);
     }
 
+    /// An envelope that smuggles an extra scheme is refused, not ignored: the
+    /// enforced policy permits exactly the algorithms it requires.
+    ///
+    /// WHY this is the case the strict policy exists for: the generic hybrid
+    /// table tolerates an envelope that names an extra permitted algorithm,
+    /// because only the *required* entries are verified. An OTA or boot
+    /// envelope carrying an additional SLH-DSA entry signed by nobody would
+    /// therefore have been admitted under the tolerant table -- the extra
+    /// entry's signature was never checked and its key was never resolved.
+    /// The enforced policy (`policy_for`) refuses it with
+    /// `AlgorithmNotPermitted`; the control half pins that the tolerance now
+    /// lives only in `target_policy_for`, and that the two real signatures in
+    /// the smuggled envelope are genuinely good (otherwise the refusal could
+    /// be passing for the wrong reason).
+    #[test]
+    fn an_envelope_that_smuggles_an_extra_scheme_is_refused_not_ignored() {
+        let (signing_key, pubkey, ed_key_id) = test_signing_key(0x81);
+        let (pq_secret, pq_key_id) = test_pq_key(0x82);
+        let pq_public = {
+            let (public_key, _) = ml_dsa_65_keygen(&[0x82u8; 32]).expect("ML-DSA-65 key generation succeeds");
+            public_key.as_slice().to_vec()
+        };
+        let digest = [0x9Du8; DIGEST_LEN];
+
+        // A hybrid envelope with both required signatures genuinely good, plus
+        // a third entry naming SLH-DSA with a placeholder signature nobody
+        // produced: the entry the enforced policy must refuse to ignore.
+        let mut envelope = SignatureEnvelope {
+            payload_digest: digest,
+            entries: vec![
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::Ed25519,
+                    key_id: ed_key_id,
+                    signature: vec![0u8; SIGNATURE_LEN],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    key_id: pq_key_id,
+                    signature: vec![0u8; ML_DSA_65_SIGNATURE_LEN],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::SlhDsa128s,
+                    key_id: [0x77u8; KEY_ID_LEN],
+                    signature: vec![0x55u8; 64],
+                },
+            ],
+        };
+        let message = envelope
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
+        envelope.entries[0].signature = signing_key.sign(&message).to_bytes().to_vec();
+        let pq_signature = ml_dsa_65_sign_deterministic(&pq_secret, &message, &[])
+            .expect("ML-DSA-65 signing succeeds");
+        envelope.entries[1].signature = pq_signature.as_slice().to_vec();
+
+        // The enforced policy refuses the smuggled entry for every class, and
+        // refuses it before any signature work: no roots are installed here,
+        // and the refusal must not depend on them.
+        for class in [
+            ArtifactClass::Package,
+            ArtifactClass::Update,
+            ArtifactClass::Recovery,
+            ArtifactClass::BootImage,
+        ] {
+            assert_eq!(
+                verify_envelope(class, &envelope, &digest),
+                Err(VerificationError::Policy(SignatureError::AlgorithmNotPermitted)),
+                "the enforced policy for {class:?} must refuse an unverified extra entry"
+            );
+        }
+
+        // The control: under the *generic* table the same envelope is admitted
+        // (the extra entry is permitted and never verified), which is exactly
+        // the tolerance the enforcement seam no longer inherits. The two real
+        // signatures verify, so this also proves the refusal above was about
+        // the smuggled entry and not about bad signatures.
+        //
+        // WHY the control runs in the package domain: the update-domain maps
+        // are admission-relevant state other tests read, and this control
+        // only needs to show the generic table's tolerance -- the package
+        // domain carries it identically and keeps this test off the update
+        // state's serialization.
+        {
+            let mut registry = REVOCATION_REGISTRY.lock();
+            registry
+                .trusted_keys
+                .insert(pubkey, String::from("smuggle-pkg-publisher"));
+            registry
+                .grant_pq_trust_root(false, SignatureAlgorithm::MlDsa65, &pq_public, "smuggle-pkg-publisher")
+                .expect("the post-quantum trust store has room");
+        }
+        let generic = target_policy_for(ArtifactClass::Package);
+        let verifier = KernelSignatureVerifier::new(ArtifactClass::Package);
+        assert!(
+            generic.verify(&envelope, &digest, &verifier).is_ok(),
+            "the generic target table tolerates the extra entry; the enforcement seam must not"
+        );
+
+        let mut registry = REVOCATION_REGISTRY.lock();
+        registry.trusted_keys.remove(&pubkey);
+        registry.trusted_pq_keys.remove(&pq_key_id);
+    }
+
     /// A post-quantum root installed for one trust domain does not serve the
     /// other.
     #[test]
     fn a_post_quantum_root_does_not_cross_the_trust_domains() {
+        // WHY the OTA mutex: this test transiently installs an update-domain
+        // post-quantum root in the global registry, and the update-domain
+        // trust state is admission-relevant state the OTA and boot tests
+        // read. The two must not overlap, or an admission test could observe
+        // a root this test has not finished removing.
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
         let (signing_key, pubkey, ed_key_id) = test_signing_key(0x73);
         let (pq_secret, pq_key_id) = test_pq_key(0x74);
         let digest = [0x6Bu8; DIGEST_LEN];

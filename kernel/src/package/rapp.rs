@@ -1710,4 +1710,227 @@ mod tests {
             .copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(parse_rapp(&oversized).unwrap_err(), RappError::PayloadOverflow);
     }
+
+    /// Builds a genuinely hybrid-signed v5 container: real Ed25519 and real
+    /// ML-DSA-65 signatures over the one envelope message, the envelope's
+    /// digest being the covered-package digest. Mirrors the production
+    /// tool's construction (`tools/interos.py`, `build_rapp_v5_container`)
+    /// and the signing order the kernel test keys follow: the signature
+    /// lengths are fixed before the message is computed, and the signatures
+    /// are filled in once the message is final.
+    ///
+    /// Returns the container, the Ed25519 publisher key, and the ML-DSA-65
+    /// public key the device has to install.
+    fn build_hybrid_v5_container(
+        package_id: &str,
+        caps: &[u16],
+        payload: &[u8],
+        seed: u8,
+        pq_seed: u8,
+    ) -> (Vec<u8>, [u8; 32], alloc::vec::Vec<u8>) {
+        use ed25519_dalek::Signer;
+        use interos_pqc::{
+            mldsa::{ml_dsa_65_keygen, ml_dsa_65_sign_deterministic},
+            SignatureAlgorithm, SignatureEntry, ENVELOPE_HEADER_LEN, ML_DSA_65_SIGNATURE_LEN,
+        };
+        use crate::crypto::signature_envelope::key_id_for_ed25519_key;
+        use crate::package::revocation::pq_key_id;
+
+        let signing_key = SigningKey::from_bytes(&[seed; 32]);
+        let pub_key = signing_key.verifying_key().to_bytes();
+        let (pq_pk, pq_sk) = ml_dsa_65_keygen(&[pq_seed; 32]).expect("ML-DSA-65 key generation");
+        let ed_key_id = key_id_for_ed25519_key(&pub_key);
+        let mldsa_key_id = pq_key_id(pq_pk.as_slice());
+
+        // The envelope length is fixed before signing: the signed message
+        // carries every entry's signature length, and the container header
+        // declares the trailer length before the covered digest is computed.
+        let envelope_len = ENVELOPE_HEADER_LEN
+            + (2 + 32 + 2 + 64)
+            + (2 + 32 + 2 + ML_DSA_65_SIGNATURE_LEN);
+        let (mut container, package_digest) = build_rapp_v5_prefix(
+            package_id,
+            &pub_key,
+            (1, 0, 0),
+            RappArch::X86_64,
+            caps,
+            &[],
+            &[],
+            payload,
+            envelope_len,
+        );
+        container[RAPP_V5_PACKAGE_DIGEST_OFFSET
+            ..RAPP_V5_PACKAGE_DIGEST_OFFSET + RAPP_V5_PACKAGE_DIGEST_LEN]
+            .copy_from_slice(&package_digest);
+
+        let mut envelope = SignatureEnvelope {
+            payload_digest: package_digest,
+            entries: alloc::vec![
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::Ed25519,
+                    key_id: ed_key_id,
+                    signature: alloc::vec![0u8; 64],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    key_id: mldsa_key_id,
+                    signature: alloc::vec![0u8; ML_DSA_65_SIGNATURE_LEN],
+                },
+            ],
+        };
+        let message = envelope
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
+        envelope.entries[0].signature = signing_key.sign(&message).to_bytes().to_vec();
+        envelope.entries[1].signature = ml_dsa_65_sign_deterministic(&pq_sk, &message, &[])
+            .expect("ML-DSA-65 signing")
+            .as_slice()
+            .to_vec();
+        let envelope_bytes = envelope.to_bytes().expect("the envelope writes bytes the format allows");
+        assert_eq!(
+            envelope_bytes.len(),
+            envelope_len,
+            "the envelope is exactly the length the header declares"
+        );
+        container.extend_from_slice(&envelope_bytes);
+        (container, pub_key, pq_pk.as_slice().to_vec())
+    }
+
+    /// Installs the v5 test's roots: the Ed25519 publisher in the package
+    /// trust store and the ML-DSA-65 public key in the package post-quantum
+    /// trust store. Returns nothing; the caller removes both by key.
+    fn install_v5_test_roots(pub_key: &[u8; 32], pq_pk: &[u8], publisher: &str) {
+        use interos_pqc::SignatureAlgorithm;
+        let mut reg = REVOCATION_REGISTRY.lock();
+        reg.grant_trust_root(*pub_key, publisher).expect("the trust store has room");
+        reg.grant_pq_trust_root(false, SignatureAlgorithm::MlDsa65, pq_pk, publisher)
+            .expect("the post-quantum trust store has room");
+    }
+
+    fn remove_v5_test_roots(pub_key: &[u8; 32], pq_pk: &[u8]) {
+        use crate::package::revocation::pq_key_id;
+        let mut reg = REVOCATION_REGISTRY.lock();
+        reg.trusted_keys.remove(pub_key);
+        reg.trusted_pq_keys.remove(&pq_key_id(pq_pk));
+    }
+
+    /// The production v5 integration, positively: a container genuinely
+    /// signed with Ed25519 and ML-DSA-65 against owner-installed roots is
+    /// admitted, and the device reports the hybrid protection its envelope's
+    /// required set established.
+    ///
+    /// WHY this test exists beside the component tests: the digest-field
+    /// skip, the envelope parse, the bound-classical-key verification and
+    /// the trust-store lookup are each exercised in isolation elsewhere, but
+    /// no kernel test drove `parse_rapp` through the whole production
+    /// integration with genuinely signed bytes. A flipped capability byte --
+    /// a byte the envelope covers -- must be refused as a package-digest
+    /// mismatch, which is the covered-digest check doing its job on the
+    /// integration path.
+    #[test]
+    fn parse_rapp_admits_a_genuinely_hybrid_signed_v5_container() {
+        let payload = b"v5-hybrid-payload!!!";
+        let (container, pub_key, pq_pk) =
+            build_hybrid_v5_container("org.interos.v5_hybrid_ok", &[1], payload, 81, 82);
+
+        install_v5_test_roots(&pub_key, &pq_pk, "v5-hybrid-publisher");
+        let manifest = parse_rapp(&container)
+            .expect("a genuinely hybrid-signed v5 container against installed roots must parse");
+        // WHY the roots are removed before the assertions: a failed assertion
+        // must not leave the device's trust state changed for every test that
+        // runs after this one.
+        remove_v5_test_roots(&pub_key, &pq_pk);
+
+        assert_eq!(manifest.format_version, RAPP_FORMAT_VERSION_V5);
+        assert_eq!(manifest.package_id, "org.interos.v5_hybrid_ok");
+        assert_eq!(manifest.publisher_key, pub_key);
+        assert_eq!(
+            manifest.protection,
+            ProtectionLevel::Hybrid,
+            "the device reports the protection its envelope's required set established"
+        );
+        assert_eq!(
+            manifest.payload_digest,
+            crate::crypto::Sha256::digest(payload),
+            "the payload digest the container names is the payload's digest"
+        );
+        assert_eq!(
+            manifest.signature, [0u8; 64],
+            "the v5 signatures live in the envelope, not in the header field"
+        );
+
+        // A flipped capability byte changes the covered-package digest, so
+        // the container is refused before the envelope is consulted.
+        let mut tampered = container.clone();
+        tampered[RAPP_V5_HEADER_SIZE] ^= 0xFF;
+        assert_eq!(
+            parse_rapp(&tampered).unwrap_err(),
+            RappError::PackageDigestMismatch,
+            "an edited capability byte is an edit to the covered package"
+        );
+    }
+
+    /// The v5 verification order: the revocation list is consulted before
+    /// the envelope, and the envelope is verified before the trust store.
+    ///
+    /// WHY each half is pinned with a container that the LATER check would
+    /// also refuse: a revoked package with a broken envelope must report the
+    /// revocation (the envelope fault would mask it if the envelope were
+    /// parsed first), and an untrusted publisher with a broken post-quantum
+    /// signature must report the envelope fault (the trust fault would mask
+    /// it if the trust store were consulted first).
+    #[test]
+    fn parse_rapp_v5_checks_revocation_before_the_envelope_and_trust_after_it() {
+        use interos_pqc::ML_DSA_65_SIGNATURE_LEN;
+        let payload = b"v5-order-payload!!";
+        let (container, pub_key, pq_pk) =
+            build_hybrid_v5_container("org.interos.v5_order", &[1], payload, 83, 84);
+
+        // Case A: a revoked package is refused before its envelope is parsed.
+        // The envelope's ML-DSA-65 signature is broken here, so an envelope-
+        // first order would report EnvelopeRejected instead.
+        {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.grant_trust_root(pub_key, "v5-order-publisher").unwrap();
+            reg.grant_pq_trust_root(false, interos_pqc::SignatureAlgorithm::MlDsa65, &pq_pk, "v5-order-publisher")
+                .unwrap();
+            reg.place_package_on_crl("org.interos.v5_order", RevocationReason::MaliciousBehavior, 1, "owner")
+                .unwrap();
+        }
+        let mut broken_pq = container.clone();
+        broken_pq[container.len() - ML_DSA_65_SIGNATURE_LEN + 10] ^= 0xFF;
+        assert_eq!(
+            parse_rapp(&broken_pq).unwrap_err(),
+            RappError::PackageRevoked,
+            "the revocation list must be consulted before the envelope"
+        );
+        {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.revoked_packages.remove("org.interos.v5_order");
+        }
+
+        // Case B: the publisher is not installed and the post-quantum
+        // signature is broken -- the envelope fault must be reported, not the
+        // trust fault. Case A's installation is still in place, so withdraw
+        // the publisher's trust root; the post-quantum root stays.
+        REVOCATION_REGISTRY.lock().trusted_keys.remove(&pub_key);
+        let mut broken_pq = container.clone();
+        broken_pq[container.len() - ML_DSA_65_SIGNATURE_LEN + 10] ^= 0xFF;
+        assert!(
+            matches!(
+                parse_rapp(&broken_pq).unwrap_err(),
+                RappError::EnvelopeRejected(_)
+            ),
+            "the envelope must be verified before the trust store is consulted"
+        );
+
+        // Case C: the envelope is genuine and the publisher is not installed
+        // -- the envelope verifies and the trust store refuses.
+        assert_eq!(
+            parse_rapp(&container).unwrap_err(),
+            RappError::PublisherUntrusted
+        );
+
+        remove_v5_test_roots(&pub_key, &pq_pk);
+    }
 }

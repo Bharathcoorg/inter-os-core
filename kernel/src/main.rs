@@ -414,6 +414,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     kernel::package::PACKAGE_BLOB_STORE.lock().restore();
     kernel::package::PACKAGE_REGISTRY.lock().seed();
+    // WHY the floor re-assert runs here, after both seeds: a device is
+    // provisioned when the owner installs a post-quantum root (journal kind
+    // 11), and the package protection floor that act raises lives in the
+    // registry's own record. A power loss between the two commits -- or a
+    // device provisioned before the floor existed -- would otherwise leave a
+    // provisioned device admitting classical packages. The revocation
+    // registry is seeded above (kernel::package::REVOCATION_REGISTRY.seed()),
+    // so the durable roots are already in RAM, and the ratchet makes this
+    // idempotent. The lock order (registry, then revocation) matches the
+    // install path, and this runs single-threaded during boot.
+    kernel::package::PACKAGE_REGISTRY.lock().reassert_provisioned_floor();
     // WHY reconcile runs here, after the seed: an APK update commits the Active
     // registry record (kind 1) before the payload (kind 5), so a power loss in
     // that window leaves an Active record the store cannot match. This pass

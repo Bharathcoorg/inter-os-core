@@ -1979,8 +1979,14 @@ fn handle_rapp_command(s: &str) -> bool {
 
     #[cfg(feature = "debug-control-plane")]
     if verb.eq_ignore_ascii_case("PQ_TRUST_COMMIT") {
-        let mut transfer = PQ_TRUST_TRANSFER.lock();
-        let Some(state) = transfer.take() else {
+        // WHY the transfer lock is scoped to the take: the floor raise below
+        // acquires other kernel locks, and a provisioning act should hold no
+        // lock it does not need across them.
+        let state = {
+            let mut transfer = PQ_TRUST_TRANSFER.lock();
+            transfer.take()
+        };
+        let Some(state) = state else {
             serial_println!("[PQ_HOST] REJECT no transfer");
             return true;
         };
@@ -1989,11 +1995,18 @@ fn handle_rapp_command(s: &str) -> bool {
             return true;
         }
         let key_id = crate::package::revocation::pq_key_id(&state.bytes);
-        let mut registry = crate::package::REVOCATION_REGISTRY.lock();
-        let result = if state.update_domain {
-            registry.trust_update_pq_key(state.algorithm, &state.bytes, &state.publisher)
-        } else {
-            registry.trust_pq_key(state.algorithm, &state.bytes, &state.publisher)
+        // WHY the revocation registry lock is scoped to the trust install:
+        // the floor raise below takes the package registry lock, and every
+        // other path takes the revocation registry *under* the package
+        // registry lock. Holding both here would invert that order and could
+        // deadlock against a concurrent install.
+        let result = {
+            let mut registry = crate::package::REVOCATION_REGISTRY.lock();
+            if state.update_domain {
+                registry.trust_update_pq_key(state.algorithm, &state.bytes, &state.publisher)
+            } else {
+                registry.trust_pq_key(state.algorithm, &state.bytes, &state.publisher)
+            }
         };
         match result {
             Ok(()) => {
@@ -2008,6 +2021,25 @@ fn handle_rapp_command(s: &str) -> bool {
                     state.algorithm.name(),
                     state.publisher,
                     core::str::from_utf8(&hex).unwrap_or("invalid")
+                );
+                // WHY provisioning raises the floors: the owner's act of
+                // installing a post-quantum root is the device's signal that
+                // admission moves to hybrid. The OTA/boot admission floor
+                // ratcheted inside the trust install and committed with the
+                // roots in the same journal record; the package floor
+                // (registry) ratchets and persists here. Both refuse to
+                // lower: a failed registry persist keeps the RAM ratchet and
+                // is re-asserted from the provisioned root at the next boot.
+                let registry_raised = crate::package::PACKAGE_REGISTRY
+                    .lock()
+                    .raise_minimum_protection(interos_pqc::ProtectionLevel::Hybrid);
+                let admission = crate::package::REVOCATION_REGISTRY
+                    .lock()
+                    .pq_admission_floor_token();
+                serial_println!(
+                    "[PQ_HOST] POLICY_FLOOR admission={} registry_raised={}",
+                    admission,
+                    registry_raised
                 );
             }
             Err(err) => serial_println!("[PQ_HOST] TRUST_FAILED {}", err),

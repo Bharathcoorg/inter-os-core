@@ -185,9 +185,26 @@ def test_policy_table_names_artifact_classes_and_verifies_only_what_is_implement
     # The device's own policy is the hybrid one, and it is constructed by the
     # device: the envelope carries no policy field of its own.
     assert "SignaturePolicy::hybrid(SignatureAlgorithm::Ed25519, SignatureAlgorithm::MlDsa65)" in seam
-    assert re.search(r"pub fn policy_for\([^)]*\)\s*->\s*SignaturePolicy\s*\{\s*target_policy_for\(", seam), (
+    policy_match = re.search(
+        r"pub fn policy_for\([^)]*\)\s*->\s*SignaturePolicy\s*\{(.*?)\n\}", seam, flags=re.S
+    )
+    assert policy_match, (
         "policy_for must take the device's own table, not one supplied by the artifact"
     )
+    policy_body = policy_match.group(1)
+    assert "SignatureAlgorithm::Ed25519" in policy_body
+    assert "SignatureAlgorithm::MlDsa65" in policy_body
+    # PQ-05: the enforced policy is strict -- it permits exactly the
+    # algorithms it requires, so an envelope that smuggles in an extra scheme
+    # is refused (AlgorithmNotPermitted) rather than ignored. An ignored
+    # entry is an entry whose signature was never verified and whose key was
+    # never resolved. The tolerant table stays in target_policy_for for host
+    # tooling that must read artifacts signed under the platform's wider
+    # interop set; the enforcement seam must not inherit its tolerance.
+    for tolerated in ("EcdsaP256Sha256", "SlhDsa128s", "MlDsa87"):
+        assert tolerated not in policy_body, (
+            f"policy_for must not tolerate an unverified {tolerated} entry"
+        )
     envelope_src = _read("crates/interos-pqc/src/envelope.rs")
     envelope_struct = re.search(r"pub struct SignatureEnvelope\s*\{(.*?)\n\}", envelope_src, flags=re.S)
     assert envelope_struct, "SignatureEnvelope struct missing"

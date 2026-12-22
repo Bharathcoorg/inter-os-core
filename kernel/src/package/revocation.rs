@@ -34,7 +34,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use spin::Mutex;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use interos_pqc::{SignatureAlgorithm, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_87_PUBLIC_KEY_LEN};
+use interos_pqc::{ProtectionLevel, SignatureAlgorithm, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_87_PUBLIC_KEY_LEN};
 use crate::serial_println;
 
 const MAX_PERSISTED_RECORDS: usize = 24;
@@ -52,8 +52,67 @@ const TRUST_RECORD_SIZE: usize = 64;
 /// rewritten on every device that installed a root of the other kind.
 const PQ_TRUST_JOURNAL_KIND: u8 = 11;
 
-/// The magic that opens a post-quantum trust-root image.
+/// The magic that opens a post-quantum trust-root image (legacy, read-only).
+///
+/// WHY this magic is still read: the v1 record format (magic, two domain
+/// counts, records) is what devices that provisioned before the admission
+/// floor existed carry on disk. It restores exactly as it always did, and the
+/// floor its provisioning implies is synthesized from the roots it holds (see
+/// [`RevocationRegistry::restore_pq_trust_roots_from_image`]).
 const PQ_TRUST_MAGIC: &[u8; 4] = b"PQT1";
+
+/// The magic that opens a post-quantum trust-root image carrying the
+/// admission-policy floor.
+///
+/// WHY a second magic: the floor is a new field in a record that already has
+/// a format on disk. A distinct magic lets the reader tell the two apart
+/// instead of guessing from a length, and the floor rides in the same journal
+/// record as the roots it was raised by, so the two can never disagree about
+/// whether the device was provisioned. One producer writes this record
+/// ([`RevocationRegistry::persist_pq_trust_roots`]), so the record cannot
+/// hide one fact behind another.
+const PQ_TRUST_MAGIC_V2: &[u8; 4] = b"PQT2";
+
+/// The device's durable floor on update-domain admission: the minimum
+/// protection OTA and boot admission require, ratcheted upward when the owner
+/// provisions a post-quantum trust root.
+///
+/// WHY the floor is durable state and not root presence: enforcement keyed to
+/// the accidental presence of PQ roots in RAM has no switch. A revoked root
+/// keeps a presence-keyed gate engaged (refusing everything) while an absent
+/// root disengages it (admitting classical), and a restore failure is
+/// indistinguishable from never provisioned. The floor is the switch: it is
+/// set when a root is provisioned, it survives the revocation of that root,
+/// and OTA and boot consult it unconditionally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PqAdmissionFloor {
+    /// No floor record has ever been committed: a device that was never
+    /// provisioned. Admission defers to the legacy triggers (a trusted
+    /// update PQ root, a trailing envelope) and says so.
+    Absent,
+    /// A floor record exists and names the minimum protection.
+    Set(ProtectionLevel),
+    /// A floor record exists but could not be read or decoded. OTA and boot
+    /// admission fail closed (hybrid required) until the owner re-provisions.
+    Corrupt,
+}
+
+/// The outcome of restoring the post-quantum trust record at seed time.
+///
+/// WHY Corrupt is distinguished from Absent: `Absent` is the never-
+/// provisioned state and defers to classical admission (staged); `Corrupt`
+/// is committed state that failed to read, and failing open on it would let
+/// a corrupted trust record silently downgrade the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PqTrustRestore {
+    /// A well-formed record was restored.
+    Restored,
+    /// No record exists (or no device is bound to consult): the device is in
+    /// the never-provisioned state as far as this boot knows.
+    Absent,
+    /// A record exists but could not be read or decoded. Fail closed.
+    Corrupt,
+}
 
 /// How many post-quantum roots one trust domain may hold.
 ///
@@ -196,6 +255,16 @@ pub struct RevocationRegistry {
     /// system image. The same rule the classical roots follow applies to the
     /// post-quantum ones.
     pub trusted_update_pq_keys: BTreeMap<[u8; 32], PqTrustRoot>,
+    /// The durable floor on update-domain admission, restored from the
+    /// post-quantum trust record at seed time.
+    ///
+    /// WHY this is registry state and not a per-call journal read: the floor
+    /// is consulted on every OTA admission and boot verification, and the
+    /// restored state is the device's truth for the whole boot. The record
+    /// that carries it is the same record that carries the roots, written by
+    /// the same producer, so the floor and the provisioning act commit
+    /// together.
+    pub pq_admission_floor: PqAdmissionFloor,
     /// Test-only per-instance persist overrides (0=real device, 1=succeed, 2=fail, 3=succeed once then fail).
     #[cfg(test)]
     persist_crl_mode: core::cell::Cell<u8>,
@@ -213,6 +282,7 @@ impl RevocationRegistry {
             trusted_update_keys: BTreeMap::new(),
             trusted_pq_keys: BTreeMap::new(),
             trusted_update_pq_keys: BTreeMap::new(),
+            pq_admission_floor: PqAdmissionFloor::Absent,
             #[cfg(test)]
             persist_crl_mode: core::cell::Cell::new(0),
             #[cfg(test)]
@@ -462,16 +532,34 @@ impl RevocationRegistry {
                 "[OTA] No update publisher key is installed on this device; every update package is untrusted until the owner installs one."
             );
         }
-        if self.restore_pq_trust_roots() {
-            serial_println!(
-                "[PQ] {} post-quantum publisher root(s) restored ({} for updates).",
-                self.trusted_pq_keys.len(),
-                self.trusted_update_pq_keys.len()
-            );
-        } else {
-            serial_println!(
-                "[PQ] No post-quantum publisher root is installed on this device; a hybrid signature cannot be verified until the owner installs one."
-            );
+        match self.restore_pq_trust_roots() {
+            PqTrustRestore::Restored => {
+                serial_println!(
+                    "[PQ] {} post-quantum publisher root(s) restored ({} for updates).",
+                    self.trusted_pq_keys.len(),
+                    self.trusted_update_pq_keys.len()
+                );
+                serial_println!(
+                    "[PQ] admission_policy_floor={}",
+                    self.pq_admission_floor_token()
+                );
+            }
+            PqTrustRestore::Absent => {
+                serial_println!(
+                    "[PQ] No post-quantum publisher root is installed on this device; a hybrid signature cannot be verified until the owner installs one."
+                );
+                serial_println!(
+                    "[PQ] admission_policy_floor=absent admission_defers=classical_staged"
+                );
+            }
+            PqTrustRestore::Corrupt => {
+                serial_println!(
+                    "[PQ] ADMISSION_FLOOR corrupt: the post-quantum trust record could not be read; OTA and boot admission fail closed (hybrid required) until the owner re-provisions."
+                );
+                serial_println!(
+                    "[PQ] admission_policy_floor=corrupt admission=fail_closed"
+                );
+            }
         }
     }
 
@@ -570,57 +658,116 @@ impl RevocationRegistry {
         self.trusted_update_keys.contains_key(key) && !self.revoked_keys.contains_key(key)
     }
 
-    /// Journals the post-quantum trust roots of both trust domains.
+    /// The journal image of the post-quantum trust roots of both trust
+    /// domains: the v2 record that carries both domains and the
+    /// admission-policy floor in one commit.
     ///
     /// WHY ONE RECORD FOR BOTH DOMAINS: the two stores have the same shape and
     /// the same owner, and a record that carried one without the other would
     /// make a device's trust state depend on which kind was written last.
-    fn persist_pq_trust_roots(&self) -> Result<(), ()> {
+    /// WHY THE FLOOR RIDES IN THIS RECORD: the floor is raised by the same
+    /// owner act that installs the root, so committing them together is what
+    /// makes "provisioned" and "floor raised" one fact that cannot half-land.
+    fn pq_trust_image(&self) -> Result<Vec<u8>, ()> {
         let mut image = Vec::with_capacity(PQ_TRUST_IMAGE_CAPACITY);
-        image.extend_from_slice(PQ_TRUST_MAGIC);
+        image.extend_from_slice(PQ_TRUST_MAGIC_V2);
         image.push(self.trusted_pq_keys.len() as u8);
         image.push(self.trusted_update_pq_keys.len() as u8);
+        image.push(Self::encode_pq_admission_floor(self.pq_admission_floor));
+        image.push(0); // reserved
         write_pq_trust_records(&mut image, &self.trusted_pq_keys)?;
         write_pq_trust_records(&mut image, &self.trusted_update_pq_keys)?;
+        Ok(image)
+    }
+
+    /// Journals the post-quantum trust roots of both trust domains, together
+    /// with the admission floor.
+    fn persist_pq_trust_roots(&self) -> Result<(), ()> {
+        let image = self.pq_trust_image()?;
         crate::storage::persistent::commit_kind(&image, PQ_TRUST_JOURNAL_KIND)
             .map(|_| ())
             .map_err(|_| ())
     }
 
-    /// Restores the post-quantum trust roots of both trust domains.
-    fn restore_pq_trust_roots(&mut self) -> bool {
+    /// Restores the post-quantum trust roots of both trust domains, and with
+    /// them the admission floor the record carries.
+    fn restore_pq_trust_roots(&mut self) -> PqTrustRestore {
         let mut buf = alloc::vec![0u8; PQ_TRUST_IMAGE_CAPACITY];
-        let Ok(Some((_generation, len))) =
-            crate::storage::persistent::load_latest_kind(&mut buf, PQ_TRUST_JOURNAL_KIND)
-        else {
-            return false;
-        };
-        self.restore_pq_trust_roots_from_image(&buf[..len])
+        match crate::storage::persistent::load_latest_kind(&mut buf, PQ_TRUST_JOURNAL_KIND) {
+            Ok(Some((_generation, len))) => match self.restore_pq_trust_roots_from_image(&buf[..len]) {
+                Ok(()) => PqTrustRestore::Restored,
+                Err(()) => {
+                    // WHY Corrupt and not Absent: the journal published a
+                    // record here and this decoder cannot read it. That is
+                    // committed state that failed, and reading it as
+                    // "never provisioned" would fail open.
+                    self.pq_admission_floor = PqAdmissionFloor::Corrupt;
+                    PqTrustRestore::Corrupt
+                }
+            },
+            // WHY `Unavailable` maps to Absent: no device is bound to consult
+            // (a host harness, or a machine whose data disk never came
+            // online). The roots themselves could not have been restored
+            // either, so the device is in the never-provisioned state as far
+            // as this boot knows, and admission defers to the legacy
+            // triggers exactly as it always did.
+            Ok(None) | Err(crate::storage::persistent::PersistentError::Unavailable) => {
+                PqTrustRestore::Absent
+            }
+            Err(_) => {
+                self.pq_admission_floor = PqAdmissionFloor::Corrupt;
+                PqTrustRestore::Corrupt
+            }
+        }
     }
 
-    fn restore_pq_trust_roots_from_image(&mut self, buf: &[u8]) -> bool {
-        if buf.len() < 6 || &buf[..4] != PQ_TRUST_MAGIC { return false; }
+    /// Decodes one post-quantum trust-root image, legacy (`PQT1`) or current
+    /// (`PQT2`), and installs the roots and the admission floor.
+    ///
+    /// WHY a legacy image synthesizes the floor: a device whose durable
+    /// record holds roots was provisioned, and the ratchet that record
+    /// implies must not be lost just because the record predates the field.
+    /// A legacy image with roots in either domain restores with a Hybrid
+    /// floor; a legacy image with no roots restores with no floor claim.
+    fn restore_pq_trust_roots_from_image(&mut self, buf: &[u8]) -> Result<(), ()> {
+        let (header_len, legacy) = if buf.len() >= 8 && &buf[..4] == PQ_TRUST_MAGIC_V2 {
+            (8usize, false)
+        } else if buf.len() >= 6 && &buf[..4] == PQ_TRUST_MAGIC {
+            (6usize, true)
+        } else {
+            return Err(());
+        };
         let package_count = buf[4] as usize;
         let update_count = buf[5] as usize;
         if package_count > MAX_PQ_TRUST_ROOTS || update_count > MAX_PQ_TRUST_ROOTS {
-            return false;
+            return Err(());
         }
+        let floor = if legacy {
+            if package_count + update_count > 0 {
+                PqAdmissionFloor::Set(ProtectionLevel::Hybrid)
+            } else {
+                PqAdmissionFloor::Absent
+            }
+        } else {
+            Self::decode_pq_admission_floor(buf[6]).ok_or(())?
+        };
         let mut package = BTreeMap::new();
         let mut update = BTreeMap::new();
-        let mut pos = 6usize;
+        let mut pos = header_len;
         for (count, target) in [(package_count, &mut package), (update_count, &mut update)] {
             for _ in 0..count {
                 let Some((key_id, root, consumed)) = decode_pq_trust_record(&buf[pos..]) else {
-                    return false;
+                    return Err(());
                 };
                 pos += consumed;
                 target.insert(key_id, root);
             }
         }
-        if pos != buf.len() { return false; }
+        if pos != buf.len() { return Err(()); }
         self.trusted_pq_keys = package;
         self.trusted_update_pq_keys = update;
-        true
+        self.pq_admission_floor = floor;
+        Ok(())
     }
 
     /// Installs a post-quantum publisher root for application packages.
@@ -707,7 +854,15 @@ impl RevocationRegistry {
         } else {
             self.trusted_pq_keys.get(&key_id).cloned()
         };
+        let previous_floor = self.pq_admission_floor;
         self.grant_pq_trust_root(update_domain, algorithm, public_key, publisher)?;
+        // WHY the floor ratchets with the root: provisioning a post-quantum
+        // root is the owner's act that moves this device to hybrid admission.
+        // The ratchet is unconditional in the trust domain -- the floor is a
+        // statement about the device, not about one key -- and it commits in
+        // the same journal record as the roots, so the record can never say
+        // "provisioned" while the floor says "classical".
+        self.ratchet_admission_floor();
         if self.persist_pq_trust_roots().is_err() {
             let store = if update_domain {
                 &mut self.trusted_update_pq_keys
@@ -718,6 +873,7 @@ impl RevocationRegistry {
                 Some(old) => { store.insert(key_id, old); }
                 None => { store.remove(&key_id); }
             }
+            self.pq_admission_floor = previous_floor;
             return Err("failed to persist post-quantum trust root");
         }
         Ok(())
@@ -748,6 +904,105 @@ impl RevocationRegistry {
     /// Whether the device trusts this post-quantum root for an update artifact.
     pub fn is_update_pq_key_trusted(&self, key_id: &[u8; 32]) -> bool {
         self.trusted_update_pq_keys.contains_key(key_id) && !self.revoked_keys.contains_key(key_id)
+    }
+
+    /// Whether any post-quantum root in the update trust domain is still
+    /// trusted.
+    ///
+    /// WHY trusted and not merely present: a root the owner revoked must not
+    /// keep the legacy root-presence trigger engaged. A presence-keyed gate
+    /// on the raw map refuses every update when the only root is revoked
+    /// (fail-closed on everything) while an absent root admits classical
+    /// (fail-open) -- the two states of one map, two opposite policies. The
+    /// durable floor ([`Self::pq_admission_floor`]) is the switch that
+    /// decides; this trigger only carries devices whose provisioning predates
+    /// the floor.
+    pub fn has_trusted_update_pq_root(&self) -> bool {
+        self.trusted_update_pq_keys
+            .keys()
+            .any(|key_id| !self.revoked_keys.contains_key(key_id))
+    }
+
+    /// Whether update-domain admission (OTA, boot) must require a hybrid
+    /// envelope.
+    ///
+    /// The decision, in order of authority:
+    /// - a `Corrupt` floor fails closed: hybrid is required, because the
+    ///   device cannot prove its floor is low;
+    /// - a floor at or above Hybrid requires hybrid unconditionally, even
+    ///   when no update PQ root is currently trusted (the ratchet outlives
+    ///   the revocation of the root that raised it);
+    /// - otherwise the legacy triggers decide: a trusted (non-revoked) update
+    ///   PQ root, or the caller's own observation that the artifact carries a
+    ///   trailing envelope.
+    pub fn requires_hybrid_update_admission(&self) -> bool {
+        let floor_requires = match self.pq_admission_floor {
+            PqAdmissionFloor::Corrupt => true,
+            PqAdmissionFloor::Set(level) => matches!(
+                level,
+                ProtectionLevel::Hybrid | ProtectionLevel::PostQuantumOnly
+            ),
+            PqAdmissionFloor::Absent => false,
+        };
+        floor_requires || self.has_trusted_update_pq_root()
+    }
+
+    /// The stable token for the admission floor, for serial reports.
+    pub fn pq_admission_floor_token(&self) -> &'static str {
+        match self.pq_admission_floor {
+            PqAdmissionFloor::Absent => "absent",
+            PqAdmissionFloor::Corrupt => "corrupt",
+            PqAdmissionFloor::Set(ProtectionLevel::ClassicalOnly) => "classical",
+            PqAdmissionFloor::Set(_) => "hybrid",
+        }
+    }
+
+    /// The floor byte a trust-root image carries.
+    ///
+    /// WHY Corrupt encodes as Hybrid: the ratchet treats a Corrupt floor as
+    /// the highest state (admission already fails closed on it), so the
+    /// commit that repairs the record commits the floor the device has
+    /// been enforcing, never a weaker one.
+    fn encode_pq_admission_floor(floor: PqAdmissionFloor) -> u8 {
+        match floor {
+            PqAdmissionFloor::Absent
+            | PqAdmissionFloor::Set(ProtectionLevel::ClassicalOnly) => 0,
+            PqAdmissionFloor::Set(_) | PqAdmissionFloor::Corrupt => 2,
+        }
+    }
+
+    /// Decodes the floor byte a trust-root image carries.
+    ///
+    /// WHY byte 1 clamps upward: this writer never commits
+    /// PostQuantumOnly, so a byte it did not produce is either corruption or
+    /// a stranger. Clamping to the highest floor the device enforces fails
+    /// closed; any other unknown byte refuses the whole record.
+    fn decode_pq_admission_floor(byte: u8) -> Option<PqAdmissionFloor> {
+        match byte {
+            0 => Some(PqAdmissionFloor::Set(ProtectionLevel::ClassicalOnly)),
+            1 | 2 => Some(PqAdmissionFloor::Set(ProtectionLevel::Hybrid)),
+            _ => None,
+        }
+    }
+
+    /// Ratchets the admission floor to Hybrid.
+    ///
+    /// WHY the ratchet only moves up: provisioning a post-quantum root is the
+    /// owner's act that moves this device to hybrid admission, and nothing
+    /// about that act is reversible by a later artifact, a later revocation,
+    /// or a restored image. Lowering the floor would require an owner act on
+    /// the provisioning channel itself; no such act exists yet, and until one
+    /// does the floor is monotonic.
+    fn ratchet_admission_floor(&mut self) {
+        let already_at_least_hybrid = matches!(
+            self.pq_admission_floor,
+            PqAdmissionFloor::Corrupt
+                | PqAdmissionFloor::Set(ProtectionLevel::Hybrid)
+                | PqAdmissionFloor::Set(ProtectionLevel::PostQuantumOnly)
+        );
+        if !already_at_least_hybrid {
+            self.pq_admission_floor = PqAdmissionFloor::Set(ProtectionLevel::Hybrid);
+        }
     }
 
     pub fn revoke_package(&mut self, package_id: &str, reason: RevocationReason, epoch: u64, issuer: &str) -> Result<(), &'static str> {
@@ -1063,11 +1318,21 @@ fn decode_pq_trust_record(
     let publisher = core::str::from_utf8(&raw[..end]).ok()?.to_string();
     let key_end = PQ_TRUST_RECORD_HEADER + expected;
     if buf.len() < key_end { return None; }
+    let public_key = &buf[PQ_TRUST_RECORD_HEADER..key_end];
+    // WHY the identifier is recomputed here: a record filed under an
+    // identifier its own public key does not hash to is a record that cannot
+    // name itself. The resolve-time recheck in the verification seam makes
+    // such a root unusable, but restoring it under the wrong name is a
+    // misfiled record the kernel must refuse at the door, not carry into the
+    // trust store and refuse again at every use.
+    if !crate::crypto::constant_time_eq_32(&pq_key_id(public_key), &key_id) {
+        return None;
+    }
     Some((
         key_id,
         PqTrustRoot {
             algorithm,
-            public_key: buf[PQ_TRUST_RECORD_HEADER..key_end].to_vec(),
+            public_key: public_key.to_vec(),
             publisher,
         },
         key_end,
@@ -1423,7 +1688,7 @@ mod tests {
         write_pq_trust_records(&mut image, &r.trusted_update_pq_keys).expect("the image is writable");
 
         let mut restored = RevocationRegistry::new();
-        assert!(restored.restore_pq_trust_roots_from_image(&image),
+        assert!(restored.restore_pq_trust_roots_from_image(&image).is_ok(),
             "a well-formed image must restore");
         assert_eq!(restored.trusted_pq_keys.len(), 1);
         assert_eq!(restored.trusted_update_pq_keys.len(), 1);
@@ -1445,13 +1710,13 @@ mod tests {
     fn a_malformed_post_quantum_trust_image_is_refused() {
         let mut r = RevocationRegistry::new();
         // A foreign magic.
-        assert!(!r.restore_pq_trust_roots_from_image(b"XXXX\x00\x00"));
+        assert!(r.restore_pq_trust_roots_from_image(b"XXXX\x00\x00").is_err());
         // A count larger than the store holds.
         let mut image = Vec::new();
         image.extend_from_slice(PQ_TRUST_MAGIC);
         image.push((MAX_PQ_TRUST_ROOTS + 1) as u8);
         image.push(0);
-        assert!(!r.restore_pq_trust_roots_from_image(&image));
+        assert!(r.restore_pq_trust_roots_from_image(&image).is_err());
         // A record that claims an algorithm this build does not store.
         let mut image = Vec::new();
         image.extend_from_slice(PQ_TRUST_MAGIC);
@@ -1461,7 +1726,7 @@ mod tests {
         image.extend_from_slice(&[0u8; 32]);
         image.extend_from_slice(&[0u8; 32]);
         image.extend_from_slice(&[0u8; 32]);
-        assert!(!r.restore_pq_trust_roots_from_image(&image));
+        assert!(r.restore_pq_trust_roots_from_image(&image).is_err());
         // A record whose key is shorter than the algorithm requires.
         let mut image = Vec::new();
         image.extend_from_slice(PQ_TRUST_MAGIC);
@@ -1471,9 +1736,207 @@ mod tests {
         image.extend_from_slice(&[0u8; 32]);
         image.extend_from_slice(&[0u8; 32]);
         image.extend_from_slice(&[0u8; 16]);
-        assert!(!r.restore_pq_trust_roots_from_image(&image));
+        assert!(r.restore_pq_trust_roots_from_image(&image).is_err());
         assert!(r.trusted_pq_keys.is_empty(),
             "a refused image must leave no root behind");
+    }
+
+    /// A trust record filed under an identifier its own public key does not
+    /// hash to is refused at decode time: the kernel re-checks before
+    /// trusting.
+    ///
+    /// WHY this matters: the store is keyed by identifier. A misfiled record
+    /// restored under the wrong name becomes a root under a name the key does
+    /// not own -- a DoS-only defect today, because the resolve-time recheck in
+    /// the verification seam makes it unusable, but the documented promise is
+    /// that the kernel re-checks *before* trusting. A record that fails its
+    /// own name check is refused at restore and never enters the store.
+    #[test]
+    fn a_trust_record_filed_under_the_wrong_identifier_is_refused_at_restore() {
+        let public_key = vec![0x33u8; ML_DSA_65_PUBLIC_KEY_LEN];
+        let correct_id = pq_key_id(&public_key);
+        let wrong_id = [0xEEu8; 32];
+
+        let build = |key_id: [u8; 32]| {
+            let mut image = Vec::new();
+            image.extend_from_slice(PQ_TRUST_MAGIC);
+            image.push(1); // one record in the package domain
+            image.push(0);
+            image.extend_from_slice(&SignatureAlgorithm::MlDsa65.id().to_le_bytes());
+            image.extend_from_slice(&key_id);
+            image.extend_from_slice(&[0u8; 32]); // publisher slot (empty)
+            image.extend_from_slice(&public_key);
+            image
+        };
+
+        // The control: a record filed under its own identifier restores.
+        let mut control = RevocationRegistry::new();
+        assert!(control.restore_pq_trust_roots_from_image(&build(correct_id)).is_ok(),
+            "a record that hashes to its filed identifier must restore");
+        assert!(control.pq_trust_root(&correct_id).is_some());
+
+        // The record whose bytes do not hash to its filed identifier is
+        // refused, and no root is left behind under either name.
+        let mut misfiled = RevocationRegistry::new();
+        assert!(misfiled.restore_pq_trust_roots_from_image(&build(wrong_id)).is_err(),
+            "a record that fails its own name check must be refused at decode time");
+        assert!(misfiled.trusted_pq_keys.is_empty(),
+            "a refused record must not enter the trust store");
+        assert!(misfiled.pq_trust_root(&wrong_id).is_none());
+    }
+
+    /// The admission floor round-trips through the v2 trust-root image with
+    /// the roots it was raised by, and a legacy (`PQT1`) image synthesizes
+    /// the floor its provisioning implies.
+    ///
+    /// WHY this is the durability test for the floor: the floor is only a
+    /// switch if it survives the reboot. The image is what survives, and the
+    /// floor rides in the same record as the roots, so one commit carries
+    /// both and the two can never disagree.
+    #[test]
+    fn the_admission_floor_round_trips_through_the_pq_trust_image() {
+        let package_key = vec![0x11u8; ML_DSA_65_PUBLIC_KEY_LEN];
+        let update_key = vec![0x22u8; ML_DSA_65_PUBLIC_KEY_LEN];
+
+        // A provisioned device: roots installed, floor ratcheted, image built.
+        let mut provisioned = RevocationRegistry::new();
+        provisioned
+            .grant_pq_trust_root(false, SignatureAlgorithm::MlDsa65, &package_key, "pkg-publisher")
+            .expect("the store has room");
+        provisioned
+            .grant_pq_trust_root(true, SignatureAlgorithm::MlDsa65, &update_key, "update-publisher")
+            .expect("the store has room");
+        provisioned.ratchet_admission_floor();
+        assert_eq!(provisioned.pq_admission_floor, PqAdmissionFloor::Set(ProtectionLevel::Hybrid));
+        let image = provisioned.pq_trust_image().expect("the image is writable");
+        assert_eq!(&image[..4], PQ_TRUST_MAGIC_V2, "the writer commits the v2 record");
+
+        // The reboot: a fresh registry restores roots and floor from the image.
+        let mut restored = RevocationRegistry::new();
+        assert!(restored.restore_pq_trust_roots_from_image(&image).is_ok(),
+            "the provisioned image must restore");
+        assert_eq!(restored.pq_admission_floor, PqAdmissionFloor::Set(ProtectionLevel::Hybrid),
+            "the floor must come back with the roots");
+        assert_eq!(restored.trusted_update_pq_keys.len(), 1);
+        assert!(restored.requires_hybrid_update_admission(),
+            "a restored Hybrid floor requires hybrid admission");
+
+        // A legacy image with roots synthesizes the Hybrid floor: the device
+        // was provisioned, and the ratchet must not be lost to the field's
+        // absence.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(PQ_TRUST_MAGIC);
+        legacy.push(0);
+        legacy.push(1); // one update-domain record
+        legacy.extend_from_slice(&SignatureAlgorithm::MlDsa65.id().to_le_bytes());
+        legacy.extend_from_slice(&pq_key_id(&update_key));
+        legacy.extend_from_slice(&[0u8; 32]);
+        legacy.extend_from_slice(&update_key);
+        let mut legacy_restored = RevocationRegistry::new();
+        assert!(legacy_restored.restore_pq_trust_roots_from_image(&legacy).is_ok(),
+            "a well-formed legacy image must restore");
+        assert_eq!(legacy_restored.pq_admission_floor, PqAdmissionFloor::Set(ProtectionLevel::Hybrid),
+            "a legacy image that holds roots was provisioned; its floor is Hybrid");
+
+        // A legacy image with no roots makes no floor claim.
+        let mut legacy_empty = Vec::new();
+        legacy_empty.extend_from_slice(PQ_TRUST_MAGIC);
+        legacy_empty.push(0);
+        legacy_empty.push(0);
+        let mut empty_restored = RevocationRegistry::new();
+        assert!(empty_restored.restore_pq_trust_roots_from_image(&legacy_empty).is_ok());
+        assert_eq!(empty_restored.pq_admission_floor, PqAdmissionFloor::Absent);
+
+        // A v2 image whose floor byte this writer never produces is corrupt,
+        // and the corruption is reported as corruption.
+        let mut bad_floor = image.clone();
+        let floor_offset = 6;
+        bad_floor[floor_offset] = 7;
+        let mut corrupt = RevocationRegistry::new();
+        assert!(corrupt.restore_pq_trust_roots_from_image(&bad_floor).is_err(),
+            "an unreadable floor byte must refuse the whole record");
+        assert!(corrupt.trusted_pq_keys.is_empty(),
+            "a refused image must leave no root behind");
+    }
+
+    /// The admission floor ratchets upward and never down.
+    #[test]
+    fn the_admission_floor_ratchets_up_and_never_down() {
+        let mut r = RevocationRegistry::new();
+        assert_eq!(r.pq_admission_floor, PqAdmissionFloor::Absent);
+        r.ratchet_admission_floor();
+        assert_eq!(r.pq_admission_floor, PqAdmissionFloor::Set(ProtectionLevel::Hybrid));
+        // Ratcheting again is a no-op, and a restored image that claims a
+        // lower level is raised again by the next ratchet.
+        r.pq_admission_floor = PqAdmissionFloor::Set(ProtectionLevel::ClassicalOnly);
+        r.ratchet_admission_floor();
+        assert_eq!(r.pq_admission_floor, PqAdmissionFloor::Set(ProtectionLevel::Hybrid),
+            "the floor must never be lowered by a ratchet");
+        // A Corrupt floor is already the highest state for admission; the
+        // ratchet leaves it for the repair commit to replace.
+        r.pq_admission_floor = PqAdmissionFloor::Corrupt;
+        r.ratchet_admission_floor();
+        assert_eq!(r.pq_admission_floor, PqAdmissionFloor::Corrupt);
+    }
+
+    /// Update-domain admission follows the floor, not the raw root map: a
+    /// revoked-only root set neither wrongly engages nor wrongly disengages
+    /// the gate, and a ratcheted floor engages it even with no trusted root.
+    #[test]
+    fn update_admission_follows_the_floor_not_the_raw_root_map() {
+        let mut r = RevocationRegistry::new();
+        let update_key = vec![0x44u8; ML_DSA_65_PUBLIC_KEY_LEN];
+        let key_id = pq_key_id(&update_key);
+
+        // A fresh device: no floor, no roots -- classical admission defers.
+        assert!(!r.requires_hybrid_update_admission());
+        assert!(!r.has_trusted_update_pq_root());
+
+        // A trusted update root engages the legacy trigger.
+        r.grant_pq_trust_root(true, SignatureAlgorithm::MlDsa65, &update_key, "vendor")
+            .expect("the store has room");
+        assert!(r.has_trusted_update_pq_root());
+        assert!(r.requires_hybrid_update_admission());
+
+        // The owner revokes the only root: the raw map still holds it, but
+        // the presence trigger must NOT stay engaged on a revoked root.
+        r.place_key_on_crl(&key_id, RevocationReason::KeyCompromised, 60, "owner")
+            .expect("the CRL has room");
+        assert!(!r.has_trusted_update_pq_root(),
+            "a revoked-only root set is not a trusted root");
+        assert!(!r.requires_hybrid_update_admission(),
+            "with no floor and no trusted root, admission defers (staged)");
+
+        // The ratcheted floor engages the gate even with no trusted root:
+        // the device moved to hybrid admission and stays there.
+        r.ratchet_admission_floor();
+        assert!(r.requires_hybrid_update_admission(),
+            "a Hybrid floor requires hybrid admission even after the root that raised it was revoked");
+
+        // A Corrupt floor fails closed.
+        r.pq_admission_floor = PqAdmissionFloor::Corrupt;
+        assert!(r.requires_hybrid_update_admission());
+    }
+
+    /// An installation the journal refuses rolls the floor back with the
+    /// root: a failed provisioning act leaves the device exactly as it was.
+    #[test]
+    fn an_install_the_journal_refuses_rolls_the_floor_back() {
+        // WHY this is reachable on a host: the journal-backed entry point is
+        // fail-closed wherever no block device is bound, which is every host
+        // unit test -- the same discipline the classical trust store follows.
+        let mut r = RevocationRegistry::new();
+        let key = vec![0x55u8; ML_DSA_65_PUBLIC_KEY_LEN];
+        let err = r.trust_pq_key(SignatureAlgorithm::MlDsa65, &key, "com.example.vendor");
+        assert_eq!(err.is_ok(), r.trusted_pq_keys.contains_key(&pq_key_id(&key)),
+            "the trust store must agree with what trust_pq_key reported");
+        if let Err(reason) = err {
+            assert_eq!(reason, "failed to persist post-quantum trust root");
+            assert!(r.trusted_pq_keys.is_empty(),
+                "a rolled-back root must not linger in memory");
+            assert_eq!(r.pq_admission_floor, PqAdmissionFloor::Absent,
+                "a rolled-back installation must not leave the floor raised");
+        }
     }
 
     /// A root whose public key is not the length its algorithm requires is

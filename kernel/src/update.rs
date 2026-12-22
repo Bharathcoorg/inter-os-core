@@ -696,6 +696,12 @@ mod tests {
 
     #[test]
     fn verify_hybrid_envelope_enforces_ed25519_plus_mldsa65_and_rejects_classical_only() {
+        // WHY the OTA mutex: this test transiently installs an update-domain
+        // post-quantum root in the global registry, and the update-domain
+        // trust state is admission-relevant state the OTA and boot tests
+        // read. The two must not overlap, or an admission test could observe
+        // a root this test has not finished removing.
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
         use crate::crypto::signature_envelope::key_id_for_ed25519_key;
         use crate::package::revocation::REVOCATION_REGISTRY;
         use ed25519_dalek::{Signer, SigningKey};

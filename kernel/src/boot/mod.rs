@@ -569,15 +569,18 @@ where
         return Err(SlotRefusal::ImageDigestMismatch);
     }
 
-    // 4. Post-quantum hybrid boot verification: when update PQ roots are
-    //    provisioned on the device (or a trailing IOSQ envelope is attached),
-    //    require both classical Ed25519 and post-quantum ML-DSA-65 under the
-    //    device-owned `ArtifactClass::BootImage` policy.
-    let has_update_pq_roots = !crate::package::revocation::REVOCATION_REGISTRY
-        .lock()
-        .trusted_update_pq_keys
-        .is_empty();
-    if has_update_pq_roots || !trailing.is_empty() {
+    // 4. Post-quantum hybrid boot verification: the device's durable
+    //    admission floor is consulted unconditionally -- a ratcheted floor
+    //    (or one that could not be read) requires a hybrid envelope even
+    //    when no update PQ root is currently trusted -- while trusted
+    //    (non-revoked) update PQ roots and a trailing IOSQ envelope engage
+    //    the same check as the legacy triggers. The device-owned
+    //    `ArtifactClass::BootImage` policy decides what must verify.
+    let require_hybrid_envelope = {
+        let registry = crate::package::revocation::REVOCATION_REGISTRY.lock();
+        registry.requires_hybrid_update_admission() || !trailing.is_empty()
+    };
+    if require_hybrid_envelope {
         let envelope = interos_pqc::SignatureEnvelope::parse(&trailing)
             .map_err(|_| SlotRefusal::SignatureInvalid)?;
         let signed_digest = crate::crypto::sha256::Sha256::digest(&manifest.signed_bytes());
@@ -1649,6 +1652,211 @@ mod tests {
                 ))
             ),
             other => panic!("unexpected: {:?}", other),
+        }
+    }
+
+    /// The durable admission floor decides boot admission unconditionally:
+    /// an absent floor on a never-provisioned device stages the classical
+    /// trial, while a corrupt floor fails closed and a ratcheted Hybrid
+    /// floor refuses classical even with no trusted root.
+    ///
+    /// WHY no PQ root is installed anywhere in this test: the floor is the
+    /// only switch under test, and the legacy root-presence trigger must
+    /// stay disengaged so the three runs differ only in the floor. The
+    /// device under test is the factory baseline (slot A, no package) plus a
+    /// classical v2 trial in slot B; each run boots a fresh clone of the
+    /// committed state.
+    #[test]
+    fn the_durable_admission_floor_decides_boot_admission() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        use interos_pqc::ProtectionLevel;
+        use crate::package::revocation::{PqAdmissionFloor, REVOCATION_REGISTRY};
+
+        let key = signing_key(37);
+        let pubkey = key.verifying_key().to_bytes();
+        let layout = test_layout();
+
+        let mut store = BlockDeviceOtaStore::new(
+            MemBlockDevice::new(layout.total_sectors() as usize),
+            layout,
+        );
+        let mut state = OtaState::initial(1);
+        let classical_v2 = sign_package(&key, b"classical-floor-v2", 2);
+        store.write_slot(Slot::SlotB, &classical_v2).unwrap();
+        state = stage_candidate(
+            &state,
+            Slot::SlotB,
+            2,
+            classical_v2.len() as u32,
+            sha256(&classical_v2),
+        );
+        state = promote_to_testing(&state, Slot::SlotB);
+        store.save(&state).unwrap();
+        let base_sectors = store.device().sectors.clone();
+
+        let set_floor = |floor: PqAdmissionFloor| {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.pq_admission_floor = floor;
+        };
+
+        // WHY the runs happen before the assertions and the cleanup before
+        // the match: a failed assertion must not leave the global floor set
+        // for every test that runs after this one.
+        set_floor(PqAdmissionFloor::Absent);
+        let dev1 = MemBlockDevice { sectors: base_sectors.clone() };
+        let run1 = select_and_account_boot(dev1, layout, 1, verify_ed25519, |k| *k == pubkey);
+
+        set_floor(PqAdmissionFloor::Corrupt);
+        let dev2 = MemBlockDevice { sectors: base_sectors.clone() };
+        let run2 = select_and_account_boot(dev2, layout, 1, verify_ed25519, |k| *k == pubkey);
+
+        set_floor(PqAdmissionFloor::Set(ProtectionLevel::Hybrid));
+        let dev3 = MemBlockDevice { sectors: base_sectors.clone() };
+        let run3 = select_and_account_boot(dev3, layout, 1, verify_ed25519, |k| *k == pubkey);
+
+        set_floor(PqAdmissionFloor::Absent);
+
+        match run1.expect("boot selection") {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotB);
+                assert_eq!(sel.version, 2);
+                assert_eq!(sel.status, SlotStatus::Testing);
+                assert!(sel.rolled_back_from.is_none());
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+        for run in [run2, run3] {
+            match run.expect("boot selection") {
+                BootStageOutcome::Selected(sel) => {
+                    assert_eq!(sel.slot, Slot::SlotA);
+                    assert_eq!(
+                        sel.rolled_back_from,
+                        Some((
+                            Slot::SlotB,
+                            RollbackReason::VerificationFailed(SlotRefusal::SignatureInvalid)
+                        ))
+                    );
+                }
+                other => panic!("unexpected outcome: {:?}", other),
+            }
+        }
+    }
+
+    /// An OTA/boot envelope that smuggles an extra, unverified scheme is
+    /// refused on the boot path too: the two genuinely good signatures do
+    /// not admit the container while a third entry names a scheme the
+    /// enforced policy does not permit.
+    #[test]
+    fn a_smuggled_extra_signature_entry_is_refused_on_the_boot_path() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        use interos_pqc::{
+            mldsa::{ml_dsa_65_keygen, ml_dsa_65_sign_deterministic},
+            SignatureAlgorithm, SignatureEntry, SignatureEnvelope,
+        };
+        use crate::crypto::signature_envelope::key_id_for_ed25519_key;
+        use crate::package::revocation::{pq_key_id, PqTrustRoot, REVOCATION_REGISTRY};
+
+        let layout = test_layout();
+        let mut store = BlockDeviceOtaStore::new(
+            MemBlockDevice::new(layout.total_sectors() as usize),
+            layout,
+        );
+
+        let key = signing_key(41);
+        let pubkey = key.verifying_key().to_bytes();
+        let ed_key_id = key_id_for_ed25519_key(&pubkey);
+        let (pq_pk, pq_sk) = ml_dsa_65_keygen(&[0xC2u8; 32]).expect("keygen");
+        let pq_id = pq_key_id(pq_pk.as_slice());
+
+        let _trust_guard = BootTrustGuard {
+            ed_keys: alloc::vec![pubkey],
+            pq_keys: alloc::vec![pq_id],
+            revoked: alloc::vec![],
+        };
+        {
+            let mut reg = REVOCATION_REGISTRY.lock();
+            reg.trusted_update_keys
+                .insert(pubkey, alloc::string::String::from("smuggle-boot-ed"));
+            reg.trusted_update_pq_keys.insert(
+                pq_id,
+                PqTrustRoot {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    public_key: pq_pk.as_slice().to_vec(),
+                    publisher: alloc::string::String::from("smuggle-boot-pq"),
+                },
+            );
+        }
+
+        // Slot A: valid hybrid v1 (the last-good fallback).
+        let hybrid_v1 = build_hybrid_boot_package(&key, &pq_sk, pq_id, b"smuggle-hybrid-v1", 1);
+        store.write_slot(Slot::SlotA, &hybrid_v1).unwrap();
+        let mut state = OtaState::initial(1);
+        state.active_slot = Slot::SlotA;
+        state.slot_a.status = SlotStatus::Valid;
+        state.slot_a.version = 1;
+        state.slot_a.content_len = hybrid_v1.len() as u32;
+        state.slot_a.content_digest = sha256(&hybrid_v1);
+
+        // Slot B: v2 whose envelope carries a third, unverified SLH-DSA entry
+        // alongside two genuinely good signatures.
+        let mut pkg_b = sign_package(&key, b"smuggle-v2", 2);
+        let manifest = PackageManifest::decode(&pkg_b).unwrap();
+        let digest = crate::crypto::sha256::Sha256::digest(&manifest.signed_bytes());
+        let mut env = SignatureEnvelope {
+            payload_digest: digest,
+            entries: alloc::vec![
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::Ed25519,
+                    key_id: ed_key_id,
+                    signature: alloc::vec![0u8; 64],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::MlDsa65,
+                    key_id: pq_id,
+                    signature: alloc::vec![0u8; interos_pqc::ML_DSA_65_SIGNATURE_LEN],
+                },
+                SignatureEntry {
+                    algorithm: SignatureAlgorithm::SlhDsa128s,
+                    key_id: [0x63u8; 32],
+                    signature: alloc::vec![0x5Au8; 64],
+                },
+            ],
+        };
+        let msg = env
+            .signed_message()
+            .expect("the envelope signs over a message it can compute");
+        env.entries[0].signature = key.sign(&msg).to_bytes().to_vec();
+        env.entries[1].signature = ml_dsa_65_sign_deterministic(&pq_sk, &msg, &[])
+            .expect("mldsa65 sign")
+            .as_slice()
+            .to_vec();
+        pkg_b.extend_from_slice(
+            &env.to_bytes()
+                .expect("the envelope writes bytes the format allows"),
+        );
+        store.write_slot(Slot::SlotB, &pkg_b).unwrap();
+        state = stage_candidate(&state, Slot::SlotB, 2, pkg_b.len() as u32, sha256(&pkg_b));
+        state = promote_to_testing(&state, Slot::SlotB);
+        store.save(&state).unwrap();
+
+        let dev = MemBlockDevice {
+            sectors: store.device().sectors.clone(),
+        };
+        let outcome =
+            select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey).unwrap();
+
+        match outcome {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(
+                    sel.rolled_back_from,
+                    Some((
+                        Slot::SlotB,
+                        RollbackReason::VerificationFailed(SlotRefusal::SignatureInvalid)
+                    ))
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
         }
     }
 }
