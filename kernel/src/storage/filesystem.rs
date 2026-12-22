@@ -1326,6 +1326,11 @@ mod tests {
             "a {MODEL_BYTES} byte model needs {MODEL_BYTES} bytes of run and the region holds {max}"
         );
 
+        // WHY this exact path, and why no parallel case may share it on a
+        // six-gigabyte device: the core placement cache keys an entry by path
+        // and sector count, not by device, so a case holding the same path on
+        // another device of the same size has its extent served for this
+        // file's. This path is reserved for this case; see `measure_window`.
         let path = "/data/models/embeddinggemma-300M-Q8_0.gguf";
         assert!(
             path.len() <= super::super::interfs::MAX_PATH,
@@ -1465,8 +1470,20 @@ mod tests {
     /// puts the model first, because provisioning writes the payload before
     /// anything else; a device that has run for a while has other files in
     /// front of it. Both are real layouts, so both are measured.
-    fn measure_window(filler_files: u32) -> (u64, u64, u64) {
-        let path = "/data/models/embeddinggemma-300M-Q8_0.gguf";
+    ///
+    /// WHY the path is a parameter and not the published model's: the core
+    /// placement cache -- the one `load_data_file_range_with_device` resolves
+    /// through -- keys an entry by the file path and the device's sector count,
+    /// and the sector count is not a device identity. Two cases that share a
+    /// path and a device size run on parallel threads serve each other's
+    /// extents: measured, the round trip over the same path and size died on a
+    /// chunk write whose cached placement named the window case's extent on
+    /// another device (`IntegrityViolation` at the publish), and a single
+    /// threaded two-device probe reads one device's file entirely from the
+    /// other's extent. Every case in this module that touches the placement
+    /// cache through a six-gigabyte device therefore names its own path; the
+    /// published model's path is reserved for the one case that pins it.
+    fn measure_window(filler_files: u32, path: &str) -> (u64, u64, u64) {
         let mut dev = CountingDevice::new(SparseDevice::new(SIX_GB_SECTORS));
         init_block_filesystem_with_device(&mut dev).expect("format the demo data disk");
 
@@ -1501,7 +1518,8 @@ mod tests {
     /// so the model is not at index zero and the measurement has to say so.
     #[test]
     fn a_window_read_moves_the_payload_and_costs_what_the_inode_table_costs() {
-        let (single_commands, multi_commands, multi_sectors) = measure_window(200);
+        let (single_commands, multi_commands, multi_sectors) =
+            measure_window(200, "/data/models/window-200.gguf");
         let payload_sectors = (64 * 1024 / SECTOR_SIZE) as u64;
         let table_sectors = super::super::interfs::INODE_SECTORS as u64;
 
@@ -1541,7 +1559,8 @@ mod tests {
         // is one command that carries the whole table, not one command per
         // inode sector as the walk used to do, and it is the same cost
         // whatever position the file holds in the table.
-        let (single_commands, multi_commands, multi_sectors) = measure_window(0);
+        let (single_commands, multi_commands, multi_sectors) =
+            measure_window(0, "/data/models/window-0.gguf");
         assert_eq!(
             single_commands, 1,
             "a window on a provisioned device read the superblock in one command"

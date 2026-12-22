@@ -470,6 +470,25 @@ static PROVISIONED_INVENTORY_DIGEST: Mutex<Option<[u8; SHA256_DIGEST_LENGTH]>> =
 static PROVISIONED_INVENTORY_MANIFEST: Mutex<Option<Vec<(alloc::string::String, [u8; SHA256_DIGEST_LENGTH])>>> =
     Mutex::new(None);
 
+/// Serializes every test case that touches the provisioned-root state.
+///
+/// WHY this exists: the digest and its manifest are one process-global slot,
+/// and a case that arms, resets or verifies against it cannot run at the same
+/// instant as a case doing the same to a different value -- the second writer
+/// wins the slot and the first reader fails closed on a root it never saw.
+/// Measured under `--test-threads=8`:
+/// `same_basename_in_different_dirs_is_not_aliased` lost its root to a
+/// concurrent reset between its own provision and its own verify, and died on
+/// `UnauthenticatedRoot`. The lock follows the `NET_TEST_LOCK` pattern from
+/// `net::`: cases that share a process-global take part in one lock, and every
+/// other case still runs in parallel. A case that arms, resets or verifies the
+/// root, or that reads a `ReadOnlySystem` inode through the gated VFS read
+/// path, takes this guard for its whole body. Every arming case resets at the
+/// end and every case resets at the start, so the root is `None` at each test
+/// boundary and each case begins from a state it does not have to guess.
+#[cfg(test)]
+pub(crate) static PROTECTED_ROOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Boot metadata that authorizes a system-image root. A root is trustworthy only
 /// when it is the digest of a manifest the firmware/build measured, not the first
 /// nonzero value a caller passes.
@@ -1168,6 +1187,7 @@ mod tests {
 
     #[test]
     fn protected_read_requires_authenticated_metadata() {
+        let _root_guard = PROTECTED_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_root_for_test();
         let data = b"protected system image block";
         let digest = Sha256::digest(data);
@@ -1202,6 +1222,7 @@ mod tests {
 
     #[test]
     fn same_basename_in_different_dirs_is_not_aliased() {
+        let _root_guard = PROTECTED_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_root_for_test();
         let a = b"init-A";
         let b = b"init-B";
@@ -1237,6 +1258,7 @@ mod tests {
 
     #[test]
     fn the_verified_profile_refuses_a_malformed_manifest() {
+        let _root_guard = PROTECTED_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_root_for_test();
         let digest = Sha256::digest(b"protected system image block");
         // A path that is not canonical: the manifest would authorize an object
@@ -1270,6 +1292,7 @@ mod tests {
 
     #[test]
     fn the_verified_profile_refuses_a_tampered_protected_object() {
+        let _root_guard = PROTECTED_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_root_for_test();
         let attested = Sha256::digest(b"protected system image block");
         let tampered = Sha256::digest(b"protected system image blocK");
@@ -1286,6 +1309,7 @@ mod tests {
 
     #[test]
     fn the_verified_profile_refuses_missing_trust_data() {
+        let _root_guard = PROTECTED_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_root_for_test();
         // No inventory at all: there is nothing to authenticate against.
         assert_eq!(
@@ -1319,6 +1343,7 @@ mod tests {
 
     #[test]
     fn the_unverified_development_profile_boots_and_reports_the_same_failure() {
+        let _root_guard = PROTECTED_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_root_for_test();
         // WHY this runs the same input as the refusal cases: the development
         // profile must not authenticate anything the verified profile would
@@ -1446,6 +1471,7 @@ mod tests {
 
     #[test]
     fn a_refused_protected_read_is_counted_and_reported() {
+        let _root_guard = PROTECTED_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_root_for_test();
         let data = b"protected system image block";
         let digest = Sha256::digest(data);

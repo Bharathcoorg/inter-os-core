@@ -8546,6 +8546,13 @@ mod tests {
     /// A protected file is re-checked on every read, so it is never cached.
     #[test]
     fn vfs_a_protected_file_is_never_cached() {
+        // WHY the guard: this case reads a `ReadOnlySystem` inode through the
+        // gated VFS read path, and the gate arms whenever any case has
+        // provisioned the process-global root. See `PROTECTED_ROOT_TEST_LOCK`
+        // in `storage::verified`.
+        let _root_guard = crate::storage::verified::PROTECTED_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut vfs = Vfs::with_spill_store(memory_store());
         vfs.mkdir("/system");
         vfs.create_file("/system/protected.bin", b"protected bytes", true);
@@ -12910,6 +12917,12 @@ mod protected_enforcement_tests {
     /// a file not in the manifest is refused.
     #[test]
     fn protected_read_enforced_through_vfs() {
+        // WHY the guard: this case arms and resets the one process-global
+        // provisioned root; every case that reads it takes the same lock (see
+        // `PROTECTED_ROOT_TEST_LOCK` in `storage::verified`).
+        let _root_guard = crate::storage::verified::PROTECTED_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         crate::storage::verified::reset_root_for_test();
         let mut vfs = Vfs::new();
         vfs.create_static_file("/system/bin/init", b"ELFbytes");
