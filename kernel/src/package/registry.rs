@@ -200,6 +200,15 @@ fn decode_protection_level(byte: u8) -> Option<interos_pqc::ProtectionLevel> {
 /// DERIVES the reserved names from that table instead of carrying a second
 /// list that could drift from the spawn site, and fails closed on any name
 /// the kernel could ever spawn a task under.
+///
+/// WHY PID 1's name gets its own check: the primordial userspace task
+/// (`user_init`) is spawned directly by `crate::task::user::spawn_user_init`
+/// from the `USER_INIT_TASK_NAME` constant, not from an image entry, so it is
+/// not in ALL_USER_IMAGES. It is the always-live task par excellence — PID 1
+/// never exits — so a package squatted under that name would be permanently
+/// un-uninstallable by the same live-task refusal the table check exists for.
+/// The guard references the spawn site's own constant, so the two cannot
+/// drift apart.
 fn is_first_party_conflict(package_id: &str) -> bool {
     let candidate = package_id.trim();
     if crate::package::FIRST_PARTY_PACKAGES
@@ -209,6 +218,9 @@ fn is_first_party_conflict(package_id: &str) -> bool {
                 || pkg.process_name.eq_ignore_ascii_case(candidate)
         })
     {
+        return true;
+    }
+    if crate::task::user::USER_INIT_TASK_NAME.eq_ignore_ascii_case(candidate) {
         return true;
     }
     crate::task::images::ALL_USER_IMAGES
@@ -2796,6 +2808,41 @@ mod tests {
         // Near-miss third-party ids still install: the guard is exact
         // (case-folded, trimmed) identity, not a prefix or substring match.
         for id in ["storagedx", "xinit", "launcherX", "acrd2", "com.example.storaged"] {
+            registry
+                .stage_verified(&manifest_for(id, signer))
+                .unwrap_or_else(|err| {
+                    panic!("'{id}' is not a kernel-resident name and must install: {err:?}")
+                });
+        }
+    }
+
+    /// WHY this case: PID 1's task name (`user_init`) is spawned directly by
+    /// `crate::task::user::spawn_user_init` from the `USER_INIT_TASK_NAME`
+    /// constant, not from an image entry, so the ALL_USER_IMAGES iteration
+    /// above does not cover it. PID 1 never exits, so a squatter under this
+    /// name would be permanently un-uninstallable by the same live-task
+    /// refusal the guard exists for.
+    #[test]
+    fn stage_verified_refuses_the_primordial_task_name() {
+        let signer = [0x96u8; 32];
+        let mut registry = PackageRegistry::new();
+        registry.persist_mode.set(1);
+        assert_eq!(
+            registry
+                .stage_verified(&manifest_for(crate::task::user::USER_INIT_TASK_NAME, signer))
+                .unwrap_err(),
+            RegistryRefusal::FirstPartyConflict,
+            "a third-party package may not install under PID 1's task name"
+        );
+        // The constant is the single source (task/user.rs) and the spawn site
+        // uses it; this pins that the guard and the spawn site agree on the
+        // historical name, so a rename is a conscious act, not a silent
+        // widening of the collision surface.
+        assert_eq!(crate::task::user::USER_INIT_TASK_NAME, "user_init");
+
+        // Near-miss third-party ids still install: the guard is exact
+        // (case-folded, trimmed) identity, not a prefix or substring match.
+        for id in ["user_initx", "xuser_init", "user.init"] {
             registry
                 .stage_verified(&manifest_for(id, signer))
                 .unwrap_or_else(|err| {

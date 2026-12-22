@@ -1279,6 +1279,20 @@ pub extern "C" fn user_task_trampoline() -> ! {
     user_process_entry()
 }
 
+/// The primordial userspace task's name (Task 9, PID 1).
+///
+/// WHY a constant: the package install guard
+/// (`crate::package::registry::is_first_party_conflict`) refuses third-party
+/// package ids that collide with kernel-resident task names, because the
+/// uninstall path refuses removal of a package whose id names a live task and
+/// PID 1 is always live — a package squatted under this name would be
+/// permanently un-uninstallable. The name is not in
+/// `crate::task::images::ALL_USER_IMAGES` (PID 1 is spawned here directly,
+/// not from an image entry), so the guard references this constant instead of
+/// a second copy of the string: the spawn site below and the guard cannot
+/// drift apart.
+pub const USER_INIT_TASK_NAME: &str = "user_init";
+
 /// Spawns the primordial userspace task (Task 9: `user_init`) into the scheduler.
 pub fn spawn_user_init(id_security: TaskId) -> TaskId {
     let mut user_caps = CapabilityTable::new(24);
@@ -1367,7 +1381,7 @@ pub fn spawn_user_init(id_security: TaskId) -> TaskId {
     }).ok();
 
     let id = spawn_user_process_with_parent(
-        "user_init",
+        USER_INIT_TASK_NAME,
         USER_INIT_ELF,
         user_caps,
         // WHY the service priority and not a lower one: PID 1 is the service
