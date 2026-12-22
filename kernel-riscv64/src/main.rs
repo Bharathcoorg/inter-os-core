@@ -160,7 +160,11 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
     // the package blob-store backend onto the core store's seam over the
     // journal device that just bound (kind 5, the package-blob kind, free on
     // this architecture), run the read-only backend + RAPP verifier selftest,
-    // restore durable payloads, then prove the write path with a state-neutral
+    // restore the durable state (registry image on journal kind 1, payloads on
+    // kind 5), prove the capability-41 install/uninstall/list lifecycle
+    // against the real journal — leaving the device exactly as this boot found
+    // it (the self-test re-commits the pre-test registry image and withdraws
+    // its trust root) — then prove the write path with a state-neutral
     // put/read-back/remove round-trip on top of the restored state. Installed
     // after the bind so the first store operation ever served meets a bound
     // journal; the round-trip runs after the restore so a removal's whole-image
@@ -168,6 +172,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
     package::install();
     package::boot_selftest();
     package::restore_durable_state();
+    package::lifecycle::boot_selftest();
     package::boot_store_roundtrip_selftest();
     storage::report_journal_rollback_floor();
     if let Err(err) = storage::journal_selftest() {

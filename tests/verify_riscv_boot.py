@@ -59,6 +59,28 @@ REQUIRED_SIGNALS = [
     "[OK] RAPP publisher gate: capability 41 (package.install) is platform-publisher-gated",
     "[OK] package store: durable payload restore pass complete over journal kind 5 (an absent or unreadable record restores empty).",
     "[OK] package store: round-trip selftest: the write path is proven end-to-end on journal kind 5 (put -> device -> read-back -> digest -> remove).",
+    # Workstream E steps 3-4: the durable package registry (journal kind 1)
+    # and the capability-41 install/uninstall lifecycle. Deterministic on
+    # every boot of the harness's fresh data disk (snapshot=on): the registry
+    # restore reports Absent, and the lifecycle selftest prints the same
+    # lines on boots 1/2/3 (state-neutral, proven over a scratch disk). The
+    # "install refused without capability 41" pin is an ASCII-only prefix:
+    # the kernel emits U+2014 after "(PackageInstall)" and this harness
+    # decodes QEMU serial with the locale encoding (byte-verified E2 80 94).
+    "[OK] package registry: no registry image committed on this device yet; starting empty (fail-closed: nothing is installed or launchable until a verified package is installed).",
+    "--- [Testing RISC-V package lifecycle: capability-41 install/uninstall/list] ---",
+    "[OK] package lifecycle: syscall arm PackageInstall refused an uncredentialed caller (-13) before any candidate was read.",
+    "[OK] package lifecycle: install refused without capability 41 (PackageInstall)",
+    "[OK] package lifecycle: uninstall refused without capability 41 (PackageInstall).",
+    "[PACKAGE] installed verified package 'org.interos.selftest.lifecycle' version 1.0.0 (registry record Active, payload committed to journal kind 5).",
+    "[TEST] package lifecycle: signed v2 package installed (stage->put->activate on the real journal) and listed Active with its payload in the blob store VERIFIED.",
+    "[OK] package lifecycle: a manifest declaring capability 41 from a non-system publisher is refused by the platform-publisher gate (identity read from the trust store, never from the container).",
+    "[PACKAGE] uninstalled package 'org.interos.selftest.lifecycle'; its version is retained as the anti-rollback floor for the id.",
+    "[OK] package lifecycle: uninstall removed the registry record and the durable payload; the version is retained as the id's anti-rollback floor.",
+    "[OK] package lifecycle: a replayed older version below the uninstalled floor is refused (anti-rollback), even genuinely signed by a trusted publisher.",
+    "[OK] package lifecycle: a tampered package is refused on the recomputed digest before any durable write.",
+    "[OK] package lifecycle: a correctly signed x86_64 package is refused by the device arch gate before the durable registry is touched.",
+    "[OK] package lifecycle: the self-test trust root is withdrawn for the rest of this boot (RAM-only; a reboot withdraws it regardless).",
     "Spawning Userspace PID 1 (init) in U-Mode",
     "[PID1] Inter OS userspace init started in Ring 3.",
     "[PID1] Service stop lifecycle contract exercised.",

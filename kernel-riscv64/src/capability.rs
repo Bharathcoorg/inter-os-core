@@ -53,6 +53,12 @@ pub enum CapabilityType {
     SystemResource,
     MemoryHeap,
     CryptoEntropyRead,
+    /// The package-manager authority: install/uninstall device-wide packages
+    /// through the capability-41-gated lifecycle syscalls (27/120). Mirrors the
+    /// x86 `PackageInstall` (41); like x86, no application is minted this — the
+    /// authority belongs to the package/update service alone, and on RISC-V
+    /// that service does not exist yet, so every caller is refused fail-closed.
+    PackageInstall,
 }
 
 impl CapabilityType {
@@ -67,6 +73,11 @@ impl CapabilityType {
     ///   arch-local names for the same slot: 11 (x86_64 `StorageRawBlock`),
     ///   18 (x86_64 `SystemControl`), 28 (x86_64 `AudioStream`),
     ///   43 (x86_64 `OtaManagement`);
+    /// - raw 41 (x86_64 `PackageInstall`) resolves to the RISC-V
+    ///   `PackageInstall` type carrying the same authority: the package
+    ///   lifecycle's capability-41 gate (syscalls 27/120). Like x86, no
+    ///   application is minted it, so every caller is refused fail-closed
+    ///   until the package/update service exists.
     /// - every other raw — including the x86_64 types the RISC-V enum does
     ///   not have (e.g. 31 `InferenceService`, 32 `SearchService`,
     ///   33 `AgentTask`, 34 `VoiceService`) — returns `None` so callers
@@ -89,6 +100,7 @@ impl CapabilityType {
             28 => Some(CapabilityType::AudioStreamDirect), // x86_64: AudioStream
             29 => Some(CapabilityType::MemoryHeap),
             38 => Some(CapabilityType::CryptoEntropyRead),
+            41 => Some(CapabilityType::PackageInstall), // x86_64: PackageInstall
             43 => Some(CapabilityType::OtaUpdateManagement), // x86_64: OtaManagement
             _ => None, // fail closed: unknown or RISC-V-absent canonical raw
         }
@@ -266,14 +278,17 @@ pub fn run_raw_abi_selftest() {
     assert_eq!(CapabilityType::from_raw(28), Some(CapabilityType::AudioStreamDirect));
     assert_eq!(CapabilityType::from_raw(29), Some(CapabilityType::MemoryHeap));
     assert_eq!(CapabilityType::from_raw(38), Some(CapabilityType::CryptoEntropyRead));
+    assert_eq!(CapabilityType::from_raw(41), Some(CapabilityType::PackageInstall));
     assert_eq!(CapabilityType::from_raw(43), Some(CapabilityType::OtaUpdateManagement));
 
     // Canonical raws whose x86_64 type the RISC-V enum does not have must
     // fail closed — never resolve to an unrelated RISC-V type. Raw 33 is the
-    // regression case: it used to resolve to DisplayServer here.
+    // regression case: it used to resolve to DisplayServer here. Raw 41 left
+    // this list when the package lifecycle (Step 4) gave the RISC-V enum its
+    // own PackageInstall type at the canonical raw.
     for raw in [
         4u64, 7, 8, 12, 13, 14, 15, 16, 24, 25, 26, 27, 30, 31, 32, 33, 34, 35, 36, 37, 39, 40,
-        41, 42, 44,
+        42, 44,
     ] {
         assert_eq!(CapabilityType::from_raw(raw), None, "raw {} must fail closed", raw);
     }

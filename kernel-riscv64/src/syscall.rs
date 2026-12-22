@@ -27,6 +27,17 @@ pub const SYS_FS_CLOSE: usize = 11;
 pub const SYS_FS_STAT: usize = 12;
 pub const SYS_BLOCK_READ: usize = 13;
 pub const SYS_VERIFY_PACKAGE: usize = 14;
+/// Package lifecycle syscall numbers. These are the SAME numbers the x86_64
+/// and AArch64 kernels dispatch and the architecture-neutral SDK binds
+/// (`sdk/rust/interos-std/src/lib.rs`): `PackageInstall = 27`,
+/// `PackageUninstall = 120`. Both are gated on `CapabilityType::PackageInstall`
+/// (41), which this kernel mints to no application: the authority that writes
+/// the device-wide package registry belongs to the package/update service
+/// alone, and on RISC-V that service does not exist yet, so every caller is
+/// refused fail-closed. (120 sits out of numeric order here; it is declared
+/// beside 27 because the two are one lifecycle.)
+pub const SYS_PACKAGE_INSTALL: usize = 27;
+pub const SYS_PACKAGE_UNINSTALL: usize = 120;
 pub const SYS_HAL_QUERY_PLATFORM: usize = 28;
 pub const SYS_POWER_GOVERNOR: usize = 29;
 pub const SYS_TELEPHONY_QUERY: usize = 30;
@@ -159,42 +170,6 @@ fn read_user_string<'a>(addr: usize, len: usize, buf: &'a mut [u8]) -> Result<&'
     core::str::from_utf8(&buf[..len]).map_err(|_| -22)
 }
 
-const PACKAGE_LIST_LINES: &str = concat!(
-    "org.interos.settings|settings|/apps/settings.elf\n",
-    "org.interos.calculator|calculator|/apps/calculator.elf\n",
-    "org.interos.file_manager|file_manager|/apps/files.elf\n",
-    "org.interos.calendar|calendar|/apps/calendar.elf\n",
-    "org.interos.music|music_player|/apps/music.elf\n",
-    "org.interos.vault|vault|/apps/vault.elf\n",
-    "org.interos.notes|notes|/apps/notes.elf\n",
-    "org.interos.gallery|gallery|/apps/gallery.elf\n",
-    "org.interos.dialer|dialer|/apps/dialer.elf\n",
-    "org.interos.camera|camera|/apps/camera.elf\n",
-    "org.interos.messages|messages|/apps/messages.elf\n",
-    "org.interos.browser|browser|/apps/browser.elf\n",
-    "org.interos.agentmanager|agentmanager|/apps/agentmanager.elf\n",
-    "org.interos.video_player|video_player|/apps/video.elf\n",
-    "org.interos.agent_store|agent_store|/apps/agent_store.elf\n"
-);
-
-const PACKAGE_REGISTRY_LINES: &str = concat!(
-    "org.interos.settings|settings|1.0.0|active|/apps/settings.elf|Settings|SET|System\n",
-    "org.interos.calculator|calculator|1.0.0|active|/apps/calculator.elf|Calculator|CALC|Utility\n",
-    "org.interos.file_manager|file_manager|1.0.0|active|/apps/files.elf|Files|FILE|Utility\n",
-    "org.interos.calendar|calendar|1.0.0|active|/apps/calendar.elf|Calendar|DATE|Personal\n",
-    "org.interos.music|music_player|1.0.0|active|/apps/music.elf|Music|PLAY|Media\n",
-    "org.interos.vault|vault|1.0.0|active|/apps/vault.elf|Vault|SECR|Security\n",
-    "org.interos.notes|notes|1.0.0|active|/apps/notes.elf|Notes|NOTE|Personal\n",
-    "org.interos.gallery|gallery|1.0.0|active|/apps/gallery.elf|Gallery|PICS|Media\n",
-    "org.interos.dialer|dialer|1.0.0|active|/apps/dialer.elf|Phone|CALL|Communication\n",
-    "org.interos.camera|camera|1.0.0|active|/apps/camera.elf|Camera|CAM|Media\n",
-    "org.interos.messages|messages|1.0.0|active|/apps/messages.elf|Messages|SMS|Communication\n",
-    "org.interos.browser|browser|1.0.0|active|/apps/browser.elf|Browser|WEB|Utility\n",
-    "org.interos.agentmanager|agentmanager|1.0.0|active|/apps/agentmanager.elf|Agents|AI|System\n",
-    "org.interos.video_player|video_player|1.0.0|active|/apps/video.elf|Video|VID|Media\n",
-    "org.interos.agent_store|agent_store|1.0.0|active|/apps/agent_store.elf|Agent Store|AST|Tools\n"
-);
-
 /// Maps a task name to its stable package id (aarch64 template parity).
 /// Task names come from kernel-side image tables (see `images.rs`), so the
 /// mapping is authoritative; unknown names fall through unchanged.
@@ -296,19 +271,35 @@ fn authorize_background_target(caps: &CapabilityTable, caller_pid: u32, raw_targ
     Ok(target)
 }
 
-fn copy_static_catalogue(caps: &CapabilityTable, addr: usize, len: usize, data: &str) -> i64 {
+/// Renders the package catalogue or lifecycle registry into `kbuf` and copies
+/// it to the caller. The listing is registry-backed (Step 4): it reports the
+/// records the durable package registry actually holds, never a compiled-in
+/// catalogue — a fresh device honestly reports an empty catalogue. WHY the
+/// gate is `FileSystemRead`: like the x86/AArch64 PackageList /
+/// PackageRegistry arms, the enumeration is a read-only query authorised by
+/// capability type, not by the caller's slot index.
+fn copy_package_listing(caps: &CapabilityTable, addr: usize, len: usize, registry: bool) -> i64 {
     if let Err(err) = authorize_package_query(caps) {
         return err;
     }
     if len == 0 || len > 4096 {
         return -22;
     }
-    let bytes = data.as_bytes();
-    let to_copy = bytes.len().min(len);
-    match copy_to_user(addr, &bytes[..to_copy]) {
-        Ok(()) => to_copy as i64,
-        Err(err) => err,
+    let mut kbuf = [0u8; 4096];
+    let n = {
+        let reg = crate::package::registry::PACKAGE_REGISTRY.lock();
+        if registry {
+            reg.render_registry(&mut kbuf[..len])
+        } else {
+            reg.render_catalog(&mut kbuf[..len])
+        }
+    };
+    if n > 0 {
+        if let Err(err) = copy_to_user(addr, &kbuf[..n]) {
+            return err;
+        }
     }
+    n as i64
 }
 
 fn get_caller_identity_and_caps() -> Result<(u32, crate::capability::CapabilityTable), i64> {
@@ -1329,20 +1320,121 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
             }
         }
         SYS_PACKAGE_LIST => {
+            // PackageList: a0 = reserved cap slot, a1 = out_ptr, a2 = out_len.
+            // Registry-backed: the Active records the durable package registry
+            // holds, one `package_id|process|path` line each.
             match get_caller_identity_and_caps() {
                 Err(err) => err,
                 Ok((_caller_pid, caps)) => {
                     let (addr, len) = if a0 < 0x1000 && a2 > 0 { (a1, a2) } else { (a0, a1) };
-                    copy_static_catalogue(&caps, addr, len, PACKAGE_LIST_LINES)
+                    copy_package_listing(&caps, addr, len, false)
                 }
             }
         }
         SYS_PACKAGE_REGISTRY => {
+            // PackageRegistry: a0 = reserved cap slot, a1 = out_ptr, a2 =
+            // out_len. Registry-backed: every registry record in the x86
+            // registry's eight-field lifecycle shape.
             match get_caller_identity_and_caps() {
                 Err(err) => err,
                 Ok((_caller_pid, caps)) => {
                     let (addr, len) = if a0 < 0x1000 && a2 > 0 { (a1, a2) } else { (a0, a1) };
-                    copy_static_catalogue(&caps, addr, len, PACKAGE_REGISTRY_LINES)
+                    copy_package_listing(&caps, addr, len, true)
+                }
+            }
+        }
+        SYS_PACKAGE_INSTALL => {
+            // PackageInstall: the SDK binds `syscall4(PackageInstall,
+            // RESERVED_CAP_SLOT, id_ptr, id_len, consent)`, and this
+            // architecture's dispatch reads the syscall number from a7 (x17)
+            // and the first five arguments from a0..a4 (x10..x14) — so a0 =
+            // reserved cap slot, a1 = pkg_id_ptr, a2 = pkg_id_len,
+            // a3 = user_consent.
+            //
+            // Deny-before-copy discipline: the caller identity, the consent
+            // flag and capability 41 are all checked before a single candidate
+            // byte is read from user memory. The transaction itself re-checks
+            // every one of them (it is also the kernel-level entry the boot
+            // self-test drives), so the arm holds no authority of its own.
+            let consent = a3 != 0;
+            if !consent {
+                return { tf.regs[10] = (-13i64) as usize; }; // -EACCES: the install decision was not consented to
+            }
+            let (caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return { tf.regs[10] = err as usize; },
+            };
+            if caps
+                .check(CapabilityType::PackageInstall, Rights::WRITE)
+                .is_err()
+            {
+                return { tf.regs[10] = (-13i64) as usize; }; // -EACCES: zero ambient authority
+            }
+            let len = a2;
+            if len == 0 || len > 128 {
+                return { tf.regs[10] = (-22i64) as usize; }; // -EINVAL
+            }
+            let mut pkg_buf = [0u8; 128];
+            let pkg_id = match read_user_string(a1, len, &mut pkg_buf) {
+                Ok(s) => s,
+                Err(err) => return { tf.regs[10] = err as usize; },
+            };
+            match crate::package::lifecycle::install_package_candidate(
+                &caps, pkg_id, consent,
+            ) {
+                Ok(()) => 0,
+                Err(err) => {
+                    println!(
+                        "[PACKAGE] install of '{}' requested by task {} refused ({}).",
+                        pkg_id,
+                        caller_pid,
+                        err.reason_token()
+                    );
+                    err.errno()
+                }
+            }
+        }
+        SYS_PACKAGE_UNINSTALL => {
+            // PackageUninstall: the SDK binds `syscall4(PackageUninstall,
+            // RESERVED_CAP_SLOT, id_ptr, id_len, consent)`, and this
+            // architecture's dispatch reads the syscall number from a7 (x17)
+            // and the first five arguments from a0..a4 (x10..x14) — so a0 =
+            // reserved cap slot, a1 = pkg_id_ptr, a2 = pkg_id_len,
+            // a3 = user_consent. (The x86 dispatch shifts these by one
+            // register; the SDK's binding is what both must serve.)
+            let consent = a3 != 0;
+            if !consent {
+                return { tf.regs[10] = (-13i64) as usize; }; // -EACCES
+            }
+            let (caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return { tf.regs[10] = err as usize; },
+            };
+            if caps
+                .check(CapabilityType::PackageInstall, Rights::WRITE)
+                .is_err()
+            {
+                return { tf.regs[10] = (-13i64) as usize; }; // -EACCES: zero ambient authority
+            }
+            let len = a2;
+            if len == 0 || len > 128 {
+                return { tf.regs[10] = (-22i64) as usize; }; // -EINVAL
+            }
+            let mut pkg_buf = [0u8; 128];
+            let pkg_id = match read_user_string(a1, len, &mut pkg_buf) {
+                Ok(s) => s,
+                Err(err) => return { tf.regs[10] = err as usize; },
+            };
+            match crate::package::lifecycle::uninstall_package(&caps, pkg_id, consent) {
+                Ok(()) => 0,
+                Err(err) => {
+                    println!(
+                        "[PACKAGE] uninstall of '{}' requested by task {} refused ({}).",
+                        pkg_id,
+                        caller_pid,
+                        err.reason_token()
+                    );
+                    err.errno()
                 }
             }
         }
