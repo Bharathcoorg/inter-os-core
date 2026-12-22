@@ -131,6 +131,12 @@ RAPP v5 is a separate format with a separate parser
 layouts above. Its header is `0xDC` bytes and it ends with the versioned
 hybrid signature envelope.
 
+**Architecture scope: x86_64 kernel only.** The AArch64 and RISC-V kernels do
+not link the post-quantum verifier and refuse a v5 container explicitly at
+version dispatch (`RappError::HybridEnvelopeUnsupported`), because the ML-DSA
+verifier is stated to exceed their 16 KiB kernel task stacks; see
+[Platform Porting Contract](PLATFORM_PORTING_CONTRACT.md).
+
 | Offset | Size | Field |
 | :--- | :--- | :--- |
 | `0x00` | 4 | magic `RAPP` |

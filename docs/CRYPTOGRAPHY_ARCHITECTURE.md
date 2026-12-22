@@ -27,7 +27,13 @@ device-owned policy and the fail-closed behaviour are implemented and tested;
 the hybrid key exchange is implemented in the SDK client and still offers a
 classical fallback; the ML-DSA signature verifiers are implemented in
 first-party code and validated against published vectors, with no third-party
-audit and no formal verification behind them, and the kernel envelope path
+audit and no formal verification behind them — and the in-tree vector corpus
+is deliberately minimal: one seed, one signature, one context signature and
+one one-byte-modified signature per parameter set
+(`crates/interos-pqc/tests/fixtures/mldsa_wycheproof_vectors.rs`,
+`crates/interos-pqc/tests/mldsa_wycheproof_kat.rs`), supplemented by
+first-party adversarial tests, with no invalid-public-key vectors and no
+multi-seed corpus — and the kernel envelope path
 verifies ML-DSA-65 and ML-DSA-87; the hybrid path has been run end-to-end
 in a live QEMU guest for the OTA package class, and has not been run for the
 other artifact classes or on physical hardware.*
@@ -147,7 +153,7 @@ cover.
 | 1 | Ed25519 | RFC 8032 | Implemented and verified in the kernel (`kernel/src/crypto/signature_envelope.rs`); RFC 8032 §7.1 known-answer tests in `kernel/src/crypto/ed25519.rs` |
 | 2 | ML-DSA-65 | NIST FIPS 204 | Implemented and verified in the kernel (`kernel/src/crypto/signature_envelope.rs`); first-party verifier in `crates/interos-pqc/src/mldsa.rs`, checked against the published vectors in `crates/interos-pqc/tests/mldsa_wycheproof_kat.rs` |
 | 3 | SLH-DSA-SHA2-128s | NIST FIPS 205 | Specified; verifier not implemented — the kernel envelope path refuses to verify it, and a policy that requires it fails closed with no classical fallback |
-| 4 | ML-DSA-87 | NIST FIPS 204 | Implemented and verified in the kernel (`kernel/src/crypto/signature_envelope.rs`); first-party verifier in `crates/interos-pqc/src/mldsa.rs`, checked against the published vectors in `crates/interos-pqc/tests/mldsa_wycheproof_kat.rs` |
+| 4 | ML-DSA-87 | NIST FIPS 204 | Implemented in the kernel as a verifier branch (`kernel/src/crypto/signature_envelope.rs`), but **no production policy requires it**: `target_policy_for` requires ML-DSA-65 and the strict RAPP v5 policy refuses an ML-DSA-87 entry, and no kernel-path admission test exists. First-party verifier in `crates/interos-pqc/src/mldsa.rs`, checked against the published vectors in `crates/interos-pqc/tests/mldsa_wycheproof_kat.rs` |
 | 5 | ECDSA-P256-SHA256 | FIPS 186-5 | Specified for Android interoperability; verifier not implemented in the envelope path |
 
 The identifiers exist so an envelope can name a scheme. A policy that requires
@@ -268,7 +274,12 @@ do not hash to what it claims says nothing about who signed it, and a forged
 container must never be reported as an untrusted publisher.
 
 **What is implemented and what is not.** The kernel side is implemented and
-unit-tested (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`).
+unit-tested (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`)
+— and that is the **x86_64 kernel only**: the AArch64 and RISC-V kernels do
+not link `interos-pqc` and refuse a v5 container explicitly at version
+dispatch (`RappError::HybridEnvelopeUnsupported`), because the ML-DSA
+verifier is stated to exceed their 16 KiB kernel task stacks (the x86 kernel
+runs at 128 KiB task stacks); see `docs/PLATFORM_PORTING_CONTRACT.md`.
 The host side is implemented: `tools/interos.py` builds and signs a v5
 container with a real Ed25519 key and a real ML-DSA-65 key, and verifies one,
 and `tests/test_rapp_hybrid_envelope_contract.py` checks the host's offsets
@@ -380,7 +391,14 @@ of them fails closed with no classical fallback
 `UnsupportedRequiredAlgorithm` when it does).
 
 The device can therefore satisfy the hybrid policy, but only on a device where
-the owner installed **both** roots. A device without the post-quantum root
+the owner installed **both** roots. Installing those roots is possible today
+only through the `debug-control-plane`-gated console verbs
+(`PQ_TRUST_BEGIN`/`PQ_TRUST_CHUNK`/`PQ_TRUST_COMMIT` in
+`kernel/src/serial.rs`, and `PUBLISHER_REVOKE` for revocation): a production
+image built without that feature can neither provision, rotate nor revoke a
+post-quantum root, and no owner-facing authenticated provisioning channel (a
+syscall or an owner service) exists yet. Until one does, "the owner installed
+both roots" describes a debug-provisioned device, not a shipping state. A device without the post-quantum root
 still fails closed: the post-quantum signature resolves to no trusted key, so
 the envelope is refused rather than accepted on its classical signature alone
 (`an_uninstalled_post_quantum_root_is_refused` in
@@ -446,7 +464,10 @@ public key, and each entry holds a `PqTrustRoot { algorithm, public_key,
 publisher }`. A root stored for ML-DSA-65 is not a root for ML-DSA-87, and a
 signature that names one algorithm is not checked against a key installed for
 the other; the kernel re-checks that the stored bytes hash to the identifier
-they are filed under before it verifies anything. A revoked root stops being
+they are filed under — at the moment the key is resolved for verification
+(`kernel/src/crypto/signature_envelope.rs`), not when a trust record is
+decoded, so a restored record whose filed identifier does not match its bytes
+is unusable rather than rejected at restore time. A revoked root stops being
 handed out immediately: `pq_trust_root` and `update_pq_trust_root` return
 `None` for a key on the revocation list.
 
@@ -517,7 +538,7 @@ then admit.
 | boot image (slot package) | `kernel/src/boot/mod.rs` | SHA-256 over the package manifest; hybrid envelope over `SHA-256(manifest.signed_bytes())` | update trust store; the kernel requires Ed25519 **and** ML-DSA-65 under the `BootImage` policy when the device holds update post-quantum roots or the slot carries an `IOSQ` envelope |
 | boot image (task images inside the kernel) | `kernel/src/task/images.rs` | compiled into the kernel image | **no authenticity**: nothing in this path checks a signature |
 | recovery artifact | `kernel/src/recovery.rs` | a durable boot-state journal record (`BootRecord`), not a signed artifact | **none — this path verifies no signature at all** |
-| update record | `kernel/src/update.rs` | `SHA-256(manifest.canonical_bytes())` | update trust store; `verify_hybrid_envelope` requires Ed25519 **and** ML-DSA-65 under the `Update` policy, and `commit` refuses a transaction that is not hybrid-verified |
+| update record | `kernel/src/update.rs` — **reference seam, not production** | `SHA-256(manifest.canonical_bytes())` | **no production verifier**: the `VerifiedUpdate`/`UpdateTransaction` seam (`verify_hybrid_envelope`, `commit`) is `#[cfg(test)]`-gated and never invoked by production code — `kernel/src/update.rs` says so in its own header; no update-record artifact is admitted anywhere today |
 | APK | `kernel/src/compat/android/signing.rs` | AOSP chunked Merkle digest | certificate chain + revocation |
 | TLS server | `sdk/rust/interos-std/src/tls/` | transcript (`X25519MLKEM768` `0x11EC` hybrid key exchange, `X25519` `0x001D` fallback) | anchor set, chain, clock, CRL |
 
@@ -534,7 +555,10 @@ The task images embedded in the kernel image are covered by whatever protects
 the kernel image itself; nothing in `kernel/src/task/images.rs` checks a
 signature. Naming a file in the second column means that file verifies: a row
 that names a verifier which verifies nothing is a defect in this table, not a
-way of describing a limit.
+way of describing a limit. The update-record row names such a seam
+explicitly rather than hiding it: `kernel/src/update.rs` is a
+`#[cfg(test)]`-gated design reference, and its own header states that
+`VerifiedUpdate::install` was never called by production code.
 
 **The update surface asks the device.** The update service runs in userspace,
 where an ML-DSA signature cannot be verified, so it does not decide for itself
@@ -567,7 +591,7 @@ built.
 | 4 | FIPS 205 SLH-DSA-SHA2-128s (long-lived offline roots) | Specified, not implemented; the kernel envelope path refuses to verify it, and a policy that requires it fails closed with no classical fallback |
 | 5 | Versioned hybrid envelope + device-owned policy | **Implemented and tested** (`crates/interos-pqc/src/envelope.rs`, Sections 3, 4) |
 | 6 | Kernel verification seam over the envelope | **Implemented and tested** (`kernel/src/crypto/signature_envelope.rs`; verifies Ed25519, ML-DSA-65 and ML-DSA-87 against the owner-installed roots; refuses to verify SLH-DSA-SHA2-128s and ECDSA-P256-SHA256, and fails closed for a device on which the owner installed no post-quantum root) |
-| 7 | Wire-format migration: RAPP v5, OTA v2, update record v2 | **RAPP v5 implemented and tested** (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`, `tools/interos.py`, `tests/test_rapp_hybrid_envelope_contract.py`; Section 3.5). OTA v2 and update record v2 specified, not implemented. The kernel already enforces the hybrid policy on the OTA package (`kernel/src/ota.rs`), the update record (`kernel/src/update.rs`) and the boot slot package (`kernel/src/boot/mod.rs`) through an envelope carried alongside the bytes those formats already carried; what is still missing for them is a new versioned container format |
+| 7 | Wire-format migration: RAPP v5, OTA v2, update record v2 | **RAPP v5 implemented and tested** (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`, `tools/interos.py`, `tests/test_rapp_hybrid_envelope_contract.py`; Section 3.5). OTA v2 and update record v2 specified, not implemented. The kernel enforces the hybrid policy on the OTA package (`kernel/src/ota.rs`) and the boot slot package (`kernel/src/boot/mod.rs`) conditionally, through an envelope carried alongside the bytes those formats already carried: the envelope check engages when the device holds an update post-quantum root or the package carries an `IOSQ` trailer, and on a device holding neither the classical-only path remains the admitted path (the staged fleet behaviour). The update record has **no production enforcement**: `kernel/src/update.rs` is a `#[cfg(test)]`-gated reference seam. What is still missing for the OTA package and the update record is a new versioned container format |
 | 8 | TLS 1.3 hybrid key exchange X25519MLKEM768 | **Implemented and tested in the SDK client** (`sdk/rust/interos-std/src/tls/handshake.rs`, `0x11EC` preferred with an `X25519` `0x001D` fallback still offered; see Section 8) |
 | 9 | Boot-chain post-quantum verification (requires a boot component that can be measured) | Specified, not implemented; blocked on the absence of a repository-owned bootloader |
 | 10 | Independent review of the end-to-end path | Not started |
@@ -576,14 +600,16 @@ The order matters. Stage 6 lands before Stage 7 on purpose: the seam and its
 fail-closed behaviour can be proved while the wire formats still carry the
 classical signature they carry today. Stage 7 has now landed for native
 `.rapp` packages, which are the only artifact class whose *format* carries the
-envelope. The OTA package, the update record and the boot slot package have
-moved onto the seam without a new format: each carries an `IOSQ` envelope
-alongside the bytes it already carried, and the kernel enforces the hybrid
-policy on it when the device holds the matching post-quantum roots
-(`kernel/src/ota.rs`, `kernel/src/update.rs`, `kernel/src/boot/mod.rs`). The
-recovery artifact has no signature verification path, and the OTA metadata
-record's digest is unkeyed, so no policy can be enforced on either of them
-until a format and a verifier exist for them.
+envelope. The OTA package and the boot slot package have moved onto the seam
+without a new format: each carries an `IOSQ` envelope alongside the bytes it
+already carried, and the kernel enforces the hybrid policy on it when the
+device holds the matching post-quantum roots or the package carries the
+envelope (`kernel/src/ota.rs`, `kernel/src/boot/mod.rs`). The update record
+has not moved onto any enforcement: `kernel/src/update.rs` is a
+`#[cfg(test)]`-gated reference seam, and no update-record artifact is admitted
+anywhere today. The recovery artifact has no signature verification path, and
+the OTA metadata record's digest is unkeyed, so no policy can be enforced on
+either of them until a format and a verifier exist for them.
 
 ## 8. TLS 1.3 hybrid key exchange
 
