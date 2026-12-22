@@ -414,6 +414,19 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     kernel::package::PACKAGE_BLOB_STORE.lock().restore();
     kernel::package::PACKAGE_REGISTRY.lock().seed();
+    // WHY reconcile runs here, after the seed: an APK update commits the Active
+    // registry record (kind 1) before the payload (kind 5), so a power loss in
+    // that window leaves an Active record the store cannot match. This pass
+    // cross-checks every Active APK record against the restored payload store
+    // and demotes a record whose payload never landed to an explicit RolledBack
+    // state, so a reboot never leaves a package that reads as installed but
+    // cannot run. The lock order (registry, then store) matches the launch
+    // path, and this runs single-threaded during boot.
+    {
+        let mut registry = kernel::package::PACKAGE_REGISTRY.lock();
+        let store = kernel::package::PACKAGE_BLOB_STORE.lock();
+        registry.reconcile_installed_records_with_store(&store);
+    }
     // WHY the intent registry is seeded here: a package's declared handlers
     // are part of what the device is, so they have to exist before the first
     // app asks "who handles this file?". The first-party applications run as

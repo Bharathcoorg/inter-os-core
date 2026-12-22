@@ -1302,6 +1302,72 @@ impl PackageRegistry {
         }
     }
 
+    /// Reconcile persisted Active APK records against the payload store at boot.
+    ///
+    /// WHY this exists: an APK update commits the new Active registry record
+    /// (journal kind 1) before the caller stores the new payload (kind 5), so a
+    /// power loss in that window leaves an Active record whose `code_digest`
+    /// the store cannot match -- either the payload was never written (a first
+    /// install) or the store still holds the previous generation (an update).
+    /// Launch already fails closed on such a record (the stored-blob digest
+    /// comparison refuses it), but the record misleads: it reads as installed
+    /// and launchable while being neither.
+    ///
+    /// WHAT this does: demotes each such ghost to `RolledBack` -- never deletes,
+    /// so the version floor survives and re-install stays bounded -- leaving the
+    /// device's package state truthful (a demoted record is not launchable and
+    /// is reported as such) instead of a misleading Active record. The store
+    /// payload is left intact (bounded by the store quota) for the re-install.
+    ///
+    /// WHY demote and not restore the previous version: the previous Active
+    /// snapshot of an APK update is not persisted to the journal -- the PRG6
+    /// previous-active section records snapshots only for `Staged` candidates,
+    /// and an APK record is already `Active` at its kind-1 commit -- so after a
+    /// real power loss there is no durable prior record to restore. Persisting
+    /// Active-APK snapshots would compete with entries and floors for the fixed
+    /// 8 KiB registry image and can fail `persist()` on a full registry,
+    /// refusing legitimate updates; that is a separate format decision. Demote
+    /// is the safe, durable truth today.
+    ///
+    /// WHY scoped to `AndroidApk` and not `NativeRapp`: a RAPP record only
+    /// turns Active *after* its payload is stored (stage -> put -> activate),
+    /// so an Active RAPP record always has a matching payload, and the RAPP
+    /// launch path verifies its blob by parsing it rather than by a bare digest
+    /// comparison. A record whose stored blob already carries the same
+    /// `code_digest` is left untouched, so this is idempotent and persists only
+    /// when it actually changed something.
+    pub fn reconcile_installed_records_with_store(&mut self, store: &super::store::PackageBlobStore) {
+        let mut demoted: Vec<String> = Vec::new();
+        for entry in self.entries.iter_mut() {
+            if !matches!(entry.state, PackageState::Active) {
+                continue;
+            }
+            if !matches!(entry.kind, PackageKind::AndroidApk) {
+                continue;
+            }
+            if crate::package::first_party_package(&entry.package_id).is_some() {
+                continue;
+            }
+            let payload_matches = match store.get(&entry.package_id) {
+                Some(blob) => blob.code_digest == entry.code_digest,
+                None => false,
+            };
+            if !payload_matches {
+                entry.state = PackageState::RolledBack;
+                demoted.push(entry.package_id.clone());
+            }
+        }
+        for id in &demoted {
+            crate::serial_println!(
+                "[PACKAGE] Reconciled a ghost package record for '{}': the store holds no matching payload; demoted to RolledBack. Re-install to restore.",
+                id
+            );
+        }
+        if !demoted.is_empty() {
+            let _ = self.persist();
+        }
+    }
+
     /// The persisted anti-rollback floor for an uninstalled package identifier.
     fn floor_version(&self, package_id: &str) -> Option<(u16, u16, u16)> {
         self.floors
@@ -2933,6 +2999,140 @@ mod tests {
             assert_eq!(entry.code_digest, [0xA1u8; 32]);
             assert!(boot3.launch_allowed("com.example.crash_window", (1, 0, 0)));
         }
+    }
+
+    /// WHY these four exist together: the APK update path commits the registry
+    /// record before the payload, so a power loss in that window leaves an
+    /// Active record the store cannot match. The boot reconcile must turn each
+    /// such ghost into a truthful RolledBack state without ever touching a
+    /// record that is already consistent, and without reaching for the RAPP
+    /// records that use a different launch verification.
+    ///
+    /// An APK update ghost -- the record references a new digest while the store
+    /// still holds the previous generation's payload -- is demoted, so the
+    /// device does not boot onto a record that reads as installed but cannot run.
+    #[test]
+    fn apk_update_ghost_is_demoted_to_rolled_back() {
+        let signer = [0xE5u8; 32];
+        let _trust = TrustedKeyGuard::new(signer, "com.example.apk_ghost_update");
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x39u8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+
+        let id = "com.example.apk_ghost_update";
+        let old_bytes = b"apk-old-payload".to_vec();
+        let old_digest = crate::crypto::Sha256::digest(&old_bytes);
+        let new_bytes = b"apk-new-payload".to_vec();
+        let new_digest = crate::crypto::Sha256::digest(&new_bytes);
+
+        // A successful v1 install: the record is Active and the payload is stored.
+        registry
+            .register_verified_apk(id, (1, 0, 0), 1, 21, 34, old_digest, signer)
+            .expect("v1 registers");
+        let mut store = crate::package::store::PackageBlobStore::new();
+        store.set_persist_for_test(1);
+        store.put_verified(id, (1, 0, 0), old_digest, &old_bytes).expect("v1 payload stored");
+
+        // The update to v2 commits the Active record for the new digest but
+        // crashes before the v2 payload is stored, so the store still holds v1.
+        registry
+            .register_verified_apk(id, (2, 0, 0), 2, 21, 34, new_digest, signer)
+            .expect("v2 registers");
+        assert!(
+            registry
+                .entries()
+                .iter()
+                .any(|e| e.package_id == id && e.code_digest == new_digest && matches!(e.state, PackageState::Active)),
+            "the v2 record is Active and references the unstored payload before reconcile"
+        );
+
+        registry.reconcile_installed_records_with_store(&store);
+
+        let entry = registry.entries().iter().find(|e| e.package_id == id).expect("record present");
+        assert!(matches!(entry.state, PackageState::RolledBack), "the update ghost is demoted, not left as a misleading Active record");
+        assert_eq!(entry.version, (2, 0, 0), "the demoted record keeps its version so the floor is intact");
+        assert!(!registry.launch_allowed(id, (2, 0, 0)), "a demoted record is not launchable");
+    }
+
+    /// A first-install ghost -- the record committed Active but the payload
+    /// never landed -- is demoted to RolledBack, never deleted, so the version
+    /// floor survives and re-install stays bounded.
+    #[test]
+    fn apk_first_install_ghost_is_demoted_to_rolled_back() {
+        let signer = [0xE6u8; 32];
+        let _trust = TrustedKeyGuard::new(signer, "com.example.apk_ghost_first");
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x40u8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+
+        let id = "com.example.apk_ghost_first";
+        let new_bytes = b"apk-new-payload".to_vec();
+        let new_digest = crate::crypto::Sha256::digest(&new_bytes);
+        registry
+            .register_verified_apk(id, (1, 0, 0), 1, 21, 34, new_digest, signer)
+            .expect("registers");
+        // The payload is never stored: the store holds nothing for this id.
+        let store = crate::package::store::PackageBlobStore::new();
+
+        registry.reconcile_installed_records_with_store(&store);
+
+        let entry = registry.entries().iter().find(|e| e.package_id == id).expect("record present");
+        assert!(matches!(entry.state, PackageState::RolledBack), "a ghost with no payload is demoted, not deleted");
+        assert_eq!(entry.version, (1, 0, 0), "the version survives the demotion so the floor is intact");
+        assert!(!registry.launch_allowed(id, (1, 0, 0)), "a demoted record is not launchable");
+    }
+
+    /// A record whose stored payload matches is left exactly as it is, and a
+    /// second reconcile changes nothing (idempotent) -- the common case on every
+    /// healthy boot must be a no-op.
+    #[test]
+    fn reconcile_leaves_a_matching_apk_record_untouched_and_is_idempotent() {
+        let signer = [0xE7u8; 32];
+        let _trust = TrustedKeyGuard::new(signer, "com.example.apk_valid");
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x41u8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+
+        let id = "com.example.apk_valid";
+        let bytes = b"apk-payload".to_vec();
+        let digest = crate::crypto::Sha256::digest(&bytes);
+        registry
+            .register_verified_apk(id, (1, 0, 0), 1, 21, 34, digest, signer)
+            .expect("registers");
+        let mut store = crate::package::store::PackageBlobStore::new();
+        store.set_persist_for_test(1);
+        store.put_verified(id, (1, 0, 0), digest, &bytes).expect("payload stored");
+
+        registry.reconcile_installed_records_with_store(&store);
+        registry.reconcile_installed_records_with_store(&store);
+
+        let entry = registry.entries().iter().find(|e| e.package_id == id).expect("record present");
+        assert!(matches!(entry.state, PackageState::Active), "a record whose payload matches stays Active");
+        assert_eq!(entry.code_digest, digest, "a healthy record is never rewritten");
+        assert!(registry.launch_allowed(id, (1, 0, 0)), "a healthy record stays launchable");
+    }
+
+    /// The reconcile is scoped to AndroidApk: a NativeRapp record with no
+    /// matching payload is left alone, because a RAPP record only turns Active
+    /// after its payload is stored and its launch path verifies the blob by
+    /// parsing it, not by a bare digest comparison.
+    #[test]
+    fn reconcile_ignores_native_rapp_records() {
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x42u8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+        registry.insert_active_for_test("com.example.rapp_untouched", (1, 0, 0));
+        // The store holds nothing for this id, but the record is a NativeRapp.
+        let store = crate::package::store::PackageBlobStore::new();
+
+        registry.reconcile_installed_records_with_store(&store);
+
+        let entry = registry
+            .entries()
+            .iter()
+            .find(|e| e.package_id == "com.example.rapp_untouched")
+            .expect("record present");
+        assert!(matches!(entry.state, PackageState::Active), "a NativeRapp record is never demoted by the APK reconcile");
     }
 
     /// A corrupted image whose previous-active tag is the final byte must be
