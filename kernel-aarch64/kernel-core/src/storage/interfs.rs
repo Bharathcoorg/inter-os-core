@@ -400,6 +400,38 @@ impl Superblock {
     }
 }
 
+/// Reports whether the superblock sector at `base_lba` carries no trace of a
+/// filesystem: all 512 of its bytes are uniformly `0x00` (a never-written or
+/// fully zeroed sector) or uniformly `0xFF` (an erased flash sector).
+///
+/// WHY the whole sector and not only the 44 content bytes: a formatted
+/// superblock carries its magic in the first four bytes and a transaction
+/// record at `TXN_OFFSET`, so any real filesystem -- and any corruption that
+/// left even one non-zero byte behind -- makes the sector non-uniform. Testing
+/// the whole sector means the only thing classified as blank is a sector that
+/// looks never-written, which is the one case where formatting destroys
+/// nothing.
+///
+/// WHY this exists: `init_block_filesystem_with_layout` formats the region when
+/// the superblock does not decode. Without this check that path cannot tell a
+/// fresh disk (safe to format) from a corrupted one (formatting destroys every
+/// file in the region -- VFS spills, snapshots, models and package payloads
+/// all live here), and a single lost magic byte would silently wipe the device.
+/// The check lets the caller format only a provably blank region and refuse a
+/// corrupt one, leaving the bytes for recovery.
+///
+/// The residual it cannot close: a corruption that zeroes the entire superblock
+/// sector is indistinguishable from a never-written disk and will still be
+/// formatted. Closing that needs a redundant superblock, a format-version
+/// change.
+pub fn region_is_blank(device: &mut dyn BlockDevice, base_lba: u32) -> Result<bool, FsBackendError> {
+    let mut sector = [0u8; SECTOR_SIZE];
+    device.read_sector(base_lba + FS_SUPERBLOCK_LBA, &mut sector)?;
+    let all_zero = sector.iter().all(|&b| b == 0x00);
+    let all_erased = sector.iter().all(|&b| b == 0xFF);
+    Ok(all_zero || all_erased)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DiskInode {
     used: bool,
@@ -1532,6 +1564,7 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::filesystem::{init_block_filesystem_with_layout, FilesystemLayout};
     use alloc::collections::BTreeMap;
     use alloc::vec::Vec;
 
@@ -1682,6 +1715,91 @@ mod tests {
         assert_eq!(u32::from_le_bytes([sector[4],sector[5],sector[6],sector[7]]), FS_VERSION);
         assert_ne!(FS_VERSION, 1);
         assert!(capacity > 32_768);
+    }
+
+    /// WHY the blank check is pinned on its own: it is the only thing standing
+    /// between a corrupted superblock and a silent reformat, so each
+    /// classification it must make is asserted -- never-written, erased,
+    /// marked, and corrupted-but-non-zero.
+    #[test]
+    fn region_is_blank_classifies_a_sector_by_its_bytes() {
+        let mut dev = SparseDevice::new(HALF_GB_SECTORS);
+        // Never-written: SparseDevice reads an absent sector as all zero.
+        assert!(region_is_blank(&mut dev, 0).expect("read"), "a never-written sector is blank");
+        // Erased flash: uniformly 0xFF.
+        dev.write_sector(0, &[0xFFu8; SECTOR_SIZE]).expect("write");
+        assert!(region_is_blank(&mut dev, 0).expect("read"), "an erased sector is blank");
+        // A formatted superblock carries the magic: not blank.
+        let mut marked = [0u8; SECTOR_SIZE];
+        marked[0..4].copy_from_slice(&FS_MAGIC);
+        dev.write_sector(0, &marked).expect("write");
+        assert!(!region_is_blank(&mut dev, 0).expect("read"), "a marked sector is not blank");
+        // Corruption that destroyed the magic but left a non-zero byte: not blank.
+        let mut corrupt = [0u8; SECTOR_SIZE];
+        corrupt[0..4].copy_from_slice(b"XXXX");
+        dev.write_sector(0, &corrupt).expect("write");
+        assert!(!region_is_blank(&mut dev, 0).expect("read"), "a corrupted sector is not blank");
+    }
+
+    /// A never-written region is blank and formats, so the fresh-data-disk path
+    /// the acceptance journeys rely on is unchanged by the corrupt-region
+    /// refusal: the superblock it writes carries the magic.
+    #[test]
+    fn init_formats_a_provably_blank_region() {
+        let mut dev = SparseDevice::new(HALF_GB_SECTORS);
+        let layout = FilesystemLayout::canonical();
+        assert!(
+            init_block_filesystem_with_layout(&mut dev, layout, None).is_ok(),
+            "a never-written region is blank and must format"
+        );
+        assert!(dev.writes > 0, "formatting a blank region writes the superblock and tables");
+        let mut sector = [0u8; SECTOR_SIZE];
+        dev.read_sector(layout.base_lba, &mut sector).expect("read");
+        assert_eq!(&sector[0..4], &FS_MAGIC, "the formatted superblock carries the magic");
+    }
+
+    /// The defect this pins: a region whose superblock magic was destroyed by
+    /// corruption must be refused, not reformatted. Before the blank check the
+    /// init path could not tell a fresh disk from a corrupted one and would
+    /// format either, destroying every file in the region -- VFS spills,
+    /// snapshots, models and package payloads all live here.
+    #[test]
+    fn init_refuses_a_corrupted_superblock_and_writes_nothing() {
+        let mut dev = SparseDevice::new(HALF_GB_SECTORS);
+        let layout = FilesystemLayout::canonical();
+        // Format a real region, then destroy only the superblock's magic.
+        init_block_filesystem_with_layout(&mut dev, layout, None).expect("format");
+        let mut corrupt = [0u8; SECTOR_SIZE];
+        corrupt[0..4].copy_from_slice(b"XXXX");
+        dev.write_sector(layout.base_lba, &corrupt).expect("write");
+        let writes_before = dev.writes;
+        assert_eq!(
+            init_block_filesystem_with_layout(&mut dev, layout, None),
+            Err(FsBackendError::CorruptMetadata),
+            "a corrupted superblock must be refused, not reformatted"
+        );
+        assert_eq!(dev.writes, writes_before, "a refused init must not write a single sector");
+    }
+
+    /// A foreign-version filesystem is real data: it is refused, not
+    /// reformatted, so a build that can speak the other version can still
+    /// migrate it instead of finding a wiped region.
+    #[test]
+    fn init_refuses_a_foreign_version_superblock_and_writes_nothing() {
+        let mut dev = SparseDevice::new(HALF_GB_SECTORS);
+        let layout = FilesystemLayout::canonical();
+        // A version 1 superblock: the same magic, a foreign version.
+        let mut old = [0u8; SECTOR_SIZE];
+        old[0..4].copy_from_slice(&FS_MAGIC);
+        old[4..8].copy_from_slice(&1u32.to_le_bytes());
+        dev.write_sector(layout.base_lba, &old).expect("write");
+        let writes_before = dev.writes;
+        assert_eq!(
+            init_block_filesystem_with_layout(&mut dev, layout, None),
+            Err(FsBackendError::UnsupportedVersion),
+            "a foreign-version filesystem must be refused, not reformatted"
+        );
+        assert_eq!(dev.writes, writes_before, "a refused init must not write a single sector");
     }
 
     /// A file written a chunk at a time has to come back byte for byte, and

@@ -10,7 +10,7 @@ use alloc::format;
 use alloc::vec::Vec;
 use crate::storage::block::{BlockDevice, SECTOR_SIZE};
 use super::boot_guard::{self, SectorRange, WriteVerdict};
-use super::interfs::{FsBackendError, FsLayout, InterFs, SpaceReport};
+use super::interfs::{FsBackendError, FsLayout, InterFs, SpaceReport, region_is_blank};
 /// Leave the first 4096 sectors to the bootloader/partition/device-specific area.
 pub const BLOCK_FS_BASE_LBA: u32 = 4096;
 /// Sectors the persistent journal occupies at the disk tail.
@@ -276,19 +276,32 @@ pub fn init_block_filesystem_with_layout(device: &mut dyn BlockDevice, layout: F
             Ok(())
         }
         Err(FsBackendError::InvalidFormat) => {
-            let fs = InterFs::format_region(device, layout.base_lba, region)?;
-            announce_observed_capacity("formatted", &fs);
-            Ok(())
+            // The superblock does not carry this format's magic. That is a
+            // fresh, never-written region only when the sector is provably
+            // blank; a sector holding any other bytes lost its magic to
+            // corruption, and formatting it here would destroy every file in
+            // the region -- VFS spills, snapshots, models and package payloads
+            // all live here. Format a blank region, refuse a corrupt one and
+            // leave the bytes for recovery.
+            if region_is_blank(device, layout.base_lba)? {
+                let fs = InterFs::format_region(device, layout.base_lba, region)?;
+                announce_observed_capacity("formatted", &fs);
+                Ok(())
+            } else {
+                crate::console::print_line(&format!("[INTERFS] the filesystem region holds a corrupted superblock; refusing to reformat it, the data is left intact for recovery."));
+                Err(FsBackendError::CorruptMetadata)
+            }
         }
         Err(FsBackendError::UnsupportedVersion) => {
             // The region holds a filesystem this build cannot read. It is not
             // mounted and not interpreted -- reading another version's fields
             // as this version's would return another format's files as if
-            // they were this one's -- and the region is formatted afresh.
-            crate::console::print_line(&format!("[INTERFS] the filesystem on this device was written in another format version; the region is being reformatted."));
-            let fs = InterFs::format_region(device, layout.base_lba, region)?;
-            announce_observed_capacity("reformatted", &fs);
-            Ok(())
+            // they were this one's -- and it is not reformatted either: a
+            // foreign-version filesystem is real data, and reformatting it
+            // would destroy it rather than preserve it for a build that can
+            // migrate it. Refuse and leave the region intact.
+            crate::console::print_line(&format!("[INTERFS] the filesystem on this device was written in another format version; refusing to reformat it, the region is left intact."));
+            Err(FsBackendError::UnsupportedVersion)
         }
         Err(e) => Err(e),
     }
