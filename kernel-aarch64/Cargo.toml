@@ -20,6 +20,17 @@ interos-fdt = { path = "../crates/interos-fdt" }
 # by one set of rules. The crate is `no_std` and dependency-free by design.
 interos-ota = { path = "../crates/interos-ota" }
 
+[features]
+# DEBUG-ONLY control-plane verbs over the serial console: publisher trust-root
+# installation (`RAPP_TRUST`) and revocation (`PUBLISHER_REVOKE`). Mirrors the
+# x86 kernel's feature of the same name: the console carries no CapHandle and
+# no caller identity, so a production image keeps the trust state it was
+# provisioned with and refuses the mutating verbs by name. A provisioning/test
+# build opts in explicitly:
+#   cargo build --manifest-path kernel-aarch64/Cargo.toml \
+#     --target aarch64-unknown-none --features debug-control-plane
+debug-control-plane = []
+
 # WHY this crate has to declare its own profiles: it is excluded from the root
 # workspace (`Cargo.toml` `exclude` list) precisely so the architecture kernels
 # can be built for cross targets, and an excluded package does not inherit the

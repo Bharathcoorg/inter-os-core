@@ -63,10 +63,17 @@
 //! * Only floors of *uninstalled* ids are persisted; a well-formed image never
 //!   carries a floor for an id that also has a live record, and an image that
 //!   does is refused as corrupt rather than repaired.
-//! * The publisher trust store consulted at every transition is the in-memory
-//!   one in `super::rapp` (empty at boot until the owner installs a root):
-//!   durable trust/CRL persistence is deferred, and an empty store trusts
-//!   nobody, which is the safe direction.
+//! * The publisher trust store consulted at every transition is the one in
+//!   `super::rapp`, which is durable since Step 5a: the owner-installed roots
+//!   and CRL are journalled (kinds 3 and 2) and restored at boot before any
+//!   lifecycle or registry surface runs. An empty store — no image committed,
+//!   or a corrupt one that latched the restore — trusts nobody, which is the
+//!   safe direction. The registry's own durability is independent of the trust
+//!   latch (the two kinds are separate): a device with a corrupt trust image
+//!   still restores its records and can activate already-staged ones (the
+//!   activation gate re-reads revocation, which the empty store reports as
+//!   empty), while new stages are refused as untrusted-publisher and durable
+//!   trust mutations are refused until reboot.
 
 use alloc::string::{String, ToString};
 use alloc::vec;

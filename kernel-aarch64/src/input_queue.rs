@@ -338,7 +338,174 @@ fn process_line(line: &[u8]) {
                 );
             }
         }
+    } else if verb.eq_ignore_ascii_case("RAPP_TRUST") {
+        handle_rapp_trust(parts);
+    } else if verb.eq_ignore_ascii_case("PUBLISHER_REVOKE") {
+        handle_publisher_revoke(parts);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Owner-facing publisher trust verbs (Step 5a)
+//
+// WHY these are console verbs and not syscalls: a publisher trust root decides
+// which signed .rapp packages the whole device accepts, and an application that
+// could install one would choose which publishers every other application on
+// the device trusts. The console is the channel the owner of the device holds —
+// the same reasoning the x86 `RAPP_TRUST` / `PUBLISHER_REVOKE` verbs follow,
+// and neither has a userspace syscall wrapper on either architecture.
+//
+// WHY they are compiled out of production behind `debug-control-plane`: the
+// console carries no CapHandle and no caller identity, so an attacker who
+// reaches the serial socket could install their own publisher root or revoke
+// the device's legitimate ones. A production image keeps the trust state it
+// was provisioned with and refuses the mutating verbs by name instead of
+// pretending the verb does not exist (the x86 `RAPP_STAGE*` / `SHUTDOWN`
+// pattern).
+//
+// WHY there is no in-memory fallback (the one deliberate deviation from the
+// x86 verb, which falls back to `grant_trust_root` when the journal refuses
+// the commit): this architecture's trust store latches fail-closed on a
+// corrupt image, so a boot-only grant reported as `TRUSTED` would contradict
+// the store's own read state ("empty trust, nobody trusted") and would tell
+// the owner a root is installed when a reboot will lose it. The AArch64 image
+// also has no host test harness that needs the fallback — the boot self-tests
+// run in the real kernel with the journal bound. `TRUST_FAILED` with the
+// persistence error is the honest answer on a device with no media.
+// ---------------------------------------------------------------------------
+
+/// Installs a publisher trust root from the owner's console, exactly as the
+/// x86 `RAPP_TRUST` verb does: a 64-hex-digit Ed25519 key and a publisher
+/// identity, journalled on kind 3 through `PublisherTrustStore::trust_key`,
+/// which refuses platform identities and rolls the record back when the journal
+/// refuses the commit.
+#[cfg_attr(not(feature = "debug-control-plane"), allow(unused_mut))]
+fn handle_rapp_trust<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        let _ = parts;
+        crate::kprintln!(
+            "[RAPP_HOST] REJECT production trust provisioning requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        let Some(key_hex) = parts.next() else {
+            crate::kprintln!("[RAPP_HOST] REJECT trust key missing");
+            return;
+        };
+        let Some(publisher) = parts.next() else {
+            crate::kprintln!("[RAPP_HOST] REJECT trust publisher missing");
+            return;
+        };
+        if key_hex.len() != 64 || publisher.is_empty() || publisher.len() > 32 {
+            crate::kprintln!("[RAPP_HOST] REJECT trust key dimensions");
+            return;
+        }
+        let Some(key) = parse_key_hex(key_hex) else {
+            crate::kprintln!("[RAPP_HOST] REJECT trust hex");
+            return;
+        };
+        if crate::package::rapp::is_system_publisher_identity(publisher) {
+            crate::kprintln!(
+                "[RAPP_HOST] REJECT system publisher cannot be provisioned via serial"
+            );
+            return;
+        }
+        let res = crate::package::rapp::PACKAGE_TRUST
+            .lock()
+            .trust_key(key, publisher);
+        match res {
+            Ok(()) => crate::kprintln!("[RAPP_HOST] TRUSTED publisher={}", publisher),
+            Err(err) => crate::kprintln!("[RAPP_HOST] TRUST_FAILED {}", err),
+        }
+    }
+}
+
+/// Places a publisher key on the device's revocation list from the owner's
+/// console, exactly as the x86 `PUBLISHER_REVOKE` verb does: a 64-hex-digit
+/// key, journalled on kind 2 through `PublisherTrustStore::revoke_key`.
+///
+/// WHY a platform publisher is refused here: revoking a platform root from an
+/// unauthenticated console would let anyone who reaches the serial socket take
+/// the device's own administration away.
+#[cfg_attr(not(feature = "debug-control-plane"), allow(unused_mut))]
+fn handle_publisher_revoke<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        let _ = parts;
+        crate::kprintln!(
+            "[PUBLISHER] REJECT production revocation requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        let Some(key_hex) = parts.next() else {
+            crate::kprintln!("[PUBLISHER] REJECT revoke key missing");
+            return;
+        };
+        if key_hex.len() != 64 {
+            crate::kprintln!("[PUBLISHER] REJECT revoke key dimensions");
+            return;
+        }
+        let Some(key) = parse_key_hex(key_hex) else {
+            crate::kprintln!("[PUBLISHER] REJECT revoke hex");
+            return;
+        };
+        let platform = {
+            let trust = crate::package::rapp::PACKAGE_TRUST.lock();
+            trust
+                .trusted_publisher(&key)
+                .map(crate::package::rapp::is_system_publisher_identity)
+                .unwrap_or(false)
+        };
+        if platform {
+            crate::kprintln!(
+                "[PUBLISHER] REJECT platform publisher cannot be revoked via serial"
+            );
+            return;
+        }
+        let res = crate::package::rapp::PACKAGE_TRUST.lock().revoke_key(
+            &key,
+            crate::package::rapp::RevocationReason::MaliciousBehavior,
+            0,
+            "console",
+        );
+        match res {
+            Ok(()) => crate::kprintln!("[PUBLISHER] REVOKED signer={}", key_hex),
+            Err(err) => crate::kprintln!("[PUBLISHER] REVOKE_FAILED {}", err),
+        }
+    }
+}
+
+/// Decodes one hex nibble (the x86 console helper, same shape). Only the
+/// debug-control-plane trust verbs decode keys; production builds compile the
+/// helpers out with them.
+#[cfg(feature = "debug-control-plane")]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes a 64-hex-digit publisher key into its 32 bytes (debug-control-plane
+/// only, with [`hex_nibble`]).
+#[cfg(feature = "debug-control-plane")]
+fn parse_key_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let raw = hex.as_bytes();
+    let mut key = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(raw[i * 2])?;
+        let lo = hex_nibble(raw[i * 2 + 1])?;
+        key[i] = (hi << 4) | lo;
+    }
+    Some(key)
 }
 
 fn parse_u32(s: &str) -> Option<u32> {

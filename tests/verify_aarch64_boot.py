@@ -56,6 +56,16 @@ REQUIRED_SIGNALS = [
     "[OK] package lifecycle: a tampered package is refused on the recomputed digest before any durable write.",
     "[OK] package lifecycle: a correctly signed x86_64 package is refused by the device arch gate",
     "[OK] package lifecycle: the self-test trust root is withdrawn for the rest of this boot",
+    # Step 5a durable trust/CRL persistence: the durability proof cases that
+    # run on every boot of a non-latched device — a journalled root survives a
+    # simulated re-restore, a durable revocation wins over the restored root,
+    # a corrupt kind-3 image latches fail-closed, and the selftest leaves no
+    # durable trace. The fingerprint prefix 2DF0 is deterministic (fixed seed).
+    "[TEST] package trust durability: the journalled publisher trust root survives a simulated re-restore from journal kind 3 (publisher=durability-selftest-publisher key=2DF04125F0015AFB trusted).",
+    "[REVOCATION] Key 0x2DF0... placed on CRL (Reason: MaliciousBehavior).",
+    "[TEST] package trust durability: a durable revocation survives the re-restore and wins over the restored root (revocation is never lost to a committed root).",
+    "[OK] package trust durability: a corrupt kind-3 image latches a fresh trust restore fail-closed (CorruptRecord): trust reads empty, durable trust mutations refused, and the restore path leaves the unreadable image in place.",
+    "[OK] package lifecycle: the pre-self-test trust and CRL images are restored; the durability proof leaves no durable trace on the device.",
     "[TEST] AArch64 Architectural Timer:",
     "[TEST] GICv3 Robustness: Bounds enforcement, truncated window rejection, and SPI routing validation VERIFIED.",
     "[TEST] AArch64 Sovereign TRNG: Generated 32 random bytes from firmware-seeded pool VERIFIED.",

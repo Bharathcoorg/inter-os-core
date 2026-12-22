@@ -200,6 +200,11 @@ pub fn install() -> bool {
 /// registry empty and latches durable writes off inside
 /// [`registry::PackageRegistry::restore`] rather than letting a later mutation
 /// silently overwrite media this boot could not read.
+///
+/// The publisher trust roots and CRL (journal kinds 3 and 2) are restored by
+/// [`restore_trust_state`], which runs after this pass and before any
+/// lifecycle or registry surface — the registry restore itself never consults
+/// trust.
 pub fn restore_durable_state() {
     // Payloads: the core store reads the newest kind-5 record through the
     // installed backend. An absent or unreadable record restores empty; the
@@ -236,6 +241,136 @@ pub fn restore_durable_state() {
         RegistryRestoreStatus::StorageError => crate::kprintln!(
             "[WARN] package registry: the kind-{} image could not be read; the registry starts empty and durable package writes are refused until reboot.",
             registry::JOURNAL_KIND_PACKAGE_REGISTRY
+        ),
+    }
+}
+
+/// Restores the durable publisher trust state at boot: the owner-installed
+/// publisher trust roots from the newest kind-3 image and the revocation list
+/// from the newest kind-2 image.
+///
+/// Called once during boot after [`restore_durable_state`] and **before** any
+/// lifecycle or registry surface runs, so the lifecycle self-test and every
+/// install path see the restored trust decisions. Both restores are independent
+/// and fail-closed with the registry's rules: an absent image leaves the store
+/// empty (the shipped state — an empty store trusts nobody), and a corrupt or
+/// unreadable image restores nothing and latches durable trust mutations off
+/// inside [`rapp::PublisherTrustStore`] rather than letting a later mutation
+/// silently overwrite media this boot could not read.
+///
+/// WHY the restore runs after the RAPP parser self-test rather than before it:
+/// the parser self-test's first case proves the fail-closed default ("no trust
+/// root installed, so an authentic signed container is refused") against an
+/// empty store. Restoring trust first would make that proof depend on no
+/// device ever having a root for the parser's fixed test key; running the
+/// parser self-test on the pristine store keeps the proof unconditional.
+pub fn restore_trust_state() {
+    use alloc::string::ToString;
+    use rapp::{publisher_fingerprint, TrustRestoreStatus, PACKAGE_TRUST};
+    let (trust_status, crl_status, roots, crl_entries) = {
+        let mut trust = PACKAGE_TRUST.lock();
+        let trust_status = trust.restore_trust_roots();
+        let crl_status = trust.restore_crl();
+        // The reporting data is gathered under the same lock that performed the
+        // restores: a trust decision printed from a later lock acquisition
+        // could describe a store that moved on in between.
+        let mut roots = alloc::vec::Vec::new();
+        trust.for_each_trusted_root(|key, publisher| {
+            roots.push((key, publisher.to_string(), trust.is_key_trusted(&key)));
+        });
+        let mut crl_entries = alloc::vec::Vec::new();
+        trust.for_each_revoked_key(|key, record| {
+            crl_entries.push((
+                Some(publisher_fingerprint(&key)),
+                None,
+                record.reason,
+                record.issuer.clone(),
+            ));
+        });
+        trust.for_each_revoked_package(|id, record| {
+            crl_entries.push((
+                None,
+                Some(id.to_string()),
+                record.reason,
+                record.issuer.clone(),
+            ));
+        });
+        (trust_status, crl_status, roots, crl_entries)
+    };
+
+    match trust_status {
+        TrustRestoreStatus::Restored => {
+            crate::kprintln!(
+                "[TRUST] {} operator-installed publisher trust root(s) restored from journal kind {}.",
+                roots.len(),
+                rapp::JOURNAL_KIND_PUBLISHER_TRUST
+            );
+            for (key, publisher, trusted) in roots.iter() {
+                if *trusted {
+                    crate::kprintln!(
+                        "[TRUST]   root: publisher={} key={} trusted=yes",
+                        publisher,
+                        publisher_fingerprint(key)
+                    );
+                } else {
+                    crate::kprintln!(
+                        "[TRUST]   root: publisher={} key={} trusted=no (revoked)",
+                        publisher,
+                        publisher_fingerprint(key)
+                    );
+                }
+            }
+        }
+        TrustRestoreStatus::Absent => crate::kprintln!(
+            "[TRUST] No publisher trust root is installed on this device; every publisher is untrusted until the owner installs one."
+        ),
+        TrustRestoreStatus::CorruptRecord => crate::kprintln!(
+            "[WARN] package trust: the kind-{} publisher trust-root image is corrupt; trust starts empty (nobody is trusted) and durable trust mutations are refused until reboot (a corrupt image is never silently overwritten).",
+            rapp::JOURNAL_KIND_PUBLISHER_TRUST
+        ),
+        TrustRestoreStatus::StorageError => crate::kprintln!(
+            "[WARN] package trust: the kind-{} publisher trust-root image could not be read; trust starts empty (nobody is trusted) and durable trust mutations are refused until reboot.",
+            rapp::JOURNAL_KIND_PUBLISHER_TRUST
+        ),
+    }
+
+    // WHY the CRL reports nothing when absent (the x86 shape): an empty
+    // revocation list is the shipped state and states nothing, exactly as the
+    // x86 `seed()` reports — only a restored list, or a failed one, earns a
+    // line.
+    match crl_status {
+        TrustRestoreStatus::Restored => {
+            crate::kprintln!(
+                "[REVOCATION] persistent CRL restored from journal kind {}: {} record(s).",
+                rapp::JOURNAL_KIND_PUBLISHER_CRL,
+                crl_entries.len()
+            );
+            for (key_fp, package_id, reason, issuer) in crl_entries.iter() {
+                match (key_fp, package_id) {
+                    (Some(key_fp), None) => crate::kprintln!(
+                        "[REVOCATION]   entry: key={} reason={:?} issuer={}",
+                        key_fp,
+                        reason,
+                        issuer
+                    ),
+                    (None, Some(package_id)) => crate::kprintln!(
+                        "[REVOCATION]   entry: package={} reason={:?} issuer={}",
+                        package_id,
+                        reason,
+                        issuer
+                    ),
+                    (None, None) | (Some(_), Some(_)) => {}
+                }
+            }
+        }
+        TrustRestoreStatus::Absent => {}
+        TrustRestoreStatus::CorruptRecord => crate::kprintln!(
+            "[WARN] package trust: the kind-{} revocation-list image is corrupt; revocations start empty and durable trust mutations are refused until reboot (a corrupt image is never silently overwritten).",
+            rapp::JOURNAL_KIND_PUBLISHER_CRL
+        ),
+        TrustRestoreStatus::StorageError => crate::kprintln!(
+            "[WARN] package trust: the kind-{} revocation-list image could not be read; revocations start empty and durable trust mutations are refused until reboot.",
+            rapp::JOURNAL_KIND_PUBLISHER_CRL
         ),
     }
 }
