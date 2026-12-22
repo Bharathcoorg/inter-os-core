@@ -38,6 +38,7 @@ pub mod mesh;
 pub mod mmu;
 pub mod nfc;
 pub mod ota;
+pub mod package;
 pub mod pci_bars;
 pub mod pci_bus;
 pub mod pcie;
@@ -461,6 +462,15 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     // no device, which is the honest answer and the one that must never be read as
     // "nothing has been committed".
     storage::bind_journal_device();
+    // 8a'. Install the AArch64 package-store backend onto the core blob store's
+    // seam. The backend routes PKG1/PKG2 records to the core journal on kind 5
+    // (the package-blob kind, free on this architecture) over the device that
+    // just bound, and fails its content-addressed filesystem operations closed
+    // until an AArch64 InterFS mount exists. Installed after the bind so the
+    // first store operation ever served meets a bound journal, and the boot
+    // selftest below reports exactly what the installed backend can answer.
+    package::install();
+    package::boot_selftest();
     storage::report_journal_rollback_floor();
     // Prove the whole storage vertical against the device that just bound:
     // commit one record and read it back. On a second boot over the same disk

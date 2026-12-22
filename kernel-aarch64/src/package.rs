@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
+
+//! AArch64 glue for the shared kernel core's package blob store.
+//!
+//! The core (`interos_kernel_core::package::store`) owns the PKG1/PKG2 record
+//! format, the rollback/reclaim logic and the quotas; it reaches the machine
+//! through exactly one seam: a `PackageStoreBackend` function table installed
+//! once at boot. With no backend installed every store operation fails closed,
+//! so installing this module's table is the whole cost of giving AArch64
+//! durable package payloads.
+//!
+//! WHAT THIS GLUE MAPS:
+//! * `commit_record` / `load_record` route to the core journal
+//!   (`storage::persistent::commit_kind` / `load_latest_kind`) on journal kind
+//!   5, the package-blob kind. The journal's two-slot alternating pair,
+//!   payload-before-header publish order, keyed record tag and boot-device
+//!   guard are all the core journal's, not reimplemented here.
+//! * The six content-addressed filesystem operations fail closed with
+//!   `Unavailable`: PKG2 block-backed payloads need an InterFS mount on the
+//!   journal-bound device, and AArch64 does not have one yet (its VFS is
+//!   in-RAM with a DTA1 snapshot). The inline lifecycle (payloads up to
+//!   `MAX_BLOB_SIZE`) needs only the journal record and is fully served; a
+//!   block-backed put fails closed inside the store instead of committing a
+//!   digest that points nowhere.
+//! * `record_capacity` is derived from the journal's own slot geometry, so the
+//!   bound this backend advertises is the bound `commit_kind` enforces.
+
+use interos_kernel_core::package::store::{
+    install_package_store_backend, package_store_backend, PackageStoreBackend, PackageStoreError,
+};
+use interos_kernel_core::storage::persistent::{self, PersistentError};
+use interos_kernel_core::storage::{SECTOR_SIZE, SLOT_SECTORS};
+
+/// The journal record kind the package blob store commits to on this architecture.
+///
+/// WHY kind 5: the x86 package engine uses kind 5 for its PKG records, and on
+/// AArch64 kind 5 has no other user — kind 4 is the VFS DTA1 snapshot
+/// (`src/vfs.rs`) and kind 9 is the verified-boot rollback-floor selftest
+/// (`src/storage.rs`), the two kinds that collide with the x86 table if reused
+/// here. The core journal pins every kind to its own slot pair, so kind 5 gets
+/// addresses no other AArch64 record can touch. The package *registry* (x86
+/// kind 1) is a later step and gets its own kind decision then.
+pub const JOURNAL_KIND_PACKAGE_BLOB: u8 = 5;
+
+/// The payload capacity this backend advertises to the store.
+///
+/// WHY derived and not a literal: one journal slot holds `SLOT_SECTORS - 1`
+/// payload sectors (the header owns sector 0), and that expression *is* the
+/// journal's `PAYLOAD_CAPACITY`. Deriving it here means the capacity the store
+/// sizes its PKG1/PKG2 records to can never drift from the capacity the journal
+/// enforces — the exact drift (65472 vs 65024) that made the x86 engine promise
+/// a band it could never commit. The core's installer refuses any capacity
+/// above the journal's, so a wrong value here fails at install, not at first
+/// use.
+pub const PACKAGE_RECORD_CAPACITY: usize = ((SLOT_SECTORS - 1) as usize) * SECTOR_SIZE;
+
+/// Maps a journal verdict onto the store's error vocabulary.
+///
+/// WHY the variants are enumerated and not a wildcard: `Unavailable` means
+/// "the platform cannot serve the operation", which is precisely what the
+/// journal answers when no block device is bound. Every other journal verdict
+/// — a corrupt record, an oversized payload, an I/O failure, a boot-device
+/// write refusal — is a refusal by a backend that *could* serve, and the store
+/// must hear `Failed`. Enumerating the variants makes a new `PersistentError`
+/// variant fail this match at compile time instead of being silently folded
+/// into one bucket or the other.
+fn map_journal_error(err: PersistentError) -> PackageStoreError {
+    match err {
+        PersistentError::Unavailable => PackageStoreError::Unavailable,
+        PersistentError::Corrupt
+        | PersistentError::TooLarge
+        | PersistentError::Io
+        | PersistentError::BootDeviceProtected => PackageStoreError::Failed,
+    }
+}
+
+/// Commits one PKG1/PKG2 record to journal kind 5.
+fn commit_record(payload: &[u8]) -> Result<(), PackageStoreError> {
+    persistent::commit_kind(payload, JOURNAL_KIND_PACKAGE_BLOB)
+        .map(|_generation| ())
+        .map_err(map_journal_error)
+}
+
+/// Loads the newest digest-valid PKG1/PKG2 record from journal kind 5.
+fn load_record(buf: &mut [u8]) -> Result<Option<(u64, usize)>, PackageStoreError> {
+    persistent::load_latest_kind(buf, JOURNAL_KIND_PACKAGE_BLOB).map_err(map_journal_error)
+}
+
+// The six content-addressed filesystem operations, all failing closed.
+//
+// WHY `Unavailable` and not `Failed`: AArch64 has no persistent block
+// filesystem mounted on the journal-bound device, so the platform genuinely
+// cannot serve these operations — `Unavailable` is that answer, and it is the
+// same answer the journal gives with no device bound. `Failed` would claim a
+// backend that exists refused the work. The store treats both as a refusal;
+// what matters here is that no operation ever *succeeds* against a filesystem
+// that does not exist. These become real when the AArch64 InterFS mount lands.
+
+fn fs_reserve(_path: &str, _capacity: u64) -> Result<(), PackageStoreError> {
+    Err(PackageStoreError::Unavailable)
+}
+
+fn fs_write_range(
+    _path: &str,
+    _offset: u64,
+    _data: &[u8],
+) -> Result<usize, PackageStoreError> {
+    Err(PackageStoreError::Unavailable)
+}
+
+fn fs_truncate(_path: &str, _new_size: u64) -> Result<(), PackageStoreError> {
+    Err(PackageStoreError::Unavailable)
+}
+
+fn fs_load_range(
+    _path: &str,
+    _offset: u64,
+    _out: &mut [u8],
+) -> Result<usize, PackageStoreError> {
+    Err(PackageStoreError::Unavailable)
+}
+
+fn fs_len(_path: &str) -> Result<u64, PackageStoreError> {
+    Err(PackageStoreError::Unavailable)
+}
+
+fn fs_remove(_path: &str) -> Result<(), PackageStoreError> {
+    Err(PackageStoreError::Unavailable)
+}
+
+/// The AArch64 function table for the core blob store's seam.
+///
+/// Plain `fn` pointers and a `usize`: the table is `Copy`, holds no device,
+/// lock or architecture state, and can be installed into the core's static
+/// exactly once.
+pub fn aarch64_package_store_backend() -> PackageStoreBackend {
+    PackageStoreBackend {
+        commit_record,
+        load_record,
+        fs_reserve,
+        fs_write_range,
+        fs_truncate,
+        fs_load_range,
+        fs_len,
+        fs_remove,
+        record_capacity: PACKAGE_RECORD_CAPACITY,
+    }
+}
+
+/// Installs the AArch64 backend onto the core blob store's seam.
+///
+/// Called once during boot, after the journal's block device is bound
+/// (`storage::bind_journal_device`). The core refuses a second install and
+/// refuses an invalid capacity, so a boot path cannot silently redirect the
+/// store to another device; this function reports the refusal rather than
+/// pretending success.
+///
+/// Returns whether the backend is now installed.
+pub fn install() -> bool {
+    match install_package_store_backend(aarch64_package_store_backend()) {
+        Ok(()) => {
+            crate::kprintln!(
+                "[OK] package store: AArch64 backend installed (journal kind {}, record capacity {} bytes).",
+                JOURNAL_KIND_PACKAGE_BLOB,
+                PACKAGE_RECORD_CAPACITY
+            );
+            true
+        }
+        Err(()) => {
+            crate::kprintln!(
+                "[WARN] package store: backend install refused (a backend is already installed, or the advertised capacity is outside the journal's band)."
+            );
+            false
+        }
+    }
+}
+
+/// Boot selftest signal lines for the installed backend.
+///
+/// WHAT THIS PROVES: the backend is installed; its advertised capacity matches
+/// the journal's; the kind-5 read path runs through the bound block device and
+/// reports exactly what is committed there (or that nothing is); and the
+/// content-addressed filesystem operations fail closed.
+///
+/// WHAT IT DELIBERATELY DOES NOT DO: it does not commit a record. A selftest
+/// commit on kind 5 would publish a generation whose magic is not PKG1/PKG2,
+/// and `PackageBlobStore::restore()` reads the *newest* generation — a
+/// selftest record would hide the real one at the next boot. The commit path
+/// through the same journal and the same device is proven every boot by
+/// `storage::journal_selftest()` on kind 9, and the kind-5 slot pair is pinned
+/// by the core journal's own tests. The read path is probed here because it is
+/// the half that is kind-specific.
+pub fn boot_selftest() {
+    let Some(backend) = package_store_backend() else {
+        crate::kprintln!(
+            "[WARN] package store: no backend is installed; package payload persistence is unavailable."
+        );
+        return;
+    };
+    if backend.record_capacity != PACKAGE_RECORD_CAPACITY {
+        crate::kprintln!(
+            "[WARN] package store: installed record capacity {} disagrees with the journal's {}.",
+            backend.record_capacity,
+            PACKAGE_RECORD_CAPACITY
+        );
+    }
+
+    // Read-only probe of the kind-5 record through the installed backend: no
+    // sector is written, so the journal is left exactly as this boot found it.
+    let mut buf = alloc::vec![0u8; backend.record_capacity];
+    match backend.load_record(&mut buf) {
+        Ok(Some((generation, len))) => crate::kprintln!(
+            "[OK] package store: kind-5 blob record recovered through the installed backend (generation {}, {} bytes).",
+            generation,
+            len
+        ),
+        Ok(None) => crate::kprintln!(
+            "[OK] package store: backend installed; no package blob record committed on this device yet."
+        ),
+        Err(err) => crate::kprintln!(
+            "[WARN] package store: backend installed, but the kind-5 read was refused ({:?}).",
+            err
+        ),
+    }
+
+    // The fail-closed contract: with no InterFS mount, a filesystem probe must
+    // be refused, not answered. This is the guarantee a future block-backed
+    // put relies on — a payload that cannot be persisted durably fails closed
+    // instead of committing a digest that points nowhere.
+    match backend.fs_len("/data/.pkg.selftest-probe") {
+        Err(PackageStoreError::Unavailable) => crate::kprintln!(
+            "[OK] package store: block-backed filesystem operations fail closed (Unavailable) until an AArch64 InterFS mount exists."
+        ),
+        Err(err) => crate::kprintln!(
+            "[WARN] package store: filesystem probe returned an unexpected refusal ({:?}).",
+            err
+        ),
+        Ok(len) => crate::kprintln!(
+            "[WARN] package store: filesystem probe unexpectedly succeeded ({} bytes); the fail-closed contract regressed.",
+            len
+        ),
+    }
+}
