@@ -1441,7 +1441,16 @@ mod tests {
 
     #[test]
     fn parse_model_role_defaults_accepts_valid_mrdf_and_rejects_corrupt_bytes() {
-        let provisioned = interos_std::companion::ModelRegistryDefaults::with_provisioned();
+        // Bind a model the published catalogue actually names; a preset
+        // bound to identifiers no catalogue holds would parse cleanly and
+        // still describe nothing on any device.
+        let mut provisioned = interos_std::companion::ModelRegistryDefaults::new();
+        provisioned.set_binding(
+            interos_std::companion::ModelRole::TextEmbedding,
+            b"embeddinggemma-2-q4kxl",
+            0,
+            false,
+        );
         let mut wire = [0u8; 256];
         let len = provisioned.serialize(&mut wire).expect("serialize mrdf");
         let (parsed, ok) = parse_model_role_defaults(&wire[..len]);
@@ -1450,7 +1459,7 @@ mod tests {
             parsed
                 .get_binding(interos_std::companion::ModelRole::TextEmbedding)
                 .map(|b| b.model_id_str()),
-            Some("embeddinggemma-256")
+            Some("embeddinggemma-2-q4kxl")
         );
 
         let (bad, bad_ok) = parse_model_role_defaults(b"NOPE");

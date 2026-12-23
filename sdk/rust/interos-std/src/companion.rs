@@ -3116,18 +3116,6 @@ impl ModelRegistryDefaults {
         }
     }
 
-    /// Explicitly loads provisioned model weights when present on reference images.
-    pub fn with_provisioned() -> Self {
-        let mut reg = Self::new();
-        reg.set_binding(ModelRole::TextGeneration, b"gemma-2-2b-it", 0, false);
-        reg.set_binding(ModelRole::TextEmbedding, b"embeddinggemma-256", 0, false);
-        reg.set_binding(ModelRole::SpeechToText, b"whisper-tiny-en", 1, false);
-        reg.set_binding(ModelRole::TextToSpeech, b"piper-en-low", 1, false);
-        reg.set_binding(ModelRole::VisionUnderstanding, b"paligemma-3b", 0, false);
-        reg.set_binding(ModelRole::Planning, b"gemma-2-2b-it", 0, false);
-        reg
-    }
-
     pub fn get_binding(&self, role: ModelRole) -> Option<&ModelRoleBinding> {
         self.bindings.iter().find(|b| b.role == role && b.enabled && b.model_id_len > 0)
     }
@@ -3827,15 +3815,24 @@ mod tests {
             assert!(defaults.get_binding(role).is_none(), "no hardcoded models in new unprovisioned install");
         }
 
-        // Test persistence roundtrip
-        let provisioned = ModelRegistryDefaults::with_provisioned();
+        // Test persistence roundtrip, binding a model the published
+        // catalogue actually names (models/registry.json: the generative
+        // entry). A preset bound to identifiers no catalogue holds would
+        // round-trip cleanly and still describe nothing.
+        let mut provisioned = ModelRegistryDefaults::new();
+        provisioned.set_binding(
+            ModelRole::TextGeneration,
+            b"gemma-4-e2b-it-qat-mobile-q2k",
+            0,
+            false,
+        );
         let mut ser_buf = [0u8; 256];
         let bytes = provisioned.serialize(&mut ser_buf).unwrap();
 
         let mut restored = ModelRegistryDefaults::new();
         restored.deserialize(&ser_buf[..bytes]).unwrap();
         let gen = restored.get_binding(ModelRole::TextGeneration).unwrap();
-        assert_eq!(gen.model_id_str(), "gemma-2-2b-it");
+        assert_eq!(gen.model_id_str(), "gemma-4-e2b-it-qat-mobile-q2k");
     }
 
     #[test]
