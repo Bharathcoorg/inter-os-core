@@ -4,10 +4,31 @@
 """Dalvik VM Bytecode Matrix Completeness & Mark-and-Sweep GC Contract Tests.
 
 Verifies:
-1. Dalvik opcode additions in DEX specification (lit8, lit16, moves, switches, throw).
-2. Runtime execution branches in DalvikVmState::interpret_insns.
-3. Mark-and-sweep garbage collector tracing register roots and static fields.
-4. Bounded pause metrics: gc_cycles, gc_reclaimed_objects, and gc_total_pause_ticks.
+1. Dalvik opcode additions in the DEX specification (lit8, lit16, moves,
+   switches, throw) as declared by the LIVE parser
+   crates/interos-android-format/src/dex.rs.
+
+REMOVED PINS (ACR-05 audit remediation): the runtime execution-branch pins
+(`OP_ADD_INT_LIT8 | OP_RSUB_INT_LIT8 | ...`, `OP_MOVE_FROM16 =>`,
+`OP_THROW =>`, ...) and the mark-and-sweep garbage-collector pins
+(`gc_mark_and_sweep`, `gc_cycles`, `gc_reclaimed_objects`,
+`gc_total_pause_ticks`) tracked the kernel Ring-0
+`compat::android/runtime.rs` copy. That copy was unreachable -- no kernel
+path ever called into it -- and was removed as dead code; the kernel keeps
+only the APK signing verifier (see test_android_ring3_acceptance.py).
+Their live subject is the bounded interpreter in
+crates/interos-acr/src/runtime.rs, which carries uncommitted
+work-in-progress changes and is therefore off-limits for new pins in this
+change; the interpreter is covered by that crate's own 293-test suite.
+
+Note on the opcode matrix (ACR-05 observation): the removed Ring-0 `dex.rs`
+and the live Ring-3 parser are independent declarations of the same matrix.
+Every constant pinned below matches in both; one constant did NOT
+(`OP_INT_TO_FLOAT`: the dead Ring-0 copy declared 0x84, the live parser
+declares 0x82 at crates/interos-android-format/src/dex.rs). The live value
+is deliberately not re-pinned here because adjudicating the correct DEX
+opcode value is outside this change's scope and the crate is read-only to
+it -- flagged for follow-up instead.
 """
 
 from pathlib import Path
@@ -20,7 +41,7 @@ def read_source(rel_path: str) -> str:
 
 
 def test_dex_opcode_matrix_completeness():
-    dex = read_source("kernel/src/compat/android/dex.rs")
+    dex = read_source("crates/interos-android-format/src/dex.rs")
     assert "pub const OP_MOVE_FROM16: u8 = 0x02;" in dex
     assert "pub const OP_MOVE_16: u8 = 0x03;" in dex
     assert "pub const OP_MOVE_WIDE: u8 = 0x04;" in dex
@@ -50,24 +71,3 @@ def test_dex_opcode_matrix_completeness():
     assert "pub const OP_AND_INT_LIT16: u8 = 0xD5;" in dex
     assert "pub const OP_OR_INT_LIT16: u8 = 0xD6;" in dex
     assert "pub const OP_XOR_INT_LIT16: u8 = 0xD7;" in dex
-
-
-def test_runtime_opcode_execution_branches():
-    runtime = read_source("kernel/src/compat/android/runtime.rs")
-    assert "OP_ADD_INT_LIT8 | OP_RSUB_INT_LIT8 | OP_MUL_INT_LIT8" in runtime
-    assert "OP_ADD_INT_LIT16 | OP_RSUB_INT | OP_MUL_INT_LIT16" in runtime
-    assert "OP_PACKED_SWITCH =>" in runtime
-    assert "OP_SPARSE_SWITCH =>" in runtime
-    assert "OP_THROW =>" in runtime
-    assert "OP_MOVE_FROM16 =>" in runtime
-    assert "OP_MOVE_16 =>" in runtime
-    assert "OP_MOVE_WIDE =>" in runtime
-
-
-def test_runtime_mark_and_sweep_garbage_collector():
-    runtime = read_source("kernel/src/compat/android/runtime.rs")
-    assert "pub fn gc_mark_and_sweep(&mut self) -> (usize, u64)" in runtime
-    assert "pub gc_cycles: u64" in runtime
-    assert "pub gc_reclaimed_objects: usize" in runtime
-    assert "pub gc_total_pause_ticks: u64" in runtime
-    assert "self.objects.retain(|o| marked.contains(&o.id));" in runtime

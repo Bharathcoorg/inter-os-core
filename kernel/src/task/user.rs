@@ -946,9 +946,21 @@ static INTERNED_PACKAGE_NAMES: crate::sync::Mutex<alloc::vec::Vec<&'static str>>
 ///
 /// Bounded to `MAX_INTERNED_PACKAGES` entries and `MAX_PACKAGE_NAME_LEN` length to prevent
 /// denial-of-service / kernel heap exhaustion from untrusted processes requesting rapid spawns.
+///
+/// The length clamp floors to a UTF-8 character boundary: package ids are
+/// validated for shape (`/`, `\`, `..`, NUL) but multi-byte UTF-8 is legal,
+/// and a fixed byte offset can land mid-character. Slicing there would panic
+/// in Ring-0, so the cut walks back to the last boundary at or before
+/// `MAX_PACKAGE_NAME_LEN` (at most three steps back — one UTF-8 character is
+/// at most four bytes). Bounded-interning and overflow-fallback semantics are
+/// unchanged.
 pub fn intern_package_name(package_id: &str) -> &'static str {
     let sanitized_id = if package_id.len() > MAX_PACKAGE_NAME_LEN {
-        &package_id[..MAX_PACKAGE_NAME_LEN]
+        let mut cut = MAX_PACKAGE_NAME_LEN;
+        while cut > 0 && !package_id.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &package_id[..cut]
     } else {
         package_id
     };
@@ -3166,6 +3178,50 @@ mod tests {
         let long_name = "b".repeat(MAX_PACKAGE_NAME_LEN + 20);
         let clamped = intern_package_name(&long_name);
         assert_eq!(clamped.len(), MAX_PACKAGE_NAME_LEN);
+
+        // ACR-14: the clamp must floor to a UTF-8 character boundary. Each
+        // multi-byte case below places byte MAX_PACKAGE_NAME_LEN inside a
+        // character, where the old fixed-offset slice would panic in Ring-0.
+        // These cases run before the capacity stress loop below, so the
+        // intern table still has room and the exact clamped prefixes are
+        // observable.
+        // 3-byte characters (U+65E5): 21 chars fill bytes 0..63 and the 22nd
+        // spans 63..66, so the cut at 64 is mid-character and floors to 63.
+        let cjk = "\u{65E5}".repeat(22);
+        assert_eq!(cjk.len(), 66);
+        let cjk_trunc = intern_package_name(&cjk);
+        assert_eq!(cjk_trunc.len(), 63);
+        assert_eq!(cjk_trunc, "\u{65E5}".repeat(21).as_str());
+        // Mixed 2-byte + ASCII: 21 two-byte chars (42 B) + 21 ASCII (21 B)
+        // = 63 B, then a 2-byte char spanning 63..65 puts the cut at 64
+        // mid-character; it floors to 63.
+        let mixed = alloc::format!(
+            "{}{}{}",
+            "\u{e9}".repeat(21),
+            "a".repeat(21),
+            "\u{e9}\u{e9}"
+        );
+        assert_eq!(mixed.len(), 67);
+        let mixed_trunc = intern_package_name(&mixed);
+        assert_eq!(mixed_trunc.len(), 63);
+        assert_eq!(
+            mixed_trunc,
+            alloc::format!("{}{}", "\u{e9}".repeat(21), "a".repeat(21)).as_str()
+        );
+        // 4-byte character (U+1F600): 62 ASCII bytes, then the character
+        // spans 62..66, so the cut at 64 floors to 62.
+        let four_byte = alloc::format!("{}{}", "a".repeat(62), "\u{1F600}".repeat(2));
+        assert_eq!(four_byte.len(), 70);
+        let four_trunc = intern_package_name(&four_byte);
+        assert_eq!(four_trunc.len(), 62);
+        assert_eq!(four_trunc, "a".repeat(62).as_str());
+        // ASCII exactly at the boundary: byte 64 is already a character
+        // boundary, so the truncation is byte-for-byte the pre-fix behavior.
+        let ascii_boundary = alloc::format!("{}extra", "b".repeat(MAX_PACKAGE_NAME_LEN));
+        assert_eq!(
+            intern_package_name(&ascii_boundary),
+            "b".repeat(MAX_PACKAGE_NAME_LEN).as_str()
+        );
 
         // Bounded capacity: when reaching MAX_INTERNED_PACKAGES, falls back safely to FALLBACK_PACKAGE_NAME
         for i in 0..MAX_INTERNED_PACKAGES + 10 {

@@ -4,11 +4,20 @@
 """Parser-bounds security contract (H6, H17, M15, M26, M25/M27, OOM policy).
 
 Pins the *formulas* that bound attacker-controlled amplification in the
-Ring-0 Android compatibility parsers, the .rapp authenticate-before-parse
-order, the FDT property slice bound, the SDHCI W1C / LBA / FIFO fixes, and
-the kernel alloc_error_handler policy. Then executes the real Rust parsers
+Android compatibility parsers, the .rapp authenticate-before-parse order,
+the FDT property slice bound, the SDHCI W1C / LBA / FIFO fixes, and the
+kernel alloc_error_handler policy. Then executes the real Rust parsers
 through `cargo test bounds_` so the pins are backed by running code, not
 just source text.
+
+WHY the APK/DEX pins name the Ring-3 crate (ACR-05): they used to pin the
+kernel Ring-0 `compat::android/{apk,dex}.rs` copies. Those copies were
+unreachable -- no kernel path ever called into them -- and were removed as
+dead code; the kernel keeps only the APK signing verifier (see
+test_android_ring3_acceptance.py). The live parsers are
+crates/interos-android-format, which carry the identically named bounds
+tests and evidence markers; the kernel bounds suite below still executes
+the live kernel parsers (.rapp, FDT, SDHCI).
 
 Verification level: host unit tests only. No QEMU, no device, no hardware
 claims are made by this suite.
@@ -27,7 +36,7 @@ def _src(rel: str) -> str:
 
 
 def test_apk_zip_bomb_budget_is_a_formula_not_a_declared_size_allocation():
-    source = _src("kernel/src/compat/android/apk.rs")
+    source = _src("crates/interos-android-format/src/apk.rs")
     # The legacy contract pin stays: MAX_MEMBER_BYTES is unchanged.
     assert "MAX_MEMBER_BYTES: usize = 128 * 1024 * 1024" in source
     # The real output budget is min(8 MiB, compressed * 100 + 64 KiB).
@@ -46,7 +55,7 @@ def test_apk_zip_bomb_budget_is_a_formula_not_a_declared_size_allocation():
 
 
 def test_dex_amplification_is_bounded_by_input_length():
-    source = _src("kernel/src/compat/android/dex.rs")
+    source = _src("crates/interos-android-format/src/dex.rs")
     assert "MIN_ENCODED_METHOD_BYTES: usize = 3" in source
     assert "MAX_STRING_BYTES_FACTOR: usize = 32" in source
     # Record cap and String budget are derived from the actual input length.
@@ -63,21 +72,23 @@ def test_dex_amplification_is_bounded_by_input_length():
     assert "m.instruction_count.checked_mul(2)" in source
 
 
-def test_class_data_dedup_is_not_quadratic_in_either_dex_parser():
+def test_class_data_dedup_is_not_quadratic_in_the_dex_parser():
     """The shared-class_data dedup must not cost a linear scan per class_def.
 
-    WHY this is pinned in BOTH parsers: the Ring-0 parser
+    WHY this pin existed in TWO parsers: the Ring-0 copy
     (`kernel/src/compat/android/dex.rs`) and the Ring-3 crate parser
-    (`crates/interos-android-format/src/dex.rs`) are two independent
-    implementations of the same DEX walk, and a fix that lands in one of them
-    leaves the other carrying the same defect. The number of class_defs is
-    bounded only by the file length, so a crafted DEX with hundreds of
-    thousands of them made a linear `contains` per class_def quadratic -- tens
-    of seconds of work for one artifact, spent in Ring 0 on the
-    package-admission path.
+    (`crates/interos-android-format/src/dex.rs`) were two independent
+    implementations of the same DEX walk, and a fix that landed in one left
+    the other carrying the same defect. The number of class_defs is bounded
+    only by the file length, so a crafted DEX with hundreds of thousands of
+    them made a linear `contains` per class_def quadratic -- tens of seconds
+    of work for one artifact.
+
+    WHY only one parser now (ACR-05): the Ring-0 copy was unreachable dead
+    code and was removed; the kernel keeps only the APK signing verifier.
+    The live parser is crates/interos-android-format/src/dex.rs.
     """
     for rel in (
-        "kernel/src/compat/android/dex.rs",
         "crates/interos-android-format/src/dex.rs",
     ):
         source = _src(rel)
@@ -179,24 +190,34 @@ def test_kernel_oom_handler_is_defined_and_panic_safe():
 
 
 def test_real_parsers_pass_the_bounds_suite():
-    """Execute the actual Rust parsers against the adversarial fixtures."""
+    """Execute the actual Rust parsers against the adversarial fixtures.
+
+    WHY two cargo suites (ACR-05): the kernel's Ring-0 APK/DEX parser copies
+    were removed as unreachable dead code; their identically named bounds
+    tests and evidence markers live in crates/interos-android-format. The
+    kernel suite still executes the live kernel parsers (.rapp, FDT, SDHCI).
+    """
     env = os.environ.copy()
     env.pop("RUSTFLAGS", None)
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
-    cmd = [
-        "cargo", "test", "--manifest-path", "kernel/Cargo.toml",
-        "bounds_", "--", "--nocapture",
-    ]
-    try:
-        proc = subprocess.run(
-            cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=600
+
+    def run_bounds(manifest: str) -> str:
+        cmd = ["cargo", "test", "--manifest-path", manifest, "bounds_", "--", "--nocapture"]
+        try:
+            proc = subprocess.run(
+                cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=600
+            )
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"cargo test bounds_ ({manifest}) timed out after 600s")
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, (
+            f"cargo test bounds_ ({manifest}) exited {proc.returncode}\n{out[-8000:]}"
         )
-    except subprocess.TimeoutExpired:
-        raise AssertionError("cargo test bounds_ timed out after 600s")
-    out = proc.stdout + proc.stderr
-    assert proc.returncode == 0, (
-        f"cargo test bounds_ exited {proc.returncode}\n{out[-8000:]}"
-    )
+        return out
+
+    kernel_out = run_bounds("kernel/Cargo.toml")
+    format_out = run_bounds("crates/interos-android-format/Cargo.toml")
+    out = kernel_out + format_out
     expected = [
         "apk_bounds_zip_bomb_declared_huge_refused_with_bounded_peak",
         "apk_bounds_zip_bomb_lying_declared_refused_at_ratio_budget",
@@ -220,11 +241,14 @@ def test_real_parsers_pass_the_bounds_suite():
     ]
     for name in expected:
         assert name in out, f"bounds test {name} did not run\n{out[-8000:]}"
-    assert "test result: ok." in out
-    # Measured amplification / bounded-peak evidence must be emitted.
-    assert "[APK-BOUNDS]" in out
-    assert "[DEX-BOUNDS]" in out
-    assert "[FDT-BOUNDS]" in out
+    assert "test result: ok." in kernel_out
+    assert "test result: ok." in format_out
+    # Measured amplification / bounded-peak evidence must be emitted, by the
+    # suite that owns the parser: APK/DEX from the Ring-3 format crate, FDT
+    # from the kernel.
+    assert "[APK-BOUNDS]" in format_out
+    assert "[DEX-BOUNDS]" in format_out
+    assert "[FDT-BOUNDS]" in kernel_out
 
 
 if __name__ == "__main__":

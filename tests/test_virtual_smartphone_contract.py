@@ -1,6 +1,23 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
+"""Virtual smartphone / Studio contract tests.
+
+REMOVED PINS (ACR-05 audit remediation): the pins that tracked the kernel
+Ring-0 `compat::android` copies -- the Dalvik execution budgets
+(TOTAL_INSTRUCTION_LIMIT / STEP_LIMIT), the per-package VM state map
+(`active_vms`), VM-local object identity, invoke register-frame decoding
+and its out-of-frame refusal -- died with the removed dead code. Their live
+subjects are crates/interos-acr/src/{runtime,manager}.rs, which carry
+uncommitted work-in-progress changes and are off-limits for new pins; the
+crate's own 293-test suite covers them. The logging-budget, log-dispatch,
+APK fail-closed and compatibility-scope pins moved to the live Ring-3
+sources (crates/interos-acr/src/framework.rs,
+crates/interos-android-format/src/apk.rs) and the rewritten kernel
+compat/android/mod.rs; the kernel telephony/Studio/launcher/qemu pins in
+this file are unchanged.
+"""
+
 from pathlib import Path
 
 
@@ -76,12 +93,14 @@ def test_studio_clicks_have_real_pointer_down_and_up():
     assert "action: 'tap', coords: 'portrait'" not in app[pointer_down:app.index("touchSurface.addEventListener('wheel'")]
 
 
-def test_android_execution_and_logging_budgets_are_enforced():
-    runtime = read("kernel/src/compat/android/runtime.rs")
-    framework = read("kernel/src/compat/android/framework.rs")
-    assert "TOTAL_INSTRUCTION_LIMIT: u64 = 1_000_000" in runtime
-    assert "self.instructions_executed >= TOTAL_INSTRUCTION_LIMIT" in runtime
-    assert "steps >= STEP_LIMIT || pc < insns.len()" in runtime
+def test_android_framework_logging_budgets_are_enforced():
+    # WHY repointed (ACR-05): the kernel Ring-0 runtime.rs copy (execution
+    # budgets) and framework.rs copy were removed as unreachable dead code;
+    # the logging budgets are pinned on the live Ring-3 framework surface.
+    # The live interpreter's execution budgets live in
+    # crates/interos-acr/src/runtime.rs (WIP, off-limits for new pins;
+    # covered by the crate's own suite).
+    framework = read("crates/interos-acr/src/framework.rs")
     assert "MAX_LOG_ENTRIES: usize = 64" in framework
     assert "MAX_LOG_LINE_BYTES: usize = 512" in framework
 
@@ -116,15 +135,25 @@ def test_studio_does_not_gate_real_scanout_on_launcher_ready_state():
     assert "expose its real scanout" in app
 
 def test_android_boundary_does_not_fabricate_framework_or_signature_success():
-    vfs = read("kernel/src/compat/android/vfs.rs")
-    apk = read("kernel/src/compat/android/apk.rs")
-    runtime = read("kernel/src/compat/android/mod.rs")
+    # WHY repointed (ACR-05): the kernel Ring-0 compat::android copies were
+    # removed as unreachable dead code; the honesty pins now name the live
+    # Ring-3 sources and the rewritten kernel module doc.
+    vfs = read("crates/interos-acr/src/vfs.rs")
+    apk = read("crates/interos-android-format/src/apk.rs")
+    mod_rs = read("kernel/src/compat/android/mod.rs")
     assert "ANDROID_APP_PROCESS_VIRTUAL_STUB" not in vfs
     assert "ANDROID_FRAMEWORK_JAR_ISOLATED_CONTAINER_RUNTIME" not in vfs
-    verifier = apk[apk.index("pub fn verify_apk_signature"):apk.index("impl ApkPackage")]
-    assert "Err(ApkError::InvalidSignature)" in verifier
-    assert "return Ok(())" not in verifier
-    assert "full Android framework/runtime compatibility is not yet implemented" in runtime
+    verifier = apk[apk.index("pub fn verify_apk_signature"):]
+    verifier = verifier[: verifier.index("\n}\n")]
+    # The live verifier's only acceptance path is the genuine signing-block
+    # verifier; it never answers success on its own authority.
+    assert "verify_apk_signing_block(apk_bytes)" in verifier
+    assert "Ok(())" not in verifier
+    # The kernel module doc must state plainly what Ring-0 does and does not
+    # run (the removed doc claimed "does not execute Dalvik bytecode itself"
+    # while init() executed DEX in Ring-0 -- ACR-05).
+    assert "It is not a full Android framework/ART port" in mod_rs
+    assert "the kernel does not execute Dalvik bytecode" in mod_rs
 
 def test_volume_state_is_never_fabricated_when_guest_does_not_confirm():
     server = read("emulator/server.py")
@@ -173,7 +202,9 @@ def test_boot_renderer_is_constant_time_and_all_view_matches_cover_boot():
 
 
 def test_android_apk_without_dex_is_rejected_before_container_approval():
-    apk = read("kernel/src/compat/android/apk.rs")
+    # WHY repointed (ACR-05): pinned on the live Ring-3 parser; the kernel
+    # Ring-0 apk.rs copy was removed as unreachable dead code.
+    apk = read("crates/interos-android-format/src/apk.rs")
     audit = apk[apk.index("pub fn audit_and_create_container"):]
     assert "if !self.has_classes_dex" in audit
     assert "status: AcrAuditStatus::InvalidApkFormat" in audit
@@ -205,14 +236,11 @@ def test_power_on_after_guest_acpi_shutdown_uses_monitor_reset_not_serial():
     assert "send_guest_serial_command('POWER_KEY'" not in shutdown_branch
 
 
-def test_android_runtime_preserves_vm_state_for_each_active_package():
-    runtime = read("kernel/src/compat/android/mod.rs")
-    assert "active_vms: BTreeMap<u32, DalvikVmState>" in runtime
-    assert "self.active_vms.insert(pid, DalvikVmState::new())" in runtime
-    assert "self.active_vms.get_mut(&pid)" in runtime
-    assert "self.active_vms.remove(&pid)" in runtime
-    assert "let mut vm = DalvikVmState::new()" not in runtime
-
+# REMOVED (ACR-05): test_android_runtime_preserves_vm_state_for_each_active_package
+# pinned the kernel Ring-0 AndroidRuntime per-package VM map (`active_vms`),
+# which was removed as unreachable dead code. Its live subject is the Ring-3
+# manager/runtime (crates/interos-acr/src/{manager,runtime}.rs -- uncommitted
+# WIP, off-limits for new pins; covered by the crate's own suite).
 
 
 def test_studio_volume_buttons_have_one_guest_authoritative_handler():
@@ -232,15 +260,10 @@ def test_orientation_is_only_committed_after_guest_acknowledgement():
     assert "'status': 'APPLIED'" in handler
 
 
-def test_android_dalvik_objects_are_vm_local_bounded_and_indexes_fail_closed():
-    runtime = read("kernel/src/compat/android/runtime.rs")
-    assert "const MAX_DALVIK_OBJECTS: usize = 256" in runtime
-    assert "fn allocate_object(&mut self, class_descriptor: &str)" in runtime
-    assert "self.allocate_object(class_descriptor)?" in runtime
-    assert "non-null synthetic object reference" not in runtime
-    assert "dex.get_string_slice(str_idx as u32).map_err(|_| DalvikVmError::InvalidBytecode)?" in runtime
-    assert "dex.get_type_slice(type_idx as u32).is_err()" in runtime
-    assert "object_allocations_have_distinct_vm_local_identity_and_a_hard_limit" in runtime
+# REMOVED (ACR-05): test_android_dalvik_objects_are_vm_local_bounded_and_indexes_fail_closed
+# pinned the kernel Ring-0 Dalvik object allocator, which was removed as
+# unreachable dead code. Its live subject is crates/interos-acr/src/runtime.rs
+# (uncommitted WIP, off-limits for new pins; covered by the crate's own suite).
 
 
 def test_qemu_mouse_reaches_the_canonical_input_router():
@@ -269,13 +292,10 @@ def test_power_menu_uses_guest_owned_shutdown_and_restart_transition():
     assert "std::device_power(1)" not in launcher[launcher.index("// Card 3: Power off"):launcher.index("// Card 4: Emergency")]
 
 
-def test_android_invoke_uses_real_register_frames_and_full_35c_register_list():
-    runtime = read("kernel/src/compat/android/runtime.rs")
-    assert "fn decode_invoke_registers" in runtime
-    assert "caller_registers = self.registers" in runtime
-    assert "caller_strings = self.string_registers.clone()" in runtime
-    assert "self.registers[base + i] = caller_registers[arg_registers[i]]" in runtime
-    assert "invoke_format_35c_decodes_all_register_slots_and_rejects_bad_counts" in runtime
+# REMOVED (ACR-05): test_android_invoke_uses_real_register_frames_and_full_35c_register_list
+# pinned the kernel Ring-0 invoke register-frame decoding, which was removed
+# as unreachable dead code. Its live subject is crates/interos-acr/src/runtime.rs
+# (uncommitted WIP, off-limits for new pins; covered by the crate's own suite).
 
 
 def test_power_transition_uses_bounded_dirty_band_for_animation_frames():
@@ -293,23 +313,29 @@ def test_power_transition_is_long_enough_for_a_visible_guest_animation():
 
 
 def test_android_log_dispatch_prefers_message_argument_over_tag():
-    framework = read("kernel/src/compat/android/framework.rs")
+    # WHY repointed (ACR-05): pinned on the live Ring-3 framework surface;
+    # the kernel Ring-0 framework.rs copy was removed as dead code.
+    framework = read("crates/interos-acr/src/framework.rs")
     assert "string_args.get(1).and_then(|value| *value)" in framework
 
 
-def test_android_invoke_rejects_registers_outside_the_callers_declared_frame():
-    runtime = read("kernel/src/compat/android/runtime.rs")
-    assert "arg_registers[..arg_count].iter().any(|register| *register >= method.registers_size as usize)" in runtime
-    assert "return Err(DalvikVmError::RegisterOutOfBounds)" in runtime
+# REMOVED (ACR-05): test_android_invoke_rejects_registers_outside_the_callers_declared_frame
+# pinned the kernel Ring-0 invoke register bounds check, which was removed as
+# unreachable dead code. Its live subject is crates/interos-acr/src/runtime.rs
+# (uncommitted WIP, off-limits for new pins; covered by the crate's own suite).
 
 
 def test_android_compatibility_scope_is_not_misrepresented_as_full_art_or_ring3_isolation():
-    runtime = read("kernel/src/compat/android/runtime.rs")
     android = read("kernel/src/compat/android/mod.rs")
-    assert "not ART or a separate Ring-3 Android" in runtime
     # WHY this pin: the header must state plainly that there is no second,
     # independent Android process per app -- the older wording ("does not yet
-    # provide") read like a missing feature rather than the actual architecture,
-    # which is one ACR service process that the kernel-side primitives guard.
+    # provide") read like a missing feature rather than the actual architecture.
+    # WHY repointed (ACR-05): the kernel module is now signing-only; the doc
+    # must state that Ring-0 runs no Android runtime and that the single
+    # Ring-3 ACR service process is what every app's execution runs under.
+    # The removed runtime.rs pin ("not ART or a separate Ring-3 Android")
+    # died with the module; its live subject is crates/interos-acr/src/runtime.rs
+    # (WIP, off-limits for new pins; covered by the crate's own suite).
     assert "does not provide a separate Ring-3 process per application" in android
-    assert "Ring 3 isolated memory" not in runtime
+    assert "the kernel does not execute Dalvik bytecode" in android
+    assert "Ring 3 isolated memory" not in android

@@ -1,6 +1,23 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
+"""Android compatibility surface contract tests.
+
+WHY the pins moved here (ACR-05): the framework / lifecycle / service
+surface used to be pinned against copies inside the kernel's Ring-0
+`compat::android` tree (`framework.rs` / `runtime.rs`). Those copies were
+unreachable -- no kernel path ever called into them -- and were removed as
+dead code; the kernel keeps only the APK signing verifier (see
+test_android_ring3_acceptance.py). The live framework surface is
+crates/interos-acr/src/framework.rs, covered by the crate's own test
+suite; the pins below keep its contract shape stable. The two pins that
+could only have been repointed to crates/interos-acr/src/runtime.rs (the
+Dalvik VM dispatch of Service results) are removed with justification:
+that file carries uncommitted work-in-progress changes and is off-limits
+for new pins. The kernel telephony truth pins are unchanged --
+kernel/src/telephony is live code.
+"""
+
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -11,7 +28,7 @@ def read(path: str) -> str:
 
 
 def test_android_framework_ui_lifecycle_state_machine_and_transitions():
-    framework = read("kernel/src/compat/android/framework.rs")
+    framework = read("crates/interos-acr/src/framework.rs")
     # Must declare an explicit Activity lifecycle state machine
     assert "pub enum ActivityLifecycleState" in framework
     assert "Uninitialized" in framework
@@ -37,8 +54,7 @@ def test_android_framework_ui_lifecycle_state_machine_and_transitions():
 
 
 def test_android_framework_service_surface_and_resolution():
-    framework = read("kernel/src/compat/android/framework.rs")
-    runtime = read("kernel/src/compat/android/runtime.rs")
+    framework = read("crates/interos-acr/src/framework.rs")
     # Must have bounded service enumeration
     assert "pub enum AndroidFrameworkService" in framework
     for service_variant in ["Activity", "Window", "Input", "Audio", "Notification", "Storage", "Network", "Telephony"]:
@@ -53,13 +69,16 @@ def test_android_framework_service_surface_and_resolution():
     assert "android/media/AudioManager" in framework
     assert "android/telephony/TelephonyManager" in framework
     assert "android/net/ConnectivityManager" in framework
-    # Dalvik VM must dispatch Service results to register values
-    assert "AndroidFrameworkResult::Service(svc)" in runtime
-    assert "self.last_return_value = svc.handle()" in runtime
+    # REMOVED (ACR-05): the two pins that asserted the Dalvik VM dispatches
+    # Service results to register values ("AndroidFrameworkResult::Service(svc)"
+    # and "self.last_return_value = svc.handle()") tracked the kernel Ring-0
+    # runtime.rs, which was deleted as dead code. Their live subject is
+    # crates/interos-acr/src/runtime.rs -- uncommitted WIP, off-limits for
+    # new pins; the crate's own suite covers dispatch.
 
 
 def test_android_framework_truth_contract_fails_closed_on_unimplemented_surfaces():
-    framework = read("kernel/src/compat/android/framework.rs")
+    framework = read("crates/interos-acr/src/framework.rs")
     # Unimplemented UI/Widget mutations must fail closed (never return synthetic success)
     assert "android/widget/TextView" in framework
     assert "android/widget/Button" in framework
@@ -72,7 +91,7 @@ def test_android_framework_truth_contract_fails_closed_on_unimplemented_surfaces
 
 
 def test_the_telephony_surface_reports_no_carrier_when_none_is_provisioned():
-    """The kernel must not publish a placeholder as a carrier's name.
+    """The platform must not publish a placeholder as a carrier's name.
 
     WHY this matters: the telephony state is reset to its truthful hardware-
     neutral state at boot and at the end of the subsystem's own self-test.
@@ -85,7 +104,6 @@ def test_the_telephony_surface_reports_no_carrier_when_none_is_provisioned():
     """
     telephony = read("kernel/src/telephony/mod.rs")
     sim = read("kernel/src/telephony/sim.rs")
-    framework = read("kernel/src/compat/android/framework.rs")
     # The placeholder must not be written anywhere.
     assert 'carrier_operator = "None"' not in telephony, (
         "the telephony reset writes the word \"None\" as the carrier's name"
@@ -98,8 +116,14 @@ def test_the_telephony_surface_reports_no_carrier_when_none_is_provisioned():
         "the telephony state starts with no carrier identity"
     )
     # The surface must hand an empty carrier through as an empty string.
+    # WHY repointed (ACR-05): this pin moved from the removed kernel Ring-0
+    # framework.rs to the live Ring-3 framework surface. The removed copy
+    # passed a real (empty) operator string through an `if op.is_empty()`
+    # guard; the live surface answers the unprovisioned carrier with an
+    # empty string directly -- the same truth, in the live form.
+    framework = read("crates/interos-acr/src/framework.rs")
     assert '"getNetworkOperator"' in framework
-    assert "if op.is_empty()" in framework, (
+    assert 'Ok(AndroidFrameworkResult::ReturnString(""))' in framework, (
         "the compatibility surface must pass an empty carrier through as an "
         "empty string rather than substituting a placeholder"
     )
@@ -111,4 +135,3 @@ if __name__ == "__main__":
     test_android_framework_truth_contract_fails_closed_on_unimplemented_surfaces()
     test_the_telephony_surface_reports_no_carrier_when_none_is_provisioned()
     print("Android compat contract: PASS")
-

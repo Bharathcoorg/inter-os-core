@@ -76,15 +76,21 @@ def test_guest_owns_boot_display_power_volume_and_restart_state():
     assert "crate::hal::platform::POWER.shutdown()" in syscall
 
 
-def test_android_runtime_is_not_misrepresented_as_full_art_compatibility():
-    runtime = read("kernel/src/compat/android/runtime.rs")
-    apk = read("kernel/src/compat/android/apk.rs")
-    assert "TOTAL_INSTRUCTION_LIMIT" in runtime
-    assert "UnsupportedFrameworkApi" in runtime
-    # APKs remain rejected until signer and content digest are actually verified.
+def test_android_apk_verification_is_not_misrepresented_as_full_art_compatibility():
+    # WHY repointed (ACR-05): this pinned the kernel Ring-0 compat::android
+    # copies (runtime.rs execution limits, apk.rs verifier), which were
+    # removed as unreachable dead code; the kernel keeps only the APK
+    # signing verifier (see test_android_ring3_acceptance.py). The live
+    # interpreter's limits live in crates/interos-acr/src/runtime.rs
+    # (uncommitted WIP, off-limits for new pins; covered by the crate's own
+    # 293-test suite). The APK fail-closed pin moves to the live Ring-3
+    # parser: its only acceptance path is the genuine signing-block verifier.
+    apk = read("crates/interos-android-format/src/apk.rs")
     start = apk.index("pub fn verify_apk_signature")
     end = apk.index("\n}\n", start)
-    assert "Err(ApkError::InvalidSignature)" in apk[start:end]
+    verifier = apk[start:end]
+    assert "verify_apk_signing_block(apk_bytes)" in verifier
+    assert "Ok(())" not in verifier
 
 
 

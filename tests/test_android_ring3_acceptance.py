@@ -10,9 +10,14 @@ Verifies:
 4. Unprivileged runtime crate `interos-acr` provides userspace `AcrManager`, `Looper`, `Choreographer`, `DalvikVmState`, and view rendering.
 5. Userspace daemon `acrd` runs `run_acr()` in Ring 3 userspace with zero ambient authority.
 6. Historical privileged syscalls (52, 53, 55) return `SyscallResult::NotSupported`.
+7. The kernel's `compat::android` surface is signing-only: the unreachable
+   Ring-0 Android stack (ACR-05) stays deleted, and no kernel code outside
+   the compat module itself references a non-signing `compat::android`
+   symbol.
 """
 
 from pathlib import Path
+import re
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,3 +93,61 @@ def test_honest_api_level_and_verity_padding_id():
     bionic_rs = read_source("crates/interos-acr/src/bionic.rs")
     assert '"ro.build.version.sdk" => Some("34")' in bionic_rs
     assert '"ro.build.version.release" => Some("14")' in bionic_rs
+
+
+# The Ring-0 submodules removed by the ACR-05 audit remediation. The kernel
+# keeps exactly one compat::android piece: the APK Signing Block verifier in
+# signing.rs, which the package-admission paths call. Everything else lives
+# in the Ring-3 crates pinned above.
+REMOVED_RING0_ANDROID_MODULES = (
+    "apk", "binder", "bionic", "bridge", "dex", "draw", "framework",
+    "inflate", "jni", "looper", "manifest", "resources", "runtime", "vfs",
+    "view", "window", "xml",
+)
+
+
+def test_kernel_compat_android_surface_is_signing_only():
+    """ACR-05 guard: the kernel embeds no Ring-0 Android runtime.
+
+    WHY this is a contract: the removed submodules were compiled but
+    unreachable, and `init()` executed DEX bytecode in Ring-0 while the
+    module doc claimed the kernel executes none. Deletion alone does not
+    keep them deleted -- this pins the intended end state so a re-embedding
+    fails the battery by name.
+    """
+    compat_dir = ROOT / "kernel/src/compat/android"
+    remaining = sorted(p.name for p in compat_dir.iterdir())
+    assert remaining == ["mod.rs", "shared", "signing.rs"], (
+        "kernel compat::android must keep only mod.rs, the signing module "
+        f"and the cross-architecture shared crate; found {remaining}"
+    )
+
+    mod_rs = read_source("kernel/src/compat/android/mod.rs")
+    for removed in REMOVED_RING0_ANDROID_MODULES:
+        assert f"pub mod {removed};" not in mod_rs, (
+            f"the removed Ring-0 submodule '{removed}' must not be re-declared"
+        )
+    # Code shapes only: the module doc names the removed surface in its
+    # deletion note, so the guard pins the declarations, not the words.
+    for symbol in ("struct AndroidRuntime", "DalvikVmState", "pub fn init("):
+        assert symbol not in mod_rs, (
+            f"the removed Ring-0 runtime surface '{symbol}' must not come back"
+        )
+
+    # No kernel code outside the compat module itself may reference a
+    # non-signing compat::android symbol. The live consumers -- the package
+    # admission paths in syscall/mod.rs and the serial transport -- name
+    # only `signing`.
+    pattern = re.compile(r"compat::android::([A-Za-z_][A-Za-z0-9_]*)")
+    offenders = {}
+    for rs in (ROOT / "kernel/src").rglob("*.rs"):
+        rel = rs.relative_to(ROOT).as_posix()
+        if rel.startswith("kernel/src/compat/android/"):
+            continue
+        non_signing = set(pattern.findall(rs.read_text(encoding="utf-8"))) - {"signing"}
+        if non_signing:
+            offenders[rel] = sorted(non_signing)
+    assert not offenders, (
+        "kernel code outside compat::android must reference only the signing "
+        f"module; non-signing references: {offenders}"
+    )

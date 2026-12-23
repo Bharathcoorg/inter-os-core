@@ -46,8 +46,14 @@ def read_source(rel_path: str) -> str:
     return (ROOT / rel_path).read_text(encoding="utf-8")
 
 
-def test_kernel_resources_arsc_constants_and_types():
-    source = read_source("kernel/src/compat/android/resources.rs")
+# WHY the static pin moved (ACR-05): it used to pin the kernel Ring-0
+# `compat::android/resources.rs` copy, which was unreachable dead code and
+# was removed; the kernel keeps only the APK signing verifier (see
+# test_android_ring3_acceptance.py). The live ARSC parser is
+# crates/interos-android-format/src/resources.rs.
+
+def test_ring3_resources_arsc_constants_and_types():
+    source = read_source("crates/interos-android-format/src/resources.rs")
     assert "pub const RES_STRING_POOL_TYPE: u16 = 0x0001;" in source
     assert "pub const RES_TABLE_TYPE: u16 = 0x0002;" in source
     assert "pub const RES_TABLE_PACKAGE_TYPE: u16 = 0x0200;" in source

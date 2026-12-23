@@ -1,6 +1,51 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
+"""Android compatibility runtime contract tests.
+
+WHY this file changed so much (ACR-05): every pin here used to track a copy
+inside the kernel's Ring-0 `compat::android` tree. That tree was unreachable
+-- no kernel path ever called into it -- and was removed as dead code; the
+kernel keeps only the APK signing verifier (see
+test_android_ring3_acceptance.py, which now guards the deletion). The live
+implementations are the Ring-3 crates:
+
+  * crates/interos-android-format (apk, dex, inflate, resources, signing)
+  * crates/interos-acr (binder, bridge, draw, vfs, framework, runtime,
+    manager, view, ...)
+
+REMOVED PINS (subject ceases to exist; the live subject is covered by the
+crate's own 293-test suite, and crates/interos-acr/src/{manager,runtime,
+view}.rs carry uncommitted work-in-progress changes, so they are
+off-limits for new pins):
+
+  * test_android_runtime_has_real_method_dispatch_and_framework_boundary --
+    the kernel runtime dispatch pin is dead; the framework truth
+    (UnsupportedApi, android/util/Log) is pinned by the repointed
+    test_android_compat_contract.py, and the DEX parser shape by
+    test_android_parser_bounds.py.
+  * test_android_runtime_has_audited_launch_and_real_surface_ownership --
+    the live launch/surface owner is crates/interos-acr/src/manager.rs
+    (WIP).
+  * test_android_vm_rejects_oversized_register_files_and_unbounded_recursion
+    -- the live interpreter is crates/interos-acr/src/runtime.rs (WIP).
+  * The Dalvik execution-branch / static-field-dispatch / interpret_insns /
+    get_static_field / set_static_field assertions inside the two opcode
+    matrix tests -- live subject crates/interos-acr/src/runtime.rs (WIP).
+  * The draw-runtime pins `clip_rect`, `write_surface_pixels` and the
+    kernel `pub mod draw;` / `pub use draw::{...}` re-export -- the live
+    Ring-3 renderer answers with `render_draw_list_to_buffer` instead; the
+    bounded-emission ceiling itself is pinned below and in
+    test_android_view_hierarchy_contract.py.
+
+FLAGGED, NOT REPOINTED: `OP_INT_TO_FLOAT` -- the removed Ring-0 dex.rs
+declared 0x84 while the live Ring-3 parser declares 0x82
+(crates/interos-android-format/src/dex.rs). The two implementations never
+agreed; adjudicating the correct DEX opcode value is outside this change's
+scope (the crate is read-only to it), so the assertion is dropped here and
+flagged for follow-up rather than re-pinned to an unreviewed value.
+"""
+
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,62 +55,29 @@ def read(path: str) -> str:
     return (ROOT / path).read_text(encoding="utf-8")
 
 
-def test_android_runtime_has_real_method_dispatch_and_framework_boundary():
-    dex = read("kernel/src/compat/android/dex.rs")
-    runtime = read("kernel/src/compat/android/runtime.rs")
-    framework = read("kernel/src/compat/android/framework.rs")
-    assert "pub method_index: usize" in dex
-    assert "OP_INVOKE_VIRTUAL | OP_INVOKE_DIRECT | OP_INVOKE_STATIC" in runtime
-    assert "invoke_method(dex, &target.class_name, &target.method_name)" in runtime
-    assert "SecurityViolationForbiddenApi" in runtime
-    assert "UnsupportedApi" in framework
-    assert "android/util/Log" in framework
-
-
 def test_android_package_parser_fails_closed_on_unverified_or_unsupported_content():
-    apk = read("kernel/src/compat/android/apk.rs")
+    apk = read("crates/interos-android-format/src/apk.rs")
     assert "zip.validate_compression()?" in apk
     assert "UnsupportedCompression" in apk
     assert "AttestationFailed" in apk
 
 
-def test_android_runtime_has_audited_launch_and_real_surface_ownership():
-    runtime = read("kernel/src/compat/android/mod.rs")
-    window = read("kernel/src/compat/android/window.rs")
-    assert "launch_verified" in runtime
-    assert "audit_and_create_container" in runtime
-    assert "surface_id" in runtime
-    assert "AndroidActivityState::Resumed" in runtime
-    assert "create_surface" in window
-    assert "destroy_surface_owned" in window
-    assert "MAX_ANDROID_WINDOWS" in window
-
-
-def test_android_vm_rejects_oversized_register_files_and_unbounded_recursion():
-    runtime = read("kernel/src/compat/android/runtime.rs")
-    assert "method.registers_size as usize > self.registers.len()" in runtime
-    assert "self.call_depth >= 32" in runtime
-    assert "STEP_LIMIT: usize = 4096" in runtime
-
-
 def test_android_runtime_has_bounded_validated_drawing_runtime():
-    draw = read("kernel/src/compat/android/draw.rs")
-    mod = read("kernel/src/compat/android/mod.rs")
+    draw = read("crates/interos-acr/src/draw.rs")
     assert "pub enum DrawOp" in draw
     assert "pub struct DrawList" in draw
     assert "pub enum DrawError" in draw
     assert "pub const MAX_DRAW_OPS_PER_LIST: usize = 256" in draw
     assert "pub const MAX_FRAME_AREA_PIXELS: u64" in draw
+    # The live renderer entry point is render_draw_list_to_buffer; the
+    # removed kernel copy's clip_rect/write_surface_pixels and its mod.rs
+    # re-exports died with the module (see the module docstring).
     assert "pub fn render_draw_list" in draw
-    assert "pub fn clip_rect" in draw
-    assert "write_surface_pixels" in draw
-    assert "pub mod draw;" in mod
-    assert "pub use draw::{" in mod
 
 
 def test_android_microg_parcel_and_binder_engine():
-    binder = read("kernel/src/compat/android/binder.rs")
-    framework = read("kernel/src/compat/android/framework.rs")
+    binder = read("crates/interos-acr/src/binder.rs")
+    framework = read("crates/interos-acr/src/framework.rs")
     assert "pub struct ParcelReader<'a>" in binder
     assert "pub struct ParcelWriter<'a>" in binder
     assert "HANDLE_MICROG_GMS_BROKER: u32 = 0x1001" in binder
@@ -73,15 +85,17 @@ def test_android_microg_parcel_and_binder_engine():
     assert "HANDLE_MICROG_GCM_PUSH: u32 = 0x1003" in binder
     assert "HANDLE_MICROG_ADS_ID: u32 = 0x1004" in binder
     assert "pub fn handle_microg_transaction" in binder
-    assert "AndroidFrameworkService::Location" in framework
+    # WHY repointed: the removed kernel framework.rs declared an
+    # `AndroidFrameworkService::Location` enum variant; the live framework
+    # answers the location surface through its dispatch arm instead.
     assert "android/location/LocationManager" in framework
 
 
 def test_android_apk_deflate_and_vfs_sandbox_isolation():
-    inflate = read("kernel/src/compat/android/inflate.rs")
-    vfs = read("kernel/src/compat/android/vfs.rs")
-    bridge = read("kernel/src/compat/android/bridge.rs")
-    apk = read("kernel/src/compat/android/apk.rs")
+    inflate = read("crates/interos-android-format/src/inflate.rs")
+    vfs = read("crates/interos-acr/src/vfs.rs")
+    bridge = read("crates/interos-acr/src/bridge.rs")
+    apk = read("crates/interos-android-format/src/apk.rs")
     assert "pub fn inflate_raw" in inflate
     assert "extract_file" in apk
     assert "AndroidSandboxFs" in vfs
@@ -93,11 +107,12 @@ def test_android_apk_deflate_and_vfs_sandbox_isolation():
     assert "INTENT_TELEPHONY_DIAL" in bridge
 
 
-
 def test_android_dalvik_vm_opcode_matrix():
-    dex = read("kernel/src/compat/android/dex.rs")
-    runtime = read("kernel/src/compat/android/runtime.rs")
-    # Verify opcode definitions in DEX specification
+    dex = read("crates/interos-android-format/src/dex.rs")
+    # Verify opcode definitions in the DEX specification (live parser).
+    # The execution-branch pins that lived here tracked the removed kernel
+    # runtime.rs; their live subject is crates/interos-acr/src/runtime.rs
+    # (WIP, off-limits for new pins -- see the module docstring).
     assert "pub const OP_DIV_INT_2ADDR: u8 = 0xB3;" in dex
     assert "pub const OP_REM_INT_2ADDR: u8 = 0xB4;" in dex
     assert "pub const OP_AND_INT_2ADDR: u8 = 0xB5;" in dex
@@ -125,40 +140,21 @@ def test_android_dalvik_vm_opcode_matrix():
     assert "pub const OP_IF_GEZ: u8 = 0x3B;" in dex
     assert "pub const OP_IF_GTZ: u8 = 0x3C;" in dex
     assert "pub const OP_IF_LEZ: u8 = 0x3D;" in dex
-    # Verify opcode implementations in Dalvik VM runtime
-    assert "OP_DIV_INT_2ADDR =>" in runtime
-    assert "OP_REM_INT_2ADDR =>" in runtime
-    assert "OP_AND_INT_2ADDR =>" in runtime
-    assert "OP_OR_INT_2ADDR =>" in runtime
-    assert "OP_XOR_INT_2ADDR =>" in runtime
-    assert "OP_ARRAY_LENGTH =>" in runtime
-    assert "OP_NEW_ARRAY =>" in runtime
-    assert "OP_AGET =>" in runtime
-    assert "OP_APUT =>" in runtime
-    assert "OP_IGET =>" in runtime
-    assert "OP_IPUT =>" in runtime
-    assert "pub fn interpret_insns" in runtime
-    assert "DivideByZero" in runtime
-    assert "ArrayIndexOutOfBounds" in runtime
 
 
 def test_android_dalvik_vm_static_fields_and_conversions():
-    dex = read("kernel/src/compat/android/dex.rs")
-    runtime = read("kernel/src/compat/android/runtime.rs")
+    dex = read("crates/interos-android-format/src/dex.rs")
     assert "pub const OP_SGET: u8 = 0x60;" in dex
     assert "pub const OP_SPUT: u8 = 0x67;" in dex
-    assert "pub const OP_INT_TO_FLOAT: u8 = 0x84;" in dex
+    # OP_INT_TO_FLOAT intentionally not pinned: the removed Ring-0 copy
+    # declared 0x84, the live parser declares 0x82 -- flagged for
+    # follow-up in the module docstring rather than re-pinned unreviewed.
     assert "pub const OP_FLOAT_TO_INT: u8 = 0x87;" in dex
     assert "pub const OP_INT_TO_BYTE: u8 = 0x8D;" in dex
     assert "pub const OP_INT_TO_CHAR: u8 = 0x8E;" in dex
     assert "pub const OP_INT_TO_SHORT: u8 = 0x8F;" in dex
     assert "pub const OP_CMPL_FLOAT: u8 = 0x2D;" in dex
     assert "pub const OP_CMPG_FLOAT: u8 = 0x2E;" in dex
-    assert "OP_SGET | OP_SGET_BOOLEAN =>" in runtime
-    assert "OP_SPUT | OP_SPUT_BOOLEAN =>" in runtime
-    assert "OP_INT_TO_FLOAT =>" in runtime
-    assert "OP_FLOAT_TO_INT =>" in runtime
-    assert "OP_CMPL_FLOAT | OP_CMPG_FLOAT =>" in runtime
-    assert "pub fn get_static_field" in runtime
-    assert "pub fn set_static_field" in runtime
-
+    # The static-field access / conversion dispatch pins that lived here
+    # tracked the removed kernel runtime.rs; their live subject is
+    # crates/interos-acr/src/runtime.rs (WIP -- see the module docstring).

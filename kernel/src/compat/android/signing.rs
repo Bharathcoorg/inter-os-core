@@ -26,7 +26,36 @@
 
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
-use super::apk::ApkError;
+
+/// APK admission errors reported by the kernel signing verifier.
+///
+/// WHY this type lives here: it was declared by the Ring-0 APK container
+/// parser (`apk.rs`), which the ACR-05 audit removed as unreachable dead
+/// code. The kernel's live admission path ([`apk_signer_identity_checked`],
+/// [`verify_apk_signing_block`]) reports its structural failures through
+/// this enum, so the variants the signing verifier can return travel with
+/// it. The live Ring-3 parsers (`crates/interos-android-format`) carry
+/// their own independent copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApkError {
+    TooSmall,
+    InvalidZipSignature,
+    EndOfCentralDirectoryNotFound,
+    InvalidCentralDirectory,
+    MissingManifest,
+    MissingDex,
+    InvalidAxmlHeader,
+    InvalidStringPool,
+    MalformedXmlChunk,
+    AmbientAuthorityViolation,
+    InvalidSignature,
+    MalformedSigningBlock,
+    UnsupportedCompression,
+    /// A member refused against a measured output budget. `bytes` is the
+    /// quantity measured (declared size, filled buffer, or produced output)
+    /// and `limit` is the budget it was measured against.
+    MemberTooLarge { bytes: usize, limit: usize },
+}
 
 /// Magic footer constant for the APK Signing Block (16 bytes).
 pub const APK_SIG_BLOCK_MAGIC: &[u8; 16] = b"APK Sig Block 42";
@@ -2198,10 +2227,461 @@ mod pk_verify {
     }
 }
 
+/// Deterministic signed/unsigned APK fixtures for the admission tests below.
+///
+/// WHY these live here: they were declared by the Ring-0 `apk.rs` / `dex.rs`
+/// compat submodules, which the ACR-05 audit removed as unreachable dead
+/// code. The kernel's live signing verifier is exercised against
+/// byte-identical fixtures moved here verbatim, so every pinned offset and
+/// digest in the tests below is unchanged. `#[cfg(test)]`: nothing in this
+/// module is compiled into the kernel image.
+#[cfg(test)]
+mod fixtures {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    // PKZip magic signatures (were: the removed Ring-0 apk.rs constants).
+    const ZIP_LOCAL_FILE_HEADER_SIG: u32 = 0x04034b50;
+    const ZIP_CENTRAL_DIR_SIG: u32 = 0x02014b50;
+    const ZIP_END_OF_CENTRAL_DIR_SIG: u32 = 0x06054b50;
+
+    // Android Binary XML (AXML) chunk types (were: the removed Ring-0 apk.rs).
+    const RES_XML_TYPE: u16 = 0x0003;
+    const RES_STRING_POOL_TYPE: u16 = 0x0001;
+    const RES_XML_START_ELEMENT_TYPE: u16 = 0x0102;
+
+    // DEX fixture constants (were: the removed Ring-0 dex.rs).
+    const DEX_MAGIC: &[u8; 8] = b"dex\n035\0";
+    const DEX_HEADER_SIZE: usize = 0x70; // 112 bytes
+    const ENDIAN_CONSTANT: u32 = 0x12345678;
+    const OP_CONST_STRING: u8 = 0x1A;
+    const OP_RETURN_VOID: u8 = 0x0E;
+
+    /// Raw DEX file header (112 bytes). (Was: the removed Ring-0 dex.rs.)
+    #[derive(Clone, Copy, Debug)]
+    #[repr(C, packed)]
+    struct DexHeader {
+        magic: [u8; 8],
+        checksum: u32,
+        signature: [u8; 20],
+        file_size: u32,
+        header_size: u32,
+        endian_tag: u32,
+        link_size: u32,
+        link_off: u32,
+        map_off: u32,
+        string_ids_size: u32,
+        string_ids_off: u32,
+        type_ids_size: u32,
+        type_ids_off: u32,
+        proto_ids_size: u32,
+        proto_ids_off: u32,
+        field_ids_size: u32,
+        field_ids_off: u32,
+        method_ids_size: u32,
+        method_ids_off: u32,
+        class_defs_size: u32,
+        class_defs_off: u32,
+        data_size: u32,
+        data_off: u32,
+    }
+
+    /// Computes the standard Adler-32 checksum (modulo 65521).
+    /// (Was: the removed Ring-0 dex.rs.)
+    fn compute_adler32(data: &[u8]) -> u32 {
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in data {
+            s1 = (s1 + b as u32) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        (s2 << 16) | s1
+    }
+
+    /// Creates a deterministic, valid test APK containing binary
+    /// `AndroidManifest.xml` and bytecode markers for self-tests.
+    /// (Was: the removed Ring-0 apk.rs, moved verbatim.)
+    pub fn create_test_apk(package: &str, permissions: &[&str]) -> Vec<u8> {
+        let mut apk = Vec::new();
+
+        // 1. Build Binary Android XML (AXML) for AndroidManifest.xml
+        let mut axml = Vec::new();
+        let mut strings = Vec::new();
+        strings.push(String::from("manifest"));
+        strings.push(String::from("package"));
+        strings.push(String::from(package));
+        strings.push(String::from("uses-permission"));
+        strings.push(String::from("name"));
+        for p in permissions {
+            strings.push(String::from(*p));
+        }
+
+        // AXML Header: Type = RES_XML_TYPE (0x0003), HdrSize = 8
+        axml.extend_from_slice(&RES_XML_TYPE.to_le_bytes());
+        axml.extend_from_slice(&8u16.to_le_bytes());
+        axml.extend_from_slice(&0u32.to_le_bytes()); // placeholder for total_size
+
+        // String Pool Chunk: Type = RES_STRING_POOL_TYPE (0x0001), HdrSize = 28
+        let str_pool_start = axml.len();
+        axml.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
+        axml.extend_from_slice(&28u16.to_le_bytes());
+        axml.extend_from_slice(&0u32.to_le_bytes()); // placeholder for chunk_size
+        axml.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        axml.extend_from_slice(&0u32.to_le_bytes()); // style count = 0
+        axml.extend_from_slice(&(1u32 << 8).to_le_bytes()); // flags = UTF8 (bit 8)
+
+        // Offsets start at 28 + strings.len() * 4
+        let strings_data_offset = 28 + strings.len() * 4;
+        axml.extend_from_slice(&(strings_data_offset as u32).to_le_bytes());
+        axml.extend_from_slice(&0u32.to_le_bytes()); // styles start = 0
+
+        // Offsets table
+        let mut str_data = Vec::new();
+        for s in &strings {
+            let off = str_data.len() as u32;
+            axml.extend_from_slice(&off.to_le_bytes());
+            let s_bytes = s.as_bytes();
+            str_data.push(s_bytes.len() as u8); // char len
+            str_data.push(s_bytes.len() as u8); // byte len
+            str_data.extend_from_slice(s_bytes);
+            str_data.push(0); // null terminator
+        }
+        axml.extend_from_slice(&str_data);
+        // Align string pool to 4 bytes
+        while axml.len() % 4 != 0 {
+            axml.push(0);
+        }
+        let str_pool_size = (axml.len() - str_pool_start) as u32;
+        axml[str_pool_start + 4..str_pool_start + 8].copy_from_slice(&str_pool_size.to_le_bytes());
+
+        // START_ELEMENT chunk: <manifest package="...">
+        let _manifest_chunk_start = axml.len();
+        axml.extend_from_slice(&RES_XML_START_ELEMENT_TYPE.to_le_bytes());
+        axml.extend_from_slice(&16u16.to_le_bytes());
+        axml.extend_from_slice(&56u32.to_le_bytes()); // chunk size: 36 header + 20 attr = 56
+        axml.extend_from_slice(&1u32.to_le_bytes()); // line 1
+        axml.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // comment
+        axml.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ns
+        axml.extend_from_slice(&0u32.to_le_bytes()); // name_idx = 0 ("manifest")
+        axml.extend_from_slice(&20u16.to_le_bytes()); // attr_start
+        axml.extend_from_slice(&20u16.to_le_bytes()); // attr_size
+        axml.extend_from_slice(&1u16.to_le_bytes()); // attr_count = 1
+        axml.extend_from_slice(&0u16.to_le_bytes()); // id_idx
+        axml.extend_from_slice(&0u16.to_le_bytes()); // class_idx
+        axml.extend_from_slice(&0u16.to_le_bytes()); // style_idx
+        // Attribute 0: package="com.example.app"
+        axml.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ns
+        axml.extend_from_slice(&1u32.to_le_bytes()); // name_idx = 1 ("package")
+        axml.extend_from_slice(&2u32.to_le_bytes()); // raw_value_idx = 2 (package name)
+        axml.extend_from_slice(&0x030008u32.to_le_bytes()); // type = TYPE_STRING (0x03)
+        axml.extend_from_slice(&2u32.to_le_bytes()); // data = 2
+
+        // START_ELEMENT chunks for each permission: <uses-permission name="...">
+        for (i, _) in permissions.iter().enumerate() {
+            let p_str_idx = 5 + i as u32;
+            axml.extend_from_slice(&RES_XML_START_ELEMENT_TYPE.to_le_bytes());
+            axml.extend_from_slice(&16u16.to_le_bytes());
+            axml.extend_from_slice(&56u32.to_le_bytes());
+            axml.extend_from_slice(&(2 + i as u32).to_le_bytes()); // line
+            axml.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            axml.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            axml.extend_from_slice(&3u32.to_le_bytes()); // name_idx = 3 ("uses-permission")
+            axml.extend_from_slice(&20u16.to_le_bytes());
+            axml.extend_from_slice(&20u16.to_le_bytes());
+            axml.extend_from_slice(&1u16.to_le_bytes()); // attr_count = 1
+            axml.extend_from_slice(&0u16.to_le_bytes());
+            axml.extend_from_slice(&0u16.to_le_bytes());
+            axml.extend_from_slice(&0u16.to_le_bytes());
+            // Attribute: name="android.permission.X"
+            axml.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            axml.extend_from_slice(&4u32.to_le_bytes()); // name_idx = 4 ("name")
+            axml.extend_from_slice(&p_str_idx.to_le_bytes()); // raw_val = permission string
+            axml.extend_from_slice(&0x030008u32.to_le_bytes()); // TYPE_STRING
+            axml.extend_from_slice(&p_str_idx.to_le_bytes());
+        }
+
+        let total_axml_size = axml.len() as u32;
+        axml[4..8].copy_from_slice(&total_axml_size.to_le_bytes());
+
+        // 2. Synthesize real, binary classes.dex Dalvik Executable
+        let test_dex = create_test_dex(
+            "Lorg/whispersystems/signal/MainActivity;",
+            "onCreate",
+            "Hello from Signal on Inter OS!",
+        );
+
+        // This fixture deliberately has no signature material. Tests must not confuse
+        // a filename or synthetic certificate-shaped bytes with cryptographic proof.
+        let files: [(&str, &[u8]); 2] = [
+            ("AndroidManifest.xml", &axml),
+            ("classes.dex", &test_dex),
+        ];
+
+        let mut cd_entries = Vec::new();
+
+        for (name, payload) in &files {
+            let local_hdr_offset = apk.len() as u32;
+            let name_bytes = name.as_bytes();
+            let payload_len = payload.len() as u32;
+
+            // Local file header (PK\x03\x04)
+            apk.extend_from_slice(&ZIP_LOCAL_FILE_HEADER_SIG.to_le_bytes());
+            apk.extend_from_slice(&20u16.to_le_bytes()); // version needed = 2.0
+            apk.extend_from_slice(&0u16.to_le_bytes()); // flags
+            apk.extend_from_slice(&0u16.to_le_bytes()); // compression = 0 (Stored)
+            apk.extend_from_slice(&0u32.to_le_bytes()); // mod time
+            apk.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            apk.extend_from_slice(&payload_len.to_le_bytes()); // comp size
+            apk.extend_from_slice(&payload_len.to_le_bytes()); // uncomp size
+            apk.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            apk.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            apk.extend_from_slice(name_bytes);
+            apk.extend_from_slice(payload);
+
+            // Save entry info for Central Directory
+            cd_entries.push((name_bytes, payload_len, local_hdr_offset));
+        }
+
+        let cd_offset = apk.len() as u32;
+
+        // Central Directory Headers (PK\x01\x02)
+        for (name_bytes, payload_len, local_hdr_offset) in &cd_entries {
+            apk.extend_from_slice(&ZIP_CENTRAL_DIR_SIG.to_le_bytes());
+            apk.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            apk.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            apk.extend_from_slice(&0u16.to_le_bytes()); // flags
+            apk.extend_from_slice(&0u16.to_le_bytes()); // comp = 0 (Stored)
+            apk.extend_from_slice(&0u32.to_le_bytes()); // mod time
+            apk.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            apk.extend_from_slice(&payload_len.to_le_bytes()); // comp size
+            apk.extend_from_slice(&payload_len.to_le_bytes()); // uncomp size
+            apk.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            apk.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            apk.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            apk.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            apk.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+            apk.extend_from_slice(&0u32.to_le_bytes()); // external attr
+            apk.extend_from_slice(&local_hdr_offset.to_le_bytes());
+            apk.extend_from_slice(name_bytes);
+        }
+
+        let cd_size = (apk.len() as u32) - cd_offset;
+
+        // End of Central Directory Record (PK\x05\x06)
+        apk.extend_from_slice(&ZIP_END_OF_CENTRAL_DIR_SIG.to_le_bytes());
+        apk.extend_from_slice(&0u16.to_le_bytes()); // disk num = 0
+        apk.extend_from_slice(&0u16.to_le_bytes()); // cd disk = 0
+        apk.extend_from_slice(&(files.len() as u16).to_le_bytes()); // records on disk
+        apk.extend_from_slice(&(files.len() as u16).to_le_bytes()); // total records
+        apk.extend_from_slice(&cd_size.to_le_bytes());
+        apk.extend_from_slice(&cd_offset.to_le_bytes());
+        apk.extend_from_slice(&0u16.to_le_bytes()); // comment len = 0
+
+        apk
+    }
+
+    /// Creates a deterministically signed test APK containing a valid APK
+    /// Signing Block v2 and matching Merkle-tree content digest.
+    /// (Was: the removed Ring-0 apk.rs, moved verbatim.)
+    pub fn create_signed_test_apk(package: &str, permissions: &[&str]) -> Vec<u8> {
+        let unsigned_apk = create_test_apk(package, permissions);
+        let eocd_pos = unsigned_apk.len() - 22;
+        let cd_offset = u32::from_le_bytes(unsigned_apk[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
+        let pre_block = &unsigned_apk[..cd_offset];
+        let cd_bytes = &unsigned_apk[cd_offset..eocd_pos];
+        let eocd_template = &unsigned_apk[eocd_pos..];
+
+        let cert = b"INTEROS_ACR_DETERMINISTIC_TEST_SIGNER_CERTIFICATE_V2";
+        let signing_block = super::create_test_v2_signing_block(pre_block, cd_bytes, eocd_template, cert);
+
+        let mut signed_apk = Vec::new();
+        signed_apk.extend_from_slice(pre_block);
+        signed_apk.extend_from_slice(&signing_block);
+        let new_cd_offset = signed_apk.len() as u32;
+        signed_apk.extend_from_slice(cd_bytes);
+
+        signed_apk.extend_from_slice(&eocd_template[..16]);
+        signed_apk.extend_from_slice(&new_cd_offset.to_le_bytes());
+        signed_apk.extend_from_slice(&eocd_template[20..]);
+
+        signed_apk
+    }
+
+    /// Synthesizes a valid, fully formed Dalvik Executable (`classes.dex`)
+    /// binary. (Was: the removed Ring-0 dex.rs, moved verbatim.)
+    fn create_test_dex(class_name: &str, method_name: &str, log_message: &str) -> Vec<u8> {
+        let mut dex = Vec::new();
+
+        // Strings table
+        let strings: [&str; 8] = [
+            "V",
+            "Ljava/lang/Object;",
+            class_name,
+            method_name,
+            "(Landroid/os/Bundle;)V",
+            "Landroid/util/Log;",
+            "i",
+            log_message,
+        ];
+
+        let string_ids_off = DEX_HEADER_SIZE;
+        let string_ids_size = strings.len();
+
+        let type_ids_off = string_ids_off + string_ids_size * 4;
+        let type_ids_size = 3; // V, Object, class_name
+
+        let proto_ids_off = type_ids_off + type_ids_size * 4;
+        let proto_ids_size = 1;
+
+        let method_ids_off = proto_ids_off + proto_ids_size * 12;
+        let method_ids_size = 1; // class_name->method_name
+
+        let class_defs_off = method_ids_off + method_ids_size * 8;
+        let class_defs_size = 1;
+
+        let data_off = class_defs_off + class_defs_size * 32;
+
+        // Pad to data_off
+        dex.resize(data_off, 0);
+
+        // Build data section:
+        // 1. Strings data
+        let mut string_offsets = Vec::new();
+        for s in &strings {
+            let off = dex.len();
+            string_offsets.push(off as u32);
+            let s_bytes = s.as_bytes();
+            dex.push(s_bytes.len() as u8); // uleb128 length
+            dex.extend_from_slice(s_bytes);
+            dex.push(0); // null terminator
+        }
+
+        // Align to 4 bytes
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        // 2. Code Item
+        let code_off = dex.len() as u32;
+        // registers_size = 2, ins_size = 1, outs_size = 2, tries_size = 0, debug_info_off = 0
+        dex.extend_from_slice(&2u16.to_le_bytes()); // registers_size = 2
+        dex.extend_from_slice(&1u16.to_le_bytes()); // ins_size = 1
+        dex.extend_from_slice(&2u16.to_le_bytes()); // outs_size = 2
+        dex.extend_from_slice(&0u16.to_le_bytes()); // tries_size = 0
+        dex.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off = 0
+        dex.extend_from_slice(&4u32.to_le_bytes()); // insns_size = 4 (4 x 16-bit)
+        // Instructions:
+        // 0: const-string v0, string@7 (log_message) -> [0x1A, 0x00], [0x07, 0x00]
+        dex.extend_from_slice(&[OP_CONST_STRING, 0x00, 0x07, 0x00]);
+        // 1: return-void -> [0x0E, 0x00]
+        dex.extend_from_slice(&[OP_RETURN_VOID, 0x00, 0x00, 0x00]);
+
+        // Align to 4 bytes
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+
+        // 3. Class Data Item
+        let class_data_off = dex.len() as u32;
+        dex.push(0); // static_fields_size = 0
+        dex.push(0); // instance_fields_size = 0
+        dex.push(1); // direct_methods_size = 1
+        dex.push(0); // virtual_methods_size = 0
+        // Encoded method: method_idx_diff = 0, access_flags = 1 (public), code_off
+        dex.push(0); // method_idx_diff = 0
+        dex.push(1); // access_flags = 1
+        // Write code_off as uleb128
+        let mut code_cur = code_off;
+        while code_cur >= 0x80 {
+            dex.push(((code_cur & 0x7F) | 0x80) as u8);
+            code_cur >>= 7;
+        }
+        dex.push((code_cur & 0x7F) as u8);
+
+        // Total file size
+        let file_size = dex.len() as u32;
+        let data_size = file_size - data_off as u32;
+
+        // Fill in Header
+        let hdr = DexHeader {
+            magic: *DEX_MAGIC,
+            checksum: 0,
+            signature: [0u8; 20],
+            file_size: file_size.to_le(),
+            header_size: (DEX_HEADER_SIZE as u32).to_le(),
+            endian_tag: ENDIAN_CONSTANT.to_le(),
+            link_size: 0,
+            link_off: 0,
+            map_off: 0,
+            string_ids_size: (string_ids_size as u32).to_le(),
+            string_ids_off: (string_ids_off as u32).to_le(),
+            type_ids_size: (type_ids_size as u32).to_le(),
+            type_ids_off: (type_ids_off as u32).to_le(),
+            proto_ids_size: (proto_ids_size as u32).to_le(),
+            proto_ids_off: (proto_ids_off as u32).to_le(),
+            field_ids_size: 0,
+            field_ids_off: 0,
+            method_ids_size: (method_ids_size as u32).to_le(),
+            method_ids_off: (method_ids_off as u32).to_le(),
+            class_defs_size: (class_defs_size as u32).to_le(),
+            class_defs_off: (class_defs_off as u32).to_le(),
+            data_size: data_size.to_le(),
+            data_off: (data_off as u32).to_le(),
+        };
+
+        // Fill String IDs
+        for (i, off) in string_offsets.iter().enumerate() {
+            let pos = string_ids_off + i * 4;
+            dex[pos..pos + 4].copy_from_slice(&off.to_le_bytes());
+        }
+
+        // Fill Type IDs: 0->0 ("V"), 1->1 ("Object"), 2->2 (class_name)
+        let type_str_indices = [0u32, 1, 2];
+        for (i, &s_idx) in type_str_indices.iter().enumerate() {
+            let pos = type_ids_off + i * 4;
+            dex[pos..pos + 4].copy_from_slice(&s_idx.to_le_bytes());
+        }
+
+        // Fill Proto IDs: shorty=0 ("V"), return_type=0 ("V"), parameters_off=0
+        let pos = proto_ids_off;
+        dex[pos..pos + 4].copy_from_slice(&0u32.to_le_bytes());
+        dex[pos + 4..pos + 8].copy_from_slice(&0u32.to_le_bytes());
+        dex[pos + 8..pos + 12].copy_from_slice(&0u32.to_le_bytes());
+
+        // Fill Method IDs: class_idx=2, proto_idx=0, name_idx=3 (method_name)
+        let pos = method_ids_off;
+        dex[pos..pos + 2].copy_from_slice(&2u16.to_le_bytes());
+        dex[pos + 2..pos + 4].copy_from_slice(&0u16.to_le_bytes());
+        dex[pos + 4..pos + 8].copy_from_slice(&3u32.to_le_bytes());
+
+        // Fill Class Defs: class_idx=2, access_flags=1, superclass=1, class_data_off
+        let pos = class_defs_off;
+        dex[pos..pos + 4].copy_from_slice(&2u32.to_le_bytes());
+        dex[pos + 4..pos + 8].copy_from_slice(&1u32.to_le_bytes());
+        dex[pos + 8..pos + 12].copy_from_slice(&1u32.to_le_bytes());
+        dex[pos + 24..pos + 28].copy_from_slice(&class_data_off.to_le_bytes());
+
+        // Write header bytes into dex[0..112]
+        let hdr_bytes = unsafe {
+            core::slice::from_raw_parts(
+                &hdr as *const DexHeader as *const u8,
+                DEX_HEADER_SIZE,
+            )
+        };
+        dex[..DEX_HEADER_SIZE].copy_from_slice(hdr_bytes);
+
+        // Compute and store Adler-32 Checksum
+        let checksum = compute_adler32(&dex[12..]);
+        dex[8..12].copy_from_slice(&checksum.to_le_bytes());
+
+        dex
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compat::android::apk::create_signed_test_apk;
+    use super::fixtures::{create_signed_test_apk, create_test_apk};
 
     #[test]
     fn test_apk_signing_block_bounds_and_pairs() {
@@ -2274,7 +2754,7 @@ mod tests {
             "the identity must be the digest of the certificate the signing block carries"
         );
 
-        let unsigned_apk = crate::compat::android::apk::create_test_apk(
+        let unsigned_apk = create_test_apk(
             "org.whispersystems.signal",
             &["android.permission.INTERNET"],
         );

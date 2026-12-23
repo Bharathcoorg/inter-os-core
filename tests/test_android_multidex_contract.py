@@ -4,10 +4,20 @@
 """Android Multidex Application Package Contract Tests.
 
 Verifies:
-1. Sovereign Multidex parsing supporting classes.dex, classes2.dex ... classes16.dex.
-2. Kernel ApkPackage multidex_count() and get_dex_at() indexing methods.
+1. Sovereign Multidex parsing supporting classes.dex plus classesN.dex
+   secondaries up to the parser's bound.
+2. Ring-3 ApkPackage multidex_count() and get_dex_at() indexing methods.
 3. Natural order sorting of multidex payloads.
 4. Total classes and methods aggregation across multidex archives.
+
+WHY the static pin moved (ACR-05): it used to pin the kernel Ring-0
+`compat::android/apk.rs` copy, which was unreachable dead code and was
+removed; the kernel keeps only the APK signing verifier (see
+test_android_ring3_acceptance.py). The live parser is
+crates/interos-android-format/src/apk.rs. The removed copy enumerated
+secondaries with a fixed `for i in 2..=16` loop; the live parser enumerates
+`classesN.dex` by ordinal against `MAX_DEX_FILES`, so that pin is replaced
+by the live bound.
 """
 
 import io
@@ -30,11 +40,13 @@ def read_source(rel_path: str) -> str:
     return (ROOT / rel_path).read_text(encoding="utf-8")
 
 
-def test_kernel_multidex_architecture_invariants():
-    source = read_source("kernel/src/compat/android/apk.rs")
+def test_ring3_multidex_architecture_invariants():
+    source = read_source("crates/interos-android-format/src/apk.rs")
     assert "pub secondary_dex: Vec<Vec<u8>>," in source
     assert "classes2.dex" in source
-    assert "for i in 2..=16 {" in source
+    # The live parser bounds secondaries by ordinal against MAX_DEX_FILES
+    # (replacing the removed Ring-0 copy's fixed 2..=16 enumeration).
+    assert "pub const MAX_DEX_FILES: usize = 32;" in source
     assert "pub fn multidex_count(&self) -> usize" in source
     assert "pub fn get_dex_at(&self, idx: usize) -> Option<&[u8]>" in source
 
