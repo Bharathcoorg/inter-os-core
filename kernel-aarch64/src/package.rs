@@ -38,6 +38,11 @@ pub mod rapp;
 // their boot self-test.
 pub mod registry;
 pub mod lifecycle;
+// The launch integration (Step 5): resolves an Active registry record into a
+// running task — verified blob re-read, manifest bound to the record by
+// signer and digest, real AArch64 ELF load, task named after the package id so
+// the lifecycle's live-task uninstall check binds — plus its boot self-test.
+pub mod launch;
 
 use interos_kernel_core::package::store::{
     install_package_store_backend, package_store_backend, PackageStoreBackend, PackageStoreError,

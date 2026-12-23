@@ -3080,6 +3080,16 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     }
     kprintln!("[TEST] 50-Cycle Real Process Lifecycle: Spawn, execute, parent waitpid & zero frame/task leakage VERIFIED.");
 
+    // 45b2. Package launch integration (Step 5 of the cross-arch parity plan):
+    // an Active registry record is the launch authority. Stage a candidate
+    // with a real AArch64 ELF payload, install it through the real
+    // capability-41 lifecycle, launch it, observe the spawn, prove uninstall
+    // is refused EBUSY while the task is live, drive the payload through EL0
+    // (the 50-cycle discipline above), reap with zero residue, and leave the
+    // device exactly as found. Runs here — after MMU/EL0 and the exception
+    // vectors are live — because it drives a task through EL0 like 45b does.
+    package::launch::boot_selftest();
+
     // 45c. Process Safety Invariants & Allocator Exhaustion/Rollback
     {
         // Quota exhaustion

@@ -71,6 +71,27 @@ REQUIRED_SIGNALS = [
     # refused -EACCES, then ai.inference admitted), so it is a real observed
     # negative+positive case on every boot.
     "[TEST] AArch64 inference-service IPC gate: uncredentialed send to the inference service refused (-EACCES), ai.inference admitted VERIFIED.",
+    # Step 5 launch integration: the verified Active record -> running task
+    # chain. Deterministic on every boot (the selftest is state-neutral:
+    # proven over two boots on one scratch disk). Task-id-bearing and
+    # em-dash-bearing lines are pinned by ASCII-safe prefix; the "[TEST]
+    # payload executed in EL0" line is the execution proof (the payload's
+    # own SYS_GET_TASK_ID/SYS_EXIT observed from EL0).
+    "--- [Testing AArch64 package launch integration: verified Active record to running task] ---",
+    "[OK] package launch: the launch syscall arm refuses an uncredentialed caller (-13) before any name is read.",
+    "[OK] package launch: a launch of an id with no registry record is refused (file_not_found)",
+    "[PACKAGE] installed verified package 'org.interos.selftest.launch' version 1.0.0 (registry record Active, payload committed to journal kind 5).",
+    "[TEST] package launch: a signed v2 package with a real AArch64 ELF payload installed through the real lifecycle (Active, payload in the blob store).",
+    "[PACKAGE] launched 'org.interos.selftest.launch' as Task",
+    "[OK] package launch: the spawned task is observed in the scheduler",
+    "[OK] package launch: uninstall of 'org.interos.selftest.launch' refused with EBUSY (-16) while the launched task is live",
+    "[TEST] package launch: the launched payload executed in EL0",
+    "[OK] package launch: zero frame/task residue after the launch-exit-reap cycle (frames and task count back to baseline).",
+    "[PACKAGE] uninstalled package 'org.interos.selftest.launch'; its version is retained as the anti-rollback floor for the id.",
+    "[OK] package launch: uninstall succeeded after the task exited (record and payload removed)",
+    "[OK] package launch: relaunch of the uninstalled id is refused (file_not_found)",
+    "[OK] package launch: the self-test trust root is withdrawn for the rest of this boot",
+    "[OK] package launch: the pre-self-test registry image is restored; the launch self-test leaves no durable trace on the device.",
     "[TEST] AArch64 Architectural Timer:",
     "[TEST] GICv3 Robustness: Bounds enforcement, truncated window rejection, and SPI routing validation VERIFIED.",
     "[TEST] AArch64 Sovereign TRNG: Generated 32 random bytes from firmware-seeded pool VERIFIED.",

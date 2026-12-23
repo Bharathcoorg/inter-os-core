@@ -10,8 +10,9 @@
 //! AArch64 port of the *minimal* half of `kernel/src/package/registry.rs`
 //! (x86 PRG6): the x86 registry additionally carries the Android APK kind,
 //! dependency/intent authority, protection-level policy and the previous-active
-//! crash snapshot; those arrive with the AArch64 launch integration and the
-//! v3/v4 signed-section decoding, not here. What must match x86 today is the
+//! crash snapshot; those remain deferred beyond the Step 5 launch integration
+//! (which launches the native kind only) and arrive with the v3/v4
+//! signed-section decoding, not here. What must match x86 today is the
 //! lifecycle contract: stage -> activate with rollback, version floors, signer
 //! and digest continuity, authority that may shrink but never widen on update,
 //! and a journal that is the only durable state.
@@ -888,8 +889,9 @@ impl PackageRegistry {
     /// one `package_id|process|path` line per Active record.
     ///
     /// WHY the path field is empty: an installed package's payload lives in
-    /// the blob store and this architecture has no launch path for it yet —
-    /// the launch integration (Step 5) registers one. The field stays in the
+    /// the blob store, not in a filesystem path — the Step 5 launch path
+    /// (`super::launch`) resolves the record and reads the payload from the
+    /// store directly, so there is no path to render. The field stays in the
     /// line because the SDK's catalogue parser reads three fields, and an
     /// honest empty path beats a fabricated one.
     pub fn render_catalog(&self, out: &mut [u8]) -> usize {
@@ -912,8 +914,9 @@ impl PackageRegistry {
     /// `package_id|process|version|state|path|display_name|icon|category`, so
     /// one parser reads both architectures. The display name is derived from
     /// the id's last segment exactly as the x86 fallback does for packages
-    /// without a first-party descriptor; the path is empty until the launch
-    /// integration (Step 5) registers one.
+    /// without a first-party descriptor; the path stays empty — the Step 5
+    /// launch path reads the payload from the blob store, so no filesystem
+    /// path exists to render.
     pub fn render_registry(&self, out: &mut [u8]) -> usize {
         let capacity = out.len();
         let mut w = SliceWriter { b: out, n: 0 };

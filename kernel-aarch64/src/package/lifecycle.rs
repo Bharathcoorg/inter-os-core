@@ -50,9 +50,14 @@
 //!   dependency policy and uninstall does not check dependents (x86's
 //!   `has_active_dependents`). A package that declares dependencies installs;
 //!   what it depends on is not yet enforced.
-//! * **Launch integration.** An Active record is the launch authority for
-//!   Step 5; today nothing launches a registry package, and the catalogue's
-//!   path field is honestly empty.
+//! * **Launch integration — arrived (Step 5), see [`super::launch`].** An
+//!   Active record is now the launch authority: the launch path resolves the
+//!   record, re-verifies the stored blob (digest + signer), loads the AArch64
+//!   ELF payload and spawns the task named after the package id. What is still
+//!   open there: manifest-derived capability granting (a launched task runs
+//!   with an empty capability table until a RAPP-id -> capability mapping
+//!   exists for this architecture), and the catalogue's path field (honestly
+//!   empty — the payload lives in the blob store, not a filesystem path).
 //! * **App-data removal.** x86 uninstall also removes the package's private
 //!   VFS tree; the AArch64 VFS has no directory-removal primitive yet, so
 //!   `/data/apps/<id>` user data survives an uninstall. The package's own
@@ -95,7 +100,11 @@ pub const CANDIDATE_DIR: &str = "/packages";
 /// * a wrong-arch container -> -38 ENOSYS (this device cannot execute it),
 /// * uninstall while a task is live -> -16 EBUSY,
 /// * a journal refusal (stage/put/activate/uninstall persistence) -> -5 EIO,
-/// * a full registry -> -28 ENOSPC.
+/// * a full registry -> -28 ENOSPC,
+/// * a stored payload that is not a loadable AArch64 ELF (launch, Step 5) ->
+///   -8 ENOEXEC,
+/// * launch resource exhaustion — the bounded package-name pool or the task
+///   table/PID/IPC-slot budget (Step 5) -> -12 ENOMEM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageError {
     ConsentRequired,
@@ -107,6 +116,18 @@ pub enum PackageError {
     PackageBusy,
     PersistenceFailed,
     RegistryFull,
+    /// The container is authentic (digest and signature verified against the
+    /// registry record) but its payload is not a loadable AArch64 ELF, so this
+    /// device cannot execute it. Added by the Step 5 launch path.
+    PayloadNotExecutable,
+    /// The bounded package-name intern pool is full. WHY a refusal and not the
+    /// x86 fallback label: every launched task's name must bind the uninstall
+    /// live-task check (it matches the task name against the package id), and
+    /// a fallback name would silently break that binding. Added by Step 5.
+    NamePoolExhausted,
+    /// The scheduler refused the spawn (task table, PID or IPC-slot budget
+    /// exhausted). Added by the Step 5 launch path.
+    TaskSpawnRefused,
 }
 
 impl PackageError {
@@ -120,6 +141,8 @@ impl PackageError {
             Self::PackageBusy => -16,
             Self::PersistenceFailed => -5,
             Self::RegistryFull => -28,
+            Self::PayloadNotExecutable => -8,
+            Self::NamePoolExhausted | Self::TaskSpawnRefused => -12,
         }
     }
 
@@ -135,6 +158,9 @@ impl PackageError {
             Self::PackageBusy => "package_busy",
             Self::PersistenceFailed => "persistence_failed",
             Self::RegistryFull => "registry_full",
+            Self::PayloadNotExecutable => "payload_not_executable",
+            Self::NamePoolExhausted => "package_name_pool_exhausted",
+            Self::TaskSpawnRefused => "task_spawn_refused",
         }
     }
 }
@@ -469,7 +495,9 @@ const DURABILITY_PUBLISHER: &str = "durability-selftest-publisher";
 
 /// Reads the newest kind-1 image for the snapshot/restore that makes this
 /// self-test state-neutral on a device that already holds registry state.
-fn snapshot_registry_image() -> Option<Vec<u8>> {
+/// `pub(crate)`: the Step 5 launch self-test (`super::launch`) runs the same
+/// snapshot/restore discipline over its own install/uninstall round trip.
+pub(crate) fn snapshot_registry_image() -> Option<Vec<u8>> {
     let mut buf = vec![0u8; super::PACKAGE_RECORD_CAPACITY];
     match persistent::load_latest_kind(&mut buf, JOURNAL_KIND_PACKAGE_REGISTRY) {
         Ok(Some((_generation, len))) => Some(buf[..len].to_vec()),
@@ -482,8 +510,10 @@ fn snapshot_registry_image() -> Option<Vec<u8>> {
 /// so durable and in-memory state agree with the device as this boot found
 /// it. WHY re-commit and not "leave it": the journal only appends generations;
 /// the only way to un-write the self-test's records is to publish the image
-/// that replaces them.
-fn restore_registry_image(previous: Option<&[u8]>) {
+/// that replaces them. `label` names the self-test in the refusal lines
+/// ("lifecycle" / "launch") so a pathological journal failure is diagnosable
+/// from the serial log alone.
+pub(crate) fn restore_registry_image(previous: Option<&[u8]>, label: &str) {
     let image: Vec<u8> = match previous {
         Some(bytes) => bytes.to_vec(),
         None => {
@@ -502,13 +532,15 @@ fn restore_registry_image(previous: Option<&[u8]>) {
                 // An empty image decodes as Restored; anything else here means
                 // the journal did not serve what was just committed.
                 crate::kprintln!(
-                    "[WARN] package lifecycle selftest: the registry restore after image replacement reported {:?}.",
+                    "[WARN] package {} selftest: the registry restore after image replacement reported {:?}.",
+                    label,
                     status
                 );
             }
         }
         Err(err) => crate::kprintln!(
-            "[WARN] package lifecycle selftest: the pre-self-test registry image could not be re-committed ({:?}); the device keeps the self-test's final image.",
+            "[WARN] package {} selftest: the pre-self-test registry image could not be re-committed ({:?}); the device keeps the self-test's final image.",
+            label,
             err
         ),
     }
@@ -684,7 +716,7 @@ pub fn boot_selftest() {
     let pub_key = crate::crypto::ed25519_public_key(&secret);
     if grant_selftest_root(pub_key).is_err() {
         crate::kprintln!("[WARN] package lifecycle: could not install the self-test trust root; the lifecycle cases cannot run.");
-        restore_registry_image(previous_image.as_deref());
+        restore_registry_image(previous_image.as_deref(), "lifecycle");
         return;
     }
 
@@ -715,7 +747,7 @@ pub fn boot_selftest() {
     {
         crate::kprintln!("[WARN] package lifecycle: could not stage the self-test candidate in the VFS.");
         withdraw_selftest_root(pub_key);
-        restore_registry_image(previous_image.as_deref());
+        restore_registry_image(previous_image.as_deref(), "lifecycle");
         return;
     }
     match install_package_candidate(&manager, SELFTEST_PKG, true) {
@@ -1022,7 +1054,7 @@ pub fn boot_selftest() {
     }
 
     // Leave the device exactly as this boot found it.
-    restore_registry_image(previous_image.as_deref());
+    restore_registry_image(previous_image.as_deref(), "lifecycle");
     // WHY no blob-store restore line: the install/uninstall pair round-trips
     // the store's content (the self-test payload is put, then removed), so
     // the in-memory store and the newest kind-5 image agree with the state

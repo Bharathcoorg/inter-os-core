@@ -1452,6 +1452,40 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                 Err(_) => return -22,
             };
 
+            // WHY registry-first (the x86 `launch_registered_package` order):
+            // a record the device's registry holds for this id IS the launch
+            // authority for it — an Active record launches through the verified
+            // package path (Step 5: `package::launch`), and any other state
+            // refuses instead of falling through to a built-in of the same
+            // name. Only ids the registry holds no record for reach the
+            // embedded-image table below. The caller gate above is this
+            // architecture's adaptation of the x86 launcher/service-manager
+            // requirement; capability 41 is minted to no application, so no
+            // application reaches either branch without passing the gate.
+            let record_state = crate::package::registry::PACKAGE_REGISTRY
+                .lock()
+                .find(target_name)
+                .map(|entry| entry.state);
+            if let Some(state) = record_state {
+                if state != crate::package::registry::PackageState::Active {
+                    return -2; // -ENOENT: a non-Active record is not launchable (x86 FileNotFound)
+                }
+                return match crate::package::launch::launch_registered_package(
+                    target_name,
+                    caller_pid,
+                ) {
+                    Ok(tid) => tid as i64,
+                    Err(err) => {
+                        crate::kprintln!(
+                            "[PACKAGE] launch of '{}' refused ({}).",
+                            target_name,
+                            err.reason_token()
+                        );
+                        err.errno()
+                    }
+                };
+            }
+
             let img = crate::images::app_image(target_name).or_else(|| match target_name {
                 "compositor" => crate::images::service_image(9),
                 "launcher" => crate::images::service_image(10),
