@@ -81,6 +81,17 @@ fn repaint(surface: u32, app: &StoreApp) {
     }
 }
 
+/// Appends `src` to `dst` at `*len`, truncating at the buffer's edge,
+/// and returns nothing: the caller owns the count. The boot log line is
+/// fixed-buffer by design -- the startup path allocates nothing, so a
+/// formatter that needed a heap would break this app's no-allocation
+/// guarantee.
+fn append(dst: &mut [u8], len: &mut usize, src: &[u8]) {
+    let take = src.len().min(dst.len().saturating_sub(*len));
+    dst[*len..*len + take].copy_from_slice(&src[..take]);
+    *len += take;
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     std::log("[AGENT_STORE (Ring 3)] Agent Store online.").ok();
@@ -97,6 +108,27 @@ pub extern "C" fn _start() -> ! {
         std::log("[AGENT_STORE] Package registry unavailable; Library will say so.").ok();
     }
     app.refresh_discover_listing();
+    // The model record, read at boot so the AI panel paints its rows
+    // without a second wait when the person taps its chip. A refusal is
+    // kept as a refusal and the panel says so; it never shows an empty
+    // list in its place.
+    if app.refresh_models() {
+        let mut scratch = [0u8; 96];
+        let mut n = 0usize;
+        append(&mut scratch, &mut n, b"[AGENT_STORE] Model record listed: ");
+        n += agent_store::format_u32(app.models().len() as u32, &mut scratch[n..]);
+        append(&mut scratch, &mut n, b" rows");
+        if app.model_dropped() > 0 {
+            append(&mut scratch, &mut n, b", ");
+            n += agent_store::format_u32(app.model_dropped() as u32, &mut scratch[n..]);
+            append(&mut scratch, &mut n, b" dropped");
+        }
+        append(&mut scratch, &mut n, b".");
+        std::log(core::str::from_utf8(&scratch[..n]).unwrap_or("")).ok();
+    } else {
+        std::log("[AGENT_STORE] Model registry record unavailable; AI panel will say so.")
+            .ok();
+    }
 
     let surface = match std::surface_create(W as u32, H as u32, 200) {
         Ok(surface) => surface,

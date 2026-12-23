@@ -85,7 +85,43 @@ const BODY_TOP_REF: usize = HEADER_TOP
     + typography::TITLE_LINE_PX
     + spacing::MD
     + typography::SECTION_LINE_PX
-    + spacing::MD;
+    + spacing::MD
+    + CATEGORY_ROW_H;
+
+/// The height of one category chip.
+pub const CATEGORY_CHIP_H: usize = 44;
+
+/// The gap under the chip row before the body starts.
+pub const CATEGORY_CHIP_GAP: usize = spacing::SM;
+
+/// The full row the chips occupy, chip plus gap.
+pub const CATEGORY_ROW_H: usize = CATEGORY_CHIP_H + CATEGORY_CHIP_GAP;
+
+/// The four category chips' rects at a screen width.
+///
+/// WHY one derivation for the paint and the tap: the chips are drawn by
+/// `render` and answered by `handle_tap`, and a chip a person sees is the
+/// chip that answers. The row sits exactly where `BODY_TOP_REF` says the
+/// body starts below, so the two cannot drift.
+pub fn category_chip_rects(screen_w: usize) -> [Rect; StoreCategory::COUNT] {
+    let pad = spacing::LG.min(screen_w / 2);
+    let gap = spacing::SM;
+    let total_w = screen_w.saturating_sub(pad * 2);
+    let chip_w = total_w.saturating_sub(gap * (StoreCategory::COUNT - 1)) / StoreCategory::COUNT;
+    let y = HEADER_TOP + typography::TITLE_LINE_PX + spacing::MD + typography::SECTION_LINE_PX + spacing::MD;
+    let mut out = [Rect::new(0, 0, 0, 0); StoreCategory::COUNT];
+    let mut index = 0;
+    while index < StoreCategory::COUNT {
+        out[index] = Rect::new(
+            pad + index * (chip_w + gap),
+            y,
+            chip_w,
+            CATEGORY_CHIP_H,
+        );
+        index += 1;
+    }
+    out
+}
 
 /// The last body row at the reference size: the bar below it is reserved
 /// first, because a row drawn under the navigation bar is a row nobody
@@ -123,6 +159,13 @@ const COUNT_LINE_MAX: usize = 64;
 /// kernel's error code, and a message that cut either would report a
 /// different failure than the one that happened.
 const MESSAGE_MAX: usize = 128;
+/// The console log line's bound.
+///
+/// WHY larger than the message bound: a log line carries diagnostics
+/// (an action's identifier and outcome, or the AI panel's full model-id
+/// list) and the id list can exceed the message bound. The message stays
+/// at the smaller bound; only the log grows.
+const LOG_MAX: usize = 256;
 
 // -----------------------------------------------------------------------------
 // The destinations
@@ -196,6 +239,271 @@ impl Destination {
             Destination::Activity => b"Activity",
         }
     }
+}
+
+// -----------------------------------------------------------------------------
+// The storefront categories
+// -----------------------------------------------------------------------------
+
+/// The kinds the storefront's chip row can show.
+///
+/// WHY only two of the four carry rows: Native and AI have real on-device
+/// sources (the package registry and the published model record). PWA and
+/// AMCP have none in this tree -- the browser has no PWA install surface and
+/// appmcp has no platform-wide tool listing -- so those chips exist, carry
+/// their honest zero, and their panels say why nothing can be here. A chip
+/// that disappeared would hide the gap; a chip that invented rows would lie.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StoreCategory {
+    /// Packages the platform installs: Discover's staged rows and the
+    /// Library's active rows.
+    Native = 0,
+    /// The models the published catalogue binds, read from the device's own
+    /// model registry record. Managed by the Agent Manager, listed here.
+    Ai = 1,
+    /// Installable web apps. No on-device install surface exists yet.
+    Pwa = 2,
+    /// Apps exposing appmcp tools. No platform-wide tool listing exists.
+    Amcp = 3,
+}
+
+impl StoreCategory {
+    /// How many categories the chip row carries.
+    pub const COUNT: usize = 4;
+
+    /// Every category, in chip order.
+    pub const ALL: [StoreCategory; StoreCategory::COUNT] = [
+        StoreCategory::Native,
+        StoreCategory::Ai,
+        StoreCategory::Pwa,
+        StoreCategory::Amcp,
+    ];
+
+    /// The category's chip label.
+    pub const fn label(self) -> &'static [u8] {
+        match self {
+            StoreCategory::Native => b"Native",
+            StoreCategory::Ai => b"AI",
+            StoreCategory::Pwa => b"PWA",
+            StoreCategory::Amcp => b"AMCP",
+        }
+    }
+
+    /// The category at a chip position, if there is one.
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(StoreCategory::Native),
+            1 => Some(StoreCategory::Ai),
+            2 => Some(StoreCategory::Pwa),
+            3 => Some(StoreCategory::Amcp),
+            _ => None,
+        }
+    }
+}
+
+/// The honest sentence for a category whose panel cannot list anything,
+/// and `None` for the categories whose rows this device really has.
+pub const fn category_empty_sentence(category: StoreCategory) -> Option<&'static [u8]> {
+    match category {
+        StoreCategory::Native | StoreCategory::Ai => None,
+        StoreCategory::Pwa => Some(
+            b"No PWA is installable on this device. The browser has no PWA install surface yet, so no web app can be added to this store.",
+        ),
+        StoreCategory::Amcp => Some(
+            b"No appmcp apps are listed here. This platform has no platform-wide tool registry to read, so an app's tools cannot be enumerated by the store yet.",
+        ),
+    }
+}
+
+/// The AI panel's supply sentence: where its rows come from.
+pub const AI_SUPPLY_SENTENCE: &[u8] = b"These are the models the published catalogue binds on this device, read from the device's own model registry record. Install, load and chat verbs belong to the Agent Manager, which owns the trust decision.";
+
+/// The sentence shown when the model record could not be read.
+pub const AI_REFUSED_SENTENCE: &[u8] = b"The device's model registry record could not be read, so its models are unknown. No list is shown.";
+
+/// The longest model identifier a row keeps, matching the record's own bound.
+pub const MODEL_ID_MAX: usize = 40;
+/// How many model rows the AI panel holds.
+pub const MAX_MODELS: usize = 8;
+/// The model record's widest window, matching the publisher's own bound.
+pub const MODEL_RECORD_MAX: usize = 8192;
+
+/// Whether the device answered the model-record read, and how.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModelsStatus {
+    /// No read has run yet.
+    NotQueried,
+    /// The record was read and parsed.
+    Listed,
+    /// The platform refused the read, or the record was unreadable.
+    Refused,
+}
+
+impl ModelsStatus {
+    /// The word a status line uses.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ModelsStatus::NotQueried => "NOT QUERIED",
+            ModelsStatus::Listed => "LISTED",
+            ModelsStatus::Refused => "REFUSED",
+        }
+    }
+}
+
+/// One model row: the record's identifier, role and observed state.
+#[derive(Clone, Copy)]
+pub struct ModelRow {
+    /// The catalogue identifier, as the record names it.
+    id: [u8; MODEL_ID_MAX],
+    /// How much of `id` is text.
+    id_len: u16,
+    /// The role column: 1 embedding, 2 generative-text, 3 speech-recognition,
+    /// 4 speech-synthesis, 5 vision, 6 planning, 0 unspecified.
+    role: u8,
+    /// The state column: 0 absent, 1 installed, 2 mismatched, 3 refused,
+    /// 4 present. Anything else is 5 (unreadable) and is not shown.
+    state: u8,
+}
+
+impl ModelRow {
+    /// An empty row.
+    pub const fn empty() -> Self {
+        Self { id: [0; MODEL_ID_MAX], id_len: 0, role: 0, state: 5 }
+    }
+
+    /// The identifier as text.
+    pub fn id(&self) -> &str {
+        core::str::from_utf8(&self.id[..self.id_len as usize]).unwrap_or("")
+    }
+
+    /// The role's word, for the row's subtitle.
+    pub const fn role_word(&self) -> &'static [u8] {
+        match self.role {
+            1 => b"embedding",
+            2 => b"generative-text",
+            3 => b"speech-recognition",
+            4 => b"speech-synthesis",
+            5 => b"vision",
+            6 => b"planning",
+            _ => b"unspecified",
+        }
+    }
+
+    /// The state's word, for the row's trailing chip.
+    pub const fn state_word(&self) -> &'static [u8] {
+        match self.state {
+            1 => b"installed",
+            2 => b"mismatched",
+            3 => b"refused",
+            4 => b"present",
+            _ => b"absent",
+        }
+    }
+}
+
+/// Parses the device's model registry record into rows.
+///
+/// The record is the storage service's own publication: header
+/// `interos-model-registry\t2`, an optional third header field carrying the
+/// count of catalogue entries the device could not read, then TSV rows
+/// `id state admission role size digest path reason`. Returns `None` when
+/// the header is not the known shape -- a record of another shape would put
+/// a role where a size belongs, and refusing beats misreading. On success
+/// returns the row count and the dropped count from the header (zero for a
+/// legacy header written before the field existed).
+pub fn parse_registry_record(bytes: &[u8], out: &mut [ModelRow]) -> Option<(usize, u16)> {
+    let mut lines = bytes.split(|&b| b == b'\n');
+    let header = lines.next()?;
+    let mut fields = header.split(|&b| b == b'\t');
+    if fields.next()? != b"interos-model-registry" {
+        return None;
+    }
+    if fields.next()? != b"2" {
+        return None;
+    }
+    let dropped = fields
+        .next()
+        .and_then(parse_decimal)
+        .unwrap_or(0)
+        .min(u16::MAX as u64) as u16;
+    let mut count = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if count >= out.len() {
+            break;
+        }
+        let mut row_fields = line.split(|&b| b == b'\t');
+        let Some(id) = row_fields.next() else { continue };
+        let Some(_state) = row_fields.next() else { continue };
+        let Some(_admission) = row_fields.next() else { continue };
+        let Some(role) = row_fields.next() else { continue };
+        let state = line
+            .split(|&b| b == b'\t')
+            .nth(1)
+            .map(state_code)
+            .unwrap_or(5);
+        if id.is_empty() || id.len() > MODEL_ID_MAX {
+            continue;
+        }
+        // A state word this device does not know is a row it cannot
+        // place, not a row that says "absent": showing it would report
+        // a model as missing when the record was unreadable. The row is
+        // dropped here, and the publisher's own dropped count is what
+        // the header carries for the entries it never published.
+        if state == 5 {
+            continue;
+        }
+        let mut row = ModelRow::empty();
+        row.id[..id.len()].copy_from_slice(id);
+        row.id_len = id.len() as u16;
+        row.role = role_code(role);
+        row.state = state;
+        out[count] = row;
+        count += 1;
+    }
+    Some((count, dropped))
+}
+
+/// The role column's code.
+fn role_code(word: &[u8]) -> u8 {
+    match word {
+        b"embedding" => 1,
+        b"generative-text" => 2,
+        b"speech-recognition" => 3,
+        b"speech-synthesis" => 4,
+        b"vision" => 5,
+        b"planning" => 6,
+        _ => 0,
+    }
+}
+
+/// The state column's code.
+fn state_code(word: &[u8]) -> u8 {
+    match word {
+        b"installed" => 1,
+        b"mismatched" => 2,
+        b"refused" => 3,
+        b"present" => 4,
+        b"absent" => 0,
+        _ => 5,
+    }
+}
+
+/// Reads a decimal number, refusing overflow rather than wrapping.
+pub fn parse_decimal(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
+    }
+    Some(value)
 }
 
 // -----------------------------------------------------------------------------
@@ -663,6 +971,36 @@ fn copy_trunc(dst: &mut [u8], src: &[u8]) -> usize {
     take
 }
 
+/// Copies `src` into `dst`, truncated at `dst`'s edge, and returns how
+/// many bytes landed. The caller keeps the count, so the text it reports
+/// is the text it actually drew.
+fn copy_into(dst: &mut [u8], src: &[u8]) -> usize {
+    copy_trunc(dst, src)
+}
+
+/// Formats a count in decimal into `out`, truncating rather than panicking
+/// when the buffer is too small, and returns how many bytes landed.
+fn format_count(mut value: usize, out: &mut [u8]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let mut digits = [0u8; 20];
+    let mut n = 0usize;
+    loop {
+        digits[n] = b'0' + (value % 10) as u8;
+        value /= 10;
+        n += 1;
+        if value == 0 {
+            break;
+        }
+    }
+    let take = n.min(out.len());
+    for i in 0..take {
+        out[i] = digits[n - 1 - i];
+    }
+    take
+}
+
 // -----------------------------------------------------------------------------
 // Parsing the package registry reply
 // -----------------------------------------------------------------------------
@@ -1111,7 +1449,7 @@ pub struct StoreApp {
     /// The row the Library detail card is drawn for, or `None`.
     library_pending: Option<usize>,
     /// A console log line for the last action, for the shell to emit, or empty.
-    log: [u8; MESSAGE_MAX],
+    log: [u8; LOG_MAX],
     /// How much of `log` the log uses.
     log_len: usize,
     /// The Library's scroll position, snapped to a row stride.
@@ -1120,6 +1458,25 @@ pub struct StoreApp {
     message: [u8; MESSAGE_MAX],
     /// How much of `message` the message uses.
     message_len: usize,
+    /// The storefront category the chip row has selected.
+    category: StoreCategory,
+    /// The model rows the last record parse kept.
+    models: [ModelRow; MAX_MODELS],
+    /// How many of `models` hold a row.
+    model_count: usize,
+    /// Catalogue entries the publisher could not read, from the record header.
+    model_dropped: u16,
+    /// Whether the device answered the model-record read, and how.
+    models_status: ModelsStatus,
+    /// The reader the AI panel uses to fetch the device's model record.
+    ///
+    /// WHY a seam rather than a direct call: which rows the panel shows
+    /// and what a tap on them means are testable without a filesystem,
+    /// and the device path is the same function the seam defaults to.
+    /// The field is a plain function pointer -- no heap, no allocation --
+    /// and the guest binary never replaces it, so the shipped app always
+    /// reads the real record.
+    load_record: fn(&mut StoreApp) -> bool,
 }
 
 impl StoreApp {
@@ -1143,11 +1500,218 @@ impl StoreApp {
             discover: DiscoverStatus::NotListed,
             pending: None,
             library_pending: None,
-            log: [0; MESSAGE_MAX],
+            log: [0; LOG_MAX],
             log_len: 0,
             scroll: ScrollState::new(0, LIBRARY_VIEWPORT_H, 0),
             message: [0; MESSAGE_MAX],
             message_len: 0,
+            category: StoreCategory::Native,
+            models: [ModelRow::empty(); MAX_MODELS],
+            model_count: 0,
+            model_dropped: 0,
+            models_status: ModelsStatus::NotQueried,
+            load_record: Self::refresh_models,
+        }
+    }
+
+    /// The storefront category the chip row has selected.
+    pub const fn category(&self) -> StoreCategory {
+        self.category
+    }
+
+    /// Selects a storefront category by chip position.
+    ///
+    /// WHY AI is read on the way in: the record is a live device value and
+    /// the Agent Manager can install a model while the store is in the
+    /// background, so a panel opened minutes ago may be stale. Reading it
+    /// here keeps the panel honest without a refresh the screen does not
+    /// ask for; a refusal is kept as a refusal and the panel says so.
+    pub fn set_category(&mut self, index: usize) -> bool {
+        let Some(category) = StoreCategory::from_index(index) else {
+            return false;
+        };
+        if category == self.category {
+            return false;
+        }
+        self.category = category;
+        self.pending = None;
+        self.library_pending = None;
+        if category == StoreCategory::Ai {
+            // The seam rather than a direct call: a host test
+            // installs a fixture reader, and the guest keeps the
+            // default that reads the device's own file.
+            let reader = self.load_record;
+            reader(self);
+        }
+        // WHY the change is logged with the ids: the panel's rows are
+        // pixels, and a journey that can only compare pixels cannot say
+        // which models the device's record carried. The line names the
+        // category, the row count and the ids the panel will show, so a
+        // QEMU run can assert the tap landed and that the record -- not
+        // an empty list -- is what is on screen. The line is fixed-buffer
+        // and truncates rather than allocating.
+        let mut scratch = [0u8; MESSAGE_MAX];
+        let mut n = 0usize;
+        push_bytes(&mut scratch, &mut n, b"[AGENT_STORE] Category: ");
+        push_bytes(&mut scratch, &mut n, category.label());
+        if category == StoreCategory::Ai {
+            // WHY the ids are logged, and why they can span two lines:
+            // the panel's rows are pixels, so a log that drops ids
+            // silently would hide a short read or a reordering. The
+            // line is fixed-buffer and truncates rather than allocating;
+            // when the ids do not fit, the rest go on a second line so
+            // the record's full identifier list reaches the log.
+            let mut line = [0u8; LOG_MAX];
+            let mut n = 0usize;
+            push_bytes(&mut line, &mut n, b"[AGENT_STORE] Category: AI (");
+            n += format_count(self.model_count, &mut line[n..]);
+            push_bytes(&mut line, &mut n, b"): ");
+            let mut index = 0usize;
+            while index < self.model_count {
+                let row = &self.models[index];
+                let need = row.id().len() + 1;
+                if n + need > line.len() - 8 {
+                    break;
+                }
+                push_bytes(&mut line, &mut n, row.id().as_bytes());
+                push_bytes(&mut line, &mut n, b" ");
+                index += 1;
+            }
+            if index < self.model_count {
+                push_bytes(&mut line, &mut n, b"...");
+                self.set_log(&line[..n]);
+                let mut rest = [0u8; LOG_MAX];
+                let mut m = 0usize;
+                push_bytes(&mut rest, &mut m, b"[AGENT_STORE] Model ids: ");
+                while index < self.model_count {
+                    let row = &self.models[index];
+                    let need = row.id().len() + 1;
+                    if m + need > rest.len() - 8 {
+                        break;
+                    }
+                    push_bytes(&mut rest, &mut m, row.id().as_bytes());
+                    push_bytes(&mut rest, &mut m, b" ");
+                    index += 1;
+                }
+                self.set_log(&rest[..m]);
+            } else {
+                self.set_log(&line[..n]);
+            }
+        } else {
+            if category_empty_sentence(category).is_some() {
+                // An empty category says why on screen; the log says the
+                // same so a journey can tell "the person opened PWA"
+                // from "the store has no PWA surface", without reading
+                // pixels.
+                push_bytes(&mut scratch, &mut n, b" (no rows on this device)");
+            }
+            self.set_log(&scratch[..n]);
+        }
+        true
+    }
+
+    /// How many rows a category holds on the current destination.
+    ///
+    /// WHY the Native count follows the destination: Discover shows what
+    /// the host staged and Library shows what is installed, and a chip
+    /// that always showed the same number would be naming a list the
+    /// screen is not showing.
+    pub fn category_count(&self, category: StoreCategory) -> usize {
+        match category {
+            StoreCategory::Native => match self.destination {
+                Destination::Library => self.package_count,
+                _ => self.staged_count,
+            },
+            StoreCategory::Ai => self.model_count,
+            StoreCategory::Pwa | StoreCategory::Amcp => 0,
+        }
+    }
+
+    /// The model rows the last record read kept.
+    pub fn models(&self) -> &[ModelRow] {
+        &self.models[..self.model_count]
+    }
+
+    /// How many model rows the last record read kept.
+    pub const fn model_count(&self) -> usize {
+        self.model_count
+    }
+
+    /// Installs a different model-record reader.
+    ///
+    /// WHY tests only: the guest binary must read the real file, so this
+    /// seam is compiled out of the guest build. It exists so the chip
+    /// tap and the row hit-test can be pinned against a fixture without
+    /// standing up a filesystem.
+    #[cfg(test)]
+    pub fn set_record_reader(&mut self, reader: fn(&mut StoreApp) -> bool) {
+        self.load_record = reader;
+    }
+
+    /// Catalogue entries the publisher could not read.
+    pub const fn model_dropped(&self) -> u16 {
+        self.model_dropped
+    }
+
+    /// Whether the device answered the model-record read, and how.
+    pub const fn models_status(&self) -> ModelsStatus {
+        self.models_status
+    }
+
+    /// Reads the device's model registry record into the AI panel.
+    ///
+    /// WHY the store reads the record and not the catalogue: the record is
+    /// the storage service's own publication of what this device found for
+    /// each catalogued model -- state, role and the dropped count. The
+    /// catalogue describes; the record answers. A refusal is kept as a
+    /// refusal and the panel says so rather than showing an empty list.
+    pub fn refresh_models(&mut self) -> bool {
+        let mut buf = [0u8; MODEL_RECORD_MAX];
+        let fd = match interos_std::fs_open(
+            "/data/models/registry.state",
+            interos_std::FS_READ,
+        ) {
+            Ok(fd) => fd,
+            Err(_) => {
+                self.models_status = ModelsStatus::Refused;
+                self.model_count = 0;
+                return false;
+            }
+        };
+        let read = match interos_std::fs_read(fd, &mut buf) {
+            Ok(read) => read,
+            Err(_) => {
+                let _ = interos_std::fs_close(fd);
+                self.models_status = ModelsStatus::Refused;
+                self.model_count = 0;
+                return false;
+            }
+        };
+        let _ = interos_std::fs_close(fd);
+        self.load_model_record(&buf[..read.min(buf.len())])
+    }
+
+    /// Installs one parse of a model record into the AI panel.
+    ///
+    /// WHY a seam: `refresh_models` reads the file and this applies the
+    /// bytes, and the host tests share the second half. A test can then
+    /// pin the v2 header's dropped count and a legacy v1 header's zero
+    /// without standing up a filesystem.
+    pub fn load_model_record(&mut self, bytes: &[u8]) -> bool {
+        let mut row = [ModelRow::empty(); MAX_MODELS];
+        match parse_registry_record(bytes, &mut row) {
+            Some((count, dropped)) => {
+                self.models = row;
+                self.model_count = count;
+                self.model_dropped = dropped;
+                self.models_status = ModelsStatus::Listed;
+                true
+            }
+            None => {
+                self.models_status = ModelsStatus::Refused;
+                self.model_count = 0;
+                false
+            }
         }
     }
 
@@ -1266,6 +1830,17 @@ impl StoreApp {
     pub fn select_destination(&mut self, destination: Destination) -> bool {
         let changed = destination != self.destination;
         self.destination = destination;
+        // WHY a navigation tap returns the storefront to Native: the
+        // bar's four slots are the app's destinations (Discover,
+        // Library, Create, Activity), while the chip row is the
+        // storefront's categories. Two selectors would otherwise show
+        // two lists at once -- the bar on one screen, the chips on
+        // another -- and a person could not tell which list was current.
+        // Leaving by the bar always shows the package list the bar's
+        // name promises.
+        if changed {
+            self.category = StoreCategory::Native;
+        }
         self.clear_message();
         self.pending = None;
         self.library_pending = None;
@@ -1897,6 +2472,41 @@ impl StoreApp {
             }
             return changed;
         }
+        // The chip row is answered before any row of the body, and only
+        // while no confirmation card is open: the card is the screen's
+        // one decision, and the chips are not one of its controls.
+        let card_open = self.pending.is_some() || self.library_pending.is_some();
+        if !card_open {
+            for (index, chip) in category_chip_rects(LOGICAL_WIDTH).iter().enumerate() {
+                if chip.contains(x as usize, y as usize) {
+                    return self.set_category(index);
+                }
+            }
+            // The AI panel owns the body: a tap on a row names it and
+            // sends the person to the Agent Manager, which owns the
+            // install, load and chat verbs. A tap anywhere else in the
+            // body is not a row, so it declines rather than reaching
+            // into a list the panel is not showing.
+            if self.category == StoreCategory::Ai {
+                let body = body_rect_for(LOGICAL_WIDTH, LOGICAL_HEIGHT);
+                if body.contains(x as usize, y as usize) {
+                    if let Some(index) = self.models_row_at(body, y as usize) {
+                        if let Some(row) = self.models.get(index) {
+                            let mut scratch = [0u8; MESSAGE_MAX];
+                            let mut n = 0usize;
+                            push_bytes(&mut scratch, &mut n, b"[AGENT_STORE] AI row: ");
+                            push_bytes(&mut scratch, &mut n, row.id().as_bytes());
+                            push_bytes(&mut scratch, &mut n, b" -- managed by the Agent Manager.");
+                            self.set_message(&scratch[..n]);
+                            self.set_log(&scratch[..n]);
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                return false;
+            }
+        }
         // Library: a tap on a row opens its detail card, and while the card
         // is open its controls are the only answers. It mirrors the Discover
         // install card's pattern (one decision, closed by its own controls)
@@ -2053,6 +2663,17 @@ impl StoreApp {
         if self.pending.is_some() || self.library_pending.is_some() {
             return false;
         }
+        // A drag that lands on a chip is a category change, not a
+        // scroll: the chip row is a row of buttons, and scrolling it
+        // would move the controls the finger is on. The drag carries
+        // only its current position, so this checks where the finger is
+        // now; a drag that began on a chip and slid off it scrolls from
+        // there rather than guessing the press.
+        for chip in category_chip_rects(LOGICAL_WIDTH).iter() {
+            if chip.contains(x as usize, y as usize) {
+                return false;
+            }
+        }
         let body = body_rect_for(LOGICAL_WIDTH, LOGICAL_HEIGHT);
         if !body.contains(x as usize, y as usize) {
             return false;
@@ -2132,6 +2753,35 @@ impl StoreApp {
         );
         y = y.saturating_add(typography::SECTION_LINE_PX + theme.spacing.md);
 
+        // The storefront's category chips: the four kinds this store can
+        // show, with the row count each holds on the current destination.
+        // The chips sit exactly where `category_chip_rects` says, and the
+        // body starts below them (`BODY_TOP_REF` adds the same row).
+        for (index, chip) in category_chip_rects(w).iter().enumerate() {
+            let Some(category) = StoreCategory::from_index(index) else {
+                continue;
+            };
+            let mut label = [0u8; 24];
+            let mut len = 0usize;
+            len += copy_into(&mut label[len..], category.label());
+            label[len] = b' ';
+            len += 1;
+            len += format_count(self.category_count(category), &mut label[len..]);
+            button(
+                surface,
+                theme,
+                *chip,
+                &label[..len],
+                typography::CAPTION_SCALE,
+                if category == self.category {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                },
+            );
+        }
+        y = y.saturating_add(CATEGORY_ROW_H);
+
         let message_h = if self.message_len > 0 {
             theme.touch.min_target + theme.spacing.md
         } else {
@@ -2145,18 +2795,26 @@ impl StoreApp {
             body_bottom.saturating_sub(y),
         );
 
-        match self.destination {
-            Destination::Library => self.render_library(surface, body),
-            Destination::Discover => {
-                if let Some(index) = self.pending {
-                    self.render_confirm_card(surface, body, index);
-                } else {
-                    self.render_discover(surface, body);
+        // A category other than Native replaces the body: its panel is the
+        // same wherever the bottom bar points, and the bar's destinations
+        // return to Native (a nav tap resets the category), so the two
+        // navigations never show two lists at once.
+        if self.category != StoreCategory::Native {
+            self.render_category_panel(surface, body);
+        } else {
+            match self.destination {
+                Destination::Library => self.render_library(surface, body),
+                Destination::Discover => {
+                    if let Some(index) = self.pending {
+                        self.render_confirm_card(surface, body, index);
+                    } else {
+                        self.render_discover(surface, body);
+                    }
                 }
-            }
-            other => {
-                if let Some(sentence) = unavailable_sentence(other) {
-                    render_notice(surface, body, b"Not available yet", sentence, theme.warning);
+                other => {
+                    if let Some(sentence) = unavailable_sentence(other) {
+                        render_notice(surface, body, b"Not available yet", sentence, theme.warning);
+                    }
                 }
             }
         }
@@ -2171,6 +2829,148 @@ impl StoreApp {
         let items = nav_items();
         BottomNavBar::layout(screen, &items, self.destination.index(), NAV_BAR_HEIGHT)
             .draw(surface, theme);
+    }
+
+    /// Paints the panel for a non-Native category.
+    ///
+    /// WHY two categories have no rows: the AI panel lists the device's own
+    /// model record, which is real; PWA and AMCP have no on-device source
+    /// in this tree, and their panels say exactly that instead of drawing
+    /// an empty list that would read as "nothing is published" rather than
+    /// "nothing can be listed yet".
+    fn render_category_panel(&self, surface: &mut Surface, body: Rect) {
+        let theme = &THEME;
+        match self.category {
+            StoreCategory::Ai => self.render_models(surface, body),
+            other => {
+                if let Some(sentence) = category_empty_sentence(other) {
+                    render_notice(surface, body, other.label(), sentence, theme.on_surface_variant);
+                }
+            }
+        }
+    }
+
+    /// The y at which the AI panel's rows start: the wrapped supply
+    /// sentence, the gap under it, and nothing else.
+    ///
+    /// WHY one derivation: the paint and the tap must agree, so the row
+    /// under a finger is the row the panel drew. The sentence wraps by
+    /// exactly the rule the panel uses, which is why this is a function
+    /// and not a constant.
+    fn models_list_top(body: Rect) -> usize {
+        let mut lines: [&[u8]; NOTICE_MAX_LINES] = [b""; NOTICE_MAX_LINES];
+        let supply_lines = font::wrap_text(
+            AI_SUPPLY_SENTENCE,
+            typography::CAPTION_SCALE,
+            body.w,
+            NOTICE_MAX_LINES,
+            &mut lines,
+        );
+        body.y
+            .saturating_add(supply_lines * typography::CAPTION_LINE_PX)
+            .saturating_add(THEME.spacing.sm)
+    }
+
+    /// The model row under a y in the body, using the same top the panel
+    /// paints from. `None` when the finger is above the rows, past the
+    /// last row, or in the gap between two rows.
+    fn models_row_at(&self, body: Rect, y: usize) -> Option<usize> {
+        let top = Self::models_list_top(body);
+        if y < top {
+            return None;
+        }
+        let rel = y - top;
+        let index = rel / ROW_STRIDE;
+        if index >= self.model_count {
+            return None;
+        }
+        if rel % ROW_STRIDE > ROW_HEIGHT {
+            return None;
+        }
+        Some(index)
+    }
+
+    /// Paints the AI panel: the model rows the device's record names.
+    fn render_models(&self, surface: &mut Surface, body: Rect) {
+        let theme = &THEME;
+        match self.models_status {
+            ModelsStatus::NotQueried => {
+                render_notice(
+                    surface,
+                    body,
+                    b"AI",
+                    b"No model-record read has run yet. The device's model registry record is read when this screen loads.",
+                    theme.on_surface_variant,
+                );
+                return;
+            }
+            ModelsStatus::Refused => {
+                render_notice(surface, body, b"AI unavailable", AI_REFUSED_SENTENCE, theme.warning);
+                return;
+            }
+            ModelsStatus::Listed => {}
+        }
+        let mut lines: [&[u8]; NOTICE_MAX_LINES] = [b""; NOTICE_MAX_LINES];
+        let supply_lines = font::wrap_text(
+            AI_SUPPLY_SENTENCE,
+            typography::CAPTION_SCALE,
+            body.w,
+            NOTICE_MAX_LINES,
+            &mut lines,
+        );
+        let mut y = body.y;
+        for line in &lines[..supply_lines] {
+            draw_text(
+                surface,
+                body.x,
+                y,
+                typography::CAPTION_SCALE,
+                line,
+                theme.on_surface_variant,
+                false,
+            );
+            y = y.saturating_add(typography::CAPTION_LINE_PX);
+        }
+        y = y.saturating_add(THEME.spacing.sm);
+        let bottom = body.y.saturating_add(body.h);
+        let mut index = 0usize;
+        while index < self.model_count {
+            if y.saturating_add(ROW_HEIGHT) > bottom {
+                break;
+            }
+            let row = &self.models[index];
+            let widget = ListRow::new(row.id().as_bytes())
+                .with_subtitle(row.role_word())
+                .with_trailing(row.state_word());
+            let row_rect = Rect::new(body.x, y, body.w, ROW_HEIGHT);
+            list_row(surface, theme, row_rect, &widget);
+            y = y.saturating_add(ROW_STRIDE);
+            index += 1;
+        }
+        if self.model_count == 0 {
+            render_notice(
+                surface,
+                Rect::new(body.x, y, body.w, bottom.saturating_sub(y)),
+                b"No models",
+                b"The device's model registry record names no model. Provision a model on the data disk or through the Agent Manager.",
+                theme.on_surface_variant,
+            );
+        } else if self.model_dropped > 0 {
+            let mut line = [0u8; 128];
+            let mut n = 0usize;
+            n += copy_into(&mut line[n..], b"The catalogue holds ");
+            n += format_count(self.model_dropped as usize, &mut line[n..]);
+            n += copy_into(&mut line[n..], b" more model(s) this device could not read.");
+            draw_text(
+                surface,
+                body.x,
+                y.saturating_add(THEME.spacing.sm),
+                typography::CAPTION_SCALE,
+                &line[..n],
+                theme.warning,
+                false,
+            );
+        }
     }
 
     /// Paints the Library body: the count line over the held rows, or
@@ -2825,6 +3625,11 @@ mod tests {
     /// One well-formed registry row, in the registry's own field order.
     const ROW_ALPHA: &[u8] =
         b"org.interos.alpha|alpha|1.2.3|active|/bin/alpha|Alpha App|AL|Tools";
+
+    /// Loads a fixture record and fails the test if the panel refuses it.
+    fn load_fixture(app: &mut StoreApp, bytes: &[u8]) {
+        assert!(app.load_model_record(bytes), "the fixture record must parse");
+    }
     /// A second well-formed row.
     const ROW_BETA: &[u8] =
         b"org.interos.beta|beta|0.9.0|active|/bin/beta|Beta App|BE|System";
@@ -3587,5 +4392,265 @@ mod tests {
             pixels.iter().any(|p| *p != THEME.surface),
             "the open Library card painted something other than the page"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // The storefront categories
+    // -------------------------------------------------------------------------
+
+    /// The device's model record as the storage service writes it: a v2
+    /// header carrying a dropped count, then rows in
+    /// `id state admission role size digest path reason` order.
+    const MODEL_RECORD_V2: &[u8] = b"interos-model-registry\t2\t2\n\
+gemma-4-e2b\tpresent\tapproved\tgenerative-text\t2100000000\tdigest-a\t/models/a.gguf\tok\n\
+embeddinggemma-2\tpresent\tapproved\tembedding\t700000000\tdigest-b\t/models/b.gguf\tok\n";
+
+    /// The same record as a v1 header, before the dropped-count field
+    /// existed: the reader must still bind every row and report zero
+    /// drops, because the absence of the field means "none", not "zero
+    /// known".
+    const MODEL_RECORD_V1: &[u8] = b"interos-model-registry\t2\n\
+gemma-4-e2b\tpresent\tapproved\tgenerative-text\t2100000000\tdigest-a\t/models/a.gguf\tok\n";
+
+    #[test]
+    fn model_record_v2_header_binds_the_dropped_count() {
+        let mut rows = [ModelRow::empty(); MAX_MODELS];
+        let (count, dropped) =
+            parse_registry_record(MODEL_RECORD_V2, &mut rows).expect("a v2 record parses");
+        assert_eq!(count, 2);
+        assert_eq!(dropped, 2, "the header's third field is the drop count");
+        assert_eq!(rows[0].id(), "gemma-4-e2b");
+        assert_eq!(rows[0].role_word(), b"generative-text");
+        assert_eq!(rows[0].state_word(), b"present");
+        assert_eq!(rows[1].id(), "embeddinggemma-2");
+        assert_eq!(rows[1].role_word(), b"embedding");
+    }
+
+    #[test]
+    fn model_record_v1_header_reports_zero_drops() {
+        let mut rows = [ModelRow::empty(); MAX_MODELS];
+        let (count, dropped) =
+            parse_registry_record(MODEL_RECORD_V1, &mut rows).expect("a v1 record parses");
+        assert_eq!(count, 1);
+        assert_eq!(dropped, 0, "a header without the field has no drops to report");
+    }
+
+    #[test]
+    fn model_record_with_an_unknown_header_is_refused() {
+        let mut rows = [ModelRow::empty(); MAX_MODELS];
+        assert!(parse_registry_record(b"something-else\t2\n", &mut rows).is_none());
+        assert!(parse_registry_record(b"interos-model-registry\t3\n", &mut rows).is_none());
+    }
+
+    #[test]
+    fn model_record_skips_rows_it_cannot_place() {
+        // A row whose state word is not one the record defines is not
+        // shown as "absent": it is unreadable, and an unreadable row is
+        // no evidence that the model is missing.
+        let malformed = b"interos-model-registry\t2\t0\n\
+gemma-4-e2b\tpresent\tapproved\tgenerative-text\t1\td\t/p\tok\n\
+mystery-model\twho-knows\tapproved\tgenerative-text\t1\td\t/p\tok\n\
+\tpresent\tapproved\tgenerative-text\t1\td\t/p\tok\n";
+        let mut rows = [ModelRow::empty(); MAX_MODELS];
+        let (count, dropped) = parse_registry_record(malformed, &mut rows).expect("parses");
+        assert_eq!(count, 1, "only the well-formed row is shown");
+        assert_eq!(dropped, 0, "skipping a malformed row is not the publisher's drop");
+        assert_eq!(rows[0].id(), "gemma-4-e2b");
+    }
+
+    #[test]
+    fn category_empty_sentences_name_the_gap_and_not_a_empty_list() {
+        assert!(category_empty_sentence(StoreCategory::Native).is_none());
+        assert!(category_empty_sentence(StoreCategory::Ai).is_none());
+        let pwa = core::str::from_utf8(
+            category_empty_sentence(StoreCategory::Pwa).expect("PWA has a sentence"),
+        )
+        .expect("the sentence is ASCII");
+        assert!(pwa.starts_with("No PWA"), "the sentence names the category: {pwa}");
+        assert!(pwa.contains("no PWA install surface"), "the sentence says why");
+        let amcp = core::str::from_utf8(
+            category_empty_sentence(StoreCategory::Amcp).expect("AMCP has a sentence"),
+        )
+        .expect("the sentence is ASCII");
+        assert!(
+            amcp.contains("no platform-wide tool registry"),
+            "the sentence says why: {amcp}"
+        );
+    }
+
+    #[test]
+    fn category_counts_follow_the_source_each_one_names() {
+        let mut app = StoreApp::new();
+        let mut buf = [0u8; 4096];
+        let n = write_rows(&mut buf, 4);
+        app.load_from_payload(&buf[..n]);
+        load_fixture(&mut app, MODEL_RECORD_V2);
+
+        // Native counts what the current destination shows: staged on
+        // Discover, installed on Library.
+        assert_eq!(app.category_count(StoreCategory::Native), app.staged_count());
+        app.select_destination(Destination::Library);
+        assert_eq!(app.category_count(StoreCategory::Native), app.package_count());
+        assert_eq!(app.category_count(StoreCategory::Ai), 2);
+        assert_eq!(app.category_count(StoreCategory::Pwa), 0);
+        assert_eq!(app.category_count(StoreCategory::Amcp), 0);
+
+        // A category with no rows reports zero, and the chip says zero.
+        app.set_category(2);
+        assert_eq!(app.category_count(StoreCategory::Pwa), 0);
+    }
+
+    #[test]
+    fn chip_selection_switches_category_and_refreshes_the_model_record() {
+        let mut app = StoreApp::new();
+        load_fixture(&mut app, MODEL_RECORD_V1);
+        assert_eq!(app.models_status(), ModelsStatus::Listed);
+        assert_eq!(app.model_count(), 1);
+        // The host has no data disk, so the reader seam is the fixture;
+        // the guest keeps the default that reads the device's file.
+        app.set_record_reader(|app| app.load_model_record(MODEL_RECORD_V2));
+
+        // Selecting AI reads the record again, so a model the Agent
+        // Manager installed while the store was in the background shows.
+        assert!(app.set_category(1), "the AI chip is selectable");
+        assert_eq!(app.category(), StoreCategory::Ai);
+        assert_eq!(app.models_status(), ModelsStatus::Listed);
+        assert_eq!(app.models().len(), 2, "the re-read record is the one shown");
+
+        // Selecting the same chip again is not a change, so the caller
+        // does not repaint for nothing.
+        assert!(!app.set_category(1));
+
+        // Leaving AI for an empty category keeps the rows it read; the
+        // panel is not shown, so a stale list cannot be misread there.
+        assert!(app.set_category(2));
+        assert_eq!(app.category(), StoreCategory::Pwa);
+        assert_eq!(app.models().len(), 2, "the last re-read stays available");
+    }
+
+    #[test]
+    fn tapping_the_ai_chip_selects_it_and_a_row_names_the_manager() {
+        let mut app = StoreApp::new();
+        load_fixture(&mut app, MODEL_RECORD_V2);
+        // The host has no /data/models/registry.state, so the reader seam
+        // points at the fixture already parsed; the guest keeps the
+        // default that reads the device file.
+        app.set_record_reader(|app| app.load_model_record(MODEL_RECORD_V2));
+        let chips = category_chip_rects(LOGICAL_WIDTH);
+        let ai = chips[1];
+        let cx = (ai.x + ai.w / 2) as u32;
+        let cy = (ai.y + ai.h / 2) as u32;
+
+        assert!(app.handle_tap(cx, cy), "the AI chip answers its tap");
+        assert_eq!(app.category(), StoreCategory::Ai);
+        assert_eq!(app.models_status(), ModelsStatus::Listed);
+        assert_eq!(app.models().len(), 2);
+
+        // A tap on the first model row names it and points at the Agent
+        // Manager, which owns the install/load/chat verbs.
+        let body = body_rect_for(LOGICAL_WIDTH, LOGICAL_HEIGHT);
+        let top = StoreApp::models_list_top(body);
+        let row_y = (top + ROW_HEIGHT / 2) as u32;
+        assert!(app.handle_tap((body.x + body.w / 2) as u32, row_y));
+        let message = core::str::from_utf8(app.message()).unwrap_or("");
+        assert!(
+            message.contains("gemma-4-e2b"),
+            "the message names the row: {message}"
+        );
+        assert!(
+            message.contains("Agent Manager"),
+            "the message names the app that owns the verb: {message}"
+        );
+
+        // A tap in the AI body that is not a row declines, so it cannot
+        // fall through into a package install the panel is not showing.
+        assert!(!app.handle_tap((body.x + body.w / 2) as u32, (top - 4) as u32), "above the rows is not a row");
+    }
+
+    #[test]
+    fn tapping_a_chip_while_a_card_is_open_does_not_change_category() {
+        let mut app = StoreApp::new();
+        let mut buf = [0u8; 4096];
+        let n = write_rows(&mut buf, 4);
+        app.load_from_payload(&buf[..n]);
+        app.select_destination(Destination::Library);
+        assert!(app.open_library_confirm(0), "the card is open");
+
+        let chips = category_chip_rects(LOGICAL_WIDTH);
+        let ai = chips[1];
+        let cx = (ai.x + ai.w / 2) as u32;
+        let cy = (ai.y + ai.h / 2) as u32;
+        assert!(
+            !app.handle_tap(cx, cy),
+            "a chip is not a control of the open confirmation card"
+        );
+        assert_eq!(app.category(), StoreCategory::Native, "the card owns the screen");
+        assert_eq!(app.library_pending, Some(0));
+    }
+
+    #[test]
+    fn a_drag_starting_on_a_chip_does_not_scroll() {
+        let mut app = StoreApp::new();
+        let mut buf = [0u8; 4096];
+        let n = write_rows(&mut buf, 16);
+        app.load_from_payload(&buf[..n]);
+        app.select_destination(Destination::Library);
+        assert_eq!(app.scroll_offset(), 0);
+
+        let chips = category_chip_rects(LOGICAL_WIDTH);
+        let ai = chips[1];
+        let cx = (ai.x + ai.w / 2) as u32;
+        let cy = (ai.y + ai.h / 2) as u32;
+        assert!(
+            !app.handle_body_drag(cx, cy, -100_000),
+            "a drag on the chip row is not a scroll"
+        );
+        assert_eq!(app.scroll_offset(), 0, "nothing scrolled");
+
+        // The same drag away from the chips still scrolls, so the guard
+        // is the chip and not a blanket "the body never scrolls".
+        assert!(app.handle_body_drag(360, 800, -100_000));
+        assert!(app.scroll_offset() > 0);
+    }
+
+    #[test]
+    fn the_ai_row_hit_test_matches_the_painted_rows() {
+        let mut app = StoreApp::new();
+        load_fixture(&mut app, MODEL_RECORD_V2);
+        let body = body_rect_for(LOGICAL_WIDTH, LOGICAL_HEIGHT);
+        let top = StoreApp::models_list_top(body);
+        // WHY computing the expectation instead of hardcoding it: the
+        // sentence is wrapped by the same call the panel makes, so this
+        // pins the geometry (rows start under the sentence plus its gap)
+        // without freezing the sentence's line count, which is a layout
+        // fact, not a contract. The separate assertion below proves the
+        // sentence really wraps, so the top is not a single-line accident.
+        let mut lines: [&[u8]; NOTICE_MAX_LINES] = [b""; NOTICE_MAX_LINES];
+        let wrapped = font::wrap_text(
+            AI_SUPPLY_SENTENCE,
+            typography::CAPTION_SCALE,
+            body.w,
+            NOTICE_MAX_LINES,
+            &mut lines,
+        );
+        assert!(wrapped >= 2, "the supply sentence wraps at this width");
+        assert_eq!(top, body.y + wrapped * typography::CAPTION_LINE_PX + THEME.spacing.sm);
+
+        // Two rows painted at ROW_STRIDE; a finger in the gap between
+        // them is not a row, and a finger past the last row is not one
+        // either.
+        assert_eq!(app.models_row_at(body, top + ROW_HEIGHT / 2), Some(0));
+        assert_eq!(app.models_row_at(body, top + ROW_STRIDE + ROW_HEIGHT / 2), Some(1));
+        assert_eq!(
+            app.models_row_at(body, top + ROW_HEIGHT + ROW_GAP / 2),
+            None,
+            "the gap between rows is not a row"
+        );
+        assert_eq!(
+            app.models_row_at(body, top + 2 * ROW_STRIDE + 10),
+            None,
+            "past the last row is not a row"
+        );
+        assert_eq!(app.models_row_at(body, body.y + 2), None, "above the first row is not one");
     }
 }
