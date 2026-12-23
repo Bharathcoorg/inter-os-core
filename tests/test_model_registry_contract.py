@@ -256,6 +256,31 @@ class TestCatalogueShape(unittest.TestCase):
             "device's chat route binds to that role",
         )
 
+    def test_every_runnable_catalogue_path_is_an_engine_probe_candidate(self):
+        """The engine must probe where the catalogue says a model belongs.
+
+        WHY this exists: the catalogue binds the embedding models to
+        /storage/models/... while the inference engine's probe lists named
+        only /data/models and /system/models paths. A model provisioned
+        exactly where the catalogue puts it therefore read INSTALLED in the
+        registry while search silently used the lexical baseline -- the
+        registry and the engine disagreeing about the same device. Every
+        embedding and generative catalogue device_path must appear in the
+        probing source (the generative entry's path already led its list).
+        """
+        gguf = (ROOT / "userspace" / "system-service" / "src" / "gguf.rs").read_text(
+            encoding="utf-8"
+        )
+        for model in self.models:
+            if model["role"] not in ("embedding", "generative-text"):
+                continue
+            self.assertIn(
+                '"{}"'.format(model["device_path"]),
+                gguf,
+                "{}: the catalogue binds this model to {}, but the engine "
+                "never probes that path".format(model["id"], model["device_path"]),
+            )
+
     def test_one_artifact_is_named_once(self):
         digests = [model["digest"] for model in self.models]
         self.assertEqual(len(digests), len(set(digests)),

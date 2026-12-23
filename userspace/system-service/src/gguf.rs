@@ -2779,10 +2779,20 @@ pub fn find_installable_model(out: &mut [u8]) -> Option<(usize, u64)> {
 }
 
 /// Candidate model paths checked in priority order for general model probing.
+///
+/// WHY the /storage/models catalogue paths are candidates: the published
+/// catalogue binds the embedding models to that tree (models/registry.json
+/// `device_path`), and a model provisioned where the catalogue says it belongs
+/// must be findable here -- otherwise the registry reports a model installed
+/// while every probe answers no weights, and the two halves of the device
+/// tell different stories about the same file.
 pub const MODEL_CANDIDATE_PATHS: &[&str] = &[
     PATH_EMBEDDING_MODEL_DATA,
     PATH_EMBEDDING_MODEL_SYSTEM,
     "/system/models/embeddinggemma-2-740m.gguf",
+    "/storage/models/embeddinggemma-2-q4kxl.gguf",
+    "/storage/models/embeddinggemma-2-q8.gguf",
+    "/storage/models/embeddinggemma-300m-q8.gguf",
     PATH_GENERATIVE_MODEL_DATA,
     PATH_GENERATIVE_MODEL_SYSTEM,
     "/system/models/gemma-2b.gguf",
@@ -2825,8 +2835,10 @@ fn hold_probed_path(path: &[u8], out: &mut [u8]) -> Result<usize, GgufError> {
     Ok(path.len())
 }
 
-/// Probes standard model directories (`/system/models/` and `/data/models/`)
-/// for valid GGUF model headers, and reports the FILE whose header parsed.
+/// Probes the standard model directories (`/system/models/`, `/data/models/`
+/// and `/storage/models/` -- the tree the published catalogue binds most of
+/// its models to) for valid GGUF model headers, and reports the FILE whose
+/// header parsed.
 ///
 /// The full path of the discovered file is written into `path_out` and its
 /// length returned beside the header. WHY the signature carries a window: a
@@ -2845,9 +2857,11 @@ pub fn probe_gguf_header(path_out: &mut [u8]) -> Result<(GgufHeader, usize), Ggu
         }
     }
 
-    // Directory listing probe
+    // Directory listing probe. /storage/models is walked last: it is the user
+    // tree beside the person's own files, so a platform slot found first
+    // still outranks it, and it is reached only when nothing is found nearer.
     let mut dir_buf = [0u8; 512];
-    for &dir in &["/system/models", "/data/models"] {
+    for &dir in &["/system/models", "/data/models", "/storage/models"] {
         if let Ok(n) = std::fs_list(dir, &mut dir_buf) {
             let payload = &dir_buf[..n.min(dir_buf.len())];
             for line in payload.split(|&b| b == b'\n') {
@@ -2910,6 +2924,18 @@ pub fn probe_embedding_model() -> Result<(GgufHeader, &'static str), GgufError> 
         PATH_EMBEDDING_MODEL_DATA,
         PATH_EMBEDDING_MODEL_SYSTEM,
         "/system/models/embeddinggemma-2-740m.gguf",
+        // WHY the catalogue's own paths, and why here: the published catalogue
+        // binds the embedding models to /storage/models/... (its device_path
+        // fields), which none of the paths above named -- so a model
+        // provisioned exactly where the catalogue puts it was installed by
+        // every registry reading and invisible to this probe, and search
+        // fell back to the lexical baseline about weights sitting on the
+        // device. They rank above the generic slots because their names are
+        // the embedding family's own, and below PATH_LOCAL_MODEL_DATA's
+        // neighbours only in the sense that the installed file stays last.
+        "/storage/models/embeddinggemma-2-q4kxl.gguf",
+        "/storage/models/embeddinggemma-2-q8.gguf",
+        "/storage/models/embeddinggemma-300m-q8.gguf",
         "/data/models/model.gguf",
         "/system/models/model.gguf",
         // WHY the installed file is a candidate, and why it is last: the install
