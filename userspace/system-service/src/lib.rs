@@ -11175,10 +11175,17 @@ pub fn handle_ipc_inference_query(
         let req_generative = payload.windows(5).any(|w| w.eq_ignore_ascii_case(b"gemma"))
             || payload.windows(4).any(|w| w.eq_ignore_ascii_case(b"genr"));
 
+        // WHY there is no cross-role fallback: the query names a role, and
+        // answering a generative-intent query with the embedding model's
+        // header (or the reverse) would report a model for a job it cannot
+        // do. No such substitution exists anywhere else on this service --
+        // generation refuses embedding bytes and embedding refuses
+        // generative ones -- so the header query refuses the same way: by
+        // answering UNAVAILABLE below, in its own words.
         let chosen_hdr = if req_generative {
-            probed_models.generative.map(|(h, _)| h).or_else(|| probed_models.embedding.map(|(h, _)| h))
+            probed_models.generative.map(|(h, _)| h)
         } else {
-            probed_models.embedding.map(|(h, _)| h).or_else(|| probed_models.generative.map(|(h, _)| h))
+            probed_models.embedding.map(|(h, _)| h)
         };
 
         if let Some(hdr) = chosen_hdr {
@@ -12155,6 +12162,42 @@ mod tests {
         assert_eq!(parsed.magic, gguf::GGUF_MAGIC);
         assert_eq!(parsed.tensor_count, 99);
         assert_eq!(parsed.kv_count, 12);
+    }
+
+    #[test]
+    fn test_handle_ipc_gguf_probe_never_crosses_roles() {
+        // A header query names a role by its payload text. Answering a
+        // generative-intent query with the embedding model's header (or the
+        // reverse) would report a model for a job it cannot do, so with only
+        // the other role's weights present the buffer must stay untouched
+        // (sender 0: the UNAVAILABLE reply is send-only, nothing is written).
+        let hdr = gguf::GgufHeader {
+            magic: gguf::GGUF_MAGIC,
+            version: 3,
+            tensor_count: 99,
+            kv_count: 12,
+        };
+        let embedding_only = gguf::ProbedModels {
+            embedding: Some((hdr, gguf::PATH_EMBEDDING_MODEL_DATA)),
+            generative: None,
+        };
+        let mut tx_buf = [0u8; 1024];
+        handle_ipc_inference_query(0, MSG_TYPE_GGUF, b"gemma", &embedding_only, &mut tx_buf);
+        assert!(
+            tx_buf.iter().all(|&b| b == 0),
+            "a generative-intent query must never be answered with the embedding header"
+        );
+
+        let generative_only = gguf::ProbedModels {
+            embedding: None,
+            generative: Some((hdr, gguf::PATH_GEMMA4_MOBILE_LITE_DATA)),
+        };
+        let mut tx_buf = [0u8; 1024];
+        handle_ipc_inference_query(0, MSG_TYPE_GGUF, b"embed", &generative_only, &mut tx_buf);
+        assert!(
+            tx_buf.iter().all(|&b| b == 0),
+            "an embedding-intent query must never be answered with the generative header"
+        );
     }
 
     #[test]
