@@ -2981,7 +2981,139 @@ fn focus_recents_card(state: &mut LauncherState, slot: usize) -> bool {
 /// foreground, so its surface is behind the app's own window, and the only
 /// moment the platform will hand those pixels over is while the app is still
 /// running.
+///
+/// WHY the target is discovered from the surfaces and not only from
+/// `state.active_child`: `active_child` names only apps this shell launched
+/// itself (drawer, search, widgets). An app started through the Device
+/// Studio bridge or another path the shell did not launch has no
+/// `active_child`, so keying capture on it alone meant such an app was
+/// captured never and its Recents card could only ever say "No preview".
+/// The topmost visible surface's owner is the foreground app whoever
+/// launched it, so the capture target is resolved from `window_list`
+/// (id|owner|name|x|y|w|h|z|opacity|visible|input) and the owner is mapped
+/// to its package through the runtime list. Shell-owned surfaces (the
+/// launcher's own panels) are skipped. `active_child` is deliberately not
+/// set from this discovery: the bridge-launched task is not this shell's
+/// child to reap, and pretending otherwise would make the reap path steal
+/// the foreground from a running app. `push_recent` is recorded so the
+/// discovered app has a card; the picture store is keyed by package, so the
+/// capture lands whether or not a card existed yet.
 fn capture_foreground(state: &mut LauncherState) {
+    // The visible surfaces, highest z first: (z_order, owner_task, surface_id).
+    let mut windows = [0u8; 4096];
+    let mut candidates: [(u32, u64, u32); 32] = [(0, 0, 0); 32];
+    let mut cand_count = 0usize;
+    if let Ok(n) = std::window_list(&mut windows) {
+        for line in windows[..n].split(|b| *b == b'\n') {
+            if line.is_empty() || cand_count >= candidates.len() {
+                continue;
+            }
+            let mut id = 0u32;
+            let mut owner = 0u64;
+            let mut z_order = 0u32;
+            let mut visible = 0u32;
+            let mut have_id = false;
+            for (idx, field) in line.split(|b| *b == b'|').enumerate() {
+                let text = core::str::from_utf8(field).unwrap_or("");
+                match idx {
+                    0 => {
+                        if let Ok(v) = text.parse::<u32>() {
+                            id = v;
+                            have_id = true;
+                        }
+                    }
+                    1 => {
+                        if let Ok(v) = text.parse::<u64>() {
+                            owner = v;
+                        }
+                    }
+                    7 => {
+                        if let Ok(v) = text.parse::<u32>() {
+                            z_order = v;
+                        }
+                    }
+                    9 => {
+                        if let Ok(v) = text.parse::<u32>() {
+                            visible = v;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if have_id && id != 0 && owner != 0 && visible == 1 {
+                candidates[cand_count] = (z_order, owner, id);
+                cand_count += 1;
+            }
+        }
+    }
+    for i in 0..cand_count {
+        for j in (i + 1)..cand_count {
+            if candidates[j].0 > candidates[i].0 {
+                candidates.swap(i, j);
+            }
+        }
+    }
+
+    // The live tasks, so an owner task resolves to the package it runs.
+    let mut tasks = [0u8; 4096];
+    let mut live: [([u8; 32], usize, u64); 24] = [([0; 32], 0, 0); 24];
+    let mut live_count = 0usize;
+    if let Ok(n) = std::app_runtime_list(&mut tasks) {
+        for line in tasks[..n].split(|b| *b == b'\n') {
+            let mut fields = line.split(|b| *b == b'|');
+            let Some(task_raw) = fields.next() else { continue; };
+            let Some(package_id) = fields.next() else { continue; };
+            let Some(process_state) = fields
+                .next()
+                .and_then(|v| core::str::from_utf8(v).ok())
+                .and_then(|v| v.parse::<u8>().ok())
+            else {
+                continue;
+            };
+            let Ok(task_id) = core::str::from_utf8(task_raw).unwrap_or("").parse::<u64>() else {
+                continue;
+            };
+            if process_state > 2 || package_id.is_empty() || package_id.len() > 32 {
+                continue;
+            }
+            if live_count >= live.len() {
+                break;
+            }
+            live[live_count].0[..package_id.len()].copy_from_slice(package_id);
+            live[live_count].1 = package_id.len();
+            live[live_count].2 = task_id;
+            live_count += 1;
+        }
+    }
+
+    for cand in candidates[..cand_count].iter() {
+        let owner = cand.1;
+        let surface = cand.2;
+        let mut pkg_buf = [0u8; 32];
+        let mut pkg_len = 0usize;
+        for entry in live[..live_count].iter() {
+            if entry.2 == owner {
+                pkg_buf[..entry.1].copy_from_slice(&entry.0[..entry.1]);
+                pkg_len = entry.1;
+                break;
+            }
+        }
+        if pkg_len == 0 {
+            continue;
+        }
+        if is_shell_component(&pkg_buf[..pkg_len]) {
+            continue;
+        }
+        if let Ok(pkg_str) = core::str::from_utf8(&pkg_buf[..pkg_len]) {
+            state.push_recent(pkg_str, owner);
+        }
+        let _ = screens::activity::capture_package(&pkg_buf[..pkg_len], surface);
+        return;
+    }
+
+    // Fallback for the shell-launched case the discovery above could not
+    // resolve (for example a runtime list that has gone stale): the
+    // `active_child` task's own card, captured as before.
     let Some(task) = state.active_child else {
         return;
     };
@@ -2991,20 +3123,11 @@ fn capture_foreground(state: &mut LauncherState) {
         }
         let mut surface = state.recents_surfaces[index];
         if surface == 0 {
-            // Resolve directly from window list for active task if not yet cached
-            let mut windows = [0u8; 1024];
-            if let Ok(n) = std::window_list(&mut windows) {
-                for line in windows[..n].split(|b| *b == b'\n') {
-                    let mut fields = line.split(|b| *b == b'|');
-                    let Some(id_raw) = fields.next() else { continue; };
-                    let Some(owner_raw) = fields.next() else { continue; };
-                    let Ok(id) = core::str::from_utf8(id_raw).unwrap_or("").parse::<u32>() else { continue; };
-                    let Ok(owner) = core::str::from_utf8(owner_raw).unwrap_or("").parse::<u64>() else { continue; };
-                    if owner == task {
-                        surface = id;
-                        state.recents_surfaces[index] = id;
-                        break;
-                    }
+            for cand in candidates[..cand_count].iter() {
+                if cand.1 == task {
+                    surface = cand.2;
+                    state.recents_surfaces[index] = surface;
+                    break;
                 }
             }
         }
@@ -6063,7 +6186,18 @@ pub extern "C" fn _start() -> ! {
                                     let _ = std::notification_cancel("", notif_id);
                                     refresh_notifications(&mut state);
                                     if !pkg.is_empty() {
-                                        let _ = std::app_launch(pkg);
+                                        // WHY the recent and active child are recorded
+                                        // here: every other launch path in this shell
+                                        // does both, and without them a
+                                        // notification-launched app had no card to
+                                        // capture into and no foreground task for the
+                                        // switcher to read. The launch itself is
+                                        // unchanged and still capability-checked by
+                                        // the platform.
+                                        if let Ok(task_id) = std::app_launch(pkg) {
+                                            state.push_recent(pkg, task_id);
+                                            state.active_child = Some(task_id);
+                                        }
                                         // WHY the feed band rather than the surface: this branch
                                         // never left the notifications view, and what it did
                                         // change -- the opened card and the pills' counts -- is

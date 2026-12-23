@@ -64,6 +64,12 @@ RUNTIME_DEPENDENT_SKIPPED_FILES = frozenset({
     # a host-side contract. The orchestrator's proof run executes it; the local
     # battery must not wait on it.
     "tests/test_qemu_voice_refusal_acceptance.py",
+    # WHY this journey is on the skip list: it boots a full QEMU guest and
+    # proves Recents' live previews from screendump pixel correlation for a
+    # bridge-launched and a drawer-launched calculator -- minutes of
+    # emulated time and a live QEMU, not a host-side contract. Run it
+    # directly with `python tests/test_recents_bridge_preview.py`.
+    "tests/test_recents_bridge_preview.py",
     "tests/test_reboot_recovery.py",
     "tests/test_ring3_fault_containment.py",
     "tests/test_serial_tcp.py",

@@ -86,9 +86,67 @@ pub fn capture_reason(package: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Per-outcome-class capture log counters: 0 = ok, 1 = -1, 2 = -6, 3 = -30,
+/// 4 = other/invalid. The first capture of each class is logged and then every
+/// [`CAPTURE_LOG_EVERY`]-th, so a diagnosis starts on the first failure without
+/// one line per capture tick for the life of the session.
+static mut CAPTURE_LOG_COUNTS: [u32; 5] = [0; 5];
+const CAPTURE_LOG_EVERY: u32 = 50;
+
+/// Small stack buffer for formatting one capture log line without an allocator.
+struct CaptureLogBuf {
+    buf: [u8; 160],
+    len: usize,
+}
+
+impl CaptureLogBuf {
+    fn new() -> Self {
+        CaptureLogBuf { buf: [0u8; 160], len: 0 }
+    }
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Write for CaptureLogBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for ch in s.bytes() {
+            if self.len >= self.buf.len() {
+                return Err(core::fmt::Error);
+            }
+            self.buf[self.len] = ch;
+            self.len += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Logs one capture outcome, rate-limited per outcome class.
+fn log_capture_outcome(class: usize, rc: i64, package: &[u8], surface: u32) {
+    let count = unsafe {
+        let counts = &mut *core::ptr::addr_of_mut!(CAPTURE_LOG_COUNTS);
+        let n = counts[class];
+        counts[class] = n.wrapping_add(1);
+        n
+    };
+    if count != 0 && count % CAPTURE_LOG_EVERY != 0 {
+        return;
+    }
+    use core::fmt::Write as _;
+    let pkg = core::str::from_utf8(package).unwrap_or("?");
+    let mut line = CaptureLogBuf::new();
+    if class == 0 {
+        let _ = write!(line, "[LAUNCHER] Recents capture ok pkg={} surface={}", pkg, surface);
+    } else {
+        let _ = write!(line, "[LAUNCHER] Recents capture failed rc={} pkg={} surface={}", rc, pkg, surface);
+    }
+    let _ = std::log(line.as_str());
+}
+
 /// Captures a running task's surface and keeps it for its package.
 pub fn capture_package(package: &[u8], surface: u32) -> Preview {
     if package.is_empty() || package.len() > 40 || surface == 0 {
+        log_capture_outcome(4, -22, package, surface);
         return Preview::Unavailable("the app has no surface");
     }
     let slot = free_picture_slot(package);
@@ -109,6 +167,7 @@ pub fn capture_package(package: &[u8], surface: u32) -> Preview {
                 PICTURE_PACKAGE_LEN[slot] = package.len();
                 PICTURE_REASON[slot] = "";
             }
+            log_capture_outcome(0, 0, package, surface);
             Preview::Live {
                 width: recents::PREVIEW_W as u16,
                 height: recents::PREVIEW_H as u16,
@@ -116,18 +175,22 @@ pub fn capture_package(package: &[u8], surface: u32) -> Preview {
         }
         Err(-1) => {
             unsafe { PICTURE_REASON[slot] = "the shell may not read this app's screen" };
+            log_capture_outcome(1, -1, package, surface);
             Preview::Unavailable("the shell may not read this app's screen")
         }
         Err(-6) => {
             unsafe { PICTURE_REASON[slot] = "the app has no surface" };
+            log_capture_outcome(2, -6, package, surface);
             Preview::Unavailable("the app has no surface")
         }
         Err(-30) => {
             unsafe { PICTURE_REASON[slot] = "the app has not drawn a frame yet" };
+            log_capture_outcome(3, -30, package, surface);
             Preview::Unavailable("the app has not drawn a frame yet")
         }
-        Err(_) => {
+        Err(rc) => {
             unsafe { PICTURE_REASON[slot] = "the capture was refused" };
+            log_capture_outcome(4, rc, package, surface);
             Preview::Unavailable("the capture was refused")
         }
     }
@@ -225,6 +288,11 @@ pub const CARD_W: usize = 656;
 #[derive(Clone, Copy)]
 struct SelectorPlan {
     rect: Rect,
+    icon_box: Rect,
+    icon: Option<IconKind>,
+    accent_color: u32,
+    badge: [u8; 4],
+    badge_len: usize,
     label: Label,
     dot_x: usize,
     dot_color: u32,
@@ -504,6 +572,30 @@ fn status_text(card: &Card) -> &'static [u8] {
     }
 }
 
+/// The acronym badge for a card with no vector glyph: the first letter of each
+/// word of its label, upper-cased, at most four (`File Manager` -> `FM`).
+/// Apps with a first-party pictogram carry no badge; the glyph is their icon.
+fn badge_for(card: &Card, icon: Option<IconKind>) -> ([u8; 4], usize) {
+    let mut badge = [0u8; 4];
+    if icon.is_some() {
+        return (badge, 0);
+    }
+    let mut at = 0usize;
+    let mut in_word = false;
+    for &c in card.label().iter() {
+        if at >= 4 {
+            break;
+        }
+        let is_sep = c == b' ' || c == b'-' || c == b'_' || c == b'.';
+        if !is_sep && !in_word {
+            badge[at] = c.to_ascii_uppercase();
+            at += 1;
+        }
+        in_word = !is_sep;
+    }
+    (badge, at)
+}
+
 fn build(state: &LauncherState, fingerprint: u64) -> Plan {
     let theme = THEME;
     let close_all = close_all_rect();
@@ -526,6 +618,11 @@ fn build(state: &LauncherState, fingerprint: u64) -> Plan {
         count: Label::at(0, 0, type_scale::CAPTION, b"", theme.on_surface_variant),
         selector: [SelectorPlan {
             rect: Rect::new(0, 0, 0, 0),
+            icon_box: Rect::new(0, 0, 0, 0),
+            icon: None,
+            accent_color: 0,
+            badge: [0; 4],
+            badge_len: 0,
             label: Label::EMPTY,
             dot_x: 0,
             dot_color: 0,
@@ -604,14 +701,30 @@ fn build(state: &LauncherState, fingerprint: u64) -> Plan {
     for index in 0..count {
         let card = &state.recents_cards[index];
         let rect = selector_rect(index);
-        // The dot takes 22 px (6 px dot plus two 8 px margins), so the label
-        // gets the rest of the chip and never runs under the rounded edge.
-        let room = rect.w.saturating_sub(40);
+        // The mini squircle takes its 36 px plus margins at the chip's left
+        // (10 px in, 8 px gap), so the label starts 54 px in and gets the rest
+        // of the chip minus an 8 px right margin, never running under the
+        // rounded edge. The state dot rides the squircle's bottom-right corner.
+        let icon_box = Rect::new(
+            rect.x + 10,
+            SELECTOR_Y + (SELECTOR_H.saturating_sub(36)) / 2,
+            36,
+            36,
+        );
+        let room = rect.w.saturating_sub(62);
         let (name, name_len) = launcher::text::ellipsize(card.label(), type_scale::BODY, room);
+        let pkg = card.package();
+        let icon = icons::match_icon_kind(pkg);
+        let (badge, badge_len) = badge_for(card, icon);
         plan.selector[index] = SelectorPlan {
             rect,
+            icon_box,
+            icon,
+            accent_color: palette.for_app_bytes(pkg),
+            badge,
+            badge_len,
             label: Label::at(
-                rect.x + 30,
+                rect.x + 54,
                 label_y,
                 type_scale::BODY,
                 &name[..name_len],
@@ -621,7 +734,7 @@ fn build(state: &LauncherState, fingerprint: u64) -> Plan {
                     theme.on_surface
                 },
             ),
-            dot_x: rect.x + 14,
+            dot_x: icon_box.x + icon_box.w.saturating_sub(2),
             dot_color: state_color(card),
             selected: index == focus,
         };
@@ -633,25 +746,7 @@ fn build(state: &LauncherState, fingerprint: u64) -> Plan {
     let icon = icons::match_icon_kind(pkg);
     let accent_color = palette.for_app_bytes(pkg);
 
-    let mut badge = [0u8; 4];
-    let mut badge_len = 0usize;
-    if icon.is_none() {
-        let title = card.label();
-        let mut at = 0usize;
-        let mut in_word = false;
-        for &c in title.iter() {
-            if at >= 4 {
-                break;
-            }
-            let is_sep = c == b' ' || c == b'-' || c == b'_' || c == b'.';
-            if !is_sep && !in_word {
-                badge[at] = c.to_ascii_uppercase();
-                at += 1;
-            }
-            in_word = !is_sep;
-        }
-        badge_len = at;
-    }
+    let (badge, badge_len) = badge_for(card, icon);
 
     let name_x = CARD_X + HERO_PAD + 64;
     let name_room = hero_close_rect().x.saturating_sub(name_x + 16);
@@ -772,10 +867,32 @@ pub fn get_activity_color(x: usize, y: usize, state: &LauncherState) -> u32 {
         if !chip.selected && !inside_rounded(chip.rect.inset(1), 17, x, y) {
             return theme.border;
         }
-        let dx = x as i32 - (chip.dot_x + 3) as i32;
-        let dy = y as i32 - (SELECTOR_Y + SELECTOR_H / 2) as i32;
-        if dx * dx + dy * dy <= 9 {
-            return chip.dot_color;
+        // The app's own icon in a mini squircle, the same identity the focused
+        // card's header paints at hero size. The state dot rides its
+        // bottom-right corner, over glyph and accent alike.
+        if chip.icon_box.contains(x, y) && inside_rounded(chip.icon_box, 12, x, y) {
+            let dot_y = chip.icon_box.y + chip.icon_box.h.saturating_sub(2);
+            let ddx = x as i32 - chip.dot_x as i32;
+            let ddy = y as i32 - dot_y as i32;
+            if ddx * ddx + ddy * ddy <= 9 {
+                return chip.dot_color;
+            }
+            if !inside_rounded(chip.icon_box.inset(1), 11, x, y) {
+                return theme.border;
+            }
+            if let Some(c) = icon_glyph_pixel(
+                x,
+                y,
+                chip.icon_box,
+                chip.icon,
+                chip.accent_color,
+                &chip.badge,
+                chip.badge_len,
+                12,
+            ) {
+                return c;
+            }
+            return chip.accent_color;
         }
         if let Some(c) = chip.label.pixel(x, y, fill) {
             return c;
@@ -932,18 +1049,29 @@ fn state_pill_border(kind: CardStateKind) -> u32 {
     }
 }
 
-/// Vector glyph or proportional acronym badge inside the app icon squircle.
-fn card_icon_glyph(x: usize, y: usize, card: &CardPlan) -> Option<u32> {
-    let cx = card.icon_box.center_x();
-    let cy = card.icon_box.center_y();
-    if let Some(kind) = card.icon {
-        return icons::rasterize_icon_pixel_scaled(kind, x, y, cx, cy, 0xFFFFFFFF, 15);
+/// Vector glyph or proportional acronym badge inside an app icon squircle:
+/// the hero card's 48 px box and a selector chip's 36 px box share this one
+/// rasteriser, differing only in the box and the glyph extent passed in.
+fn icon_glyph_pixel(
+    x: usize,
+    y: usize,
+    icon_box: Rect,
+    icon: Option<IconKind>,
+    accent_color: u32,
+    badge: &[u8],
+    badge_len: usize,
+    extent: i32,
+) -> Option<u32> {
+    let cx = icon_box.center_x();
+    let cy = icon_box.center_y();
+    if let Some(kind) = icon {
+        return icons::rasterize_icon_pixel_scaled(kind, x, y, cx, cy, 0xFFFFFFFF, extent);
     }
-    if card.badge_len == 0 {
+    if badge_len == 0 {
         return None;
     }
     let scale = type_scale::CAPTION;
-    let w = launcher::text::measure(&card.badge[..card.badge_len], scale);
+    let w = launcher::text::measure(&badge[..badge_len.min(badge.len())], scale);
     let h = launcher::text::line_height(scale);
     let x0 = cx.saturating_sub(w / 2);
     let y0 = cy.saturating_sub(h / 2);
@@ -953,9 +1081,23 @@ fn card_icon_glyph(x: usize, y: usize, card: &CardPlan) -> Option<u32> {
         x0,
         y0,
         scale,
-        &card.badge[..card.badge_len],
+        &badge[..badge_len.min(badge.len())],
         0xFFFFFFFF,
+        accent_color,
+    )
+}
+
+/// Vector glyph or proportional acronym badge inside the app icon squircle.
+fn card_icon_glyph(x: usize, y: usize, card: &CardPlan) -> Option<u32> {
+    icon_glyph_pixel(
+        x,
+        y,
+        card.icon_box,
+        card.icon,
         card.accent_color,
+        &card.badge,
+        card.badge_len,
+        15,
     )
 }
 
