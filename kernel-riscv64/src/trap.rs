@@ -348,6 +348,17 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame) {
                 // enabled. The trap cause identifies it without reading user code.
                 tf.sepc += 4;
                 crate::syscall::dispatch_syscall(tf);
+                // Mirror the AArch64 exception path's capture: record the
+                // answer to a U-mode SYS_GET_TASK_ID so a boot self-test can
+                // prove which task's payload actually executed (see
+                // `EL0_TASK_ID_CAPTURED`). Unconditional, like the AArch64
+                // capture: it records an already-answered return and gates
+                // nothing.
+                if syscall_num == crate::syscall::SYS_GET_TASK_ID {
+                    unsafe {
+                        EL0_TASK_ID_CAPTURED = tf.regs[10] as u64;
+                    }
+                }
                 if syscall_num == 2 || syscall_num == 64 {
                     if unsafe { IN_LIFECYCLE_TEST } {
                         unsafe {
@@ -566,6 +577,17 @@ pub static mut KERNEL_SAVED_CTX: KernelSavedContext = KernelSavedContext {
 
 pub static mut IN_LIFECYCLE_TEST: bool = false;
 pub static LAST_USER_FAULT_CODE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+/// The return value of the most recent U-mode `SYS_GET_TASK_ID` syscall, as
+/// the dispatch answered it. WHY this exists: the AArch64 exception path
+/// records the same capture (`kernel-aarch64/src/exceptions.rs`,
+/// `EL0_TASK_ID_CAPTURED`), and the boot self-tests need it as evidence that a
+/// task's payload's OWN instructions executed in U-mode — the captured id must
+/// equal the id of the task that was driven, which no other observable proves
+/// (a task merely existing says nothing about whose code ran). The capture is
+/// a plain record of an already-answered syscall return: it gates no control
+/// flow and authorizes nothing.
+pub static mut EL0_TASK_ID_CAPTURED: u64 = 0;
 
 /// Drops CPU execution privilege from S-mode to U-mode via `sret`, saving kernel context
 /// so `return_to_kernel_mode` can return back to kernel execution.

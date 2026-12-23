@@ -31,9 +31,13 @@
 //! architecture) owns the record of what this device holds, and the
 //! capability-41 install/uninstall lifecycle ([`lifecycle`]) owns the gated
 //! transactions over the verifier (`rapp`), the blob store (kind 5, here) and
-//! the registry (kind 1). The RISC-V kernel restores durable payloads and
-//! registry state but launches nothing from them until the launch integration
-//! (Step 5) lands, and says so in the boot log.
+//! the registry (kind 1). The Step 5 launch integration ([`launch`]) resolves
+//! an Active record into a running task: verified blob read, container
+//! re-verification, real ELF load and a parent-bound spawn named after the
+//! package id. Because the trust store is RAM-only until the durable-trust
+//! step lands, a restored Active record is unlaunchable after a reboot until
+//! the owner re-installs the publisher root (the fail-safe direction — see
+//! [`launch`]'s module documentation).
 
 extern crate alloc;
 
@@ -49,6 +53,11 @@ pub mod rapp;
 // their boot self-test.
 pub mod registry;
 pub mod lifecycle;
+// The Step 5 launch integration: an Active registry record resolved into a
+// running task — verified blob read, container re-verification, real RISC-V
+// ELF load and a parent-bound spawn named exactly the package id (the name
+// binds the lifecycle's uninstall live-task check).
+pub mod launch;
 
 use interos_kernel_core::package::store::{
     install_package_store_backend, package_store_backend, PackageStoreBackend, PackageStoreError,
@@ -213,10 +222,14 @@ pub fn install() -> bool {
 /// [`registry::PackageRegistry::restore`] rather than letting a later mutation
 /// silently overwrite media this boot could not read.
 ///
-/// WHAT IS NOT RESTORED HERE: nothing launches a restored record yet — the
-/// launch integration (Step 5) is what makes an Active record launchable, and
-/// the boot log reports the registry's contents without implying a launch
-/// path exists.
+/// WHAT THE RESTORED STATE MEANS NOW: the Step 5 launch integration
+/// ([`launch`]) makes an Active record launchable — but only within the boot
+/// that installed it, because the trust store is RAM-only: after a reboot the
+/// store is empty, the launch path's re-verification refuses an untrusted
+/// publisher, and a restored Active record is unlaunchable until the owner
+/// re-installs the root (fail-safe: unlaunchable, never untrusted-but-running).
+/// The boot log reports the registry's contents without implying a launch
+/// happened.
 pub fn restore_durable_state() {
     // Payloads: the core store reads the newest kind-5 record through the
     // installed backend. An absent or unreadable record restores empty; the

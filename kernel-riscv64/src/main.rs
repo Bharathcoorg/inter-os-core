@@ -496,6 +496,18 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
     unsafe { trap::IN_LIFECYCLE_TEST = false; }
     println!("[TEST] 50-Cycle Real Process Lifecycle: Spawn, execute, parent waitpid & zero frame/task leakage VERIFIED.");
 
+    // Package launch integration (Step 5 of the cross-arch parity plan): an
+    // Active registry record is the launch authority. Stage a candidate with a
+    // real RISC-V ELF payload, install it through the real capability-41
+    // lifecycle, launch it, observe the spawn, prove uninstall is refused
+    // EBUSY while the task is live, drive the payload through U-mode (the
+    // 50-cycle discipline above), reap with zero residue, and leave the device
+    // exactly as found. Runs here — after MMU/U-mode and the trap vectors are
+    // live — because it drives a task through U-mode like the 50-cycle test
+    // above does (the AArch64 port places its launch self-test at the same
+    // point in the boot sequence).
+    package::launch::boot_selftest();
+
     // Process Safety Invariants & Allocator Exhaustion/Rollback
     {
         // Quota exhaustion

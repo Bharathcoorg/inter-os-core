@@ -1295,98 +1295,133 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                 } else if let Err(err) = copy_from_user(&mut name_buf, name_ptr, name_len) {
                     err
                 } else if let Ok(target_name) = core::str::from_utf8(&name_buf[..name_len]) {
-                    let img = crate::images::app_image(target_name)
-                        .or_else(|| match target_name {
-                            "compositor" => crate::images::service_image(9),
-                            "launcher" => crate::images::service_image(10),
-                            "displayd" => crate::images::service_image(1),
-                            "inputd" => crate::images::service_image(2),
-                            "storaged" => crate::images::service_image(3),
-                            "netd" => crate::images::service_image(4),
-                            "powerd" => crate::images::service_image(5),
-                            "modemd" => crate::images::service_image(6),
-                            "audiod" => crate::images::service_image(7),
-                            "camerad" => crate::images::service_image(8),
-                            "sensord" => crate::images::service_image(11),
-                            "aid" => crate::images::service_image(12),
-                            _ => None,
-                        });
-
-                    if let Some(user_img) = img {
-                        let existing_id = {
-                            let sched = SCHEDULER.lock();
-                            sched.tasks.iter().find(|t| t.name == user_img.name && t.state == crate::task::TaskState::Ready).map(|t| t.id as i64)
-                        };
-
-                        if let Some(tid) = existing_id {
-                            tid
+                    // WHY registry-first (the x86 `launch_registered_package` order, mirrored
+                    // from the AArch64 Step 5 port): a record the device's registry holds for
+                    // this id IS the launch authority for it — an Active record launches
+                    // through the verified package path (`package::launch`), and any other
+                    // state refuses instead of falling through to a built-in of the same name
+                    // (shadowing-proof). Only ids the registry holds no record for reach the
+                    // embedded-image table below. The caller gate above is this architecture's
+                    // adaptation of the x86 launcher/service-manager requirement; capability
+                    // 41 is minted to no application, so no application reaches either branch
+                    // without passing the gate.
+                    let record_state = crate::package::registry::PACKAGE_REGISTRY
+                        .lock()
+                        .find(target_name)
+                        .map(|entry| entry.state);
+                    if let Some(state) = record_state {
+                        if state != crate::package::registry::PackageState::Active {
+                            -2 // -ENOENT: a non-Active record is not launchable (x86 FileNotFound)
                         } else {
-                            match crate::elf::load_elf(user_img.elf) {
-                                Ok(loaded) => {
-                                    let short_name = user_img.name.strip_prefix("app_").unwrap_or(user_img.name);
-                                    let mut sched = SCHEDULER.lock();
-                                    let mut caps = crate::capability::CapabilityTable::new();
-                                    let _ = caps.mint(crate::capability::CapabilityType::IpcSend, crate::capability::Rights::INVOKE, None);
-                                    let _ = caps.mint(crate::capability::CapabilityType::IpcReceive, crate::capability::Rights::READ, None);
-                                    let _ = caps.mint(crate::capability::CapabilityType::SerialOutput, crate::capability::Rights::WRITE, None);
-                                    let _ = caps.mint(crate::capability::CapabilityType::DisplayServer, crate::capability::Rights::WRITE, None);
-                                    let _ = caps.mint(crate::capability::CapabilityType::EventPoll, crate::capability::Rights::READ, None);
-                                    let _ = caps.mint(crate::capability::CapabilityType::InputDevice, crate::capability::Rights::READ, None);
-                                    let _ = caps.mint(crate::capability::CapabilityType::TimerTickRead, crate::capability::Rights::READ, None);
-                                    let _ = caps.mint(crate::capability::CapabilityType::FileSystemRead, crate::capability::Rights::READ, None);
-                                    if matches!(
-                                        short_name,
-                                        "settings"
-                                            | "dialer"
-                                            | "vault"
-                                            | "browser"
-                                            | "messages"
-                                            | "calendar"
-                                            | "music"
-                                            | "music_player"
-                                            | "file_manager"
-                                            | "gallery"
-                                            | "notes"
-                                            | "agentmanager"
-                                            | "agent_manager"
-                                            | "video_player"
-                                            | "launcher"
-                                    ) {
-                                        let _ = caps.mint(crate::capability::CapabilityType::FileSystemWrite, crate::capability::Rights::WRITE, None);
-                                    }
-                                    if matches!(
-                                        short_name,
-                                        "launcher"
-                                            | "compositor"
-                                            | "settings"
-                                            | "agent_manager"
-                                            | "agentmanager"
-                                    ) {
-                                        let _ = caps.mint(
-                                            crate::capability::CapabilityType::SystemResource,
-                                            crate::capability::Rights(
-                                                crate::capability::Rights::READ.0
-                                                    | crate::capability::Rights::WRITE.0,
-                                            ),
-                                            None,
-                                        );
-                                    }
-                                    if matches!(short_name, "browser" | "calendar" | "messages" | "vault") {
-                                        let _ = caps.mint(crate::capability::CapabilityType::CryptoEntropyRead, crate::capability::Rights::READ, None);
-                                    }
-                                    let tid = sched.spawn_user_process(caller_pid, user_img.name, loaded.entry_point, loaded.stack_top, Some(loaded.address_space), caps);
-                                    drop(sched);
-                                    println!("[SPAWN] RISC-V Userspace process '{}' spawned (PID {})", user_img.name, tid);
-                                    tid as i64
-                                }
-                                Err(e) => {
-                                    println!("[SPAWN ERROR] Failed to load '{}': {}", user_img.name, e);
-                                    -22
+                            match crate::package::launch::launch_registered_package(
+                                target_name,
+                                caller_pid,
+                            ) {
+                                Ok(tid) => tid as i64,
+                                Err(err) => {
+                                    println!(
+                                        "[PACKAGE] launch of '{}' refused ({}).",
+                                        target_name,
+                                        err.reason_token()
+                                    );
+                                    err.errno()
                                 }
                             }
                         }
                     } else {
-                        -2 // -ENOENT
+                        let img = crate::images::app_image(target_name)
+                            .or_else(|| match target_name {
+                                "compositor" => crate::images::service_image(9),
+                                "launcher" => crate::images::service_image(10),
+                                "displayd" => crate::images::service_image(1),
+                                "inputd" => crate::images::service_image(2),
+                                "storaged" => crate::images::service_image(3),
+                                "netd" => crate::images::service_image(4),
+                                "powerd" => crate::images::service_image(5),
+                                "modemd" => crate::images::service_image(6),
+                                "audiod" => crate::images::service_image(7),
+                                "camerad" => crate::images::service_image(8),
+                                "sensord" => crate::images::service_image(11),
+                                "aid" => crate::images::service_image(12),
+                                _ => None,
+                            });
+
+                        if let Some(user_img) = img {
+                            let existing_id = {
+                                let sched = SCHEDULER.lock();
+                                sched.tasks.iter().find(|t| t.name == user_img.name && t.state == crate::task::TaskState::Ready).map(|t| t.id as i64)
+                            };
+
+                            if let Some(tid) = existing_id {
+                                tid
+                            } else {
+                                match crate::elf::load_elf(user_img.elf) {
+                                    Ok(loaded) => {
+                                        let short_name = user_img.name.strip_prefix("app_").unwrap_or(user_img.name);
+                                        let mut sched = SCHEDULER.lock();
+                                        let mut caps = crate::capability::CapabilityTable::new();
+                                        let _ = caps.mint(crate::capability::CapabilityType::IpcSend, crate::capability::Rights::INVOKE, None);
+                                        let _ = caps.mint(crate::capability::CapabilityType::IpcReceive, crate::capability::Rights::READ, None);
+                                        let _ = caps.mint(crate::capability::CapabilityType::SerialOutput, crate::capability::Rights::WRITE, None);
+                                        let _ = caps.mint(crate::capability::CapabilityType::DisplayServer, crate::capability::Rights::WRITE, None);
+                                        let _ = caps.mint(crate::capability::CapabilityType::EventPoll, crate::capability::Rights::READ, None);
+                                        let _ = caps.mint(crate::capability::CapabilityType::InputDevice, crate::capability::Rights::READ, None);
+                                        let _ = caps.mint(crate::capability::CapabilityType::TimerTickRead, crate::capability::Rights::READ, None);
+                                        let _ = caps.mint(crate::capability::CapabilityType::FileSystemRead, crate::capability::Rights::READ, None);
+                                        if matches!(
+                                            short_name,
+                                            "settings"
+                                                | "dialer"
+                                                | "vault"
+                                                | "browser"
+                                                | "messages"
+                                                | "calendar"
+                                                | "music"
+                                                | "music_player"
+                                                | "file_manager"
+                                                | "gallery"
+                                                | "notes"
+                                                | "agentmanager"
+                                                | "agent_manager"
+                                                | "video_player"
+                                                | "launcher"
+                                        ) {
+                                            let _ = caps.mint(crate::capability::CapabilityType::FileSystemWrite, crate::capability::Rights::WRITE, None);
+                                        }
+                                        if matches!(
+                                            short_name,
+                                            "launcher"
+                                                | "compositor"
+                                                | "settings"
+                                                | "agent_manager"
+                                                | "agentmanager"
+                                        ) {
+                                            let _ = caps.mint(
+                                                crate::capability::CapabilityType::SystemResource,
+                                                crate::capability::Rights(
+                                                    crate::capability::Rights::READ.0
+                                                        | crate::capability::Rights::WRITE.0,
+                                                ),
+                                                None,
+                                            );
+                                        }
+                                        if matches!(short_name, "browser" | "calendar" | "messages" | "vault") {
+                                            let _ = caps.mint(crate::capability::CapabilityType::CryptoEntropyRead, crate::capability::Rights::READ, None);
+                                        }
+                                        let tid = sched.spawn_user_process(caller_pid, user_img.name, loaded.entry_point, loaded.stack_top, Some(loaded.address_space), caps);
+                                        drop(sched);
+                                        println!("[SPAWN] RISC-V Userspace process '{}' spawned (PID {})", user_img.name, tid);
+                                        tid as i64
+                                    }
+                                    Err(e) => {
+                                        println!("[SPAWN ERROR] Failed to load '{}': {}", user_img.name, e);
+                                        -22
+                                    }
+                                }
+                            }
+                        } else {
+                            -2 // -ENOENT
+                        }
                     }
                 } else {
                     -22
