@@ -260,6 +260,60 @@ def run_acceptance(apk: Path, package: str, publisher: str, profile: str = "gene
                     "Timeout waiting for Fossify touch MotionEvent dispatch"
                 print("[OK] Fossify File Manager touch input dispatched and frame updated")
 
+                # ACR-12: fail-closed unsupported-framework-API gate over the
+                # whole observed lifecycle window (spawn -> resume -> surface
+                # -> render -> touch).
+                #
+                # WHY this exists: every assertion above also holds for the
+                # platform's placeholder view -- ActivityResumed, surface
+                # creation, rendered-hierarchy log lines, lit pixels and a
+                # dispatched touch are all printed when the app's own UI never
+                # rendered. The VM records every UnsupportedFrameworkApi hit
+                # (crates/interos-acr/src/runtime.rs:
+                # DalvikVmState::last_unsupported_api, set in
+                # dispatch_framework_method_with_host), and the only surfacing
+                # paths today are serial log lines: the failed-lifecycle arm of
+                # userspace/system-service/src/lib.rs prints
+                # "STATE: Failed(OnCreateFailed) - ... unsupported=<class>.<method>(<proto>)
+                # from <caller>..." (the sole reader of last_unsupported_api),
+                # the looper arm prints "a guest looper callback was refused",
+                # the input arm prints "input dispatch failed", and the
+                # placeholder fallback prints "STATE: NoContentView" instead of
+                # "STATE: AppContentView(dex)". The Ok-lifecycle arm logs no
+                # diagnostic at all, so this gate fails on ANY of those markers
+                # anywhere in the window -- an app that hit an unsupported API
+                # and was silently swallowed, or that fell back to the
+                # placeholder, fails here loudly instead of passing.
+                acr_diag_markers = (
+                    "unsupported=",                         # failed-lifecycle API diagnostic
+                    "STATE: Failed",                        # any lifecycle failure
+                    "a guest looper callback was refused",  # looper-path refusal
+                    "input dispatch failed",                # input/touch-path refusal
+                    "STATE: NoContentView",                 # placeholder fallback
+                )
+                # Let late async diagnostics (the frame-loop looper pump) land
+                # before scanning, so the window is truly the whole window.
+                reader.drain_for(2.0)
+                acr_diag_hits = [
+                    line for line in reader.captured_logs
+                    if "[acr-app-runtime]" in line
+                    and any(marker in line for marker in acr_diag_markers)
+                ]
+                assert not acr_diag_hits, (
+                    "Fossify hit an unsupported framework API or fell back to the "
+                    "placeholder view during the lifecycle window; serial evidence:\n"
+                    + "\n".join(f"  [GUEST] {line}" for line in acr_diag_hits)
+                )
+                assert any(
+                    "STATE: AppContentView(dex)" in line for line in reader.captured_logs
+                ), (
+                    "The app's own DEX never built a content view in the lifecycle "
+                    "window (no 'STATE: AppContentView(dex)' line); the UI on screen "
+                    "is the platform's placeholder, not Fossify's"
+                )
+                print("[OK] Fossify lifecycle window free of unsupported-framework-API "
+                      "diagnostics; the app's DEX built its own content view")
+
             elif profile == "editor":
                 _verify_general_scanout(px, w, h, f"Editor ({package})")
 
