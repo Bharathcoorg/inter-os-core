@@ -1375,10 +1375,33 @@ const _: () = assert!(
     "the body's line array outgrew half of the kernel's user stack"
 );
 
+/// The provider index a fresh install selects: the generative-role one.
+///
+/// WHY role-derived and not a fixed index: the catalogue order is an
+/// implementation detail. Binding the default to the role the device's chat
+/// route serves keeps the default correct if the providers ever reorder, and
+/// says in code what the screen must never imply -- the selection arms the
+/// install route, and chat is answered by the generative-text model.
+fn default_provider_index() -> usize {
+    providers()
+        .iter()
+        .position(|provider| {
+            provider.model_role() == Some(std::companion::ModelRole::GenerativeText)
+        })
+        .unwrap_or(0)
+}
+
 impl AgentManagerApp {
     /// Builds the app and takes the first measurement.
     pub fn new() -> Self {
-        let pref_idx = load_saved_provider().unwrap_or(0);
+        // WHY the fallback is the generative provider and not index 0: a
+        // fresh install has no saved preference, and defaulting to the first
+        // catalogue entry put the embedding model's name in the one place a
+        // reader looks for "the selected model" -- beside a chat tab that
+        // names no model at all. The embedding model cannot answer a
+        // conversation; the generative role is what the device's chat route
+        // binds to.
+        let pref_idx = load_saved_provider().unwrap_or_else(default_provider_index);
         let authority = ToolAuthority::probe();
         let device = DeviceState::measure();
         let voice = VoiceProbe::measure(&device.services);
@@ -3372,9 +3395,13 @@ impl AgentManagerApp {
                 ),
             }
         } else {
+            let mut holds_any = false;
             for index in 0..self.registry.count {
                 let model = self.registry.models[index];
                 let stage = self.registry.stage_at(index);
+                if stage != ModelLifecycleStage::Absent {
+                    holds_any = true;
+                }
                 // WHY the row is selectable: the verbs below act on one model,
                 // and the row is how the person says which one.
                 self.add_selectable_chip(
@@ -3388,6 +3415,18 @@ impl AgentManagerApp {
                 if !reason.is_empty() {
                     self.add_wide(reason.as_bytes(), Tone::Muted);
                 }
+            }
+            if !holds_any {
+                // WHY this sentence exists: a registry whose every row reads
+                // ABSENT is a device that holds none of these models' bytes,
+                // and a reader should not have to conclude that unaided from
+                // a screenful of identical chips. The catalogue describes what
+                // the platform can run once a model's file reaches the
+                // device; the catalogue itself never carries the bytes.
+                self.add_wide(
+                    b"This device holds none of these models' bytes. A model reaches the device by provisioning; the catalogue only describes it.",
+                    Tone::Muted,
+                );
             }
         }
         self.add_wide(
@@ -3494,6 +3533,15 @@ impl AgentManagerApp {
         self.begin_card(b"Selected provider", Tone::Plain);
         self.add_line(b"Provider", selected.display_name().as_bytes(), Tone::Accent);
         self.add_line(b"Identifier", selected.id().as_bytes(), Tone::Plain);
+        // WHY the role rides on this card: it is the only place the app names
+        // a model beside the chat tab, and a reader who sees the embedding
+        // model selected here must also see, on the same card, that this
+        // provider indexes and cannot converse.
+        self.add_wide(selected.capabilities().role().as_bytes(), Tone::Muted);
+        self.add_wide(
+            b"The selection arms what INSTALL asks the platform for. A chat prompt carries no model name: the device's generative-text model answers it, whatever this card shows.",
+            Tone::Muted,
+        );
         let state = selected.install_state(&self.device);
         self.add_chip(b"Install state", state.as_str().as_bytes(), install_tone(state));
         let binding = selected.runtime_binding(&self.device);
@@ -4376,6 +4424,13 @@ impl AgentManagerApp {
             },
         );
         self.add_wide(availability.reason().as_bytes(), Tone::Muted);
+        // WHY the chat tab names the binding itself: the Models tab's provider
+        // selection is an install-route choice, and without this line a reader
+        // connects the two and concludes the selected provider answers chat.
+        self.add_wide(
+            b"This chat is answered by the device's generative-text model. The Models tab's provider selection arms the install route only.",
+            Tone::Muted,
+        );
 
         self.begin_card(b"Conversation storage", Tone::Plain);
         self.add_chip(

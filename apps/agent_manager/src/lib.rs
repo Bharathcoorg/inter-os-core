@@ -1284,7 +1284,15 @@ pub fn provider_by_id(id: &str) -> Option<&'static dyn Provider> {
 pub const MODEL_DIRECTORY: &str = "/system/models";
 
 /// The candidate model directories the platform probes.
-pub const MODEL_DIRECTORIES: &[&str] = &["/system/models", "/data/models"];
+///
+/// WHY /storage/models is walked too: the published catalogue binds some
+/// models' device paths to that tree (the embedding models and the drafter
+/// live at /storage/models/... in models/registry.json), and the platform's
+/// own importer accepts both namespaces. A probe that walked only the other
+/// two would keep the weights chips ABSENT beside registry rows saying
+/// INSTALLED -- the app contradicting the device it measures.
+pub const MODEL_DIRECTORIES: &[&str] =
+    &["/system/models", "/data/models", "/storage/models"];
 
 /// How many directories the probe walks.
 ///
@@ -1363,6 +1371,15 @@ pub enum WeightClass {
 pub fn weight_class_of(name: &[u8]) -> WeightClass {
     if contains_ci(name, b"embed") {
         WeightClass::Embedding
+    } else if contains_ci(name, b"drafter") || contains_ci(name, b"mtp") {
+        // WHY a drafter is never "generative weights": the catalogue's own
+        // rule is that an MTP drafter proposes tokens for a target to verify
+        // and must never be presented as a standalone model. Its file names
+        // (gemma-4-e2b-mtp-drafter.gguf, mtp-gemma-4-E2B-it.gguf) carry
+        // "gemma", so the generative test below would claim the device holds
+        // generative weights when all it holds is an auxiliary module no
+        // generative slot can run.
+        WeightClass::Unknown
     } else if contains_ci(name, b"gemma")
         || contains_ci(name, b"gen-")
         || contains_ci(name, b"gguf")
@@ -1386,7 +1403,7 @@ pub enum WeightState {
     Present,
     /// The listing answered and this class was not among it.
     Absent,
-    /// Neither model directory is on the device at all.
+    /// None of the model directories is on the device at all.
     NoDirectory,
     /// The listing was refused, or this app holds no read capability.
     NotRead,
@@ -6734,6 +6751,23 @@ mod tests {
     }
 
     #[test]
+    fn a_drafter_file_never_claims_generative_weights() {
+        // WHY: the catalogue's own rule is that the MTP drafter must never be
+        // presented as a standalone model, yet its file name carries "gemma",
+        // so the generative name test would report generative weights present
+        // when the device holds only an auxiliary module no generative slot
+        // can run. The real file names are the depot's.
+        assert_eq!(
+            weight_class_of(b"mtp-gemma-4-E2B-it"),
+            WeightClass::Unknown
+        );
+        assert_eq!(
+            weight_class_of(b"gemma-4-e2b-mtp-drafter.gguf"),
+            WeightClass::Unknown
+        );
+    }
+
+    #[test]
     fn a_single_embedding_file_cannot_report_generative_weights() {
         // WHY: before the class rule, `embedding_gemma2.gguf` set both flags, so
         // the day the embedding weights landed the screen also claimed the
@@ -6760,6 +6794,10 @@ mod tests {
         // The screen names the directories the probe actually walks, so the
         // count and the listing cannot disagree again.
         assert!(MODEL_DIRECTORIES.contains(&"/data/models"));
+        // WHY /storage/models is in the table: the published catalogue binds
+        // the embedding models and the drafter to that tree, and a probe that
+        // skipped it would contradict registry rows saying INSTALLED here.
+        assert!(MODEL_DIRECTORIES.contains(&"/storage/models"));
     }
 
     #[test]
