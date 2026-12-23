@@ -958,8 +958,17 @@ impl DexPackage {
                             pc += 4;
                         }
                         0x01 | 0x04 | 0x07 | 0x0A..=0x12 | 0x1D | 0x1E | 0x21 | 0x27
-                        | 0x7B..=0x8F | 0xB0..=0xCF => {
-                            // format 10x/11x/11n/12x (2 bytes)
+                        | 0x7B..=0xCF => {
+                            // format 10x/11x/11n/12x (2 bytes).
+                            // WHY the whole 0x7B..=0xCF span: unary converts
+                            // (0x7B..=0x8F), register-register binary arithmetic
+                            // (0x90..=0xAF: add-int .. rem-double) and the /2addr
+                            // variants (0xB0..=0xCF) are all 12x/11x single-unit
+                            // instructions. The previous table covered the two
+                            // outer sub-ranges and left 0x90..=0xAF uncovered, so
+                            // the audit rejected every real DEX that contained a
+                            // plain arithmetic instruction -- which is virtually
+                            // every production classes.dex.
                             if pc + 2 > insns.len() {
                                 return Err(DexError::UnexpectedEof);
                             }
