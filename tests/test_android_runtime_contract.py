@@ -38,12 +38,18 @@ off-limits for new pins):
     bounded-emission ceiling itself is pinned below and in
     test_android_view_hierarchy_contract.py.
 
-FLAGGED, NOT REPOINTED: `OP_INT_TO_FLOAT` -- the removed Ring-0 dex.rs
-declared 0x84 while the live Ring-3 parser declares 0x82
-(crates/interos-android-format/src/dex.rs). The two implementations never
-agreed; adjudicating the correct DEX opcode value is outside this change's
-scope (the crate is read-only to it), so the assertion is dropped here and
-flagged for follow-up rather than re-pinned to an unreviewed value.
+ADJUDICATED (formerly FLAGGED, NOT REPOINTED): `OP_INT_TO_FLOAT` -- the
+removed Ring-0 dex.rs declared 0x84 while the live Ring-3 parser declares
+0x82 (crates/interos-android-format/src/dex.rs). The two implementations
+never agreed. Adjudicated against the Android DEX bytecode specification's
+"Summary of bytecode set" table, `7b..8f 12x` row (the companion document
+referenced by source.android.com/docs/core/runtime/dex-format):
+`81: int-to-long 82: int-to-float 83: int-to-double 84: long-to-int`. The
+live parser matches the spec for every value in 0x7B..=0x8F; the dead
+Ring-0 copy had swapped long-to-int and int-to-float (0x82/0x84) and
+misnamed 0x7D as neg-float (spec: neg-long), with neg-long/not-long/
+neg-double absent. The dead code is deleted, so no kernel change applies;
+the adjudicated values are re-pinned below now that they are reviewed.
 """
 
 from pathlib import Path
@@ -146,9 +152,13 @@ def test_android_dalvik_vm_static_fields_and_conversions():
     dex = read("crates/interos-android-format/src/dex.rs")
     assert "pub const OP_SGET: u8 = 0x60;" in dex
     assert "pub const OP_SPUT: u8 = 0x67;" in dex
-    # OP_INT_TO_FLOAT intentionally not pinned: the removed Ring-0 copy
-    # declared 0x84, the live parser declares 0x82 -- flagged for
-    # follow-up in the module docstring rather than re-pinned unreviewed.
+    # OP_INT_TO_FLOAT adjudicated (module docstring): the Android DEX
+    # bytecode spec's `7b..8f 12x` row says `82: int-to-float` and
+    # `84: long-to-int`; the dead Ring-0 copy had swapped the two names.
+    # Re-pinned now that the values are reviewed -- both directions of
+    # the swap are asserted so a re-shift cannot pass silently.
+    assert "pub const OP_INT_TO_FLOAT: u8 = 0x82;" in dex
+    assert "pub const OP_LONG_TO_INT: u8 = 0x84;" in dex
     assert "pub const OP_FLOAT_TO_INT: u8 = 0x87;" in dex
     assert "pub const OP_INT_TO_BYTE: u8 = 0x8D;" in dex
     assert "pub const OP_INT_TO_CHAR: u8 = 0x8E;" in dex

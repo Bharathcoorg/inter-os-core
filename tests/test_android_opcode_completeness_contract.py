@@ -21,14 +21,20 @@ crates/interos-acr/src/runtime.rs, which carries uncommitted
 work-in-progress changes and is therefore off-limits for new pins in this
 change; the interpreter is covered by that crate's own 293-test suite.
 
-Note on the opcode matrix (ACR-05 observation): the removed Ring-0 `dex.rs`
-and the live Ring-3 parser are independent declarations of the same matrix.
-Every constant pinned below matches in both; one constant did NOT
-(`OP_INT_TO_FLOAT`: the dead Ring-0 copy declared 0x84, the live parser
-declares 0x82 at crates/interos-android-format/src/dex.rs). The live value
-is deliberately not re-pinned here because adjudicating the correct DEX
-opcode value is outside this change's scope and the crate is read-only to
-it -- flagged for follow-up instead.
+Note on the opcode matrix (ACR-05 observation, adjudicated): the removed
+Ring-0 `dex.rs` and the live Ring-3 parser were independent declarations
+of the same matrix. Every constant pinned below matches in both; one
+constant did NOT (`OP_INT_TO_FLOAT`: the dead Ring-0 copy declared 0x84,
+the live parser declares 0x82 at crates/interos-android-format/src/dex.rs).
+Adjudicated against the Android DEX bytecode specification's "Summary of
+bytecode set" table, `7b..8f 12x` row (the companion document referenced
+by source.android.com/docs/core/runtime/dex-format): `82: int-to-float`,
+`84: long-to-int`. The live parser matches the spec for every value in
+0x7B..=0x8F; the dead copy had swapped the two names (and misnamed 0x7D
+as neg-float -- spec: neg-long). The dead copy is deleted, so nothing in
+the crate changes; the adjudicated values are re-pinned in
+test_android_runtime_contract.py's
+test_android_dalvik_vm_static_fields_and_conversions.
 """
 
 from pathlib import Path
