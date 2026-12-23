@@ -1409,6 +1409,35 @@ pub fn build_acr_child_component_frame(
     frame
 }
 
+/// Admission decision for the out-of-band "INST" install arm's IPC sender.
+///
+/// WHY only the kernel-direct sender class is admitted: the arm mutates
+/// device state -- it reads the kernel candidate store, digest-verifies the
+/// staged artifact, and registers the package with the kernel registry -- so
+/// it must authenticate its sender like every sibling arm. Its only
+/// legitimate sender is the kernel's serial APK_STAGE_COMMIT flow, which
+/// stages, digest-binds and claims the candidate for acrd, then delivers the
+/// message kernel-direct under TaskId(0) (`send_direct(TaskId(0), ...)` in
+/// kernel/src/serial.rs). A hostile APK child holds an object-scoped IpcSend
+/// capability to its parent acrd (kernel/src/task/user.rs,
+/// spawn_android_app_process), so without this check any task that can reach
+/// acrd's mailbox can drive the arm with a claimed candidate handle.
+///
+/// WHY the check is the raw sender id and not `task_identity_query` like the
+/// sibling arms: the identity syscall maps a target of 0 to the *caller*
+/// (kernel/src/syscall/mod.rs, sys_task_identity_query), so no userspace task
+/// can query TaskId(0)'s identity -- the kernel class is only expressible as
+/// the sender id itself. TaskId(0) is unforgeable from userspace: the send
+/// syscall stamps the sender from the scheduler's current task
+/// (kernel/src/syscall/mod.rs, sys_ipc_send), and spawned tasks draw ids from
+/// 1 up (kernel/src/task/mod.rs, TaskId::new); only the primordial kernel
+/// main thread runs as Task 0. The same kernel-sender convention already
+/// guards `receive_any` loops in this crate (keystored's `sender != 0` gate
+/// and aid's `sender_is_authorized`).
+pub(crate) fn inst_install_sender_admitted(sender: u64) -> bool {
+    sender == 0
+}
+
 /// Android Compatibility Runtime daemon execution path (`acrd`).
 ///
 /// Designated as userspace compatibility service coordinator.
@@ -1432,6 +1461,20 @@ pub fn run_acr() -> ! {
                     match msg_magic {
                         // "INST" (0x5453_4E49) Out-of-band candidate artifact installation request
                         0x5453_4E49 => {
+                            // Sender authentication (ACR-09 follow-up): this arm mutates
+                            // device state, so it authenticates its sender before any
+                            // candidate-store access, like every sibling arm. Only the
+                            // kernel's serial APK_STAGE_COMMIT provisioning flow is a
+                            // legitimate sender; it delivers kernel-direct under
+                            // TaskId(0). Everything else -- including a hostile APK
+                            // child, whose only IpcSend capability targets its parent
+                            // acrd -- is refused here, before the claimed candidate
+                            // handle is ever read. See
+                            // inst_install_sender_admitted for the identity model.
+                            if !inst_install_sender_admitted(sender) {
+                                let _ = std::log("[acrd] REJECT INST from unauthorized sender (kernel-direct provisioning only)");
+                                continue;
+                            }
                             let _ = std::log("[acrd] processing out-of-band candidate artifact installation request");
                             if len >= 48 {
                                 let candidate_handle = u32::from_le_bytes([rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7]]);
@@ -17576,6 +17619,105 @@ mod acr09_inline_install_removal_tests {
         assert!(
             production.contains("sender != self_id.parent_id"),
             "the child runtime's parent-acrd sender authentication must remain"
+        );
+    }
+}
+
+/// ACR-09 follow-up pin: the out-of-band "INST" install arm must authenticate
+/// its sender before it touches the kernel candidate store.
+///
+/// WHY this case exists in two halves: the admission decision itself is the
+/// extracted pure predicate `inst_install_sender_admitted`, so the host suite
+/// tests its policy directly -- a foreign sender is refused, the kernel-direct
+/// class proceeds. But the decision is only *consulted* inside `run_acr()`,
+/// an infinite `no_main` daemon loop that blocks on the kernel's IPC receive
+/// syscall and cannot be driven from a host test -- the same ceiling the
+/// `acr09_inline_install_removal_tests` pin documents -- so the wiring and
+/// its position (refusal before the first candidate-store read) are pinned
+/// from this file's own shipped source with `include_str!`.
+///
+/// WHY the scan stops at this module's declaration: the needles below appear
+/// in this module as string literals, so scanning the whole file would let
+/// the pin satisfy itself against its own bytes. Everything up to the module
+/// declaration is the production dispatch and its helpers.
+#[cfg(test)]
+mod inst_sender_authentication_tests {
+    /// The extracted admission decision: only the kernel-direct sender class
+    /// (TaskId(0), the id under which the serial APK_STAGE_COMMIT flow
+    /// delivers INST via `send_direct(TaskId(0), ...)`) is admitted; every
+    /// userspace task id is refused.
+    ///
+    /// WHAT IS COVERED: the policy -- foreign senders are refused, the
+    /// kernel class proceeds. WHAT IS NOT: that the daemon loop consults the
+    /// policy before candidate-store access; that is the source pin below,
+    /// because `run_acr()` cannot run on the host.
+    #[test]
+    fn only_the_kernel_direct_sender_class_is_admitted() {
+        // Negative: a foreign sender is refused. Spawned tasks draw ids from
+        // 1 up (kernel TaskId::new), and a hostile APK child's IpcSend
+        // capability targets its parent acrd under the child's own non-zero
+        // id, so every id a userspace sender can present is refused here.
+        for foreign in [1u64, 2, 17, 4096, u64::MAX] {
+            assert!(
+                !super::inst_install_sender_admitted(foreign),
+                "a foreign sender (task id {}) must be refused by the INST arm",
+                foreign
+            );
+        }
+        // Positive control: the kernel-direct class proceeds -- the serial
+        // APK_STAGE_COMMIT provisioning flow must remain admissible, or the
+        // QEMU ACR provisioning journey would break.
+        assert!(
+            super::inst_install_sender_admitted(0),
+            "the kernel-direct INST sender (TaskId(0)) must remain admissible"
+        );
+    }
+
+    /// The production INST arm consults the admission decision and refuses
+    /// foreign senders before any candidate-store access.
+    #[test]
+    fn the_production_inst_arm_refuses_before_candidate_store_access() {
+        let source = include_str!("lib.rs");
+        let (production, _) = source
+            .split_once("mod inst_sender_authentication_tests")
+            .expect("this pin module must exist in the file it pins");
+
+        // Isolate the INST arm: from its match head to the COMP arm that
+        // follows it. The predicate's own definition sits above the dispatch
+        // and is excluded by this window; this module's literals are excluded
+        // by the production split above.
+        let (_before, after_head) = production
+            .split_once("0x5453_4E49 => {")
+            .expect("the out-of-band INST install arm must exist");
+        let (inst_arm, _after) = after_head
+            .split_once("0x504D_4F43")
+            .expect("the COMP arm must follow the INST arm");
+
+        // The arm consults the tested admission predicate ...
+        let guard = inst_arm
+            .find("inst_install_sender_admitted(sender)")
+            .expect("the INST arm must consult inst_install_sender_admitted");
+        // ... and refuses a foreign sender ...
+        let reject = inst_arm
+            .find("REJECT INST from unauthorized sender")
+            .expect("the INST arm must log a refusal for an unauthorized sender");
+        // ... before the first candidate-store read, so a refused message can
+        // never make acrd read (or spend effort on) a claimed candidate.
+        let store = inst_arm
+            .find("candidate_artifact_read")
+            .expect("the INST arm must still read the kernel candidate store");
+        assert!(
+            guard < reject && reject < store,
+            "the INST arm's sender refusal must fire before any candidate-store access \
+             (guard at {guard}, refusal at {reject}, first store read at {store})"
+        );
+
+        // Positive control: the arm is not gutted by the check -- the
+        // kernel-admissible path still reads the store and still answers with
+        // the INST response frame.
+        assert!(
+            inst_arm.contains("0x5453_4E49u32.to_le_bytes()"),
+            "the INST arm's success response must remain"
         );
     }
 }
