@@ -3557,6 +3557,276 @@ fn split_java_string(s: &str, regex: &str, limit: i32) -> Vec<String> {
     parts
 }
 
+/// The bounded subset of Java's `String.format` conversion grammar this
+/// runtime implements -- and the exact ceiling of what it refuses.
+///
+/// WHAT IS SUPPORTED (only this):
+/// - conversions `s`, `d`, `b`, `c`, `n`, and `%%`;
+/// - flags `-` (left-justify), `+` and ` ` (integer sign), `0` (integer
+///   zero-pad, ignored when `-` is present, as on Android);
+/// - width: decimal digits up to [`JAVA_FORMAT_MAX_FIELD`];
+/// - precision: `.` decimal digits up to [`JAVA_FORMAT_MAX_FIELD`]; for `s`
+///   it truncates by Unicode scalar value (never splitting a surrogate
+///   pair), for `d` it is the minimum digit count;
+/// - the `String.format(Locale, String, Object[])` overload: the locale is
+///   accepted and changes no supported output, because grouping separators
+///   and decimal separators only matter to conversions this runtime refuses.
+///
+/// WHAT FAILS CLOSED (`UnsupportedFrameworkApi`, never silent wrong output):
+/// - every other conversion (`x`, `X`, `o`, `e`, `f`, `g`, `a`, `h`, the
+///   `%t...` date/time forms, and the uppercase `B`/`C`/`S` aliases);
+/// - positional (`%1$s`) and relative (`%<`) argument indexes and `*`
+///   width/precision taken from arguments;
+/// - the `,`, `(`, `#` flags;
+/// - `0`, `+`, ` ` on non-integer conversions, precision on `b`/`c`, any
+///   flag/width/precision on `n` and `%%`;
+/// - width or precision above [`JAVA_FORMAT_MAX_FIELD`] -- the bounded
+///   model refuses to allocate an unbounded field;
+/// - argument-count mismatches and argument type mismatches: the runtime
+///   does not model `java.util.MissingFormatArgumentException` /
+///   `IllegalFormatConversionException`, so a mismatch is refused rather
+///   than raised as an exception class it cannot faithfully model.
+const JAVA_FORMAT_MAX_FIELD: usize = 4096;
+
+/// One parsed `%...` conversion of a Java format string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JavaFormatSpec {
+    /// The conversion character: `s`, `d`, `b`, `c`, `n`, or `%`.
+    conversion: char,
+    /// The `-` flag: left-justify with spaces.
+    left_justify: bool,
+    /// The `+` flag: always show an integer's sign.
+    plus_sign: bool,
+    /// The ` ` flag: show a space for a positive integer.
+    space_sign: bool,
+    /// The `0` flag: zero-pad an integer field.
+    zero_pad: bool,
+    /// Minimum field width.
+    width: Option<usize>,
+    /// Precision: truncation length for `s`, minimum digit count for `d`.
+    precision: Option<usize>,
+}
+
+/// Parses the conversion that begins at the byte `start` of `fmt` (just
+/// past a `%`), returning the spec and the byte index just past the
+/// conversion character.
+///
+/// WHY a plain `Err(())`: every rejection means "outside the supported
+/// subset", and the single honest answer to that is the caller's
+/// `UnsupportedFrameworkApi`. The parser never guesses a meaning for a
+/// conversion it does not implement.
+fn parse_java_format_spec(fmt: &str, start: usize) -> Result<(JavaFormatSpec, usize), ()> {
+    let bytes = fmt.as_bytes();
+    let mut i = start;
+    let mut left_justify = false;
+    let mut plus_sign = false;
+    let mut space_sign = false;
+    let mut zero_pad = false;
+    // Flags: Java accepts any order and a repeat is harmless. The grouping
+    // (`,`), parentheses (`(`), and alternate-form (`#`) flags only mean
+    // something to locales and conversions this runtime refuses, and `$`
+    // / `<` are the positional argument indexes, also refused.
+    loop {
+        if i >= bytes.len() {
+            return Err(());
+        }
+        match bytes[i] {
+            b'-' if !left_justify => {
+                left_justify = true;
+                i += 1;
+            }
+            b'+' if !plus_sign => {
+                plus_sign = true;
+                i += 1;
+            }
+            b' ' if !space_sign => {
+                space_sign = true;
+                i += 1;
+            }
+            b'0' if !zero_pad => {
+                zero_pad = true;
+                i += 1;
+            }
+            b',' | b'(' | b'#' | b'$' | b'<' => return Err(()),
+            _ => break,
+        }
+    }
+    if i < bytes.len() && bytes[i] == b'*' {
+        return Err(());
+    }
+    let mut width: Option<usize> = None;
+    if i < bytes.len() && bytes[i].is_ascii_digit() {
+        let mut w = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            w = w
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((bytes[i] - b'0') as usize))
+                .ok_or(())?;
+            if w > JAVA_FORMAT_MAX_FIELD {
+                return Err(());
+            }
+            i += 1;
+        }
+        width = Some(w);
+    }
+    let mut precision: Option<usize> = None;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        if i >= bytes.len() || bytes[i] == b'*' {
+            return Err(());
+        }
+        let mut p = 0usize;
+        let mut any_digit = false;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            any_digit = true;
+            p = p
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((bytes[i] - b'0') as usize))
+                .ok_or(())?;
+            if p > JAVA_FORMAT_MAX_FIELD {
+                return Err(());
+            }
+            i += 1;
+        }
+        if !any_digit {
+            return Err(());
+        }
+        precision = Some(p);
+    }
+    if i >= bytes.len() {
+        return Err(());
+    }
+    let conversion = match bytes[i] {
+        b's' | b'd' | b'b' | b'c' | b'n' | b'%' => bytes[i] as char,
+        _ => return Err(()),
+    };
+    i += 1;
+    // Per-conversion validation: a decoration Java would reject, or one
+    // this runtime cannot pin down, is refused rather than silently
+    // ignored.
+    match conversion {
+        'd' => {}
+        's' => {
+            if zero_pad || plus_sign || space_sign {
+                return Err(());
+            }
+        }
+        'b' | 'c' => {
+            if zero_pad || plus_sign || space_sign || precision.is_some() {
+                return Err(());
+            }
+        }
+        'n' | '%' => {
+            if left_justify
+                || plus_sign
+                || space_sign
+                || zero_pad
+                || width.is_some()
+                || precision.is_some()
+            {
+                return Err(());
+            }
+        }
+        _ => return Err(()),
+    }
+    Ok((
+        JavaFormatSpec {
+            conversion,
+            left_justify,
+            plus_sign,
+            space_sign,
+            zero_pad,
+            width,
+            precision,
+        },
+        i,
+    ))
+}
+
+/// Formats one `%d` field: sign, precision-padded digits, zero-pad, and
+/// width, in Java's order -- the sign leftmost, zeros between the sign and
+/// the digits, spaces for plain width padding.
+fn java_format_integer_field(value: i64, spec: &JavaFormatSpec) -> String {
+    let negative = value < 0;
+    // i128 so that i64::MIN's magnitude does not overflow the negation.
+    let magnitude = (value as i128).unsigned_abs();
+    let mut digits = alloc::format!("{}", magnitude);
+    if let Some(p) = spec.precision {
+        while digits.len() < p {
+            digits.insert(0, '0');
+        }
+    }
+    let sign: &str = if negative {
+        "-"
+    } else if spec.plus_sign {
+        "+"
+    } else if spec.space_sign {
+        " "
+    } else {
+        ""
+    };
+    let body_len = sign.len() + digits.len();
+    let width = spec.width.unwrap_or(0);
+    let mut out = String::with_capacity(width.max(body_len));
+    if spec.zero_pad && !spec.left_justify && body_len < width {
+        out.push_str(sign);
+        for _ in body_len..width {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else if spec.left_justify && body_len < width {
+        out.push_str(sign);
+        out.push_str(&digits);
+        for _ in body_len..width {
+            out.push(' ');
+        }
+    } else if body_len < width {
+        for _ in body_len..width {
+            out.push(' ');
+        }
+        out.push_str(sign);
+        out.push_str(&digits);
+    } else {
+        out.push_str(sign);
+        out.push_str(&digits);
+    }
+    out
+}
+
+/// Truncates a `%s` argument to its precision, by Unicode scalar value:
+/// the cut never lands inside a surrogate pair.
+fn java_format_truncate_to_precision(text: &str, precision: Option<usize>) -> String {
+    match precision {
+        Some(p) if text.chars().count() > p => text.chars().take(p).collect(),
+        _ => String::from(text),
+    }
+}
+
+/// Applies Java's string-conversion width padding: spaces only, on the
+/// left unless the `-` flag left-justifies. (The `0` flag is refused for
+/// non-integer conversions by the parser.)
+fn java_format_pad_string_field(text: &str, spec: &JavaFormatSpec) -> String {
+    let text_len = text.chars().count();
+    let width = spec.width.unwrap_or(0);
+    if text_len >= width {
+        return String::from(text);
+    }
+    let pad = width - text_len;
+    let mut out = String::with_capacity(width);
+    if spec.left_justify {
+        out.push_str(text);
+        for _ in 0..pad {
+            out.push(' ');
+        }
+    } else {
+        for _ in 0..pad {
+            out.push(' ');
+        }
+        out.push_str(text);
+    }
+    out
+}
+
 const REGEX_FLAG_CASE_INSENSITIVE: i32 = 2;
 const REGEX_FLAG_MULTILINE: i32 = 8;
 const REGEX_FLAG_DOTALL: i32 = 32;
@@ -4829,6 +5099,29 @@ impl DalvikVmState {
             dispatched += 1;
         }
         Ok(dispatched)
+    }
+
+    /// Runs a guest `Runnable.run()` immediately, with the Runnable as the
+    /// call's receiver (p0).
+    ///
+    /// WHY this exists next to `pump_looper`: the pump is the deferred path;
+    /// `Activity.runOnUiThread` on the main thread is the immediate path and
+    /// must run the same guest code now. The receiver is passed as an
+    /// explicit parameter register, so the new frame's p0 holds the Runnable
+    /// even when the caller's registers are reset for the frame. A Runnable
+    /// whose `run()` the VM cannot resolve fails closed instead of reporting
+    /// a callback that never ran.
+    fn execute_runnable_now(&mut self, dex: &DexPackage, runnable_id: u32) -> Result<(), DalvikVmError> {
+        let cls = self.get_object(runnable_id)?.class_descriptor.clone();
+        let has_run = dex
+            .methods
+            .iter()
+            .any(|m| m.class_name == cls && m.method_name == "run");
+        if !has_run {
+            return Err(DalvikVmError::MethodNotFound);
+        }
+        self.invoke_method_with_host_and_args(dex, &cls, "run", None, &[runnable_id])?;
+        Ok(())
     }
 
     /// Records the permissions the APK audit granted this application.
@@ -11304,6 +11597,60 @@ impl DalvikVmState {
         }
     }
 
+    /// Closes a receiver reached through `Closeable`, `AutoCloseable`,
+    /// `InputStream`, `OutputStream`, `Reader`, or `Writer`.
+    ///
+    /// WHY the payload is consulted before anything is closed: the declared
+    /// type of an interface call says the receiver is closable, not what
+    /// closing it means. The receiver's payload is matched against the
+    /// VM-managed streams first, and the close is then delegated to the
+    /// receiver's own concrete class arm, so the two paths cannot drift and
+    /// repeated close stays the no-op each concrete arm already is. A
+    /// receiver whose payload or class the runtime does not model -- an
+    /// uninitialized object, a guest class without a modeled stream -- fails
+    /// closed: the runtime never reports a close it did not perform.
+    fn close_stream_receiver(&mut self, dex: &DexPackage, receiver_id: u32) -> Result<(), DalvikVmError> {
+        let closable = match self.get_object(receiver_id) {
+            Ok(obj) => matches!(
+                obj.payload,
+                ObjectPayload::FileInputStream { .. }
+                    | ObjectPayload::FileOutputStream { .. }
+                    | ObjectPayload::ByteArrayInputStream { .. }
+                    | ObjectPayload::ByteArrayOutputStream { .. }
+                    | ObjectPayload::InputStreamReader { .. }
+                    | ObjectPayload::BufferedReader { .. }
+                    | ObjectPayload::StringReader { .. }
+                    | ObjectPayload::StringWriter { .. }
+                    | ObjectPayload::PrintWriter { .. }
+                    | ObjectPayload::Cursor { .. }
+                    | ObjectPayload::SqliteDatabase(_)
+            ),
+            Err(_) => false,
+        };
+        if !closable {
+            return Err(DalvikVmError::UnsupportedFrameworkApi);
+        }
+        let descriptor = self.get_object(receiver_id)?.class_descriptor.clone();
+        let concrete: &str = match descriptor.as_str() {
+            "Ljava/io/FileInputStream;" => "java/io/FileInputStream",
+            "Ljava/io/FileOutputStream;" => "java/io/FileOutputStream",
+            "Ljava/io/ByteArrayInputStream;" => "java/io/ByteArrayInputStream",
+            "Ljava/io/ByteArrayOutputStream;" => "java/io/ByteArrayOutputStream",
+            "Ljava/io/StringReader;" => "java/io/StringReader",
+            "Ljava/io/InputStreamReader;" => "java/io/InputStreamReader",
+            "Ljava/io/FileReader;" => "java/io/FileReader",
+            "Ljava/io/BufferedReader;" => "java/io/BufferedReader",
+            "Ljava/io/StringWriter;" => "java/io/StringWriter",
+            "Ljava/io/PrintWriter;" => "java/io/PrintWriter",
+            "Landroid/database/Cursor;" => "android/database/Cursor",
+            "Landroid/database/MatrixCursor;" => "android/database/MatrixCursor",
+            "Landroid/database/sqlite/SQLiteDatabase;" => "android/database/sqlite/SQLiteDatabase",
+            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+        };
+        self.dispatch_framework_method_inner(dex, concrete, "close", &[0], &[receiver_id], None)
+            .map(|_| ())
+    }
+
     /// Flushes a `PrintWriter`'s buffered text into its wrapped `Writer` or `OutputStream` (if any).
     fn flush_print_writer_buffer(&mut self, receiver_id: u32) -> Result<(), DalvikVmError> {
         let (writer_id, data) = match &mut self.get_object_mut(receiver_id)?.payload {
@@ -14510,6 +14857,201 @@ impl DalvikVmState {
         }
     }
 
+    /// Implements `String.format(String, Object[])` and its
+    /// `String.format(Locale, String, Object[])` overload.
+    ///
+    /// WHY the payload decides each argument's text: an `Object[]` element
+    /// is a VM object id, and only the object's own payload and class
+    /// descriptor say what Java's formatter would have printed. Strings and
+    /// StringBuilders emit their text; boxed `Integer`/`Long`/`Byte`/`Short`
+    /// emit their decimal; a boxed `Character` emits its character; a boxed
+    /// `Boolean` keeps its value under `%b` (and every other non-null object
+    /// is `"true"` under `%b`, exactly as Java's formatter does); `0` is
+    /// Java's null. Everything else -- boxed floats (Java's
+    /// `Float`/`Double.toString` algorithm is not this runtime's), guest
+    /// objects (their `toString` would be a nested guest call this slice
+    /// does not perform), raw scalars -- fails closed rather than printing
+    /// a plausible lie.
+    fn format_java_string_args(
+        &mut self,
+        dex: &DexPackage,
+        arg_registers: &[usize],
+        arg_values: &[u32],
+    ) -> Result<String, DalvikVmError> {
+        // The Locale overload: a Locale object in the first slot shifts the
+        // format and the argument array by one. The locale cannot change
+        // any supported output -- grouping and decimal separators only
+        // matter to conversions this runtime refuses -- so it is accepted.
+        let first_is_locale = arg_values.first().copied().unwrap_or(0) != 0
+            && self
+                .get_object(arg_values[0])
+                .map(|o| matches!(o.payload, ObjectPayload::Locale { .. }))
+                .unwrap_or(false);
+        let fmt_idx = usize::from(first_is_locale);
+        let fmt_arg = arg_values.get(fmt_idx).copied().unwrap_or(0);
+        let fmt_shadow = arg_registers
+            .get(fmt_idx)
+            .and_then(|&r| self.string_registers.get(r))
+            .and_then(|s| s.as_deref());
+        let fmt_is_null = fmt_arg == 0 && fmt_shadow.is_none();
+        let format = match self.resolve_string_arg(dex, fmt_arg, fmt_shadow) {
+            Some(f) => f,
+            // Java raises a NullPointerException for a null format.
+            None if fmt_is_null => {
+                return Err(self.throw_npe(Some("Null format in String.format")));
+            }
+            None => return Err(DalvikVmError::UnsupportedFrameworkApi),
+        };
+        let args_arg = arg_values.get(fmt_idx + 1).copied().unwrap_or(0);
+        if args_arg == 0 {
+            // Java raises a NullPointerException for a null argument array.
+            return Err(self.throw_npe(Some("Null argument array in String.format")));
+        }
+        let elements: Vec<u32> = self
+            .get_object(args_arg)
+            .map_err(|_| DalvikVmError::UnsupportedFrameworkApi)?
+            .array_elements
+            .clone()
+            .ok_or(DalvikVmError::UnsupportedFrameworkApi)?;
+
+        let bytes = format.as_bytes();
+        let mut out = String::new();
+        let mut byte_i = 0usize;
+        let mut next_arg = 0usize;
+        while byte_i < bytes.len() {
+            // Every byte_i here is a char boundary: literal chars advance
+            // by their UTF-8 length and conversions by the parser's end.
+            let ch = match format[byte_i..].chars().next() {
+                Some(c) => c,
+                None => break,
+            };
+            if ch != '%' {
+                out.push(ch);
+                byte_i += ch.len_utf8();
+                continue;
+            }
+            let (spec, end) =
+                parse_java_format_spec(&format, byte_i + 1).map_err(|_| DalvikVmError::UnsupportedFrameworkApi)?;
+            match spec.conversion {
+                '%' => out.push('%'),
+                // Android's line separator is "\n".
+                'n' => out.push('\n'),
+                conversion => {
+                    let element = *elements
+                        .get(next_arg)
+                        .ok_or(DalvikVmError::UnsupportedFrameworkApi)?;
+                    next_arg += 1;
+                    let field = self.format_one_conversion_arg(conversion, &spec, element)?;
+                    out.push_str(&field);
+                }
+            }
+            byte_i = end;
+        }
+        Ok(out)
+    }
+
+    /// Resolves one `Object[]` element to the text a conversion emits, or
+    /// fails closed when the runtime cannot know what Java would print.
+    fn format_one_conversion_arg(
+        &self,
+        conversion: char,
+        spec: &JavaFormatSpec,
+        element: u32,
+    ) -> Result<String, DalvikVmError> {
+        // A zero element is Java's null reference.
+        if element == 0 {
+            return match conversion {
+                's' => Ok(String::from("null")),
+                'b' => Ok(String::from("false")),
+                // %d/%c of null: Java's formatter raises a NullPointerException;
+                // this runtime refuses instead of modelling that exception.
+                _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+            };
+        }
+        let obj = self
+            .get_object(element)
+            .map_err(|_| DalvikVmError::UnsupportedFrameworkApi)?;
+        let descriptor = obj.class_descriptor.as_str();
+        match conversion {
+            's' => {
+                let text = match &obj.payload {
+                    ObjectPayload::String(s) | ObjectPayload::StringBuilder(s) => s.clone(),
+                    ObjectPayload::BoxedBoolean(b) if descriptor == "Ljava/lang/Boolean;" => {
+                        if *b {
+                            String::from("true")
+                        } else {
+                            String::from("false")
+                        }
+                    }
+                    ObjectPayload::BoxedInteger(v)
+                        if matches!(descriptor, "Ljava/lang/Integer;" | "Ljava/lang/Byte;" | "Ljava/lang/Short;") =>
+                    {
+                        alloc::format!("{}", v)
+                    }
+                    ObjectPayload::BoxedInteger(v) if descriptor == "Ljava/lang/Character;" => {
+                        // Java's Character.toString(): the character itself.
+                        match char::from_u32(*v as u32) {
+                            Some(c) => alloc::format!("{}", c),
+                            // A surrogate code unit is not a String this
+                            // runtime can hold; refuse rather than corrupt.
+                            None => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                        }
+                    }
+                    ObjectPayload::BoxedLong(v) if descriptor == "Ljava/lang/Long;" => {
+                        alloc::format!("{}", v)
+                    }
+                    // BoxedFloat/BoxedDouble: Java's Float/Double.toString
+                    // (shortest round-trip digits with E-notation
+                    // thresholds) differs from Rust's Display; refusing is
+                    // the honest answer.
+                    _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                };
+                Ok(java_format_pad_string_field(
+                    &java_format_truncate_to_precision(&text, spec.precision),
+                    spec,
+                ))
+            }
+            'd' => {
+                let value: i64 = match &obj.payload {
+                    ObjectPayload::BoxedInteger(v)
+                        if matches!(descriptor, "Ljava/lang/Integer;" | "Ljava/lang/Byte;" | "Ljava/lang/Short;") =>
+                    {
+                        *v as i64
+                    }
+                    ObjectPayload::BoxedLong(v) if descriptor == "Ljava/lang/Long;" => *v,
+                    _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                };
+                Ok(java_format_integer_field(value, spec))
+            }
+            'b' => {
+                // Java: a Boolean argument emits its own value; every other
+                // non-null argument emits "true" -- the formatter never
+                // inspects the object beyond that.
+                let text = match &obj.payload {
+                    ObjectPayload::BoxedBoolean(b) if descriptor == "Ljava/lang/Boolean;" => {
+                        if *b {
+                            String::from("true")
+                        } else {
+                            String::from("false")
+                        }
+                    }
+                    _ => String::from("true"),
+                };
+                Ok(java_format_pad_string_field(&text, spec))
+            }
+            'c' => {
+                let ch = match &obj.payload {
+                    ObjectPayload::BoxedInteger(v) if descriptor == "Ljava/lang/Character;" => {
+                        char::from_u32(*v as u32).ok_or(DalvikVmError::UnsupportedFrameworkApi)?
+                    }
+                    _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                };
+                Ok(java_format_pad_string_field(&alloc::format!("{}", ch), spec))
+            }
+            _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+        }
+    }
+
     pub fn dispatch_framework_method(
         &mut self,
         dex: &DexPackage,
@@ -15282,6 +15824,19 @@ impl DalvikVmState {
                         self.last_return_string = Some(s);
                         Ok(new_id)
                     }
+                    // String.format is a static call: the first argument is
+                    // the format (or the Locale of the Locale overload) and
+                    // the second is the boxed Object[] varargs. The supported
+                    // conversion subset and the exact refusal ceiling are
+                    // documented on JAVA_FORMAT_MAX_FIELD; anything outside
+                    // fails closed here rather than printing wrong text.
+                    "format" => {
+                        let s = self.format_java_string_args(dex, arg_registers, arg_values)?;
+                        let new_id = self.allocate_string(&s)?;
+                        self.last_return_value = new_id;
+                        self.last_return_string = Some(s);
+                        Ok(new_id)
+                    }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
@@ -15825,6 +16380,18 @@ impl DalvikVmState {
                         self.last_return_value = res;
                         self.last_return_string = None;
                         Ok(res)
+                    }
+                    // Java's Integer.toHexString(int): the value's unsigned
+                    // 32-bit representation in lowercase base 16, no prefix
+                    // and no sign -- a negative value formats as its
+                    // two's-complement bits (toHexString(-1) == "ffffffff").
+                    "toHexString" => {
+                        let v = arg_values.first().copied().unwrap_or(0) as u32;
+                        let s = alloc::format!("{:x}", v);
+                        let id = self.allocate_string(&s)?;
+                        self.last_return_value = id;
+                        self.last_return_string = Some(s);
+                        Ok(id)
                     }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
@@ -24034,6 +24601,40 @@ impl DalvikVmState {
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
+            // WHY these abstract and interface close targets answer here: a
+            // guest call through an interface or abstract type -- the
+            // try-with-resources shape `InputStream.close()`, or
+            // `Closeable.close()` on a variable typed as the interface --
+            // carries the declared type as its method reference, not the
+            // receiver's concrete class. The arm resolves the receiver's own
+            // payload and performs the close its concrete class's arm
+            // performs; a receiver the runtime does not model fails closed
+            // rather than claiming a close it did not perform.
+            "java/io/Closeable"
+            | "java/lang/AutoCloseable"
+            | "java/io/InputStream"
+            | "java/io/OutputStream"
+            | "java/io/Reader"
+            | "java/io/Writer" => {
+                let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                match method_name {
+                    "close" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Closeable.close")));
+                        }
+                        self.close_stream_receiver(dex, receiver_id)?;
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    // flush() is a separate API surface: the concrete
+                    // Writer/OutputStream arms answer it only on their own
+                    // classes, and an interface-typed flush here would claim
+                    // the same work without resolving the receiver's
+                    // concrete semantics. It fails closed.
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
             "android/app/Notification$Builder"
             | "androidx/core/app/NotificationCompat$Builder" => {
                 let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
@@ -32097,6 +32698,7 @@ impl DalvikVmState {
                         | "onDestroy"
                         | "finish"
                         | "isFinishing"
+                        | "runOnUiThread"
                 ) =>
             {
                 match method_name {
@@ -32162,6 +32764,47 @@ impl DalvikVmState {
                         self.last_return_value = res;
                         self.last_return_string = None;
                         Ok(res)
+                    }
+                    "runOnUiThread" => {
+                        // WHY the thread check is the whole method: Android's
+                        // Activity.runOnUiThread runs the Runnable immediately
+                        // when the caller is already on the UI thread and
+                        // otherwise posts it to the main looper. This VM's
+                        // main thread is thread 1 -- the thread the main
+                        // Looper is bound to and guest lifecycle code runs
+                        // on -- so the same distinction is available here
+                        // honestly. The posted Runnable is executed by the
+                        // next `pump_looper`, which is the only scheduler
+                        // this VM has for the main queue.
+                        let runnable_id = arg_values.get(1).copied().unwrap_or(0);
+                        if runnable_id == 0 {
+                            return Err(self.throw_npe(Some("Null Runnable in Activity.runOnUiThread")));
+                        }
+                        if self.current_thread_id == 1 {
+                            self.execute_runnable_now(dex, runnable_id)?;
+                        } else {
+                            let accepted = self.main_looper.queue.enqueue_message(crate::looper::Message {
+                                what: 0,
+                                arg1: 0,
+                                arg2: 0,
+                                obj_id: runnable_id,
+                                target_handler_id: 0,
+                                when_ticks: self.now_ticks,
+                            });
+                            if !accepted {
+                                // The bounded queue refused the message and
+                                // runOnUiThread returns void: the only honest
+                                // signal left is a fault. Returning silently
+                                // would claim a post that never happened.
+                                return Err(self.throw_exception(
+                                    "Ljava/lang/IllegalStateException;",
+                                    Some("Main looper message queue is full"),
+                                ));
+                            }
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
                     }
                     _ => unreachable!(),
                 }
@@ -43328,6 +43971,473 @@ empty=\n";
             ),
             Err(DalvikVmError::InvalidBytecode)
         );
+    }
+
+    // ---- Tier-2 ACR slice: Integer.toHexString, String.format,
+    //      Closeable/InputStream close, Activity.runOnUiThread -----------
+    //
+    // The five highest-frequency missing APIs from the harsh audit's fossify
+    // evidence. Each supported API gets a known-answer test; each refused
+    // surface gets a test pinning the `UnsupportedFrameworkApi` refusal, so
+    // no half-supported API can silently produce wrong output.
+
+    /// Allocates a boxed value object carrying the payload the matching
+    /// `valueOf` produces, for `String.format` argument fixtures.
+    fn boxed_arg(vm: &mut DalvikVmState, descriptor: &str, payload: ObjectPayload) -> u32 {
+        let id = vm.allocate_object(descriptor).unwrap();
+        if let Ok(obj) = vm.get_object_mut(id) {
+            obj.payload = payload;
+        }
+        id
+    }
+
+    /// Dispatches `String.format(fmt, args...)` and returns the formatted
+    /// text, or the error the runtime refused with.
+    fn string_format_call(
+        vm: &mut DalvikVmState,
+        dex: &DexPackage,
+        fmt: &str,
+        args: &[u32],
+    ) -> Result<String, DalvikVmError> {
+        let fmt_id = vm.allocate_string(fmt).unwrap();
+        let arr = vm.allocate_array("[Ljava/lang/Object;", args.len()).unwrap();
+        if let Ok(obj) = vm.get_object_mut(arr) {
+            let mut elems: Vec<u32> = Vec::new();
+            elems.extend_from_slice(args);
+            obj.array_elements = Some(elems);
+        }
+        let id = vm.dispatch_framework_method(&dex, "java/lang/String", "format", &[0, 1], &[fmt_id, arr])?;
+        vm.get_string_payload(id).ok_or(DalvikVmError::InvalidBytecode)
+    }
+
+    #[test]
+    fn integer_to_hex_string_formats_the_unsigned_32_bit_value() {
+        // WHAT THIS IS FOR: Java's Integer.toHexString(int) renders the
+        // value's unsigned 32-bit representation in lowercase base 16 --
+        // zero as "0", 255 as "ff", and a negative value as its
+        // two's-complement bits (-1 as "ffffffff"). The audit counted 66
+        // call sites in the real fossify APK; these are the KATs, including
+        // the negative and zero edges.
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        let to_hex = |vm: &mut DalvikVmState, value: i32| -> String {
+            let id = vm
+                .dispatch_framework_method(&dex, "java/lang/Integer", "toHexString", &[0], &[value as u32])
+                .unwrap();
+            vm.get_string_payload(id).expect("toHexString must return a String")
+        };
+
+        assert_eq!(to_hex(&mut vm, 0), "0");
+        assert_eq!(to_hex(&mut vm, 10), "a");
+        assert_eq!(to_hex(&mut vm, 255), "ff");
+        assert_eq!(to_hex(&mut vm, 4096), "1000");
+        assert_eq!(to_hex(&mut vm, i32::MAX), "7fffffff");
+        assert_eq!(to_hex(&mut vm, -1), "ffffffff");
+        assert_eq!(to_hex(&mut vm, i32::MIN), "80000000");
+        assert_eq!(to_hex(&mut vm, -255), "ffffff01");
+    }
+
+    #[test]
+    fn string_format_supported_conversions_match_java_kats() {
+        // WHAT THIS IS FOR: String.format has 55 call sites in the real
+        // fossify APK and no arm existed at all -- the "format" arms the
+        // audit saw belong to DateFormat/DecimalFormat/SimpleDateFormat.
+        // This pins the supported subset: %s %d %b %c %n %%, width,
+        // precision, the sign and justify flags, zero padding, and the
+        // Locale overload.
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        let hello = vm.allocate_string("hello").unwrap();
+        let world = vm.allocate_string("world").unwrap();
+        // %s of Strings, in order; a null argument is Java's "null".
+        assert_eq!(string_format_call(&mut vm, &dex, "%s: %s", &[hello, world]).as_deref(), Ok("hello: world"));
+        assert_eq!(string_format_call(&mut vm, &dex, "[%s]", &[0]).as_deref(), Ok("[null]"));
+        // %s of a StringBuilder emits its text.
+        let sb = boxed_arg(&mut vm, "Ljava/lang/StringBuilder;", ObjectPayload::StringBuilder(String::from("sb")));
+        assert_eq!(string_format_call(&mut vm, &dex, "%s", &[sb]).as_deref(), Ok("sb"));
+        // %d of boxed integers, including negatives and a long beyond i32.
+        let n42 = boxed_arg(&mut vm, "Ljava/lang/Integer;", ObjectPayload::BoxedInteger(42));
+        let nneg = boxed_arg(&mut vm, "Ljava/lang/Integer;", ObjectPayload::BoxedInteger(-7));
+        let nlong = boxed_arg(&mut vm, "Ljava/lang/Long;", ObjectPayload::BoxedLong(-1234567890123));
+        assert_eq!(string_format_call(&mut vm, &dex, "%d", &[n42]).as_deref(), Ok("42"));
+        assert_eq!(string_format_call(&mut vm, &dex, "%d", &[nneg]).as_deref(), Ok("-7"));
+        assert_eq!(string_format_call(&mut vm, &dex, "%d", &[nlong]).as_deref(), Ok("-1234567890123"));
+        // %b: a Boolean keeps its value, every other non-null is "true",
+        // null is "false" -- exactly Java's formatter contract.
+        let btrue = boxed_arg(&mut vm, "Ljava/lang/Boolean;", ObjectPayload::BoxedBoolean(true));
+        let bfalse = boxed_arg(&mut vm, "Ljava/lang/Boolean;", ObjectPayload::BoxedBoolean(false));
+        assert_eq!(
+            string_format_call(&mut vm, &dex, "%b %b %b %b", &[btrue, bfalse, hello, 0]).as_deref(),
+            Ok("true false true false")
+        );
+        // %c of a boxed Character is the character itself.
+        let ch_a = boxed_arg(&mut vm, "Ljava/lang/Character;", ObjectPayload::BoxedInteger('A' as i32));
+        assert_eq!(string_format_call(&mut vm, &dex, "%c", &[ch_a]).as_deref(), Ok("A"));
+        // %n is Android's "\n"; %% is a literal percent.
+        assert_eq!(string_format_call(&mut vm, &dex, "a%n b%%", &[]).as_deref(), Ok("a\n b%"));
+        // Width: right-justified by default, left with '-', spaces only.
+        assert_eq!(
+            string_format_call(&mut vm, &dex, "|%-6s|%6s|", &[hello, hello]).as_deref(),
+            Ok("|hello | hello|")
+        );
+        // Precision on %s truncates; on %d it is the minimum digit count.
+        let abcdef = vm.allocate_string("abcdef").unwrap();
+        assert_eq!(string_format_call(&mut vm, &dex, "%.3s", &[abcdef]).as_deref(), Ok("abc"));
+        assert_eq!(string_format_call(&mut vm, &dex, "%05d", &[n42]).as_deref(), Ok("00042"));
+        let n7 = boxed_arg(&mut vm, "Ljava/lang/Integer;", ObjectPayload::BoxedInteger(7));
+        assert_eq!(string_format_call(&mut vm, &dex, "%02d", &[n7]).as_deref(), Ok("07"));
+        assert_eq!(string_format_call(&mut vm, &dex, "%.5d", &[n42]).as_deref(), Ok("00042"));
+        // Sign flags: '+' always, ' ' for a positive, '-' wins over '+'.
+        assert_eq!(string_format_call(&mut vm, &dex, "%+d", &[n42]).as_deref(), Ok("+42"));
+        assert_eq!(string_format_call(&mut vm, &dex, "% d", &[n42]).as_deref(), Ok(" 42"));
+        assert_eq!(string_format_call(&mut vm, &dex, "%+d", &[nneg]).as_deref(), Ok("-7"));
+        // Width with precision: digits pad to the precision first, then the
+        // field pads to the width (zeros with '0', spaces otherwise).
+        assert_eq!(string_format_call(&mut vm, &dex, "%8.3d", &[n42]).as_deref(), Ok("     042"));
+        assert_eq!(string_format_call(&mut vm, &dex, "%08.3d", &[n42]).as_deref(), Ok("00000042"));
+        assert_eq!(string_format_call(&mut vm, &dex, "%-8.3d", &[n42]).as_deref(), Ok("042     "));
+        // Zero padding keeps the sign leftmost.
+        assert_eq!(string_format_call(&mut vm, &dex, "%08d", &[nneg]).as_deref(), Ok("-0000007"));
+        // The Locale overload: the locale changes no supported output, so
+        // the same KAT holds under it.
+        let locale = vm.allocate_object("Ljava/util/Locale;").unwrap();
+        if let Ok(obj) = vm.get_object_mut(locale) {
+            obj.payload = ObjectPayload::Locale {
+                language: String::from("de"),
+                country: String::from("DE"),
+                variant: String::new(),
+            };
+        }
+        let fmt_id = vm.allocate_string("%d/%s").unwrap();
+        let arr = vm.allocate_array("[Ljava/lang/Object;", 2).unwrap();
+        if let Ok(obj) = vm.get_object_mut(arr) {
+            let mut elems: Vec<u32> = Vec::new();
+            elems.extend_from_slice(&[n42, hello]);
+            obj.array_elements = Some(elems);
+        }
+        let id = vm
+            .dispatch_framework_method(&dex, "java/lang/String", "format", &[0, 1, 2], &[locale, fmt_id, arr])
+            .unwrap();
+        assert_eq!(vm.get_string_payload(id).as_deref(), Some("42/hello"));
+    }
+
+    #[test]
+    fn string_format_refuses_conversions_and_arguments_it_cannot_honestly_format() {
+        // WHAT THIS IS FOR: the fail-closed ceiling of String.format. Every
+        // refusal below is `UnsupportedFrameworkApi` -- the runtime never
+        // prints a plausible lie for a conversion, flag, or argument type it
+        // does not model.
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        let n42 = boxed_arg(&mut vm, "Ljava/lang/Integer;", ObjectPayload::BoxedInteger(42));
+        let ntext = vm.allocate_string("text").unwrap();
+        let btrue = boxed_arg(&mut vm, "Ljava/lang/Boolean;", ObjectPayload::BoxedBoolean(true));
+        let dbl = boxed_arg(&mut vm, "Ljava/lang/Double;", ObjectPayload::BoxedDouble(3.14f64.to_bits()));
+
+        // Float conversions are not modeled: Java's %f rounding and decimal
+        // separator are not Rust's Display, so %.2f is refused.
+        assert_eq!(string_format_call(&mut vm, &dex, "%.2f", &[dbl]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        // Hex/octal/exponent/date conversions and the uppercase aliases.
+        assert_eq!(string_format_call(&mut vm, &dex, "%x", &[n42]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        assert_eq!(string_format_call(&mut vm, &dex, "%o", &[n42]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        assert_eq!(string_format_call(&mut vm, &dex, "%e", &[dbl]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        assert_eq!(string_format_call(&mut vm, &dex, "%S", &[ntext]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        // Positional and relative argument indexes, and '*' width.
+        assert_eq!(string_format_call(&mut vm, &dex, "%1$s", &[ntext]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        assert_eq!(string_format_call(&mut vm, &dex, "%<s", &[ntext]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        // The grouping/parens/alternate-form flags.
+        assert_eq!(string_format_call(&mut vm, &dex, "%,d", &[n42]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        // Decorations Java would reject or this runtime cannot pin: '0' on
+        // %s, precision on %b, width on %n.
+        assert_eq!(string_format_call(&mut vm, &dex, "%05s", &[ntext]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        assert_eq!(string_format_call(&mut vm, &dex, "%.2b", &[btrue]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        assert_eq!(string_format_call(&mut vm, &dex, "%5n", &[]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        // A width beyond the bounded field limit.
+        assert_eq!(string_format_call(&mut vm, &dex, "%5000d", &[n42]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        // Argument-count mismatch: more conversions than arguments.
+        assert_eq!(string_format_call(&mut vm, &dex, "%d", &[]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        // Type mismatches: %s of a float, %d of a String, %d of null, and a
+        // raw scalar where Java would have a boxed object.
+        assert_eq!(string_format_call(&mut vm, &dex, "%s", &[dbl]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        assert_eq!(string_format_call(&mut vm, &dex, "%d", &[ntext]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        assert_eq!(string_format_call(&mut vm, &dex, "%d", &[0]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        assert_eq!(
+            string_format_call(&mut vm, &dex, "%d", &[999_999]),
+            Err(DalvikVmError::UnsupportedFrameworkApi)
+        );
+        // A null argument array is Java's NullPointerException, not a
+        // refusal. (A null *format* is not pinned here: the crate's
+        // string-resolution seam -- `resolve_string_arg` -- answers a zero
+        // register from the DEX string pool before any arm sees it, so the
+        // format slot's null case belongs to that seam, not to this API.)
+        let fmt_id = vm.allocate_string("%s").unwrap();
+        let null_args = vm.dispatch_framework_method(&dex, "java/lang/String", "format", &[0, 1], &[fmt_id, 0]);
+        assert!(matches!(
+            null_args,
+            Err(DalvikVmError::UnhandledException(id))
+                if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"
+        ));
+    }
+
+    #[test]
+    fn closeable_close_is_idempotent_and_resolves_through_interface_types() {
+        // WHAT THIS IS FOR: the audit counted 75 Closeable.close and 62
+        // InputStream.close call sites -- the try-with-resources shape whose
+        // method reference carries the interface or abstract type, not the
+        // receiver's concrete class. The interface-typed close must perform
+        // the concrete stream's own close (a well-behaved stream never
+        // throws, repeated close is a no-op) and must mark the VM's stream
+        // state closed.
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        // ByteArrayOutputStream: close through the concrete class, then
+        // twice more through the interface and abstract types.
+        let baos = vm.allocate_object("Ljava/io/ByteArrayOutputStream;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/ByteArrayOutputStream;", "<init>", &[0], &[baos]).unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/ByteArrayOutputStream;", "write", &[0, 1], &[baos, b'x' as u32])
+            .unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Ljava/io/ByteArrayOutputStream;", "close", &[0], &[baos]).unwrap(),
+            0
+        );
+        for iface in ["java/io/Closeable", "java/lang/AutoCloseable", "java/io/OutputStream"] {
+            assert_eq!(
+                vm.dispatch_framework_method(&dex, iface, "close", &[0], &[baos]).unwrap(),
+                0,
+                "repeated close through {iface} must be a no-op"
+            );
+        }
+        let closed = matches!(
+            vm.get_object(baos).unwrap().payload,
+            ObjectPayload::ByteArrayOutputStream { closed: true, .. }
+        );
+        assert!(closed, "the interface close must mark the VM stream closed");
+        // The closed state is the concrete one: a write after close reports
+        // the stream closed, exactly as the concrete arm's contract is.
+        let write_after =
+            vm.dispatch_framework_method(&dex, "Ljava/io/ByteArrayOutputStream;", "write", &[0, 1], &[baos, b'y' as u32]);
+        assert!(matches!(
+            write_after,
+            Err(DalvikVmError::UnhandledException(id))
+                if vm.describe_exception(id).unwrap().0 == "Ljava/io/IOException;"
+        ));
+
+        // ByteArrayInputStream through Closeable and InputStream.
+        let bais = vm.allocate_object("Ljava/io/ByteArrayInputStream;").unwrap();
+        if let Ok(obj) = vm.get_object_mut(bais) {
+            obj.payload = ObjectPayload::ByteArrayInputStream {
+                data: vec![1, 2, 3],
+                offset: 0,
+                closed: false,
+            };
+        }
+        for iface in ["java/io/Closeable", "java/io/InputStream"] {
+            assert_eq!(vm.dispatch_framework_method(&dex, iface, "close", &[0], &[bais]).unwrap(), 0);
+        }
+        assert!(matches!(
+            vm.get_object(bais).unwrap().payload,
+            ObjectPayload::ByteArrayInputStream { closed: true, .. }
+        ));
+
+        // StringWriter through Writer and StringReader through Reader.
+        let sw = vm.allocate_object("Ljava/io/StringWriter;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringWriter;", "<init>", &[0], &[sw]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "java/io/Writer", "close", &[0], &[sw]).unwrap(), 0);
+        assert!(matches!(
+            vm.get_object(sw).unwrap().payload,
+            ObjectPayload::StringWriter { closed: true, .. }
+        ));
+        let sr = vm.allocate_object("Ljava/io/StringReader;").unwrap();
+        if let Ok(obj) = vm.get_object_mut(sr) {
+            obj.payload = ObjectPayload::StringReader {
+                data: String::from("hi"),
+                offset: 0,
+                closed: false,
+            };
+        }
+        assert_eq!(vm.dispatch_framework_method(&dex, "java/io/Reader", "close", &[0], &[sr]).unwrap(), 0);
+        assert!(matches!(
+            vm.get_object(sr).unwrap().payload,
+            ObjectPayload::StringReader { closed: true, .. }
+        ));
+
+        // PrintWriter through Closeable: close flushes the buffered text
+        // into the wrapped StringWriter, then marks closed; a second close
+        // changes nothing.
+        let sw2 = vm.allocate_object("Ljava/io/StringWriter;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringWriter;", "<init>", &[0], &[sw2]).unwrap();
+        let pw = vm.allocate_object("Ljava/io/PrintWriter;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/PrintWriter;", "<init>", &[0, 1, 2], &[pw, sw2, 0]).unwrap();
+        let text = vm.allocate_string("num=").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/PrintWriter;", "print", &[0, 1], &[pw, text]).unwrap();
+        assert_eq!(vm.dispatch_framework_method(&dex, "java/io/Closeable", "close", &[0], &[pw]).unwrap(), 0);
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringWriter;", "toString", &[0], &[sw2]).unwrap();
+        assert_eq!(vm.last_return_string.as_deref(), Some("num="));
+        // The second close is the no-op the JVM contract requires.
+        assert_eq!(vm.dispatch_framework_method(&dex, "java/io/Closeable", "close", &[0], &[pw]).unwrap(), 0);
+        vm.dispatch_framework_method(&dex, "Ljava/io/StringWriter;", "toString", &[0], &[sw2]).unwrap();
+        assert_eq!(vm.last_return_string.as_deref(), Some("num="));
+    }
+
+    #[test]
+    fn closeable_close_refuses_a_receiver_it_does_not_model_and_a_null_receiver() {
+        // WHAT THIS IS FOR: the interface-typed close must not claim work it
+        // did not perform. A receiver the runtime does not model as a stream
+        // fails closed; a null receiver is Java's NullPointerException; and
+        // flush() through the interface is outside this slice.
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        let foo = vm.allocate_object("Lcom/example/Foo;").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "java/io/Closeable", "close", &[0], &[foo]),
+            Err(DalvikVmError::UnsupportedFrameworkApi),
+            "a guest object the runtime does not model as a stream must fail closed"
+        );
+        let null_err = vm.dispatch_framework_method(&dex, "java/io/Closeable", "close", &[0], &[0]);
+        assert!(matches!(
+            null_err,
+            Err(DalvikVmError::UnhandledException(id))
+                if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"
+        ));
+        let baos = vm.allocate_object("Ljava/io/ByteArrayOutputStream;").unwrap();
+        vm.dispatch_framework_method(&dex, "Ljava/io/ByteArrayOutputStream;", "<init>", &[0], &[baos]).unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "java/io/Closeable", "flush", &[0], &[baos]),
+            Err(DalvikVmError::UnsupportedFrameworkApi),
+            "interface-typed flush is outside this slice and must fail closed"
+        );
+    }
+
+    #[test]
+    fn runOnUiThread_runs_immediately_on_the_main_thread() {
+        // WHAT THIS IS FOR: Android's Activity.runOnUiThread runs the
+        // Runnable immediately when the caller is already on the UI thread.
+        // This VM's main thread is thread 1, where guest lifecycle code
+        // runs, so the immediate path must execute the Runnable's own
+        // bytecode now and queue nothing.
+        let dex_bytes = create_test_dex("Lorg/interos/MyRunnable;", "run", "ran");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+        assert_eq!(vm.current_thread_id, 1, "the VM starts on the main thread");
+
+        let activity = vm.allocate_object("Landroid/app/Activity;").unwrap();
+        let runnable = vm.allocate_object("Lorg/interos/MyRunnable;").unwrap();
+        let before = vm.instructions_executed;
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "runOnUiThread", &[0, 1], &[activity, runnable])
+                .unwrap(),
+            0
+        );
+        assert!(
+            vm.instructions_executed > before,
+            "the Runnable's own bytecode must have executed during the call"
+        );
+        assert!(vm.main_looper.queue.is_empty(), "the immediate path must not queue anything");
+    }
+
+    #[test]
+    fn runOnUiThread_posts_to_the_main_looper_from_a_background_thread() {
+        // WHAT THIS IS FOR: from a background thread, runOnUiThread must
+        // post the Runnable to the main looper's queue -- never run it on
+        // the wrong thread -- and the next pump must execute it. This is
+        // the honest ceiling: the queue plus the VM's own pump is the only
+        // main-thread scheduler this runtime has.
+        let dex_bytes = create_test_dex("Lorg/interos/MyRunnable;", "run", "ran");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+        vm.current_thread_id = 2;
+
+        let activity = vm.allocate_object("Landroid/app/Activity;").unwrap();
+        let runnable = vm.allocate_object("Lorg/interos/MyRunnable;").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "runOnUiThread", &[0, 1], &[activity, runnable])
+                .unwrap(),
+            0
+        );
+        assert_eq!(vm.main_looper.queue.len(), 1, "the Runnable must be queued, not run on the wrong thread");
+        let between = vm.instructions_executed;
+        assert_eq!(vm.instructions_executed, between, "nothing may execute before the pump");
+        assert_eq!(vm.pump_looper(&dex).unwrap(), 1, "the posted message must be dispatched");
+        assert!(
+            vm.instructions_executed > between,
+            "the queued Runnable's bytecode must have executed during the pump"
+        );
+        assert!(vm.main_looper.queue.is_empty(), "pumping must drain the queue");
+    }
+
+    #[test]
+    fn runOnUiThread_refuses_a_null_runnable_and_a_full_queue() {
+        // WHAT THIS IS FOR: a null Runnable is Java's NullPointerException;
+        // and when the bounded main queue refuses the message, the void
+        // return has no honest channel left, so the post faults with an
+        // IllegalStateException instead of silently claiming a delivery.
+        let dex_bytes = create_test_dex("Lorg/interos/MyRunnable;", "run", "ran");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        let activity = vm.allocate_object("Landroid/app/Activity;").unwrap();
+        let null_err =
+            vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "runOnUiThread", &[0, 1], &[activity, 0]);
+        assert!(matches!(
+            null_err,
+            Err(DalvikVmError::UnhandledException(id))
+                if vm.describe_exception(id).unwrap().0 == "Ljava/lang/NullPointerException;"
+        ));
+
+        // Fill the bounded queue from the main thread's own queue, then post
+        // from a background thread.
+        for i in 0..crate::looper::MAX_PENDING_MESSAGES {
+            assert!(vm.main_looper.queue.enqueue_message(crate::looper::Message {
+                what: i as u32,
+                arg1: 0,
+                arg2: 0,
+                obj_id: 0,
+                target_handler_id: 0,
+                when_ticks: 0,
+            }));
+        }
+        vm.current_thread_id = 2;
+        let runnable = vm.allocate_object("Lorg/interos/MyRunnable;").unwrap();
+        let full_err =
+            vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "runOnUiThread", &[0, 1], &[activity, runnable]);
+        assert!(matches!(
+            full_err,
+            Err(DalvikVmError::UnhandledException(id))
+                if vm.describe_exception(id).unwrap().0 == "Ljava/lang/IllegalStateException;"
+        ));
+        assert_eq!(
+            vm.main_looper.queue.len(),
+            crate::looper::MAX_PENDING_MESSAGES,
+            "the refused post must not have displaced or dropped a queued message"
+        );
+    }
+
+    #[test]
+    fn runOnUiThread_refuses_a_runnable_whose_run_the_vm_cannot_resolve() {
+        // WHAT THIS IS FOR: the immediate path must not report a callback
+        // that never ran. A Runnable whose class defines no resolvable
+        // run() fails closed.
+        let dex_bytes = create_test_dex("Lorg/interos/MyRunnable;", "run", "ran");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+
+        let activity = vm.allocate_object("Landroid/app/Activity;").unwrap();
+        let ghost = vm.allocate_object("Lorg/interos/Ghost;").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/app/Activity;", "runOnUiThread", &[0, 1], &[activity, ghost]),
+            Err(DalvikVmError::MethodNotFound)
+        );
+        assert!(vm.main_looper.queue.is_empty(), "the refused call must not queue anything");
     }
 }
 
