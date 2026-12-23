@@ -46,6 +46,19 @@ $StaticFlags = @(
     # unusable one: measured on a real boot, opt-level 3 alone took a full frame from
     # 121.8s to 99.7s. It does not change behaviour, and the ET_EXEC and fixed-address
     # requirements below are still asserted after every build.
+    #
+    # WHY the codegen flags stop at opt-level=3: the `cargo rustc --bin <bin> --` args
+    # below reach ONLY the selected bin target's rustc invocation, never library
+    # dependency units. Guest hot code that lives in a path-dependency lib (e.g.
+    # interos-android-format's DexPackage::parse: a 6.3 MB DEX, ~93 ms host-side,
+    # >1278 s guest in the fossify journey) compiles under the dev profile's codegen
+    # settings no matter what this list carries — the launcher's opt-level win above
+    # works precisely because its hot code is in the BIN crate itself. A whole-graph
+    # codegen change needs RUSTFLAGS around the cargo invocations or a workspace
+    # [profile.dev] change, and any such experiment must verify which builder produced
+    # the binaries: when this script fails, interos.py silently falls back to the
+    # baseline-flag manifest builder (measured: a flag experiment measured the
+    # fallback, not the treatment).
     "-C", "opt-level=3"
 )
 $UserTargetDir = Join-Path $WorkspaceRoot "target\x86_64-unknown-none\debug"
