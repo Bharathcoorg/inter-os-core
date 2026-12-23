@@ -171,6 +171,16 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
     // persist can never clobber a restored blob.
     package::install();
     package::boot_selftest();
+    // 2c-2. Durable publisher trust (Step 5a): restore the owner-installed
+    // trust roots (journal kind 3, TRS1) and the revocation list (kind 2,
+    // RVK1) BEFORE the registry/lifecycle pass below, so no registry,
+    // lifecycle or launch surface observes a trust state that is not yet
+    // final — the x86/AArch64 boot order invariant. A restored Active record
+    // whose root the owner installed is launchable again after a reboot; a
+    // vanished root makes packages untrusted, never trusted. Runs after the
+    // parser self-test on purpose: that self-test's first case proves the
+    // fail-closed default against a pristine (empty) store.
+    package::restore_trust_state();
     package::restore_durable_state();
     package::lifecycle::boot_selftest();
     package::boot_store_roundtrip_selftest();

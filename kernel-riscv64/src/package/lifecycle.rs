@@ -31,18 +31,15 @@
 //!
 //! ## WHAT IS DEFERRED (and why that is honest, not broken)
 //!
-//! * **Durable trust/CRL persistence.** The publisher trust store is the
-//!   in-memory one from Step 3: empty at boot, roots live for one boot, and an
-//!   empty store trusts nobody. Consequence: after a reboot, *updates* to
-//!   already-installed packages are refused until the owner re-installs the
-//!   publisher root, and the Step 5 launch path re-verifies at launch, so
-//!   restored Active records are **unlaunchable** after a reboot until the
-//!   owner re-installs the root (launch-time re-verification consults the
-//!   trust store, and an empty store trusts nobody). That is the fail-safe
-//!   direction: a root that vanished makes packages untrusted and unlaunchable,
-//!   never trusted. Launch works within a single boot (install -> launch ->
-//!   uninstall, as the launch self-test proves). The journalled trust roots
-//!   and CRL (x86 kinds 2/3) arrive with that persistence step.
+//! * **Durable trust/CRL persistence: LANDED (Step 5a).** The publisher trust
+//!   roots and the revocation list are journalled (kinds 3/2, `TRS1`/`RVK1`,
+//!   see [`super::rapp`]) and restored at boot by
+//!   [`crate::package::restore_trust_state`] **before** this module's
+//!   self-test, so a restored Active record is launchable again after a reboot
+//!   when the owner's root survived, and a vanished root makes packages
+//!   untrusted — never trusted (the fail-safe direction). The durability proof
+//!   below (cases 8-10) exercises that path against the real journal and
+//!   leaves the device state-neutral.
 //! * **v3/v4 dependency and intent decoding.** The signed section is validated
 //!   structurally by the parser but not decoded, so the registry records no
 //!   dependency policy and uninstall does not check dependents (x86's
@@ -486,6 +483,96 @@ const SELFTEST_FOREIGN_PKG: &str = "org.interos.selftest.foreign";
 /// self-test's (0x5E/0x5F in `rapp::boot_selftest`), so the two self-tests
 /// cannot interfere through the trust store.
 const SELFTEST_SEED: u8 = 0x61;
+/// The durability proof's fixed publisher seed. WHY a distinct seed from
+/// [`SELFTEST_SEED`]: the lifecycle cases' root is RAM-only and withdrawn in
+/// memory before the durability proof runs, while the proof installs its root
+/// through the journalled path and must leave no durable trace. Two fixed keys
+/// keep the two proofs independent, and the self-test's final trust-image
+/// restore wipes both keys' durable traces (and the in-memory withdrawal) — so
+/// neither key is ever left trusted, or revoked, on the device. A durable
+/// revocation of [`SELFTEST_SEED`] would poison the lifecycle cases' own grant
+/// on every later boot, because revocation wins over a granted root at restore
+/// time too; the ordering (withdraw before the proof, restore after it) exists
+/// precisely because an owner trust verb commits the whole in-memory CRL and
+/// would otherwise make the RAM-only withdrawal durable — a leak observed and
+/// fixed during the AArch64 step's two-boot verification, mirrored here.
+const DURABILITY_SEED: u8 = 0x62;
+/// The publisher identity recorded with the durability proof's root.
+const DURABILITY_PUBLISHER: &str = "durability-selftest-publisher";
+
+/// Reads the newest kind-3 (trust roots) and kind-2 (CRL) images for the
+/// snapshot/restore that makes the durability proof state-neutral on a device
+/// that already holds trust state. `pub(crate)`: the Step 5 launch self-test
+/// (`super::launch`) runs the same snapshot/restore discipline over its own
+/// RAM-only trust grant, so a later owner trust verb can never commit the
+/// launch self-test's withdrawn test root as durable device state (the leak
+/// this pairing closes, observed during this step's two-boot verification).
+pub(crate) fn snapshot_trust_images() -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    fn load(kind: u8) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; super::PACKAGE_RECORD_CAPACITY];
+        match persistent::load_latest_kind(&mut buf, kind) {
+            Ok(Some((_generation, len))) => Some(buf[..len].to_vec()),
+            _ => None,
+        }
+    }
+    (
+        load(rapp::JOURNAL_KIND_PUBLISHER_TRUST),
+        load(rapp::JOURNAL_KIND_PUBLISHER_CRL),
+    )
+}
+
+/// Re-commits the pre-self-test trust/CRL images (or clean empty images when
+/// the device shipped without them) and re-restores the in-memory trust store
+/// from them, so durable and in-memory state agree with the device as this boot
+/// found it. WHY re-commit and not "leave it": the journal only appends
+/// generations; the only way to un-write the durability proof's root and
+/// revocation is to publish the images that replace them — and the re-committed
+/// images must be the *pre-test* ones, because a durable revocation left on the
+/// device would win over every later grant of the same key (revocation always
+/// wins), poisoning the fixed test seeds on every subsequent boot.
+/// `pub(crate)`: the Step 5 launch self-test (`super::launch`) re-commits the
+/// pre-test images over its own RAM-only grant/withdrawal pair, so the store an
+/// owner trust verb later commits holds exactly the device's genuine trust
+/// state. See [`snapshot_trust_images`] for the leak this closes.
+pub(crate) fn restore_trust_images(previous_trust: Option<&[u8]>, previous_crl: Option<&[u8]>) {
+    use rapp::TrustRestoreStatus;
+    let trust_image: Vec<u8> = match previous_trust {
+        Some(bytes) => bytes.to_vec(),
+        None => rapp::PublisherTrustStore::empty_trust_image(),
+    };
+    let crl_image: Vec<u8> = match previous_crl {
+        Some(bytes) => bytes.to_vec(),
+        None => rapp::PublisherTrustStore::empty_crl_image(),
+    };
+    let mut committed = true;
+    if persistent::commit_kind(&trust_image, rapp::JOURNAL_KIND_PUBLISHER_TRUST).is_err() {
+        crate::println!(
+            "[WARN] package lifecycle selftest: the pre-self-test trust image could not be re-committed; the device keeps the self-test's final trust image."
+        );
+        committed = false;
+    }
+    if persistent::commit_kind(&crl_image, rapp::JOURNAL_KIND_PUBLISHER_CRL).is_err() {
+        crate::println!(
+            "[WARN] package lifecycle selftest: the pre-self-test CRL image could not be re-committed; the device keeps the self-test's final CRL image."
+        );
+        committed = false;
+    }
+    if committed {
+        let trust_status = rapp::PACKAGE_TRUST.lock().restore_trust_roots();
+        let crl_status = rapp::PACKAGE_TRUST.lock().restore_crl();
+        if trust_status != TrustRestoreStatus::Restored || crl_status != TrustRestoreStatus::Restored
+        {
+            // The re-committed images decode as Restored (an empty image is a
+            // well-formed image); anything else here means the journal did not
+            // serve what was just committed.
+            crate::println!(
+                "[WARN] package lifecycle selftest: the trust restore after image replacement reported {:?}/{:?}.",
+                trust_status,
+                crl_status
+            );
+        }
+    }
+}
 
 /// Reads the newest kind-1 image for the snapshot/restore that makes this
 /// self-test state-neutral on a device that already holds registry state.
@@ -558,14 +645,23 @@ pub(crate) fn restore_registry_image(previous: Option<&[u8]>, label: &str) {
 /// * a replayed older version is refused by the anti-rollback floor;
 /// * a tampered package is refused on the digest and a correctly signed
 ///   wrong-arch package by the device gate — both before any durable write;
+/// * the durable trust path (Step 5a): a publisher root installed through the
+///   journalled `trust_key` survives a simulated re-restore from kind 3; a
+///   durable revocation survives the re-restore and wins over the restored
+///   root; a corrupt kind-3 image latches a fresh trust restore fail-closed
+///   (CorruptRecord, empty trust, durable mutations refused);
 /// * the device is left exactly as this boot found it: the pre-self-test
 ///   registry image is re-committed and the in-memory registry re-restored
-///   from it, the blob store's content is unchanged by the put/remove pair,
-///   and the self-test trust root is withdrawn (revoked) for the rest of the
-///   boot.
+///   from it, the pre-self-test trust/CRL images are re-committed and the
+///   in-memory trust store re-restored from them, the blob store's content is
+///   unchanged by the put/remove pair, and the self-test trust root is
+///   withdrawn (revoked in memory) for the rest of the boot.
 ///
-/// WHAT IT DELIBERATELY DOES NOT DO: it installs no durable trust root, and
-/// it never leaves a self-test record, floor or payload on the device.
+/// WHAT IT DELIBERATELY DOES NOT DO: it never leaves a self-test record,
+/// floor, payload, trust root or revocation on the device — the durability
+/// proof's durable root and revocation are wiped by the pre-test trust/CRL
+/// image restore, so no fixed test seed is ever trusted or revoked across
+/// reboots.
 pub fn boot_selftest() {
     crate::println!("--- [Testing RISC-V package lifecycle: capability-41 install/uninstall/list] ---");
 
@@ -632,6 +728,10 @@ pub fn boot_selftest() {
     // Snapshot the durable registry image so the whole self-test can run
     // against the real journal and still leave the device as found.
     let previous_image = snapshot_registry_image();
+    // Snapshot the durable trust images (kind 3 roots, kind 2 CRL) for the same
+    // reason: the durability proof below commits both, and the device must be
+    // left with the trust state this boot found.
+    let (previous_trust, previous_crl) = snapshot_trust_images();
 
     // The owner-installed trust root for the self-test publisher (in memory,
     // this boot only; withdrawn at the end).
@@ -815,11 +915,168 @@ pub fn boot_selftest() {
 
     // Withdraw the self-test trust root: the key is revoked for the rest of
     // this boot (revocation always wins over a granted root), so no later
-    // boot-stage code can install a package with it.
+    // boot-stage code can install a package with it. WHY the in-memory
+    // transition and not the journalled `revoke_key`, and WHY the withdrawal
+    // runs BEFORE the durability proof below: the owner-facing trust verbs
+    // commit the WHOLE in-memory revocation list, so a RAM-only revocation
+    // left in the store would be committed by the next owner verb and become
+    // durable — and a durable revocation of the fixed test seed would refuse
+    // the lifecycle cases' own grant on every subsequent boot (revocation wins
+    // over a granted root at restore time too). The image restore at the end
+    // of the proof below wipes this withdrawal from memory and disk, so the
+    // device is left with the trust state this boot found and no later
+    // commit can carry the test seed. The durability proof's own revocation
+    // (case 9, a different key) is wiped by the same restore.
     withdraw_selftest_root(pub_key);
     crate::println!(
         "[OK] package lifecycle: the self-test trust root is withdrawn for the rest of this boot (RAM-only; a reboot withdraws it regardless)."
     );
+
+    // Cases 8-10: the durable trust proof (Step 5a). The proof needs a
+    // readable trust media and a working journal; a device whose trust image
+    // latched at boot cannot prove durability against it, and must not try —
+    // the same rule as the registry latch above.
+    if rapp::PACKAGE_TRUST.lock().is_media_unreadable() {
+        crate::println!(
+            "[WARN] package lifecycle: the trust image on this device is unreadable (latched at boot); the trust durability cases are skipped and no trust image is touched."
+        );
+    } else {
+        // Case 8: the durable trust-root installation. The owner-facing
+        // `trust_key` commits the root on kind 3 and rolls the record back if
+        // the journal refuses the commit; a fresh store restoring the committed
+        // image — the simulated re-restore a reboot performs — must see the
+        // root trusted with its recorded publisher identity. WHY a separate
+        // key from the lifecycle cases' root: that root is RAM-only and its
+        // withdrawal is wiped by the image restore below, while this proof
+        // commits durably; two fixed keys keep the two proofs independent, and
+        // the final image restore below wipes this one's durable trace.
+        let durability_secret = [DURABILITY_SEED; 32];
+        let durability_key = crate::crypto::ed25519_public_key(&durability_secret);
+        match rapp::PACKAGE_TRUST
+            .lock()
+            .trust_key(durability_key, DURABILITY_PUBLISHER)
+        {
+            Ok(()) => {
+                let mut scratch = rapp::PublisherTrustStore::new();
+                match scratch.restore_trust_roots() {
+                    rapp::TrustRestoreStatus::Restored
+                        if scratch.is_key_trusted(&durability_key)
+                            && scratch.trusted_publisher(&durability_key)
+                                == Some(DURABILITY_PUBLISHER) =>
+                    {
+                        crate::println!(
+                            "[TEST] package trust durability: the journalled publisher trust root survives a simulated re-restore from journal kind {} (publisher={} key={} trusted).",
+                            rapp::JOURNAL_KIND_PUBLISHER_TRUST,
+                            DURABILITY_PUBLISHER,
+                            rapp::publisher_fingerprint(&durability_key)
+                        );
+                    }
+                    rapp::TrustRestoreStatus::Restored => crate::println!(
+                        "[WARN] package trust durability: the re-restored trust store does not report the committed root as trusted with its recorded identity."
+                    ),
+                    status => crate::println!(
+                        "[WARN] package trust durability: the re-restore of the committed kind-{} image reported {:?}; the durability proof cannot run.",
+                        rapp::JOURNAL_KIND_PUBLISHER_TRUST,
+                        status
+                    ),
+                }
+            }
+            Err(err) => crate::println!(
+                "[WARN] package trust durability: the journalled trust-root installation was refused ({}); the durability cases cannot run.",
+                err
+            ),
+        }
+
+        // Case 9: the durable revocation. `revoke_key` commits the CRL on
+        // kind 2; a fresh store restoring both committed images must report
+        // the key revoked and NOT trusted — the revocation surviving the
+        // re-restore and winning over the restored root, which is the whole
+        // point of a durable CRL.
+        match rapp::PACKAGE_TRUST.lock().revoke_key(
+            &durability_key,
+            rapp::RevocationReason::MaliciousBehavior,
+            0,
+            "lifecycle-selftest",
+        ) {
+            Ok(()) => {
+                let mut scratch = rapp::PublisherTrustStore::new();
+                let trust_status = scratch.restore_trust_roots();
+                let crl_status = scratch.restore_crl();
+                if trust_status == rapp::TrustRestoreStatus::Restored
+                    && crl_status == rapp::TrustRestoreStatus::Restored
+                    && scratch.is_key_revoked(&durability_key)
+                    && !scratch.is_key_trusted(&durability_key)
+                {
+                    crate::println!(
+                        "[TEST] package trust durability: a durable revocation survives the re-restore and wins over the restored root (revocation is never lost to a committed root)."
+                    );
+                } else {
+                    crate::println!(
+                        "[WARN] package trust durability: the re-restored state does not honour the durable revocation (trust={:?} crl={:?} revoked={} trusted={}).",
+                        trust_status,
+                        crl_status,
+                        scratch.is_key_revoked(&durability_key),
+                        scratch.is_key_trusted(&durability_key)
+                    );
+                }
+            }
+            Err(err) => crate::println!(
+                "[WARN] package trust durability: the journalled revocation was refused ({}).",
+                err
+            ),
+        }
+
+        // Case 10: the corrupt-image latch. A format-corrupt image is committed
+        // to the real kind 3 through the journal (a real write, not a synthetic
+        // buffer), and a fresh trust store restoring it must latch fail-closed:
+        // CorruptRecord, unreadable media, empty trust, durable mutations
+        // refused, and the restore path itself leaves the unreadable image in
+        // place. The device's real trust state is untouched by this case (the
+        // latch is demonstrated on the scratch store, and the image restore
+        // below re-commits the pre-test image over the corrupt generation).
+        let corrupt_image: [u8; 13] = *b"TRSZ-corrupt!";
+        match persistent::commit_kind(&corrupt_image, rapp::JOURNAL_KIND_PUBLISHER_TRUST) {
+            Ok(_) => {
+                let mut scratch = rapp::PublisherTrustStore::new();
+                let status = scratch.restore_trust_roots();
+                let mutation_refused = scratch
+                    .trust_key([0xAB; 32], "latch-probe")
+                    .is_err();
+                if status == rapp::TrustRestoreStatus::CorruptRecord
+                    && scratch.is_media_unreadable()
+                    && !scratch.is_key_trusted(&durability_key)
+                    && mutation_refused
+                {
+                    crate::println!(
+                        "[OK] package trust durability: a corrupt kind-{} image latches a fresh trust restore fail-closed (CorruptRecord): trust reads empty, durable trust mutations refused, and the restore path leaves the unreadable image in place.",
+                        rapp::JOURNAL_KIND_PUBLISHER_TRUST
+                    );
+                } else {
+                    crate::println!(
+                        "[WARN] package trust durability: the corrupt-image latch regressed (status={:?} latched={} mutation_refused={}).",
+                        status,
+                        scratch.is_media_unreadable(),
+                        mutation_refused
+                    );
+                }
+            }
+            Err(err) => crate::println!(
+                "[WARN] package trust durability: the corrupt-image probe could not be committed ({:?}); the latch case is skipped.",
+                err
+            ),
+        }
+
+        // Leave the trust state exactly as this boot found it: the pre-test
+        // images replace the durability proof's generations, and the in-memory
+        // store is re-restored from them, so no self-test root or revocation —
+        // including the withdrawal above and the parser self-test's RAM-only
+        // entries — outlives this boot, and no later owner-verb commit can
+        // carry them.
+        restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
+        crate::println!(
+            "[OK] package lifecycle: the pre-self-test trust and CRL images are restored; the durability proof leaves no durable trace on the device."
+        );
+    }
 
     // Leave the device exactly as this boot found it.
     restore_registry_image(previous_image.as_deref(), "lifecycle");
@@ -846,8 +1103,24 @@ fn grant_selftest_root(key: [u8; 32]) -> Result<(), &'static str> {
         .grant_trust_root(key, "lifecycle-selftest-publisher")
 }
 
-/// Withdraws the self-test publisher root by revoking it: revocation always
-/// wins over a granted root, so the key can never be trusted again this boot.
+/// Withdraws the self-test publisher root by revoking it in memory:
+/// revocation always wins over a granted root, so the key can never be
+/// trusted again this boot. WHY the in-memory `place_key_on_crl` and not the
+/// journalled `revoke_key`: the lifecycle cases' root was granted in memory
+/// (the parser self-test's trust state is RAM-only too), and a durable
+/// revocation would outlive the boot that needed it — on the next boot the
+/// restored CRL would carry the fixed test seed, and revocation wins over a
+/// granted root at restore time too, so the lifecycle cases' own grant would
+/// be refused on every subsequent boot. The caller runs this BEFORE the
+/// durability proof and the proof's image restore wipes this in-memory
+/// revocation afterwards, so no later owner-verb commit can make it durable
+/// (owner verbs commit the whole in-memory CRL). See the module-level
+/// [`DURABILITY_SEED`] documentation for the full reasoning.
 fn withdraw_selftest_root(key: [u8; 32]) {
-    rapp::PACKAGE_TRUST.lock().revoke_key(&key);
+    let _ = rapp::PACKAGE_TRUST.lock().place_key_on_crl(
+        &key,
+        rapp::RevocationReason::KeyCompromised,
+        0,
+        "lifecycle-selftest",
+    );
 }

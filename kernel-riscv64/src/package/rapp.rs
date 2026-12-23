@@ -40,13 +40,22 @@
 //!   that order and exposes [`verify_rapp_for_device`], which is
 //!   `parse_rapp` plus the arch gate — the single call the future package-install
 //!   syscall must use, so the gate cannot be forgotten at a call site.
-//! * **The trust store is in-memory only for now.** x86 persists the CRL and
-//!   the publisher trust roots in journal kinds 2 and 3. RISC-V gets that
-//!   persistence with the package registry step (a later dispatch); until then
-//!   [`PublisherTrustStore`] holds exactly the roots installed during this
-//!   boot and starts empty, so every publisher is untrusted by default. The
-//!   decision rules (revocation always wins over trust; no compiled-in root)
-//!   are the x86 rules.
+//! * **The trust store is durable, on the x86 kinds.** x86 persists the CRL
+//!   and the publisher trust roots in journal kinds 2 and 3; RISC-V pins the
+//!   same split ([`JOURNAL_KIND_PUBLISHER_CRL`] = 2,
+//!   [`JOURNAL_KIND_PUBLISHER_TRUST`] = 3), both free on this architecture,
+//!   and reuses the x86 `RVK1`/`TRS1` record formats byte for byte, so one
+//!   record shape describes a publisher root or a revocation on every
+//!   architecture. The decision rules (revocation always wins over trust; no
+//!   compiled-in root) are the x86 rules, and the fail-closed rules are the
+//!   Step 4 registry's: a corrupt or unreadable image restores nothing, latches
+//!   durable trust mutations off for the boot, and is never silently
+//!   overwritten. The one deliberate deviation from x86: x86's
+//!   unauthenticated-console verb falls back to an in-memory grant when the
+//!   journal refuses the commit; the RISC-V owner path is strictly fail-closed
+//!   (see the `input_queue` trust verbs), because this architecture has no host
+//!   test harness that needs the fallback and a boot-only root reported as
+//!   `TRUSTED` would mislead the owner on a device with no media.
 //! * **The v3/v4 signed section is validated structurally, not decoded into
 //!   registry types.** The dependency and intent tables are checked with the
 //!   x86 parser's own bounds, UTF-8 and identifier rules, and their exact
@@ -63,13 +72,16 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use spin::Mutex;
 
 use interos_kernel_core::crypto::{Sha256, SHA256_DIGEST_LENGTH};
 use interos_kernel_core::package::rapp::is_valid_package_id;
+use interos_kernel_core::storage::persistent::{self, PersistentError};
 
 /// The four bytes every RAPP container opens with.
 pub const RAPP_MAGIC: &[u8; 4] = b"RAPP";
@@ -255,78 +267,394 @@ impl RappError {
     }
 }
 
-/// The largest publisher trust-root store this build holds.
+/// The journal record kinds the device trust state commits to on this
+/// architecture.
 ///
-/// WHY 24: the same budget the x86 trust store persists (its
-/// `MAX_PERSISTED_RECORDS`), so a root list that fits here fits the journal
-/// record when persistence lands.
-const MAX_TRUSTED_KEYS: usize = 24;
+/// Kind 2 carries the revocation-list (`RVK1`) image and kind 3 carries the
+/// publisher trust-root (`TRS1`) image — the same split and the same kinds the
+/// x86 trust store uses (`kernel/src/package/revocation.rs`), and both are free
+/// on RISC-V: this architecture uses kind 1 for the package registry
+/// (`registry::JOURNAL_KIND_PACKAGE_REGISTRY`), kind 4 for the VFS DTA1
+/// snapshot (`src/vfs.rs`), kind 5 for the package blob store
+/// (`src/package.rs`) and kind 9 for the verified-boot rollback floor
+/// (`src/storage.rs`). The core journal pins every kind to its own two-slot
+/// pair, so a kind-2 or kind-3 image can never be overwritten by, or clobber,
+/// any other RISC-V record. The kinds are declared as greppable constants so
+/// the allocation is one fact, not two magic bytes.
+pub const JOURNAL_KIND_PUBLISHER_CRL: u8 = 2;
+/// The journal kind owning the publisher trust-root image (see above).
+pub const JOURNAL_KIND_PUBLISHER_TRUST: u8 = 3;
 
-/// The device's publisher trust store and revocation list, in memory.
+/// The four bytes every revocation-list image opens with (the x86 magic).
+pub const CRL_MAGIC: &[u8; 4] = b"RVK1";
+/// The four bytes every publisher trust-root image opens with (the x86 magic).
+pub const TRUST_MAGIC: &[u8; 4] = b"TRS1";
+
+/// Largest number of records each image holds — the x86 trust store's
+/// `MAX_PERSISTED_RECORDS`, so a store that fits here fits the x86-shaped
+/// journal record.
+const MAX_PERSISTED_RECORDS: usize = 24;
+/// Fixed bytes of one `RVK1` revocation record (the x86 layout): the 32-byte
+/// target slot, the reason/kind byte, the 8-byte epoch, the 32-byte issuer slot
+/// and the 32 reserved bytes.
+const CRL_RECORD_SIZE: usize = 32 + 1 + 8 + 32 + 32; // 105
+/// Fixed bytes of one `TRS1` trust-root record (the x86 layout): the 32-byte
+/// key and the 32-byte NUL-padded publisher slot.
+const TRUST_RECORD_SIZE: usize = 32 + 32; // 64
+/// The largest trust-root image this build commits (header + every record).
+const TRUST_IMAGE_CAPACITY: usize = 5 + MAX_PERSISTED_RECORDS * TRUST_RECORD_SIZE;
+/// The largest CRL image this build commits.
+const CRL_IMAGE_CAPACITY: usize = 5 + MAX_PERSISTED_RECORDS * CRL_RECORD_SIZE;
+
+/// Why a package or key was revoked. The discriminants are the wire values of
+/// the `RVK1` record's reason byte, identical to the x86 enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevocationReason {
+    KeyCompromised = 1,
+    MaliciousBehavior = 2,
+    SupersededByRotation = 3,
+    Expired = 4,
+}
+
+impl RevocationReason {
+    fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::KeyCompromised),
+            2 => Some(Self::MaliciousBehavior),
+            3 => Some(Self::SupersededByRotation),
+            4 => Some(Self::Expired),
+            _ => None,
+        }
+    }
+}
+
+/// One revocation record: the reason, the epoch and the issuer recorded
+/// alongside the revoked target.
+///
+/// WHY there is no `target_id` field — the one deliberate record deviation from
+/// x86, whose record carries a redundant `target_id` string: this store keeps
+/// revocations in maps keyed by the target itself, so the target is the key and
+/// a second copy of it could only ever disagree with the key. The wire format
+/// still carries the target slot byte for byte (filled from the map key), so an
+/// `RVK1` image is layout-identical to x86's.
+#[derive(Debug, Clone)]
+pub struct RevocationRecord {
+    pub reason: RevocationReason,
+    pub revoked_at_epoch: u64,
+    pub issuer: String,
+}
+
+/// Copies `value` into a 32-byte zero-padded slot without splitting a UTF-8
+/// code point (the x86 trust-image slot writer).
+fn write_fixed_utf8_slot(slot: &mut [u8], value: &str) {
+    slot.fill(0);
+    let bytes = value.as_bytes();
+    let mut n = bytes.len().min(32);
+    while n > 0 && !value.is_char_boundary(n) {
+        n -= 1;
+    }
+    slot[..n].copy_from_slice(&bytes[..n]);
+}
+
+/// A short, stable name for a publisher key (the x86 helper, same shape): the
+/// first eight key bytes in hex.
+///
+/// WHY THE NAME IS DERIVED FROM THE KEY: a boot or console line that names a
+/// key must name that key's own identity, and a full 32-byte hex string on a
+/// serial line is noise the owner cannot compare by eye.
+pub fn publisher_fingerprint(key: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(16);
+    for byte in key.iter().take(8) {
+        out.push_str(&format!("{:02X}", byte));
+    }
+    out
+}
+
+/// The outcome of the boot restore of one durable trust image.
+///
+/// WHY the variant names are the registry's (`super::registry::RegistryRestoreStatus`)
+/// : one contract reads the same restore vocabulary on both halves of the
+/// package subsystem, and `CorruptRecord`/`StorageError` are the x86 fail-closed
+/// pattern this port mirrors — the image's contents restore nothing, and
+/// durable trust mutations latch off for the boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustRestoreStatus {
+    /// A well-formed image was committed and is now the trust state.
+    Restored,
+    /// No image has ever been committed on this device (or no device is bound).
+    Absent,
+    /// An image is committed but could not be decoded; the image's contents
+    /// restore nothing and durable trust mutations are latched off.
+    CorruptRecord,
+    /// An image is committed but the journal could not serve the read; the
+    /// image's contents restore nothing and durable trust mutations are latched
+    /// off.
+    StorageError,
+}
+
+/// The device's publisher trust store and revocation list.
 ///
 /// WHY this starts empty and grants nothing by itself: a trust root that ships
 /// inside the image is a root that trusts every package signed with the
 /// matching private key on every device that ships it. Trust comes only from
 /// an installation the device owner performed (the journalled `trust_key`
-/// path, a later step), and an unknown publisher is untrusted. The decision
-/// rules are the x86 rules: revocation always wins over trust, and a trusted
-/// key still has to pass the digest, the signature and the capability policy.
+/// path), and an unknown publisher is untrusted. The decision rules are the
+/// x86 rules: revocation always wins over trust, and a trusted key still has
+/// to pass the digest, the signature and the capability policy.
 ///
-/// WHY in-memory only: persistence in the journal (x86 kinds 2 and 3) arrives
-/// with the RISC-V package registry. Until then roots installed here survive
-/// exactly one boot, which is fail-safe — a root that vanished makes every
-/// package untrusted again, never the reverse.
+/// WHY the store is durable: roots and revocations the owner installed are
+/// journalled (kind 3 `TRS1`, kind 2 `RVK1`) and restored at boot before any
+/// lifecycle or registry surface runs, so an update to an installed package is
+/// refused by a *missing* root only when the owner never installed one — never
+/// because a reboot forgot one. The restore is fail-closed: a corrupt or
+/// unreadable image restores nothing, latches [`PublisherTrustStore::is_media_unreadable`]
+/// and is never silently overwritten.
 #[derive(Debug)]
 pub struct PublisherTrustStore {
     /// Publisher public keys the owner of this device installed, each with the
     /// publisher identity recorded alongside it. The only trust root there is.
     trusted_keys: BTreeMap<[u8; 32], String>,
-    /// Package ids on the revocation list.
-    revoked_packages: BTreeSet<String>,
-    /// Publisher public keys on the revocation list.
-    revoked_keys: BTreeSet<[u8; 32]>,
+    /// Package ids on the revocation list, with the record the owner's
+    /// revocation carried.
+    revoked_packages: BTreeMap<String, RevocationRecord>,
+    /// Publisher public keys on the revocation list, with the record.
+    revoked_keys: BTreeMap<[u8; 32], RevocationRecord>,
+    /// Latched when a boot restore found an image it could not read: every
+    /// durable trust mutation is then refused, so the unreadable image is never
+    /// silently replaced. Reads stay fail-closed — an empty store trusts nobody.
+    trust_unreadable: bool,
 }
 
 impl PublisherTrustStore {
     pub const fn new() -> Self {
         Self {
             trusted_keys: BTreeMap::new(),
-            revoked_packages: BTreeSet::new(),
-            revoked_keys: BTreeSet::new(),
+            revoked_packages: BTreeMap::new(),
+            revoked_keys: BTreeMap::new(),
+            trust_unreadable: false,
         }
+    }
+
+    /// True when a boot restore latched durable trust mutations off (an
+    /// unreadable kind-2 or kind-3 image). The lifecycle self-test consults
+    /// this before touching the trust images.
+    pub fn is_media_unreadable(&self) -> bool {
+        self.trust_unreadable
     }
 
     /// Records a publisher key in the trust store, in memory only.
     ///
     /// WHY this is the state transition and not the public entry point: the
-    /// journalled, owner-facing `trust_key` (with its platform-identity
-    /// refusal and its journal rollback) arrives with the registry step. This
-    /// method is the same transition the x86 registry's in-memory half exposes
-    /// to its tests, and the boot selftest below is its first user.
+    /// journalled, owner-facing [`PublisherTrustStore::trust_key`] (with its
+    /// platform-identity refusal and its journal rollback) wraps this transition
+    /// and fails closed when the journal refuses the commit. The in-memory half
+    /// exists so the boot self-tests can exercise the decision rules on a store
+    /// whose journal commit they must not make, exactly as the x86 registry's
+    /// in-memory half serves its tests.
     pub fn grant_trust_root(&mut self, key: [u8; 32], publisher: &str) -> Result<(), &'static str> {
-        if !self.trusted_keys.contains_key(&key) && self.trusted_keys.len() >= MAX_TRUSTED_KEYS {
+        if !self.trusted_keys.contains_key(&key) && self.trusted_keys.len() >= MAX_PERSISTED_RECORDS {
             return Err("publisher trust store is full");
         }
         self.trusted_keys.insert(key, publisher.to_string());
         Ok(())
     }
 
-    /// Places a package id on the revocation list (in memory).
-    pub fn revoke_package(&mut self, package_id: &str) {
-        self.revoked_packages.insert(package_id.to_string());
+    /// Places a package id on the revocation list in memory (the x86
+    /// `place_package_on_crl` half of the split).
+    ///
+    /// WHY the mutation is separate from the journalled
+    /// [`PublisherTrustStore::revoke_package`]: a revocation the journal refused
+    /// must leave no trace, and the boot self-tests must be able to exercise
+    /// "revocation wins over trust" without committing a durable revocation
+    /// they would then have to undo.
+    pub(crate) fn place_package_on_crl(
+        &mut self,
+        package_id: &str,
+        reason: RevocationReason,
+        epoch: u64,
+        issuer: &str,
+    ) -> Result<(), &'static str> {
+        if !self.revoked_packages.contains_key(package_id) && self.crl_is_full() {
+            return Err("package revocation registry is full");
+        }
+        self.revoked_packages.insert(
+            package_id.to_string(),
+            RevocationRecord {
+                reason,
+                revoked_at_epoch: epoch,
+                issuer: issuer.to_string(),
+            },
+        );
+        Ok(())
     }
 
-    /// Places a publisher key on the revocation list (in memory).
-    pub fn revoke_key(&mut self, key: &[u8; 32]) {
-        self.revoked_keys.insert(*key);
+    /// Places a publisher key on the revocation list in memory (the x86
+    /// `place_key_on_crl` half of the split). See [`Self::place_package_on_crl`]
+    /// for why the two halves are split.
+    pub(crate) fn place_key_on_crl(
+        &mut self,
+        key: &[u8; 32],
+        reason: RevocationReason,
+        epoch: u64,
+        issuer: &str,
+    ) -> Result<(), &'static str> {
+        if !self.revoked_keys.contains_key(key) && self.crl_is_full() {
+            return Err("key revocation registry is full");
+        }
+        self.revoked_keys.insert(
+            *key,
+            RevocationRecord {
+                reason,
+                revoked_at_epoch: epoch,
+                issuer: issuer.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Whether the revocation list has no room for one more record. WHY the two
+    /// kinds of record are counted together: the image holds
+    /// `MAX_PERSISTED_RECORDS` records in all, packages first and keys in what
+    /// is left, so a registry that filled each kind against that budget on its
+    /// own would hold twice as many records as the image can carry — and a
+    /// revoked publisher key that is gone at the next reboot is a publisher key
+    /// that is trusted again (the x86 rule).
+    fn crl_is_full(&self) -> bool {
+        self.revoked_packages
+            .len()
+            .saturating_add(self.revoked_keys.len())
+            >= MAX_PERSISTED_RECORDS
+    }
+
+    /// Installs a publisher public key into the device trust store, on behalf
+    /// of the owner of the device, and journals it (the x86 `trust_key`).
+    ///
+    /// WHY this is the only way a publisher becomes trusted durably: the OS
+    /// ships no public key of its own, so a trust root exists on a device only
+    /// because the owner installed it here. The record is journalled on kind 3,
+    /// so it survives a reboot, and it is rolled back when the journal refuses
+    /// the commit rather than leaving behind a root the device cannot explain.
+    ///
+    /// WHY a platform identity is refused here: the console that reaches this
+    /// function is not an authenticated provisioning channel, so it must not be
+    /// able to mint device-wide administration (capability 18). Platform
+    /// authority has to come from a channel that can prove it is the platform.
+    ///
+    /// WHY the latch is refused here and not silently retried: a device whose
+    /// trust image could not be read at boot must not let a later mutation
+    /// replace that image — the unreadable image is evidence, and overwriting
+    /// it would destroy the only record that the device's trust state was
+    /// compromised or damaged.
+    ///
+    /// This method intentionally has no userspace syscall wrapper: granting a
+    /// publisher root is the device owner's act, not an application authority.
+    pub fn trust_key(&mut self, key: [u8; 32], publisher: &str) -> Result<(), &'static str> {
+        if self.trust_unreadable {
+            return Err("trust image unreadable; durable trust mutations are refused");
+        }
+        if is_system_publisher_identity(publisher) {
+            return Err("platform publisher authority requires an authenticated provisioning channel");
+        }
+        let previous = self.trusted_keys.get(&key).cloned();
+        self.grant_trust_root(key, publisher)?;
+        if self.persist_trusted_keys().is_err() {
+            match previous {
+                Some(old) => {
+                    self.trusted_keys.insert(key, old);
+                }
+                None => {
+                    self.trusted_keys.remove(&key);
+                }
+            }
+            return Err("failed to persist publisher trust root");
+        }
+        Ok(())
+    }
+
+    /// Places a publisher key on the device's revocation list and journals the
+    /// list (the x86 `revoke_key`).
+    ///
+    /// WHY the journal commit runs after the in-memory placement and rolls it
+    /// back on refusal: a revocation the journal refused must leave no trace,
+    /// and a revocation reported as done that is gone at the next reboot is a
+    /// publisher key that is trusted again.
+    pub fn revoke_key(
+        &mut self,
+        key: &[u8; 32],
+        reason: RevocationReason,
+        epoch: u64,
+        issuer: &str,
+    ) -> Result<(), &'static str> {
+        if self.trust_unreadable {
+            return Err("trust image unreadable; durable trust mutations are refused");
+        }
+        let previous = self.revoked_keys.get(key).cloned();
+        self.place_key_on_crl(key, reason, epoch, issuer)?;
+        if self.persist_crl().is_err() {
+            match previous {
+                Some(old) => {
+                    self.revoked_keys.insert(*key, old);
+                }
+                None => {
+                    self.revoked_keys.remove(key);
+                }
+            }
+            return Err("failed to persist key revocation");
+        }
+        crate::println!(
+            "[REVOCATION] Key 0x{:02X}{:02X}... placed on CRL (Reason: {:?}).",
+            key[0],
+            key[1],
+            reason
+        );
+        Ok(())
+    }
+
+    /// Places a package id on the device's revocation list and journals the
+    /// list (the x86 `revoke_package`).
+    pub fn revoke_package(
+        &mut self,
+        package_id: &str,
+        reason: RevocationReason,
+        epoch: u64,
+        issuer: &str,
+    ) -> Result<(), &'static str> {
+        if self.trust_unreadable {
+            return Err("trust image unreadable; durable trust mutations are refused");
+        }
+        if package_id.is_empty()
+            || package_id.as_bytes().len() > RAPP_MAX_PACKAGE_ID_LEN
+            || package_id.as_bytes().contains(&0)
+        {
+            return Err("package id exceeds revocation slot capacity");
+        }
+        let previous = self.revoked_packages.get(package_id).cloned();
+        self.place_package_on_crl(package_id, reason, epoch, issuer)?;
+        if self.persist_crl().is_err() {
+            match previous {
+                Some(old) => {
+                    self.revoked_packages.insert(package_id.to_string(), old);
+                }
+                None => {
+                    self.revoked_packages.remove(package_id);
+                }
+            }
+            return Err("failed to persist package revocation");
+        }
+        crate::println!(
+            "[REVOCATION] Package '{}' placed on CRL (Reason: {:?}).",
+            package_id,
+            reason
+        );
+        Ok(())
     }
 
     pub fn is_package_revoked(&self, package_id: &str) -> bool {
-        self.revoked_packages.contains(package_id)
+        self.revoked_packages.contains_key(package_id)
     }
 
     pub fn is_key_revoked(&self, key: &[u8; 32]) -> bool {
-        self.revoked_keys.contains(key)
+        self.revoked_keys.contains_key(key)
     }
 
     /// True only for a key the owner installed and that is not revoked.
@@ -347,6 +675,344 @@ impl PublisherTrustStore {
             return None;
         }
         self.trusted_keys.get(key).map(|publisher| publisher.as_str())
+    }
+
+    /// The number of installed trust roots.
+    pub fn trusted_key_count(&self) -> usize {
+        self.trusted_keys.len()
+    }
+
+    /// The number of CRL entries (revoked packages plus revoked keys).
+    pub fn crl_entry_count(&self) -> usize {
+        self.revoked_packages.len().saturating_add(self.revoked_keys.len())
+    }
+
+    /// Visits every installed trust root (key, publisher), in key order — the
+    /// boot reporting and the durability self-test read the store without
+    /// exposing the map.
+    pub fn for_each_trusted_root(&self, mut visit: impl FnMut([u8; 32], &str)) {
+        for (key, publisher) in self.trusted_keys.iter() {
+            visit(*key, publisher.as_str());
+        }
+    }
+
+    /// Visits every revoked publisher key (key, record), in key order.
+    pub fn for_each_revoked_key(&self, mut visit: impl FnMut([u8; 32], &RevocationRecord)) {
+        for (key, record) in self.revoked_keys.iter() {
+            visit(*key, record);
+        }
+    }
+
+    /// Visits every revoked package id (id, record), in id order.
+    pub fn for_each_revoked_package(&self, mut visit: impl FnMut(&str, &RevocationRecord)) {
+        for (id, record) in self.revoked_packages.iter() {
+            visit(id.as_str(), record);
+        }
+    }
+
+    // ---------------------------------------------------------------- journal
+
+    /// Journals the publisher trust roots to kind 3 as a `TRS1` image.
+    ///
+    /// WHY the image is built and refused before anything is written: a journal
+    /// that holds fewer roots than the store does is a trust store whose roots
+    /// are lost at the next reboot, and the owner would have to re-provision
+    /// them. The refusal arrives before the commit, so the caller's rollback
+    /// runs and the installation is reported as the failure it is.
+    fn persist_trusted_keys(&self) -> Result<(), ()> {
+        if self.trust_unreadable {
+            return Err(());
+        }
+        if self.trusted_keys.len() > MAX_PERSISTED_RECORDS {
+            return Err(());
+        }
+        let mut buf = [0u8; TRUST_IMAGE_CAPACITY];
+        buf[0..4].copy_from_slice(TRUST_MAGIC);
+        buf[4] = self.trusted_keys.len() as u8;
+        let mut pos = 5usize;
+        for (key, publisher) in self.trusted_keys.iter() {
+            if pos + TRUST_RECORD_SIZE > buf.len() {
+                return Err(());
+            }
+            buf[pos..pos + 32].copy_from_slice(key);
+            pos += 32;
+            write_fixed_utf8_slot(&mut buf[pos..pos + 32], publisher);
+            pos += 32;
+        }
+        persistent::commit_kind(&buf[..pos], JOURNAL_KIND_PUBLISHER_TRUST)
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    /// Journals the revocation list to kind 2 as an `RVK1` image.
+    ///
+    /// WHY the two kinds of record share one budget and the count is compared
+    /// with what was written (the x86 rule): a record that did not reach the
+    /// image is a revocation that did not happen, and a revocation reported as
+    /// done that is gone at the next reboot is a publisher key that is trusted
+    /// again — the one outcome this list exists to prevent.
+    fn persist_crl(&self) -> Result<(), ()> {
+        if self.trust_unreadable {
+            return Err(());
+        }
+        let total = self
+            .revoked_packages
+            .len()
+            .saturating_add(self.revoked_keys.len());
+        if total > MAX_PERSISTED_RECORDS {
+            return Err(());
+        }
+        let mut buf = [0u8; CRL_IMAGE_CAPACITY];
+        buf[0..4].copy_from_slice(CRL_MAGIC);
+        let mut pos = 5usize;
+        let mut count = 0usize;
+
+        for (id, rec) in self
+            .revoked_packages
+            .iter()
+            .take(MAX_PERSISTED_RECORDS)
+        {
+            if pos + CRL_RECORD_SIZE > buf.len() {
+                break;
+            }
+            let idb = id.as_bytes();
+            if idb.is_empty() || idb.len() > RAPP_MAX_PACKAGE_ID_LEN || idb.contains(&0) {
+                return Err(());
+            }
+            buf[pos..pos + 32].fill(0);
+            buf[pos..pos + idb.len()].copy_from_slice(idb);
+            pos += 32;
+            buf[pos] = rec.reason as u8;
+            pos += 1;
+            buf[pos..pos + 8].copy_from_slice(&rec.revoked_at_epoch.to_le_bytes());
+            pos += 8;
+            write_fixed_utf8_slot(&mut buf[pos..pos + 32], &rec.issuer);
+            pos += 32;
+            buf[pos..pos + 32].fill(0);
+            pos += 32;
+            count += 1;
+        }
+
+        for (key, rec) in self
+            .revoked_keys
+            .iter()
+            .take(MAX_PERSISTED_RECORDS.saturating_sub(count))
+        {
+            if pos + CRL_RECORD_SIZE > buf.len() {
+                break;
+            }
+            buf[pos..pos + 32].copy_from_slice(key);
+            pos += 32;
+            buf[pos] = 0x80 | rec.reason as u8;
+            pos += 1;
+            buf[pos..pos + 8].copy_from_slice(&rec.revoked_at_epoch.to_le_bytes());
+            pos += 8;
+            write_fixed_utf8_slot(&mut buf[pos..pos + 32], &rec.issuer);
+            pos += 32;
+            buf[pos..pos + 32].fill(0);
+            pos += 32;
+            count += 1;
+        }
+
+        if count != total {
+            return Err(());
+        }
+
+        buf[4] = count as u8;
+        persistent::commit_kind(&buf[..pos], JOURNAL_KIND_PUBLISHER_CRL)
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    // ---------------------------------------------------------------- restore
+
+    /// Reads the newest kind-3 image and makes it the trust-root store. Called
+    /// once at boot, after the journal device is bound and before any
+    /// lifecycle or registry surface runs. Fail-closed: a corrupt or unreadable
+    /// image restores nothing, latches durable trust mutations off, and is
+    /// never silently overwritten.
+    pub fn restore_trust_roots(&mut self) -> TrustRestoreStatus {
+        let mut buf = vec![0u8; super::PACKAGE_RECORD_CAPACITY];
+        let loaded =
+            match persistent::load_latest_kind(&mut buf, JOURNAL_KIND_PUBLISHER_TRUST) {
+                Ok(loaded) => loaded,
+                Err(PersistentError::Unavailable) => return TrustRestoreStatus::Absent,
+                Err(_) => {
+                    self.trust_unreadable = true;
+                    return TrustRestoreStatus::StorageError;
+                }
+            };
+        let Some((_generation, len)) = loaded else {
+            return TrustRestoreStatus::Absent;
+        };
+        match Self::decode_trust_image(&buf[..len]) {
+            Some(restored) => {
+                self.trusted_keys = restored;
+                TrustRestoreStatus::Restored
+            }
+            None => {
+                self.trust_unreadable = true;
+                TrustRestoreStatus::CorruptRecord
+            }
+        }
+    }
+
+    /// Reads the newest kind-2 image and makes it the revocation list. Called
+    /// once at boot beside [`Self::restore_trust_roots`], with the same
+    /// fail-closed rules. A corrupt CRL image restores nothing: the revocations
+    /// it carried are lost at the next reboot, which is why the latch refuses
+    /// further durable mutations and why the journal's crash-consistent
+    /// recovery (two-slot pair, keyed tag, last committed generation wins)
+    /// exists to make that corruption rare.
+    pub fn restore_crl(&mut self) -> TrustRestoreStatus {
+        let mut buf = vec![0u8; super::PACKAGE_RECORD_CAPACITY];
+        let loaded =
+            match persistent::load_latest_kind(&mut buf, JOURNAL_KIND_PUBLISHER_CRL) {
+                Ok(loaded) => loaded,
+                Err(PersistentError::Unavailable) => return TrustRestoreStatus::Absent,
+                Err(_) => {
+                    self.trust_unreadable = true;
+                    return TrustRestoreStatus::StorageError;
+                }
+            };
+        let Some((_generation, len)) = loaded else {
+            return TrustRestoreStatus::Absent;
+        };
+        match Self::decode_crl_image(&buf[..len]) {
+            Some((packages, keys)) => {
+                self.revoked_packages = packages;
+                self.revoked_keys = keys;
+                TrustRestoreStatus::Restored
+            }
+            None => {
+                self.trust_unreadable = true;
+                TrustRestoreStatus::CorruptRecord
+            }
+        }
+    }
+
+    /// Decodes a whole `TRS1` image with exact validation. Any deviation —
+    /// length, magic, count, trailing bytes, invalid UTF-8 in a publisher slot —
+    /// is a refusal, not a repair: this writer never produces such an image, so
+    /// one that decodes this way did not come from a trustworthy writer.
+    fn decode_trust_image(buf: &[u8]) -> Option<BTreeMap<[u8; 32], String>> {
+        if buf.len() < 5 || &buf[..4] != TRUST_MAGIC {
+            return None;
+        }
+        let count = buf[4] as usize;
+        if count > MAX_PERSISTED_RECORDS {
+            return None;
+        }
+        if buf.len() != 5 + count * TRUST_RECORD_SIZE {
+            return None;
+        }
+        let mut restored = BTreeMap::new();
+        let mut pos = 5usize;
+        for _ in 0..count {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&buf[pos..pos + 32]);
+            pos += 32;
+            let raw = &buf[pos..pos + 32];
+            let end = raw.iter().position(|b| *b == 0).unwrap_or(32);
+            let publisher = core::str::from_utf8(&raw[..end]).ok()?.to_string();
+            pos += 32;
+            restored.insert(key, publisher);
+        }
+        debug_assert_eq!(pos, buf.len());
+        Some(restored)
+    }
+
+    /// Decodes a whole `RVK1` image with exact validation (the x86 grammar:
+    /// package records first, then key records flagged with `0x80`; a reason
+    /// byte outside 1..=4, an empty package target, invalid UTF-8 or trailing
+    /// bytes is a refusal).
+    fn decode_crl_image(
+        buf: &[u8],
+    ) -> Option<(BTreeMap<String, RevocationRecord>, BTreeMap<[u8; 32], RevocationRecord>)> {
+        if buf.len() < 5 || &buf[..4] != CRL_MAGIC {
+            return None;
+        }
+        let count = buf[4] as usize;
+        if count > MAX_PERSISTED_RECORDS {
+            return None;
+        }
+        if buf.len() != 5 + count * CRL_RECORD_SIZE {
+            return None;
+        }
+        let mut packages = BTreeMap::new();
+        let mut keys = BTreeMap::new();
+        let mut pos = 5usize;
+        for _ in 0..count {
+            let target = &buf[pos..pos + 32];
+            let target_len = target.iter().position(|b| *b == 0).unwrap_or(32);
+            pos += 32;
+            let kind = buf[pos];
+            pos += 1;
+            let epoch = u64::from_le_bytes([
+                buf[pos],
+                buf[pos + 1],
+                buf[pos + 2],
+                buf[pos + 3],
+                buf[pos + 4],
+                buf[pos + 5],
+                buf[pos + 6],
+                buf[pos + 7],
+            ]);
+            pos += 8;
+            let issuer_raw = &buf[pos..pos + 32];
+            let issuer_len = issuer_raw.iter().position(|b| *b == 0).unwrap_or(32);
+            let issuer = core::str::from_utf8(&issuer_raw[..issuer_len])
+                .ok()?
+                .to_string();
+            pos += 32;
+            pos += 32; // reserved
+            let reason = RevocationReason::from_byte(kind & 0x7F)?;
+            if kind & 0x80 == 0 {
+                if target_len == 0 {
+                    return None;
+                }
+                let id = core::str::from_utf8(&target[..target_len]).ok()?.to_string();
+                packages.insert(
+                    id.clone(),
+                    RevocationRecord {
+                        reason,
+                        revoked_at_epoch: epoch,
+                        issuer,
+                    },
+                );
+            } else {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(target);
+                keys.insert(
+                    key,
+                    RevocationRecord {
+                        reason,
+                        revoked_at_epoch: epoch,
+                        issuer,
+                    },
+                );
+            }
+        }
+        debug_assert_eq!(pos, buf.len());
+        Some((packages, keys))
+    }
+
+    /// The clean empty `TRS1` image: the magic and a zero root count. WHY it
+    /// exists: the boot self-test's image restore must leave a device that
+    /// shipped without a trust-root image exactly as it found it, and an empty
+    /// image is the committed form of "no roots" — semantically the absent
+    /// state, so committing it is a no-op for every trust decision.
+    pub fn empty_trust_image() -> Vec<u8> {
+        let mut image = vec![0u8; 5];
+        image[..4].copy_from_slice(TRUST_MAGIC);
+        image
+    }
+
+    /// The clean empty `RVK1` image (see [`Self::empty_trust_image`]).
+    pub fn empty_crl_image() -> Vec<u8> {
+        let mut image = vec![0u8; 5];
+        image[..4].copy_from_slice(CRL_MAGIC);
+        image
     }
 }
 
@@ -1033,8 +1699,17 @@ pub fn boot_selftest() {
     let crl_secret = [crl_seed; 32];
     let crl_pub = crate::crypto::ed25519_public_key(&crl_secret);
     let crl_pkg = build_signed_test_package_v2("org.interos.selftest.crl", RappArch::Riscv64, &caps, payload, crl_seed);
+    // WHY the in-memory `place_*` transitions and not the journalled
+    // `revoke_*`: this self-test runs before any trust image is committed, and
+    // a durable revocation committed here would outlive the boot it proved
+    // something with. The revocation is a RAM-only probe of the gate.
     if PACKAGE_TRUST.lock().grant_trust_root(crl_pub, "selftest-crl-publisher").is_ok() {
-        PACKAGE_TRUST.lock().revoke_package("org.interos.selftest.crl");
+        let _ = PACKAGE_TRUST.lock().place_package_on_crl(
+            "org.interos.selftest.crl",
+            RevocationReason::MaliciousBehavior,
+            0,
+            "rapp-selftest",
+        );
         match verify_rapp_for_device(&crl_pkg) {
             Err(RappError::PackageRevoked) => crate::println!(
                 "[OK] RAPP revocation: a revoked package id is refused ahead of the signature (package_revoked)."
@@ -1049,8 +1724,14 @@ pub fn boot_selftest() {
 
     // Case 6b: a revoked publisher key, refused ahead of the signature. This
     // runs last: it withdraws the root cases 2-4 rely on, and revocation must
-    // win over trust for the rest of this boot.
-    PACKAGE_TRUST.lock().revoke_key(&test_pub);
+    // win over trust for the rest of this boot. WHY the in-memory transition:
+    // see case 6a — this revocation is a RAM-only probe, never a durable one.
+    let _ = PACKAGE_TRUST.lock().place_key_on_crl(
+        &test_pub,
+        RevocationReason::KeyCompromised,
+        0,
+        "rapp-selftest",
+    );
     match verify_rapp_for_device(&pkg) {
         Err(RappError::PublisherRevoked) => crate::println!(
             "[OK] RAPP revocation: a revoked publisher key is refused ahead of the signature (publisher_revoked); revocation wins over the installed trust root."

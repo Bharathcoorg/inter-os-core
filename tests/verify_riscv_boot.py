@@ -107,6 +107,19 @@ REQUIRED_SIGNALS = [
     "[OK] package launch: relaunch of the uninstalled id is refused (file_not_found)",
     "[OK] package launch: the self-test trust root is withdrawn for the rest of this boot (RAM-only; a reboot withdraws it regardless).",
     "[OK] package launch: the pre-self-test registry image is restored; the launch self-test leaves no durable trace on the device.",
+    # Step 5a durable trust/CRL persistence: the durability proof cases that
+    # run on every boot of a non-latched device, the trust Absent report on the
+    # harness's canonical fresh disk (snapshot=on keeps the master as built),
+    # and the two image-restore neutrality lines (lifecycle + the launch
+    # self-test's trust pairing, which closes the RAM-only-root durable-leak
+    # the two-boot evidence exposed).
+    "[TRUST] No publisher trust root is installed on this device; every publisher is untrusted until the owner installs one.",
+    "[TEST] package trust durability: the journalled publisher trust root survives a simulated re-restore from journal kind 3 (publisher=durability-selftest-publisher key=2DF04125F0015AFB trusted).",
+    "[TEST] package trust durability: a durable revocation survives the re-restore and wins over the restored root (revocation is never lost to a committed root).",
+    "[REVOCATION] Key 0x2DF0... placed on CRL (Reason: MaliciousBehavior).",
+    "[OK] package trust durability: a corrupt kind-3 image latches a fresh trust restore fail-closed (CorruptRecord): trust reads empty, durable trust mutations refused, and the restore path leaves the unreadable image in place.",
+    "[OK] package lifecycle: the pre-self-test trust and CRL images are restored; the durability proof leaves no durable trace on the device.",
+    "[OK] package launch: the pre-self-test trust and CRL images are restored; the launch self-test leaves no durable trust trace on the device.",
     "Spawning Userspace PID 1 (init) in U-Mode",
     "[PID1] Inter OS userspace init started in Ring 3.",
     "[PID1] Service stop lifecycle contract exercised.",

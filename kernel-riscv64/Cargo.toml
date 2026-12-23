@@ -18,6 +18,17 @@ ed25519-dalek = { version = "2.1.1", default-features = false, features = ["allo
 interos-kernel-core = { path = "../kernel-aarch64/kernel-core" }
 interos-fdt = { path = "../crates/interos-fdt" }
 
+[features]
+# DEBUG-ONLY control-plane verbs over the serial console: publisher trust-root
+# installation (`RAPP_TRUST`) and revocation (`PUBLISHER_REVOKE`). Mirrors the
+# x86 and AArch64 kernels' feature of the same name: the console carries no
+# CapHandle and no caller identity, so a production image keeps the trust state
+# it was provisioned with and refuses the mutating verbs by name. A
+# provisioning/test build opts in explicitly:
+#   cargo build --manifest-path kernel-riscv64/Cargo.toml \
+#     --target riscv64gc-unknown-none-elf --features debug-control-plane
+debug-control-plane = []
+
 # Declare panic = "abort" for bare-metal `#![no_std]` targets excluded from the workspace.
 [profile.dev]
 opt-level = 2

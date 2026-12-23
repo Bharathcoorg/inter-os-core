@@ -81,20 +81,21 @@
 //!   and a0..a4 (x10..x14) for arguments; refusals carry the Linux errno
 //!   family the rest of `src/syscall.rs` uses (`PackageError::errno`).
 //!
-//! ## The RAM-only trust store caveat (fail-safe, not broken)
+//! ## Durable trust and post-reboot launches (Step 5a)
 //!
-//! The publisher trust store is in-memory only (Step 3; the journalled trust
-//! roots and CRL — x86 kinds 2/3 — have not landed on this architecture). The
-//! launch chain re-verifies the container at launch (point 4 above), and
-//! re-verification consults the trust store. Consequence: a restored Active
-//! record is **unlaunchable after a reboot** until the owner re-installs the
-//! publisher root — the trust store starts empty every boot, and an empty
-//! store trusts nobody, so `parse_rapp` refuses with `publisher_untrusted`
-//! and the launch answers `integrity_violation`. That is the fail-safe
-//! direction: a root that vanished makes packages untrusted and unlaunchable,
-//! never trusted. Launch works within a single boot (install -> launch ->
-//! uninstall, as the boot self-test below proves). The durable-trust step is
-//! the named follow-up that makes post-reboot launches work.
+//! The publisher trust roots and CRL are journalled (kinds 3/2, `TRS1`/`RVK1`,
+//! see [`super::rapp`]) and restored at boot by
+//! [`crate::package::restore_trust_state`] **before** the registry, lifecycle
+//! and launch surfaces run. The launch chain re-verifies the container at
+//! launch (point 4 above), and re-verification consults that restored store.
+//! Consequence: a restored Active record whose publisher root the owner
+//! installed is **launchable again after a reboot** — the root survived, so
+//! `parse_rapp` admits the container. A root that vanished (never installed,
+//! or its image damaged) makes the package untrusted and unlaunchable, never
+//! trusted: the fail-safe direction is unchanged. The launch self-test below
+//! proves the within-boot chain (install -> launch -> uninstall); the
+//! across-boot restoration is proven by the boot-time `[TRUST]` restore lines
+//! and the lifecycle durability cases (8-10), not by this self-test.
 //!
 //! ## What the boot self-test proves (and what it deliberately does not)
 //!
@@ -268,11 +269,11 @@ pub fn launch_registered_package(pkg_id: &str, parent_id: u32) -> Result<u32, Pa
 
     // 5. Re-verify the container with the Step 3 verifier: payload digest,
     //    Ed25519 signature, revocation and trust are all re-checked at launch,
-    //    not trusted from install time. NOTE (the RAM-only trust caveat, see
-    //    the module documentation): on a device that rebooted since the
-    //    installation, this step refuses with `publisher_untrusted` because the
-    //    trust store starts empty — a restored Active record is unlaunchable
-    //    until the owner re-installs the publisher root.
+    //    not trusted from install time. The trust consulted here is the store
+    //    restored at boot (Step 5a): a restored Active record whose root the
+    //    owner installed passes, and a device that never had the root (or whose
+    //    trust image is damaged) refuses with `publisher_untrusted` — a
+    //    vanished root makes packages untrusted, never trusted.
     let manifest = match rapp::parse_rapp(&blob_bytes) {
         Ok(manifest) => manifest,
         Err(err) => {
@@ -481,8 +482,10 @@ static SELFTEST_PAYLOAD_ELF: [u8; 4096] = {
 ///   removed the launch authority;
 /// * the device is left exactly as this boot found it: the pre-self-test
 ///   registry image is re-committed and the in-memory registry re-restored
-///   from it, the self-test trust root is withdrawn for the rest of the boot
-///   (RAM-only), the candidate file is removed from the in-RAM VFS, and the
+///   from it, the pre-self-test trust/CRL images are re-committed and the
+///   in-memory trust store re-restored from them (so the RAM-only test root
+///   and its withdrawal leave no durable trace a later owner trust verb could
+///   commit), the candidate file is removed from the in-RAM VFS, and the
 ///   blob store's content is unchanged by the put/remove pair.
 ///
 /// WHAT IT DELIBERATELY DOES NOT DO: it does not claim scheduler-driven
@@ -545,6 +548,14 @@ pub fn boot_selftest() {
     // Snapshot the durable registry image so the whole self-test can run
     // against the real journal and still leave the device as found.
     let previous_image = lifecycle::snapshot_registry_image();
+    // Snapshot the durable trust images (kind 3 roots, kind 2 CRL) for the same
+    // reason, and for a second reason specific to this self-test: its trust
+    // grant is RAM-only but stays in the store's `trusted_keys` (withdrawn by
+    // an in-memory revocation, which does not remove it), and an owner trust
+    // verb commits the WHOLE in-memory store. Restoring the pre-test images
+    // at every exit below wipes the test root from memory and disk, so no
+    // later owner verb can make it durable — the leak this pairing closes.
+    let (previous_trust, previous_crl) = lifecycle::snapshot_trust_images();
 
     // The owner-installed trust root for the self-test publisher (in memory,
     // this boot only; withdrawn at the end).
@@ -557,6 +568,7 @@ pub fn boot_selftest() {
     {
         crate::println!("[WARN] package launch: could not install the self-test trust root; the launch cases cannot run.");
         lifecycle::restore_registry_image(previous_image.as_deref(), "launch");
+        lifecycle::restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
         return;
     }
 
@@ -587,6 +599,7 @@ pub fn boot_selftest() {
         crate::println!("[WARN] package launch: could not stage the self-test candidate in the VFS.");
         withdraw_selftest_root(pub_key);
         lifecycle::restore_registry_image(previous_image.as_deref(), "launch");
+        lifecycle::restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
         return;
     }
     if lifecycle::install_package_candidate(&manager, SELFTEST_PKG, true).is_err() {
@@ -595,6 +608,7 @@ pub fn boot_selftest() {
         );
         withdraw_selftest_root(pub_key);
         lifecycle::restore_registry_image(previous_image.as_deref(), "launch");
+        lifecycle::restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
         cleanup_candidate(&candidate_path);
         return;
     }
@@ -635,6 +649,7 @@ pub fn boot_selftest() {
             );
             withdraw_selftest_root(pub_key);
             lifecycle::restore_registry_image(previous_image.as_deref(), "launch");
+            lifecycle::restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
             cleanup_candidate(&candidate_path);
             return;
         }
@@ -643,6 +658,7 @@ pub fn boot_selftest() {
         crate::println!("[WARN] package launch: the launch path regressed — the spawn returned no task id.");
         withdraw_selftest_root(pub_key);
         lifecycle::restore_registry_image(previous_image.as_deref(), "launch");
+        lifecycle::restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
         cleanup_candidate(&candidate_path);
         return;
     }
@@ -811,6 +827,11 @@ pub fn boot_selftest() {
         "[OK] package launch: the self-test trust root is withdrawn for the rest of this boot (RAM-only; a reboot withdraws it regardless)."
     );
     lifecycle::restore_registry_image(previous_image.as_deref(), "launch");
+    // Leave the trust state exactly as this boot found it: the pre-test images
+    // replace anything this self-test's grant/withdrawal pair left in the
+    // store, in memory and on the journal, so no later owner trust verb (which
+    // commits the WHOLE in-memory store) can carry the fixed test seed.
+    lifecycle::restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
     // WHY no blob-store restore line: the install/uninstall pair round-trips
     // the store's content (the self-test payload is put, then removed), so the
     // in-memory store and the newest kind-5 image agree with the state this
@@ -819,18 +840,26 @@ pub fn boot_selftest() {
     crate::println!(
         "[OK] package launch: the pre-self-test registry image is restored; the launch self-test leaves no durable trace on the device."
     );
+    crate::println!(
+        "[OK] package launch: the pre-self-test trust and CRL images are restored; the launch self-test leaves no durable trust trace on the device."
+    );
 }
 
 /// Withdraws the self-test publisher root by revoking it in memory: revocation
 /// always wins over a granted root, so the key can never be trusted again this
-/// boot. WHY the in-memory `revoke_key` and not a durable revocation: the trust
-/// store is RAM-only on this architecture (the durable-trust step has not
-/// landed — see the module documentation), so this withdrawal dies at reboot
-/// exactly like the grant it cancels; a durable revocation of the fixed test
-/// seed would refuse this self-test's own grant on every subsequent boot. Same
-/// discipline as the lifecycle self-test's withdrawal.
+/// boot. WHY the in-memory `place_key_on_crl` and not a durable revocation: the
+/// grant this cancels is RAM-only (the launch self-test runs after the
+/// lifecycle self-test's trust-image restore, so nothing here is journalled),
+/// and a durable revocation of the fixed test seed would refuse this self-test's
+/// own grant on every subsequent boot. Same discipline as the lifecycle
+/// self-test's withdrawal.
 fn withdraw_selftest_root(key: [u8; 32]) {
-    rapp::PACKAGE_TRUST.lock().revoke_key(&key);
+    let _ = rapp::PACKAGE_TRUST.lock().place_key_on_crl(
+        &key,
+        rapp::RevocationReason::KeyCompromised,
+        0,
+        "launch-selftest",
+    );
 }
 
 /// Removes the transient candidate file from the in-RAM VFS.
