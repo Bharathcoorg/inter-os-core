@@ -415,6 +415,18 @@ def main():
             ("Microkernel Memory/Hardware", r"Serial COM1 online|Hardware Drivers, Memory Management"),
             ("Persistent VFS Storage", r"Persistent storage encryption root initialized|VFS"),
             ("Authenticated Embedded Images", r"Authenticated Boot: verified SHA-256 and ET_EXEC headers"),
+            # The durable PQ admission floor (kind-11 PQT2 record) is seeded
+            # every boot and reported by the OTA state report. The harness's
+            # canonical data disk is never PQ-provisioned (snapshot=on keeps
+            # the master as built; a byte scan of it finds zero journal
+            # records), so the deterministic lines are the Absent ones: the
+            # mechanism must be observable on every boot, and on this device
+            # it must report that admission defers to the classical staged
+            # path. A provisioned or corrupt floor on this disk would mean
+            # the harness's hermeticity broke - which is exactly what pinning
+            # the state catches.
+            ("PQ Admission Floor (seed)", r"\[PQ\] admission_policy_floor=absent admission_defers=classical_staged"),
+            ("OTA Admission Floor Report", r"\[OTA\] admission_policy_floor=absent"),
             ("PID1 Userspace Service Manager", r"PID1 userspace service manager spawned|userspace init started in Ring 3"),
             ("Launcher / UI Canvas Online", r"render_full complete|home screen canvas initialized|Step 5: Initial presentation complete"),
             ("Unlock to Home (swipe)", r"Home surface rendered"),
