@@ -761,6 +761,14 @@ impl DexPackage {
     /// Performs capability verification over all bytecode instructions.
     /// Rejects forbidden reflection, ambient process execution, out-of-bound branches,
     /// excessive register usage (>32), and unbounded array allocations.
+    ///
+    /// Payload model (ART/baksmali): switch/fill-array-data payloads are data
+    /// reached through a format-31t branch offset, so each switch/fill records
+    /// its target and the linear walk consumes the owned payload -- validated
+    /// against the remaining stream -- only when it reaches that target. A
+    /// standalone `00 XX` unit that is not a recorded target is padding and is
+    /// skipped as exactly one unit; no payload size is ever read outside an
+    /// owning instruction, so no region can be smuggled past the audit.
     pub fn audit_bytecode(&self) -> Result<u32, DexError> {
         // 1. Verify Adler-32 Checksum
         let expected_checksum = u32::from_le(self.header.checksum);
@@ -770,6 +778,11 @@ impl DexPackage {
         }
 
         let mut verified_instructions: u32 = 0;
+
+        // Byte offsets of switch/fill-array-data payloads owned by an instruction
+        // already decoded in the current method. Reused (and cleared) across
+        // methods so the audit performs no per-method allocation.
+        let mut payload_targets: Vec<usize> = Vec::new();
 
         // 2. Audit methods, registers, CFG branches, and instructions.
         // Security is enforced at capability/syscall boundaries (Zero Ambient Authority),
@@ -786,86 +799,76 @@ impl DexPackage {
                 }
 
                 let insns = &self.raw[insns_start..insns_end];
+                payload_targets.clear();
                 let mut pc = 0;
 
                 while pc < insns.len() {
+                    // Owned-payload consumption (ART/baksmali model). Per the DEX
+                    // format, packed-switch / sparse-switch / fill-array-data
+                    // (format 31t) carry a signed branch offset pointing at a
+                    // data-bearing pseudo-instruction (the payload), which
+                    // compilers emit at the end of the method. The payload is
+                    // data, never an instruction, so the linear walk consumes it
+                    // here -- and ONLY at a location a switch/fill earlier in
+                    // this method recorded as its target. A standalone `00 XX`
+                    // unit that is not a recorded target is padding and is
+                    // skipped as exactly one unit by the OP_NOP arm below; it is
+                    // never read as a payload size. This closes the pre-redesign
+                    // smuggling hole, where any crafted `00 XX` unit made the
+                    // audit skip an arbitrary in-bounds region past the audit.
+                    if insns[pc] == OP_NOP
+                        && pc + 1 < insns.len()
+                        && payload_targets.contains(&pc)
+                    {
+                        match insns[pc + 1] {
+                            0x01 | 0x02 | 0x03 => {
+                                pc = consume_owned_payload(insns, pc)?;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     let opcode = insns[pc];
                     match opcode {
                         OP_NOP => {
+                            // format 10x: exactly one code unit. `00 00` is nop;
+                            // `00 XX` (XX != 0) that is not a recorded switch/fill
+                            // target is a padding/pseudo-instruction unit (the
+                            // format ignores the unit's upper byte for 10x). Skip
+                            // exactly one unit and keep decoding -- no size is
+                            // read and no region is skipped here.
                             if pc + 2 > insns.len() {
                                 return Err(DexError::UnexpectedEof);
                             }
-                            match insns[pc + 1] {
-                                0x00 => {
-                                    pc += 2;
-                                }
-                                0x01 => {
-                                    // packed-switch-payload: ident(2) + size(2) + first_key(4) + size*4
-                                    if pc + 8 > insns.len() {
-                                        return Err(DexError::UnexpectedEof);
-                                    }
-                                    let size = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
-                                    let total_bytes = size
-                                        .checked_mul(4)
-                                        .and_then(|b| b.checked_add(8))
-                                        .ok_or(DexError::UnexpectedEof)?;
-                                    let end = pc.checked_add(total_bytes).ok_or(DexError::UnexpectedEof)?;
-                                    if end > insns.len() {
-                                        return Err(DexError::UnexpectedEof);
-                                    }
-                                    pc = end;
-                                }
-                                0x02 => {
-                                    // sparse-switch-payload: ident(2) + size(2) + size*4(keys) + size*4(targets)
-                                    if pc + 4 > insns.len() {
-                                        return Err(DexError::UnexpectedEof);
-                                    }
-                                    let size = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
-                                    let total_bytes = size
-                                        .checked_mul(8)
-                                        .and_then(|b| b.checked_add(4))
-                                        .ok_or(DexError::UnexpectedEof)?;
-                                    let end = pc.checked_add(total_bytes).ok_or(DexError::UnexpectedEof)?;
-                                    if end > insns.len() {
-                                        return Err(DexError::UnexpectedEof);
-                                    }
-                                    pc = end;
-                                }
-                                0x03 => {
-                                    // fill-array-data-payload: ident(2) + elem_width(2) + size(4) + padded data
-                                    if pc + 8 > insns.len() {
-                                        return Err(DexError::UnexpectedEof);
-                                    }
-                                    let elem_width = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
-                                    if elem_width == 0 {
-                                        return Err(DexError::IllegalBytecodeInstruction(opcode));
-                                    }
-                                    let size = u32::from_le_bytes([
-                                        insns[pc + 4],
-                                        insns[pc + 5],
-                                        insns[pc + 6],
-                                        insns[pc + 7],
-                                    ]) as usize;
-                                    let data_bytes = size
-                                        .checked_mul(elem_width)
-                                        .ok_or(DexError::ExcessiveArrayAllocation)?;
-                                    let padded_bytes = data_bytes
-                                        .checked_add(1)
-                                        .map(|n| n & !1)
-                                        .ok_or(DexError::ExcessiveArrayAllocation)?;
-                                    let total_bytes = padded_bytes
-                                        .checked_add(8)
-                                        .ok_or(DexError::UnexpectedEof)?;
-                                    let end = pc.checked_add(total_bytes).ok_or(DexError::UnexpectedEof)?;
-                                    if end > insns.len() {
-                                        return Err(DexError::UnexpectedEof);
-                                    }
-                                    pc = end;
-                                }
-                                _ => {
-                                    return Err(DexError::IllegalBytecodeInstruction(opcode));
-                                }
+                            pc += 2;
+                        }
+                        OP_PACKED_SWITCH | OP_SPARSE_SWITCH | OP_FILL_ARRAY_DATA => {
+                            // format 31t: 6 bytes. The 32-bit operand is a signed
+                            // branch offset in code units, relative to this
+                            // instruction, pointing at the owned payload. Record
+                            // the target so the walk consumes the payload when it
+                            // reaches it; the payload is validated there against
+                            // the remaining stream.
+                            if pc + 6 > insns.len() {
+                                return Err(DexError::UnexpectedEof);
                             }
+                            let offset = i32::from_le_bytes([
+                                insns[pc + 2],
+                                insns[pc + 3],
+                                insns[pc + 4],
+                                insns[pc + 5],
+                            ]) as i64;
+                            let target = (pc as i64)
+                                .checked_add(
+                                    offset
+                                        .checked_mul(2)
+                                        .ok_or(DexError::UnexpectedEof)?,
+                                )
+                                .ok_or(DexError::UnexpectedEof)?;
+                            if target >= 0 && (target as usize) < insns.len() {
+                                payload_targets.push(target as usize);
+                            }
+                            pc += 6;
                         }
                         OP_GOTO => {
                             if pc + 2 > insns.len() {
@@ -928,9 +931,15 @@ impl DexPackage {
                             }
                             pc += 4;
                         }
-                        0x2B | 0x2C | 0x26 | 0x24 | 0x25 | 0x03 | 0x06 | 0x09 | 0x14 | 0x17 | 0x1B
+                        0x24 | 0x25 | 0x03 | 0x06 | 0x09 | 0x14 | 0x17 | 0x1B
                         | OP_INVOKE_VIRTUAL..=0x72 | 0x74..=0x78 => {
-                            // format 30t/31t/31i/31c/32x/35c/3rc (6 bytes)
+                            // format 31i/31c/32x/35c/3rc (6 bytes). NOTE: the
+                            // switch/fill 31t opcodes (0x2B/0x2C/0x26) are NOT
+                            // here -- they own a payload and are handled by their
+                            // own arm above. move/16 (0x03/0x06/0x09) is format
+                            // 32x = 3 code units = 6 bytes (op + vAAAA + vBBBB);
+                            // move/from16 (0x02/0x05/0x08) is format 22x = 4
+                            // bytes and lives in the 4-byte arm below.
                             if opcode == 0x24 || opcode == 0x25 {
                                 let size = insns.get(pc + 1).copied().unwrap_or(0) as usize;
                                 if size > 262_144 {
@@ -950,25 +959,30 @@ impl DexPackage {
                             pc += 10;
                         }
                         0x02 | 0x05 | 0x08 | 0x13 | 0x15 | 0x16 | 0x19 | 0x1A | 0x1C | 0x1F | 0x20
-                        | 0x22 | 0x23 | 0x2D..=0x31 | 0x44..=0x6D | 0xD0..=0xE2 => {
-                            // format 21s/21h/21c/22x/22c/22s/22b/23x (4 bytes)
+                        | 0x22 | 0x23 | 0x2D..=0x31 | 0x44..=0x6D | 0x90..=0xAF | 0xD0..=0xE2 => {
+                            // format 21s/21h/21c/22x/22c/22s/22b/23x (4 bytes).
+                            // 0x90..=0xAF (add-int .. rem-double) is format 23x
+                            // (`op vAA, vBB, vCC` -- three 8-bit registers) = 4
+                            // bytes and belongs HERE, not in the 2-byte arm.
                             if pc + 4 > insns.len() {
                                 return Err(DexError::UnexpectedEof);
                             }
                             pc += 4;
                         }
                         0x01 | 0x04 | 0x07 | 0x0A..=0x12 | 0x1D | 0x1E | 0x21 | 0x27
-                        | 0x7B..=0xCF => {
-                            // format 10x/11x/11n/12x (2 bytes).
-                            // WHY the whole 0x7B..=0xCF span: unary converts
-                            // (0x7B..=0x8F), register-register binary arithmetic
-                            // (0x90..=0xAF: add-int .. rem-double) and the /2addr
-                            // variants (0xB0..=0xCF) are all 12x/11x single-unit
-                            // instructions. The previous table covered the two
-                            // outer sub-ranges and left 0x90..=0xAF uncovered, so
-                            // the audit rejected every real DEX that contained a
-                            // plain arithmetic instruction -- which is virtually
-                            // every production classes.dex.
+                        | 0x7B..=0x8F | 0xB0..=0xCF => {
+                            // format 10x/11x/11n/12x (2 bytes): the unary convert
+                            // block (0x7B..=0x8F) and the /2addr binary block
+                            // (0xB0..=0xCF) are 12x single-unit instructions.
+                            // WHY 0x90..=0xAF is NOT here: the register-register
+                            // binary arithmetic block (add-int .. rem-double) is
+                            // format 23x (`op vAA, vBB, vCC`) = 4 bytes and is
+                            // decoded by the 4-byte arm above. The previous fix
+                            // lumped the whole 0x7B..=0xCF span into this 2-byte
+                            // arm, mis-decoding every arithmetic instruction as 2
+                            // bytes; in real R8 DEX that turned the tail of e.g.
+                            // ushr-long (`a5 02 00 02`) into a phantom standalone
+                            // `00 02` unit and desynced the whole stream.
                             if pc + 2 > insns.len() {
                                 return Err(DexError::UnexpectedEof);
                             }
@@ -988,6 +1002,88 @@ impl DexPackage {
         }
 
         Ok(verified_instructions)
+    }
+}
+
+/// Consumes an owned switch/fill-array-data payload whose first code unit (at
+/// `pc`) carries a payload ident, returning the byte offset just past it.
+///
+/// WHY this exists and why it is target-gated: per the DEX format, the
+/// packed-switch / sparse-switch / fill-array-data payloads are data reached
+/// through a format-31t branch offset and emitted by compilers at the end of a
+/// method. `audit_bytecode` only calls this at a recorded target, so a payload
+/// is never decoded as bytecode and a standalone `00 XX` unit is never mistaken
+/// for one. Every payload's size is validated against the remaining instruction
+/// stream, so a crafted size cannot extend the skip past the method.
+fn consume_owned_payload(insns: &[u8], pc: usize) -> Result<usize, DexError> {
+    match insns.get(pc + 1).copied() {
+        Some(0x01) => {
+            // packed-switch-payload: ident(2) + size(2) + first_key(4) + size*4
+            if pc + 8 > insns.len() {
+                return Err(DexError::UnexpectedEof);
+            }
+            let size = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
+            let total_bytes = size
+                .checked_mul(4)
+                .and_then(|b| b.checked_add(8))
+                .ok_or(DexError::UnexpectedEof)?;
+            let end = pc.checked_add(total_bytes).ok_or(DexError::UnexpectedEof)?;
+            if end > insns.len() {
+                return Err(DexError::UnexpectedEof);
+            }
+            Ok(end)
+        }
+        Some(0x02) => {
+            // sparse-switch-payload: ident(2) + size(2) + size*4(keys) + size*4(targets)
+            if pc + 4 > insns.len() {
+                return Err(DexError::UnexpectedEof);
+            }
+            let size = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
+            let total_bytes = size
+                .checked_mul(8)
+                .and_then(|b| b.checked_add(4))
+                .ok_or(DexError::UnexpectedEof)?;
+            let end = pc.checked_add(total_bytes).ok_or(DexError::UnexpectedEof)?;
+            if end > insns.len() {
+                return Err(DexError::UnexpectedEof);
+            }
+            Ok(end)
+        }
+        Some(0x03) => {
+            // fill-array-data-payload: ident(2) + elem_width(2) + size(4) + padded data
+            if pc + 8 > insns.len() {
+                return Err(DexError::UnexpectedEof);
+            }
+            let elem_width = u16::from_le_bytes([insns[pc + 2], insns[pc + 3]]) as usize;
+            if elem_width == 0 {
+                return Err(DexError::IllegalBytecodeInstruction(OP_NOP));
+            }
+            let size = u32::from_le_bytes([
+                insns[pc + 4],
+                insns[pc + 5],
+                insns[pc + 6],
+                insns[pc + 7],
+            ]) as usize;
+            let data_bytes = size
+                .checked_mul(elem_width)
+                .ok_or(DexError::ExcessiveArrayAllocation)?;
+            let padded_bytes = data_bytes
+                .checked_add(1)
+                .map(|n| n & !1)
+                .ok_or(DexError::ExcessiveArrayAllocation)?;
+            let total_bytes = padded_bytes
+                .checked_add(8)
+                .ok_or(DexError::UnexpectedEof)?;
+            let end = pc.checked_add(total_bytes).ok_or(DexError::UnexpectedEof)?;
+            if end > insns.len() {
+                return Err(DexError::UnexpectedEof);
+            }
+            Ok(end)
+        }
+        // A recorded target whose first unit is not a payload ident: the caller
+        // only routes 0x01/0x02/0x03 here, so this arm is unreachable; fail
+        // closed rather than decode unknown bytes as a payload.
+        _ => Err(DexError::UnexpectedEof),
     }
 }
 
@@ -2177,12 +2273,127 @@ mod tests {
             Err(DexError::IllegalBytecodeInstruction(0x3E))
         );
 
-        // 4. Truncated fill-array-data-payload (0x0300 claiming 4 elements of width 4)
-        let trunc_payload = [
+        // 4. Truncated fill-array-data-payload OWNED by a real fill-array-data
+        //    instruction. REVISION RATIONALE: the pre-redesign KAT placed a bare
+        //    `00 03` payload ident at pc=0 with NO owning instruction and
+        //    asserted UnexpectedEof -- pinning the context-free payload
+        //    interpretation that real R8 DEX requires the opposite of (payload
+        //    idents only appear at the branch targets recorded by switch/fill
+        //    instructions; a standalone `00 XX` is padding). The security
+        //    guarantee is preserved and now tests the correct context: a
+        //    truncated payload owned by a real fill-array-data instruction still
+        //    fails closed.
+        let trunc_fill = [
+            OP_FILL_ARRAY_DATA, 0x00, 0x03, 0x00, 0x00, 0x00, // fill-array-data v0, +3 -> payload at pc 6
+            // fill-array-data-payload: ident=0x0300, element_width=4, size=4
+            // (needs 8 + 16 = 24 bytes; only the header + 2 data bytes are here)
             0x00, 0x03, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00,
         ];
-        let trunc_dex = build_dex_with_insns(&trunc_payload);
+        let trunc_dex = build_dex_with_insns(&trunc_fill);
         assert_eq!(trunc_dex.audit_bytecode(), Err(DexError::UnexpectedEof));
+    }
+
+    /// Regression fixture for the real fossify `classes.dex` method[7]
+    /// (`La/a;.H`), R8-compiled. The pre-redesign audit mis-decoded the
+    /// 0x90..=0xAF binop family (add-int .. rem-double) as 2-byte 12x
+    /// instructions; the DEX instruction-formats table defines them as 23x
+    /// (`op vAA, vBB, vCC`, three 8-bit registers) = 4 bytes. Method 7's
+    /// ushr-long (0xA5) is the four bytes `a5 02 00 02` -- the trailing
+    /// `00 02` is the instruction's OWN operand, not standalone padding. With
+    /// the correct 4-byte width the whole method decodes and all four if-nez
+    /// targets converge at pc=72, exactly as the real method does.
+    #[test]
+    fn audit_bytecode_decodes_the_real_method7_shape_with_23x_width() {
+        let method7 = [
+            0x53, 0x60, 0xcd, 0x2a, // iget-wide v6, v0, field@2acd        (22c, 4B)
+            0x13, 0x02, 0x20, 0x00, // const/16   v2, #+0020               (21s, 4B)
+            0xa5, 0x02, 0x00, 0x02, // ushr-long  v2, v0, v2               (23x, 4B) <- the `00 02` tail
+            0x18, 0x04, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, // const-wide v4, #+FFFFFFFF (51l, 10B)
+            0xc0, 0x04, // and-long/2addr v0, v4                           (12x, 2B)
+            0x31, 0x02, 0x02, 0x04, // cmp-long   v2, v2, v4               (23x, 4B)
+            0x39, 0x02, 0x16, 0x00, // if-nez    v2, +22 -> pc 72          (21t, 4B)
+            0x53, 0x62, 0xce, 0x2a, // iget-wide v6, v2, field@2ace        (22c, 4B)
+            0x31, 0x02, 0x00, 0x02, // cmp-long   v2, v0, v2               (23x, 4B)
+            0x39, 0x02, 0x10, 0x00, // if-nez    v2, +16 -> pc 72          (21t, 4B)
+            0x53, 0x62, 0xcf, 0x2a, // iget-wide v6, v2, field@2acf        (22c, 4B)
+            0x31, 0x02, 0x00, 0x02, // cmp-long   v2, v0, v2               (23x, 4B)
+            0x39, 0x02, 0x0a, 0x00, // if-nez    v2, +10 -> pc 72          (21t, 4B)
+            0x53, 0x62, 0xd0, 0x2a, // iget-wide v6, v2, field@2ad0        (22c, 4B)
+            0x31, 0x06, 0x00, 0x02, // cmp-long   v6, v0, v2               (23x, 4B)
+            0x39, 0x06, 0x04, 0x00, // if-nez    v6, +4  -> pc 72          (21t, 4B)
+            0x12, 0x16, // const/4    v1, #+6                              (11n, 2B)
+            0x0f, 0x06, // return     v6                                   (11x, 2B)
+            0x12, 0x06, // const/4    v0, #+6   <- convergence target pc=72 (11n, 2B)
+            0x0f, 0x06, // return     v6                                   (11x, 2B)
+        ];
+        let dex = build_dex_with_insns(&method7);
+        assert!(
+            dex.audit_bytecode().is_ok(),
+            "the real method-7 shape must audit cleanly with 23x = 4-byte arithmetic"
+        );
+    }
+
+    /// A standalone `00 XX` unit that is NOT at any switch/fill target is
+    /// padding: the audit skips exactly one unit and keeps decoding. Real R8
+    /// DEX contains none (the pre-redesign audit's "methods with padding" were
+    /// all mis-decoded 0x90..=0xAF operand tails), but a crafted or malformed
+    /// DEX can contain them and the audit must not read a payload size from one.
+    #[test]
+    fn audit_bytecode_skips_standalone_padding_as_one_unit() {
+        let insns = [
+            0x00, 0x02, // standalone padding unit (NOT a recorded payload target)
+            0x13, 0x04, 0x0a, 0x00, // const/16 v4, #+000A                 (21s, 4B)
+            OP_RETURN_VOID, 0x00, // return-void                           (10x, 2B)
+        ];
+        let dex = build_dex_with_insns(&insns);
+        assert!(dex.audit_bytecode().is_ok());
+    }
+
+    /// Security regression: the pre-redesign audit read ANY `00 XX` unit as a
+    /// payload ident and took its size from the following bytes, so a crafted
+    /// standalone `00 02` followed by a fake size could skip (and thus smuggle)
+    /// an arbitrary in-bounds region past the audit. Here the hidden region
+    /// contains the illegal opcode 0x3E. Under the target-tracked model the
+    /// standalone `00 02` is padding (one unit), the region is decoded as
+    /// instructions, and 0x3E is rejected. (Under the old model this stream
+    /// would have passed: size 0x0010 -> skip 2 + 16*8 + 4 = 134 bytes, landing
+    /// on the trailing return-void.)
+    #[test]
+    fn audit_bytecode_cannot_smuggle_a_region_past_a_crafted_payload_ident() {
+        let mut smuggle: Vec<u8> = Vec::new();
+        smuggle.extend_from_slice(&[
+            0x00, 0x02, // standalone padding (old model: sparse payload ident)
+            0x10, 0x00, // fake "size" = 16 -> old model skips 134 bytes from pc 0
+            0x3e, 0x00, // illegal opcode hidden inside the region the old model skips
+        ]);
+        while smuggle.len() < 132 {
+            smuggle.push(0x00); // nop filler up to the old model's skip target
+        }
+        smuggle.push(OP_RETURN_VOID);
+        smuggle.push(0x00); // benign tail the old model would decode after the skip
+        let dex = build_dex_with_insns(&smuggle);
+        assert_eq!(
+            dex.audit_bytecode(),
+            Err(DexError::IllegalBytecodeInstruction(0x3e)),
+            "a crafted standalone `00 XX` must not smuggle the hidden region past the audit"
+        );
+    }
+
+    /// move/16 (0x03/0x06/0x09) is format 32x = 3 code units = 6 bytes
+    /// (`op vAAAA, vBBBB`); move/from16 (0x02/0x05/0x08) is format 22x = 4
+    /// bytes. This fixture pins the 6-byte width: the operand bytes `3e 00`
+    /// would be read as an opcode (and rejected) if move/16 were 4 bytes.
+    #[test]
+    fn audit_bytecode_decodes_move16_as_six_bytes() {
+        let insns = [
+            0x03, 0x01, 0x02, 0x03, 0x3e, 0x00, // move/16 v770, v62        (32x, 6B)
+            OP_RETURN_VOID, 0x00, // return-void                           (10x, 2B)
+        ];
+        let dex = build_dex_with_insns(&insns);
+        assert!(
+            dex.audit_bytecode().is_ok(),
+            "move/16 is 32x = 6 bytes; a 4-byte placement would reject the operand bytes"
+        );
     }
 
     #[test]
