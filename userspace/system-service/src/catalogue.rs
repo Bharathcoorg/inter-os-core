@@ -419,11 +419,18 @@ pub fn load_with_drops(entries: &mut [ModelEntry]) -> (usize, usize) {
 
 /// Reads the catalogue and asks the device what it holds, for each model.
 pub fn load_and_observe(entries: &mut [ModelEntry]) -> usize {
-    let count = load(entries);
+    load_and_observe_with_drops(entries).0
+}
+
+/// Reads the catalogue, observes each entry, and reports how many entries
+/// could not be read -- the same pair `load_with_drops` reports, carried
+/// through observation so a rendered record can state the count honestly.
+pub fn load_and_observe_with_drops(entries: &mut [ModelEntry]) -> (usize, usize) {
+    let (count, dropped) = load_with_drops(entries);
     for entry in entries[..count].iter_mut() {
         observe(entry);
     }
-    count
+    (count, dropped)
 }
 
 /// The word the registry record uses for a state.
@@ -478,8 +485,13 @@ pub fn role_word(role: u8) -> &'static [u8] {
 /// catalogue's own binding instead of guessing it from the model's name. The
 /// columns are the identifier, the state, the admission, the role, the byte
 /// count, the digest, the device path and the platform's reason.
-pub fn render_state(entries: &[ModelEntry], count: usize, buf: &mut [u8]) -> usize {
-    render_state_counted(entries, count, buf).0
+pub fn render_state(
+    entries: &[ModelEntry],
+    count: usize,
+    dropped: usize,
+    buf: &mut [u8],
+) -> usize {
+    render_state_counted(entries, count, dropped, buf).0
 }
 
 /// Renders the record and reports how many entries it actually wrote.
@@ -490,6 +502,7 @@ pub fn render_state(entries: &[ModelEntry], count: usize, buf: &mut [u8]) -> usi
 pub fn render_state_counted(
     entries: &[ModelEntry],
     count: usize,
+    dropped: usize,
     buf: &mut [u8],
 ) -> (usize, usize) {
     let mut at = 0usize;
@@ -498,12 +511,39 @@ pub fn render_state_counted(
     // reader that met an older record would put a role where a size belongs.
     // The version says which shape the record is in, so a reader that does not
     // know it refuses the record instead of misreading it.
-    let header = b"interos-model-registry\t2\n";
-    if at + header.len() > buf.len() {
+    //
+    // WHY the header also carries the dropped count, after the version: a
+    // record whose rows are a strict subset of the catalogue reads exactly
+    // like a catalogue that never named the missing models, and the screen
+    // would report them absent when the truth is that this device could not
+    // read them. The count rides in the header so the row columns -- the
+    // thing the version guards -- are unchanged, and a reader that knows
+    // only the version still parses every row and simply never reports the
+    // count.
+    let prefix = b"interos-model-registry\t2\t";
+    let mut digits = [0u8; 20];
+    let mut digits_len = 0usize;
+    let mut rest = dropped;
+    if rest == 0 {
+        digits[0] = b'0';
+        digits_len = 1;
+    }
+    while rest > 0 {
+        digits[digits_len] = b'0' + (rest % 10) as u8;
+        digits_len += 1;
+        rest /= 10;
+    }
+    digits[..digits_len].reverse();
+    let header_len = prefix.len() + digits_len + 1;
+    if at + header_len > buf.len() {
         return (0, 0);
     }
-    buf[at..at + header.len()].copy_from_slice(header);
-    at += header.len();
+    buf[at..at + prefix.len()].copy_from_slice(prefix);
+    at += prefix.len();
+    buf[at..at + digits_len].copy_from_slice(&digits[..digits_len]);
+    at += digits_len;
+    buf[at] = b'\n';
+    at += 1;
 
     for entry in entries.iter().take(count) {
         let mut line = [0u8; 768];
@@ -597,7 +637,7 @@ pub fn publish_state(entries: &mut [ModelEntry]) -> (usize, usize) {
         observe(entry);
     }
     let mut buf = [0u8; MAX_STATE_BYTES];
-    let (len, written) = render_state_counted(entries, count, &mut buf);
+    let (len, written) = render_state_counted(entries, count, dropped, &mut buf);
     if len == 0 {
         return (0, dropped);
     }
@@ -1279,12 +1319,17 @@ bytes.";
         entries[0].state = STATE_INSTALLED;
         entries[1].state = STATE_REFUSED;
         let mut buf = [0u8; MAX_STATE_BYTES];
-        let len = render_state(&entries[..count], count, &mut buf);
+        let len = render_state(&entries[..count], count, 0, &mut buf);
         let text = core::str::from_utf8(&buf[..len]).unwrap_or("");
-        assert!(text.starts_with("interos-model-registry\t2\n"));
+        assert!(text.starts_with("interos-model-registry\t2\t0\n"));
         assert!(text.contains("one\tinstalled\tadmitted\tembedding\t333590944\tb5ce9d77a3fc4b3b39ccb5643c36777911cc4eb46a66962eadfa3f5f60490d63\t/storage/models/one.gguf"));
         assert!(text.contains("two\trefused\trefused\tgenerative-text\t59235648"));
         assert!(text.contains("the graph is unwalkable"));
+        // The header states how many catalogue entries were not read, so a
+        // record that omitted entries cannot pass for a complete catalogue.
+        let len = render_state(&entries[..count], count, 2, &mut buf);
+        let text = core::str::from_utf8(&buf[..len]).unwrap_or("");
+        assert!(text.starts_with("interos-model-registry\t2\t2\n"));
     }
 
     #[test]

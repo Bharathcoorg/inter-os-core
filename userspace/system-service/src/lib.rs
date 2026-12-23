@@ -936,7 +936,7 @@ pub fn publish_model_registry() {
         verify_streamed_gguf_artifact_at,
     ) {
         let mut buf = [0u8; catalogue::MAX_STATE_BYTES];
-        let len = catalogue::render_state(&entries, count, &mut buf);
+        let len = catalogue::render_state(&entries, count, dropped, &mut buf);
         if len > 0 {
             if let Ok(fd) = std::fs_open(catalogue::PATH_REGISTRY_STATE, std::FS_WRITE) {
                 let written = std::fs_write(fd, &buf[..len]).unwrap_or(0);
@@ -17403,7 +17403,7 @@ mod acr_component_ipc_tests {
         ));
 
         let mut rendered = [0u8; catalogue::MAX_STATE_BYTES];
-        let rendered_len = catalogue::render_state(&entries, count, &mut rendered);
+        let rendered_len = catalogue::render_state(&entries, count, 0, &mut rendered);
         let text = core::str::from_utf8(&rendered[..rendered_len]).unwrap();
         // WHY the role is in the expected line: the record says which job each
         // model does, so a reader that binds a provider to a model does so from

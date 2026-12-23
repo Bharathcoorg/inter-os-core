@@ -3111,6 +3111,15 @@ def _models_print_registry(content):
             f"command reads version {MODEL_REGISTRY_RECORD_VERSION}.")
         return 1
     print(f"\nModel registry (record version {header[1]}):")
+    if len(header) > 2:
+        # The header's third field is the publisher's own count of catalogue
+        # entries it could not read. They are absent from the rows below, and
+        # the count is printed rather than absorbed: a record that silently
+        # omitted models would otherwise read as a complete catalogue.
+        print(
+            f"({header[2]} catalogue entries could not be read by the device "
+            "and are absent from this record.)"
+        )
     rows = []
     for line in lines[1:]:
         fields = line.split("\t")

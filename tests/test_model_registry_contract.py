@@ -509,8 +509,13 @@ class TestDeviceWiring(unittest.TestCase):
         not know."""
         catalogue = self._read("userspace/system-service/src/catalogue.rs")
         app = self._read("apps/agent_manager/src/registry.rs")
-        self.assertIn('b"interos-model-registry\\t2\\n"', catalogue)
+        # The writer emits the version, then the dropped count, in the
+        # header; the reader's prefix is the version alone, so a record
+        # written before the count field parses unchanged -- and the count
+        # itself is the reader's struct field, not a silent omission.
+        self.assertIn('b"interos-model-registry\\t2\\t"', catalogue)
         self.assertIn('pub const RECORD_HEADER: &[u8] = b"interos-model-registry\\t2";', app)
+        self.assertIn("catalogue_dropped", app)
 
     def test_the_host_command_reads_the_role_column(self):
         cli = self._read("tools/interos.py")

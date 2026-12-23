@@ -663,6 +663,10 @@ pub struct ModelRegistry {
     pub residency: [ModelResidency; MAX_MODELS],
     /// How many of `models` are filled.
     pub count: usize,
+    /// How many catalogue entries the publisher could not read, from the
+    /// record header's third field. Zero when the writer reported none --
+    /// including a legacy header written before the field existed.
+    pub catalogue_dropped: u16,
 }
 
 impl ModelRegistry {
@@ -681,6 +685,7 @@ impl ModelRegistry {
                 reason_len: 0,
             }; MAX_MODELS],
             count: 0,
+            catalogue_dropped: 0,
             residency: [ModelResidency::Unknown; MAX_MODELS],
         }
     }
@@ -869,6 +874,22 @@ impl ModelRegistry {
         if !header.starts_with(RECORD_HEADER) {
             registry.status = RegistryStatus::Refused;
             return registry;
+        }
+        // WHY the dropped count is read from the header: entries the
+        // publisher could not read are absent from the rows below, and
+        // without the count this record is indistinguishable from a
+        // complete catalogue -- the screen would report models absent that
+        // were never absent, only unread. The field rides after the
+        // version, so a header written before it existed parses with the
+        // count at zero and every row still reads the same.
+        {
+            let mut header_fields = header.split(|&byte| byte == b'\t');
+            let _ = header_fields.next();
+            let _ = header_fields.next();
+            if let Some(field) = header_fields.next() {
+                let dropped = parse_u64(field).unwrap_or(0);
+                registry.catalogue_dropped = dropped.min(u16::MAX as u64) as u16;
+            }
         }
         for line in lines {
             if line.is_empty() {
@@ -1108,6 +1129,19 @@ mod tests {
         let registry = ModelRegistry::parse(b"interos-model-registry\t2\n");
         assert_eq!(registry.status, RegistryStatus::Empty);
         assert_eq!(registry.count, 0);
+        assert_eq!(registry.catalogue_dropped, 0);
+    }
+
+    #[test]
+    fn the_header_dropped_count_is_read_and_rows_still_parse() {
+        // The count rides after the version; the row columns are unchanged,
+        // so a record carrying it binds its models exactly as one without.
+        let registry = ModelRegistry::parse(
+            b"interos-model-registry\t2\t3\none\tinstalled\tadmitted\tembedding\t1\td\t/p\t\n",
+        );
+        assert_eq!(registry.catalogue_dropped, 3);
+        assert_eq!(registry.count, 1);
+        assert_eq!(registry.stage_for_role(ModelRole::Embedding), Some(ModelLifecycleStage::Installed));
     }
 
     #[test]

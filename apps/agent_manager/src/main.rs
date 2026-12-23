@@ -3429,6 +3429,23 @@ impl AgentManagerApp {
                 );
             }
         }
+        if self.registry.catalogue_dropped > 0 {
+            // WHY this line exists: entries the publisher could not read are
+            // absent from the rows above, and without the count the screen
+            // cannot distinguish "the catalogue names these models" from
+            // "the catalogue named more, and this device could not read
+            // them". The count is the publisher's own header field.
+            let mut line = [0u8; 160];
+            let mut n = 0;
+            put(&mut line, &mut n, b"The catalogue holds ");
+            n += format_u32(self.registry.catalogue_dropped as u32, &mut line[n..]);
+            put(
+                &mut line,
+                &mut n,
+                b" more model(s) this device could not read; they are absent from this record.",
+            );
+            self.add_wide(&line[..n], Tone::Unavailable);
+        }
         self.add_wide(
             b"The registry compares the published catalogue against the bytes on this device.",
             Tone::Muted,

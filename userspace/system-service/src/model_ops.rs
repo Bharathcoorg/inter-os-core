@@ -204,7 +204,7 @@ fn wait_for_registry_state(model_id: &str, mut accepted: impl FnMut(u8) -> bool)
 /// platform will run it, or why it will not.
 fn list(sender_task_id: u64) {
     let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
-    let count = catalogue::load_and_observe(&mut entries);
+    let (count, dropped) = catalogue::load_and_observe_with_drops(&mut entries);
     if count == 0 {
         reply(
             sender_task_id,
@@ -215,7 +215,7 @@ fn list(sender_task_id: u64) {
         return;
     }
     let mut buf = [0u8; catalogue::MAX_STATE_BYTES];
-    let len = catalogue::render_state(&entries[..count], count, &mut buf);
+    let len = catalogue::render_state(&entries[..count], count, dropped, &mut buf);
     if len == 0 {
         reply(
             sender_task_id,
