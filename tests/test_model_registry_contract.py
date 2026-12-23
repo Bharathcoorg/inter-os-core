@@ -46,6 +46,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import struct
 import unittest
 from pathlib import Path
@@ -194,6 +195,66 @@ class TestCatalogueShape(unittest.TestCase):
                 self.assertTrue(reason.strip(),
                                 "{}: a refusal the user cannot read is a refusal the user "
                                 "cannot act on".format(model["id"]))
+
+    def test_every_field_fits_the_device_reader_windows(self):
+        """The published catalogue must fit the device reader's fixed windows.
+
+        WHY this exists: the device's catalogue reader refuses -- and drops the
+        whole entry for -- any known field that does not fit its window, and
+        that drop is console-only. Two published entries once carried
+        refusal_reason values of 545 and 552 bytes against a 320-byte field,
+        and the device silently described 6 of 8 models: the only generative
+        model was unlisted on the phone while the host catalogue looked fine.
+        The windows are read from the reader's own source, so this guard
+        tracks the constants instead of a copy of them.
+        """
+        src = (ROOT / "userspace" / "system-service" / "src" / "catalogue.rs").read_text(
+            encoding="utf-8"
+        )
+
+        def window(name):
+            match = re.search(r"pub const %s: usize = (\d+);" % name, src)
+            self.assertIsNotNone(match, "%s must be defined in catalogue.rs" % name)
+            return int(match.group(1))
+
+        raw = CATALOGUE_PATH.read_bytes()
+        self.assertLessEqual(
+            len(raw),
+            window("MAX_CATALOGUE_BYTES"),
+            "the catalogue file outgrew the device reader's whole-file window",
+        )
+        self.assertEqual(
+            raw.count(b"\\"),
+            0,
+            "the reader does not decode backslash escapes; a string carrying one "
+            "would read back as different text",
+        )
+        windows = {
+            "id": window("MAX_ID_LEN"),
+            "display_name": window("MAX_NAME_LEN"),
+            "format": window("MAX_FORMAT_LEN"),
+            "architecture": window("MAX_ARCH_LEN"),
+            "quantization": window("MAX_QUANT_LEN"),
+            "modality": window("MAX_MODALITY_LEN"),
+            "publisher": window("MAX_PUBLISHER_LEN"),
+            "license": window("MAX_LICENSE_LEN"),
+            "device_path": window("MAX_PATH_LEN"),
+            "refusal_reason": window("MAX_REASON_LEN"),
+        }
+        for model in self.models:
+            for field, limit in windows.items():
+                value = model.get(field, "")
+                self.assertLessEqual(
+                    len(value.encode("utf-8")),
+                    limit,
+                    "{}: the {} field outgrew the device reader's {}-byte window; "
+                    "the device would drop this entry".format(model["id"], field, limit),
+                )
+        self.assertTrue(
+            [m for m in self.models if m["role"] == "generative-text"],
+            "the catalogue must name at least one generative-text model; the "
+            "device's chat route binds to that role",
+        )
 
     def test_one_artifact_is_named_once(self):
         digests = [model["digest"] for model in self.models]

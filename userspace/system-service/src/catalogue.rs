@@ -1197,6 +1197,70 @@ bytes.";
     }
 
     #[test]
+    fn the_published_catalogue_parses_without_dropping_any_entry() {
+        // WHY the real file and not a synthetic one: the reader's windows once
+        // grew past the published catalogue's own two longest refusal reasons
+        // (545 and 552 bytes against this reader's 320-byte field), and the
+        // reader dropped both generative entries in silence -- the device
+        // described 6 of 8 models, and the phone screen could not tell an
+        // unlisted model from a missing one. This case feeds the file the
+        // kernel actually embeds (kernel/src/fs/vfs.rs include_bytes!) through
+        // the production parser, so the catalogue and the reader cannot drift
+        // apart without a red test.
+        const CATALOGUE: &str = include_str!("../../../models/registry.json");
+        let mut entries = [ModelEntry::EMPTY; MAX_MODELS];
+        let (count, dropped) = parse_with_drops(CATALOGUE.as_bytes(), &mut entries);
+        assert_eq!(dropped, 0, "every published entry must fit the reader's windows");
+        assert_eq!(count, 8, "the published catalogue holds eight models");
+        let generative = entries[..count]
+            .iter()
+            .find(|entry| entry.role == ROLE_GENERATIVE_TEXT)
+            .expect("the catalogue's generative model must be listed");
+        assert_eq!(generative.id_str(), "gemma-4-e2b-it-qat-mobile-q2k");
+        assert_eq!(generative.admission, ADMISSION_ARTIFACT_ONLY);
+        self_check_reason_is_readable(generative);
+    }
+
+    /// The generative entry's reason must survive the round trip intact: a
+    /// reason that parsed into the window but reads back empty would list the
+    /// model and hide the platform's own decision about it.
+    fn self_check_reason_is_readable(entry: &ModelEntry) {
+        assert!(
+            !entry.refusal_reason_str().is_empty(),
+            "a refusal the user cannot read is a refusal the user cannot act on"
+        );
+    }
+
+    #[test]
+    fn a_refusal_reason_one_byte_past_the_window_drops_the_entry() {
+        // WHY both edges are pinned: the field window is the contract between
+        // the published catalogue and the device reader. Exactly
+        // MAX_REASON_LEN bytes must parse; one byte more must refuse the
+        // entry -- counted, never silently cut, because a truncated reason
+        // stops saying what it was for.
+        fn pin(reason_len: usize, expect_count: usize, expect_dropped: usize) {
+            let mut catalogue = [0u8; 1024];
+            let prefix = b"{\"models\":[{\"id\":\"one\",\"refusal_reason\":\"";
+            let suffix = b"\"}]}";
+            let mut at = 0;
+            catalogue[..prefix.len()].copy_from_slice(prefix);
+            at += prefix.len();
+            for byte in &mut catalogue[at..at + reason_len] {
+                *byte = b'a';
+            }
+            at += reason_len;
+            catalogue[at..at + suffix.len()].copy_from_slice(suffix);
+            at += suffix.len();
+            let mut entries = [ModelEntry::EMPTY; MAX_MODELS];
+            let (count, dropped) = parse_with_drops(&catalogue[..at], &mut entries);
+            assert_eq!(count, expect_count, "reason of {} bytes", reason_len);
+            assert_eq!(dropped, expect_dropped, "reason of {} bytes", reason_len);
+        }
+        pin(MAX_REASON_LEN, 1, 0);
+        pin(MAX_REASON_LEN + 1, 0, 1);
+    }
+
+    #[test]
     fn an_entry_this_device_cannot_read_is_counted_as_dropped() {
         let mut entries = [ModelEntry::EMPTY; MAX_MODELS];
         let (count, dropped) = parse_with_drops(
