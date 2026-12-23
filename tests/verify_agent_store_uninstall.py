@@ -21,9 +21,12 @@ Those need a signed third-party package staged and trusted (a separate,
 heavier journey with a host-signed test key); this script covers the refusal
 path, which needs no signing and is deterministic on the first-party rows.
 
-Coordinates are the 720x1440 logical space (the scanout is 1:1), derived from
-the app's own layout (library_row_start_for and library_confirm_layout_for):
-row 0 centre (360, 294); the 2-button card's Uninstall centre (360, 363).
+Coordinates are the 720x1440 logical space (the scanout is 1:1).
+The first installed row is detected from the rendered frame (trying the
+candidate bands until one opens a card, since the count line and the
+first row are adjacent bands), and the Uninstall button is detected as
+the lowest filled button in the card -- the chip row above the body
+moved both, so neither is hard-coded.
 """
 
 import os
@@ -91,41 +94,82 @@ def read_ppm(path):
     return w, h, parts[3]
 
 
-def first_row_band(ppm_path, x0=120, x1=600, y_scan_start=200, y_end=1360,
-                   bg_threshold=24, min_content=6, below_count_line=245):
-    """Find the first list-row's centre y in a Library screendump.
+def px(pixels, w, x, y):
+    i = (y * w + x) * 3
+    return pixels[i], pixels[i + 1], pixels[i + 2]
 
-    WHY measure instead of hard-code: derive the tap from the actual frame.
-    The count line sits above y=below_count_line; the first row's text is the
-    first content band below it. Returns that band's centre y, or None if no
-    row band exists (empty Library / not rendered). Prints the raw bands for
-    diagnosis.
+
+def lum(rgb):
+    return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+
+
+def find_primary_button(ppm_path, y_lo=400, y_hi=1300, min_w=250):
+    """The centre of the lowest wide dark-filled button in the body.
+
+    WHY detect instead of hard-code: the storefront chip row moved the
+    Library body down, and the detail card is top-anchored in that
+    body, so its buttons moved with it -- a hard-coded button point
+    would land on empty space or on Cancel. The Uninstall control is
+    the lowest filled (Primary) button; Cancel is a surface with a
+    hairline and is not dark. Scanning from the bottom up finds it
+    without assuming the card's height or button count. Returns None
+    if no such button is found (the caller then falls back).
     """
     w, h, pixels = read_ppm(ppm_path)
+    y_hi = min(y_hi, h - 1)
+    for y in range(y_hi, y_lo - 1, -1):
+        run_start = None
+        for x in range(60, 660):
+            r, g, b = px(pixels, w, x, y)
+            dark = lum((r, g, b)) < 120
+            if dark and run_start is None:
+                run_start = x
+            elif not dark and run_start is not None:
+                if x - run_start >= min_w:
+                    return ((run_start + x) // 2, y)
+                run_start = None
+        if run_start is not None and 720 - run_start >= min_w:
+            return ((run_start + 720) // 2, y)
+    return None
+
+
+def library_row_bands(path, scan_start=200, y_end=1360, x0=120, x1=600,
+                     bg_threshold=24, min_content=6, below_count_line=245):
+    """The centres of the text bands under the count line, top to bottom.
+
+    WHY a list rather than one band: the storefront chip row now sits
+    above the body, so the count line and the first row are adjacent
+    bands and a count-line tap is a no-op. The caller taps these in
+    order and takes the first one that opens a card -- that is the first
+    installed row, whatever the count line looks like.
+    """
+    w, h, pixels = read_ppm(path)
+
     def px(x, y):
         i = (y * w + x) * 3
         return pixels[i], pixels[i + 1], pixels[i + 2]
+
     bg = px(4, 4)
+
     def differs(x, y):
         r, g, b = px(x, y)
-        return (abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2])) > bg_threshold
+        return abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2]) > bg_threshold
+
     bands = []
     in_band = False
     start = 0
-    for y in range(y_scan_start, min(y_end, h)):
+    for y in range(scan_start, min(y_end, h)):
         content = sum(1 for x in range(x0, x1, 2) if differs(x, y))
         if content >= min_content and not in_band:
             in_band = True
             start = y
         elif content < min_content and in_band:
-            in_band = False
             if y - start >= 4:
                 bands.append((start, y - 1))
-    print(f"[DIAG] library bands={bands}")
-    below = [b for b in bands if b[0] >= below_count_line]
-    if not below:
-        return None
-    return (below[0][0] + below[0][1]) // 2
+            in_band = False
+    if in_band:
+        bands.append((start, min(y_end, h) - 1))
+    return [(a + b) // 2 for (a, b) in bands if a >= below_count_line]
 
 
 def main():
@@ -234,22 +278,54 @@ def main():
         # the tap lands wherever the row is), then open its card.
         if monitor_sock:
             take_screendump(reader, monitor_sock, os.path.join(OUT_DIR, "library_before.ppm"))
-        row_y = first_row_band(os.path.join(OUT_DIR, "library_before.ppm"))
-        if row_y is None:
+        candidates = library_row_bands(os.path.join(OUT_DIR, "library_before.ppm"))
+        if not candidates:
             raise AssertionError(
                 "no text row found in the Library frame -- the Library may be empty "
                 "or the app may not have rendered rows; see library_before.ppm")
-        print(f"[VERIFY] first Library row centre detected at y={row_y} (host estimate 294)")
-        reader.send(f"TAP 360 {row_y}\n".encode())
-        row_id = wait_card_id(reader, timeout=20.0)
-        assert row_id, "no Library card opened on the detected first row"
-        print(f"[VERIFY] card opened for installed package {row_id}")
+        print(f"[DIAG] Library candidate row centres: {candidates[:8]}")
+        # WHY try in order: the count line and the first row are adjacent
+        # bands and a count-line tap is a no-op, so the first candidate
+        # that opens a card is the first installed row.
+        row_id = None
+        row_y = None
+        for cand in candidates[:8]:
+            reader.send(f"TAP 360 {cand}\n".encode())
+            row_id = wait_card_id(reader, timeout=5.0)
+            if row_id:
+                row_y = cand
+                break
+        assert row_id, "no Library card opened on any detected first row"
+        print(f"[VERIFY] card opened for installed package {row_id} at y={row_y}")
         if monitor_sock:
             take_screendump(reader, monitor_sock, os.path.join(OUT_DIR, "card_open.ppm"))
         reader.drain_for(1.0)
 
+        # WHY detect the button, polled: the card is top-anchored in the
+        # moved body, so its buttons are not where they were before the
+        # chip row, and the first screendump after the card-open log can
+        # still be the pre-card frame. Poll a few dumps until the filled
+        # button is visible; the lowest filled button is Uninstall
+        # (Cancel is a surface with a hairline, not dark). Fall back to
+        # the estimated point only if detection never lands.
+        uninstall_tap = UNINSTALL_TAP
+        if monitor_sock:
+            detected = None
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                take_screendump(reader, monitor_sock, os.path.join(OUT_DIR, "card_open.ppm"))
+                detected = find_primary_button(os.path.join(OUT_DIR, "card_open.ppm"))
+                if detected:
+                    break
+                time.sleep(0.5)
+            if detected:
+                uninstall_tap = detected
+                print(f"[VERIFY] detected Uninstall button at {detected}")
+            else:
+                print("[VERIFY] could not detect the Uninstall button; using the estimated point")
+
         # Tap Uninstall; assert the platform refusal with the SAME id.
-        reader.send(f"TAP {UNINSTALL_TAP[0]} {UNINSTALL_TAP[1]}\n".encode())
+        reader.send(f"TAP {uninstall_tap[0]} {uninstall_tap[1]}\n".encode())
         refused_marker = f"{UNINSTALL_PREFIX}{row_id}: {REFUSED}"
         assert reader.wait_for(refused_marker, timeout=20.0,
                               print_keywords=["AGENT_STORE", "INPUT", "REFUSED"]), (
