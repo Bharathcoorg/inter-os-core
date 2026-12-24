@@ -8,8 +8,8 @@ grep -q 'first_party_package_by_process_name' kernel/src/package/mod.rs
 grep -q 'active_entries' kernel/src/package/registry.rs
 grep -q 'sys_package_registry' kernel/src/syscall/mod.rs
 grep -q 'PACKAGE_REGISTRY.lock().seed()' kernel/src/syscall/mod.rs
-grep -q 'package_registry(0' apps/launcher/src/main.rs
+grep -q 'std::package_registry(&mut buf)' apps/launcher/src/main.rs
 grep -q 'app_ids' apps/launcher/src/main.rs
-grep -q 'resolve_app_in_drawer(&state' apps/launcher/src/main.rs
+grep -q 'app_drawer_hit(state, x, y).and_then(|idx| package_id_at(state, idx))' apps/launcher/src/main.rs
 
 echo "package registry authority contract: PASS"
