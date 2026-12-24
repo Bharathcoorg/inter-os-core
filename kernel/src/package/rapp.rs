@@ -1862,6 +1862,11 @@ mod tests {
     /// integration path.
     #[test]
     fn parse_rapp_admits_a_genuinely_hybrid_signed_v5_container() {
+        // WHY the OTA mutex: this test installs roots in the global trust
+        // store, and the package-registry floor-reassert test reads the same
+        // store's pq maps on both halves; without the shared guard the two
+        // race under parallel scheduling.
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
         let payload = b"v5-hybrid-payload!!!";
         let (container, pub_key, pq_pk) =
             build_hybrid_v5_container("org.interos.v5_hybrid_ok", &[1], payload, 81, 82);
@@ -1914,6 +1919,9 @@ mod tests {
     /// it if the trust store were consulted first).
     #[test]
     fn parse_rapp_v5_checks_revocation_before_the_envelope_and_trust_after_it() {
+        // WHY the OTA mutex: same global trust store as the hybrid-admit
+        // test above; the floor-reassert test reads it concurrently.
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
         use interos_pqc::ML_DSA_65_SIGNATURE_LEN;
         let payload = b"v5-order-payload!!";
         let (container, pub_key, pq_pk) =
