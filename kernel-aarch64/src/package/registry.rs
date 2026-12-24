@@ -113,6 +113,13 @@ const ENTRY_SIZE: usize =
 /// Fixed bytes of one version-floor record.
 const FLOOR_SIZE: usize = RAPP_MAX_PACKAGE_ID_LEN + 6; // 38
 
+/// Tag of the trailing previous-active snapshot section, appended after the
+/// floor records. An image that ends right after the floors (written before
+/// this section existed) decodes with an empty snapshot, so the format stays
+/// backward compatible; an image that carries the section must account for
+/// every byte after the tag exactly or it is refused as corrupt.
+const PREVIOUS_ACTIVE_SECTION_TAG: u8 = 0xF2;
+
 const STATE_STAGED: u8 = 0;
 const STATE_ACTIVE: u8 = 1;
 const STATE_ROLLED_BACK: u8 = 2;
@@ -272,6 +279,11 @@ pub struct PackageRegistry {
     entries: Vec<PackageEntry>,
     /// Uninstalled-package anti-rollback floors, oldest first (insertion).
     floors: Vec<VersionFloor>,
+    /// The Active records that Staged candidates have replaced, kept so a
+    /// candidate whose activation never committed can be rolled back to the
+    /// last-known-good install at boot. Persisted in a trailing section; see
+    /// [`Self::recover_previous_active_staged`].
+    previous_active: Vec<PackageEntry>,
     next_app_uid: u32,
     next_principal_id: u64,
     /// Latched when the boot restore found an image it could not read: every
@@ -288,6 +300,7 @@ impl PackageRegistry {
         Self {
             entries: Vec::new(),
             floors: Vec::new(),
+            previous_active: Vec::new(),
             next_app_uid: DEFAULT_APP_UID,
             next_principal_id: DEFAULT_PRINCIPAL_ID,
             media_unreadable: false,
@@ -323,6 +336,106 @@ impl PackageRegistry {
         self.find(package_id).cloned()
     }
 
+    /// Snapshots the Active record at `idx` into the previous-active set, so a
+    /// candidate that replaces it can be rolled back to it at boot. WHY only
+    /// when Active: a candidate staged over another candidate keeps the older
+    /// snapshot (the last Active before the chain), and a Staged/RolledBack
+    /// record has no Active to preserve. The id is replaced (not appended) so
+    /// at most one snapshot per package survives. Called by `stage` before the
+    /// in-place overwrite, and reflected in the encoded image's snapshot
+    /// section.
+    fn snapshot_replaced_active(&mut self, idx: usize) {
+        if matches!(self.entries[idx].state, PackageState::Active) {
+            let previous = self.entries[idx].clone();
+            let id = previous.package_id.clone();
+            self.previous_active.retain(|p| p.package_id != id);
+            self.previous_active.push(previous);
+        }
+    }
+
+    /// Drops previous-active snapshots for ids that no longer have a live
+    /// Staged candidate. WHY: a snapshot exists only to roll a Staged candidate
+    /// back to the Active it replaced; once that candidate is gone (activated,
+    /// demoted, uninstalled, or the record restored) the snapshot is orphaned
+    /// and must not be persisted or restored.
+    fn prune_previous_active(&mut self) {
+        self.previous_active.retain(|p| {
+            self.entries
+                .iter()
+                .any(|e| e.package_id == p.package_id && matches!(e.state, PackageState::Staged))
+        });
+    }
+
+    /// Restores, for every Staged candidate that has a snapshot, the Active
+    /// record it replaced, and drops the now-orphaned snapshots. WHY: a
+    /// candidate staged over an Active and never activated -- a crash between
+    /// the stage commit and the activate commit -- must not strand the device
+    /// without its last-known-good install; the snapshot is the durable prior
+    /// Active. This is the aarch64/riscv64 parity of the x86 restore-time
+    /// replacement, and it never promotes the candidate: the candidate is
+    /// discarded in favour of the last-known-good Active. Returns true if any
+    /// entry was replaced or any snapshot pruned, so the caller can persist.
+    fn recover_previous_active_staged(&mut self) -> bool {
+        let replacements: Vec<(String, PackageEntry)> = self
+            .entries
+            .iter()
+            .filter(|e| matches!(e.state, PackageState::Staged))
+            .filter_map(|e| {
+                self.previous_active
+                    .iter()
+                    .find(|p| p.package_id == e.package_id)
+                    .map(|p| (e.package_id.clone(), p.clone()))
+            })
+            .collect();
+        let mut changed = false;
+        for (id, previous) in replacements {
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.package_id == id) {
+                *entry = previous;
+                changed = true;
+            }
+        }
+        let before = self.previous_active.len();
+        self.prune_previous_active();
+        changed || self.previous_active.len() != before
+    }
+
+    /// Writes one entry record at `pos`, returning the new offset. Shared by
+    /// the main record loop and the previous-active snapshot section so the
+    /// two cannot drift.
+    fn write_entry_record(entry: &PackageEntry, out: &mut [u8], mut pos: usize) -> Result<usize, ()> {
+        let id = entry.package_id.as_bytes();
+        if id.is_empty() || id.len() > RAPP_MAX_PACKAGE_ID_LEN {
+            return Err(());
+        }
+        out[pos..pos + RAPP_MAX_PACKAGE_ID_LEN].copy_from_slice(&Self::pad_id(id));
+        pos += RAPP_MAX_PACKAGE_ID_LEN;
+        out[pos] = entry.state.as_byte();
+        pos += 1;
+        out[pos] = KIND_NATIVE_RAPP;
+        pos += 1;
+        out[pos..pos + 2].copy_from_slice(&entry.version.0.to_le_bytes());
+        out[pos + 2..pos + 4].copy_from_slice(&entry.version.1.to_le_bytes());
+        out[pos + 4..pos + 6].copy_from_slice(&entry.version.2.to_le_bytes());
+        pos += 6;
+        out[pos..pos + 32].copy_from_slice(&entry.code_digest);
+        pos += 32;
+        out[pos..pos + 32].copy_from_slice(&entry.signer_identity);
+        pos += 32;
+        out[pos..pos + 4].copy_from_slice(&entry.app_uid.to_le_bytes());
+        pos += 4;
+        out[pos..pos + 8].copy_from_slice(&entry.principal_id.to_le_bytes());
+        pos += 8;
+        out[pos..pos + 8].copy_from_slice(&entry.capability_mask.to_le_bytes());
+        pos += 8;
+        out[pos..pos + 2].copy_from_slice(&entry.format_version.to_le_bytes());
+        pos += 2;
+        out[pos] = match entry.protection {
+            Protection::ClassicalOnly => PROTECTION_CLASSICAL_ONLY,
+        };
+        pos += 1;
+        Ok(pos)
+    }
+
     // ---------------------------------------------------------------- encoding
 
     /// Encodes the whole image into `out`, returning its exact length. WHY an
@@ -338,13 +451,33 @@ impl PackageRegistry {
             .iter()
             .filter(|floor| self.entries.iter().all(|e| e.package_id != floor.package_id))
             .collect();
+        let previous_snapshot: Vec<&PackageEntry> = self
+            .previous_active
+            .iter()
+            .filter(|p| {
+                self.entries.iter().any(|e| {
+                    e.package_id == p.package_id && matches!(e.state, PackageState::Staged)
+                })
+            })
+            .collect();
         let entries_bytes = self.entries.len().checked_mul(ENTRY_SIZE).ok_or(())?;
         let floors_bytes = uninstalled_floors.len().checked_mul(FLOOR_SIZE).ok_or(())?;
+        let previous_bytes: usize = if previous_snapshot.is_empty() {
+            0
+        } else {
+            2usize
+                .checked_add(previous_snapshot.len().checked_mul(ENTRY_SIZE).ok_or(())?)
+                .ok_or(())?
+        };
         let total = HEADER_SIZE
             .checked_add(entries_bytes)
             .and_then(|n| n.checked_add(floors_bytes))
+            .and_then(|n| n.checked_add(previous_bytes))
             .ok_or(())?;
-        if self.entries.len() > MAX_ENTRIES || uninstalled_floors.len() > MAX_FLOORS {
+        if self.entries.len() > MAX_ENTRIES
+            || uninstalled_floors.len() > MAX_FLOORS
+            || previous_snapshot.len() > MAX_ENTRIES
+        {
             return Err(());
         }
         out.clear();
@@ -357,36 +490,7 @@ impl PackageRegistry {
         out[18..20].copy_from_slice(&(uninstalled_floors.len() as u16).to_le_bytes());
         let mut pos = HEADER_SIZE;
         for entry in &self.entries {
-            let id = entry.package_id.as_bytes();
-            if id.is_empty() || id.len() > RAPP_MAX_PACKAGE_ID_LEN {
-                return Err(());
-            }
-            out[pos..pos + RAPP_MAX_PACKAGE_ID_LEN].copy_from_slice(&Self::pad_id(id));
-            pos += RAPP_MAX_PACKAGE_ID_LEN;
-            out[pos] = entry.state.as_byte();
-            pos += 1;
-            out[pos] = KIND_NATIVE_RAPP;
-            pos += 1;
-            out[pos..pos + 2].copy_from_slice(&entry.version.0.to_le_bytes());
-            out[pos + 2..pos + 4].copy_from_slice(&entry.version.1.to_le_bytes());
-            out[pos + 4..pos + 6].copy_from_slice(&entry.version.2.to_le_bytes());
-            pos += 6;
-            out[pos..pos + 32].copy_from_slice(&entry.code_digest);
-            pos += 32;
-            out[pos..pos + 32].copy_from_slice(&entry.signer_identity);
-            pos += 32;
-            out[pos..pos + 4].copy_from_slice(&entry.app_uid.to_le_bytes());
-            pos += 4;
-            out[pos..pos + 8].copy_from_slice(&entry.principal_id.to_le_bytes());
-            pos += 8;
-            out[pos..pos + 8].copy_from_slice(&entry.capability_mask.to_le_bytes());
-            pos += 8;
-            out[pos..pos + 2].copy_from_slice(&entry.format_version.to_le_bytes());
-            pos += 2;
-            out[pos] = match entry.protection {
-                Protection::ClassicalOnly => PROTECTION_CLASSICAL_ONLY,
-            };
-            pos += 1;
+            pos = Self::write_entry_record(entry, out, pos)?;
         }
         for floor in uninstalled_floors {
             let id = floor.package_id.as_bytes();
@@ -399,6 +503,19 @@ impl PackageRegistry {
             out[pos + 2..pos + 4].copy_from_slice(&floor.version.1.to_le_bytes());
             out[pos + 4..pos + 6].copy_from_slice(&floor.version.2.to_le_bytes());
             pos += 6;
+        }
+        // The previous-active snapshot section, appended after the floors. It
+        // carries only the snapshots that still have a live Staged candidate
+        // (see previous_snapshot above), so the on-disk image stays internally
+        // consistent; a boot restores those snapshots to roll a stalled
+        // candidate back to its last-known-good Active.
+        if !previous_snapshot.is_empty() {
+            out[pos] = PREVIOUS_ACTIVE_SECTION_TAG;
+            out[pos + 1] = previous_snapshot.len() as u8;
+            pos += 2;
+            for entry in previous_snapshot.iter() {
+                pos = Self::write_entry_record(entry, out, pos)?;
+            }
         }
         debug_assert_eq!(pos, total);
         Ok(total)
@@ -415,7 +532,16 @@ impl PackageRegistry {
         if self.media_unreadable {
             return Err(());
         }
-        let mut image = vec![0u8; HEADER_SIZE + MAX_ENTRIES * ENTRY_SIZE + MAX_FLOORS * FLOOR_SIZE];
+        // Worst case: entries + floors + a full previous-active snapshot
+        // section (tag + count + one entry per slot). encode_image resizes to
+        // the exact encoded length, but sizing the buffer for the worst case
+        // keeps the ceiling explicit and avoids a realloc.
+        let image_len = HEADER_SIZE
+            + MAX_ENTRIES * ENTRY_SIZE
+            + MAX_FLOORS * FLOOR_SIZE
+            + 2
+            + MAX_ENTRIES * ENTRY_SIZE;
+        let mut image = vec![0u8; image_len];
         let len = self.encode_image(&mut image)?;
         persistent::commit_kind(&image[..len], JOURNAL_KIND_PACKAGE_REGISTRY)
             .map(|_generation| ())
@@ -442,11 +568,32 @@ impl PackageRegistry {
             return RegistryRestoreStatus::Absent;
         };
         match Self::decode_image(&buf[..len]) {
-            Some((entries, floors, next_app_uid, next_principal_id)) => {
+            Some((entries, floors, next_app_uid, next_principal_id, previous_active)) => {
                 self.entries = entries;
                 self.floors = floors;
+                self.previous_active = previous_active;
                 self.next_app_uid = next_app_uid;
                 self.next_principal_id = next_principal_id;
+                // Restore last-known-good: a Staged candidate that replaced an
+                // Active and never activated is rolled back to that Active via
+                // its snapshot, so an update crash cannot lose the last
+                // installed package across reboot. A Staged with no snapshot
+                // (a first-install in flight) is left for the boot reconcile.
+                // The candidate is discarded, never promoted.
+                if self.recover_previous_active_staged() {
+                    if self.persist().is_err() {
+                        // The in-memory recovery succeeded; a failed persist
+                        // leaves it consistent in memory and the next boot
+                        // redoes the idempotent recovery. Never silent.
+                        crate::kprintln!(
+                            "[WARN] package registry: recovered previous-active snapshots but the image persist failed; the next boot will retry."
+                        );
+                    } else {
+                        crate::kprintln!(
+                            "[PACKAGE] restored previous-active snapshot: rolled a stalled staged candidate back to its last-known-good Active."
+                        );
+                    }
+                }
                 RegistryRestoreStatus::Restored
             }
             None => {
@@ -456,6 +603,102 @@ impl PackageRegistry {
         }
     }
 
+    /// Parses one entry record at `pos` within `len`, returning the entry and the
+    /// next offset. Every fixed-width field is bounds-checked and every byte is
+    /// validated the same way the main loop validates: the id is NUL-padded,
+    /// nonempty, valid and UTF-8; the kind is the native RAPP kind; every set
+    /// capability bit is on the manifest ladder; and the protection byte is the
+    /// only level this registry can verify. An out-of-bounds or invalid field
+    /// is `None`, never a partial read.
+    fn read_entry_record(buf: &[u8], mut pos: usize, len: usize) -> Option<(PackageEntry, usize)> {
+        if pos + RAPP_MAX_PACKAGE_ID_LEN > len {
+            return None;
+        }
+        let id_slot = &buf[pos..pos + RAPP_MAX_PACKAGE_ID_LEN];
+        pos += RAPP_MAX_PACKAGE_ID_LEN;
+        let id = Self::unpad_id(id_slot)?;
+        if !is_valid_package_id(&id) {
+            return None;
+        }
+        if pos + 1 > len || PackageState::from_byte(buf[pos]).is_none() {
+            return None;
+        }
+        let state = PackageState::from_byte(buf[pos])?;
+        pos += 1;
+        if pos + 1 > len || buf[pos] != KIND_NATIVE_RAPP {
+            return None;
+        }
+        pos += 1;
+        if pos + 6 > len {
+            return None;
+        }
+        let version = (
+            u16::from_le_bytes([buf[pos], buf[pos + 1]]),
+            u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]),
+            u16::from_le_bytes([buf[pos + 4], buf[pos + 5]]),
+        );
+        pos += 6;
+        if pos + 32 > len {
+            return None;
+        }
+        let mut code_digest = [0u8; 32];
+        code_digest.copy_from_slice(&buf[pos..pos + 32]);
+        pos += 32;
+        let mut signer_identity = [0u8; 32];
+        signer_identity.copy_from_slice(&buf[pos..pos + 32]);
+        pos += 32;
+        if pos + 4 > len {
+            return None;
+        }
+        let app_uid = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        pos += 4;
+        if pos + 8 > len {
+            return None;
+        }
+        let principal_id = u64::from_le_bytes([
+            buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3], buf[pos + 4], buf[pos + 5],
+            buf[pos + 6], buf[pos + 7],
+        ]);
+        pos += 8;
+        if pos + 8 > len {
+            return None;
+        }
+        let mut mask_bytes = [0u8; 8];
+        mask_bytes.copy_from_slice(&buf[pos..pos + 8]);
+        let capability_mask = u64::from_le_bytes(mask_bytes);
+        pos += 8;
+        for bit in 0..64u16 {
+            if capability_mask & (1u64 << bit) != 0 && !RAPP_LADDER.contains(&bit) {
+                return None;
+            }
+        }
+        if pos + 2 > len {
+            return None;
+        }
+        let format_version = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
+        pos += 2;
+        if pos + 1 > len || buf[pos] != PROTECTION_CLASSICAL_ONLY {
+            return None;
+        }
+        pos += 1;
+        Some((
+            PackageEntry {
+                package_id: id,
+                state,
+                version,
+                kind: PackageKind::NativeRapp,
+                app_uid,
+                principal_id,
+                code_digest,
+                signer_identity,
+                capability_mask,
+                format_version,
+                protection: Protection::ClassicalOnly,
+            },
+            pos,
+        ))
+    }
+
     /// Decodes a whole image with exact validation. Any deviation — length,
     /// magic, bounds, duplicate id, invalid state/kind/protection byte, an
     /// out-of-ladder capability bit, a floor for a live id — is a refusal, not
@@ -463,7 +706,7 @@ impl PackageRegistry {
     /// this way did not come from a trustworthy writer.
     fn decode_image(
         buf: &[u8],
-    ) -> Option<(Vec<PackageEntry>, Vec<VersionFloor>, u32, u64)> {
+    ) -> Option<(Vec<PackageEntry>, Vec<VersionFloor>, u32, u64, Vec<PackageEntry>)> {
         if buf.len() < HEADER_SIZE || buf[..4] != REGISTRY_MAGIC {
             return None;
         }
@@ -476,74 +719,22 @@ impl PackageRegistry {
         if entry_count > MAX_ENTRIES || floor_count > MAX_FLOORS {
             return None;
         }
-        if buf.len() != HEADER_SIZE + entry_count * ENTRY_SIZE + floor_count * FLOOR_SIZE {
+        // Minimum length: header + entries + inline floors. A trailing
+        // previous-active section is optional (older images lack one) and is
+        // parsed after the floors; anything trailing that is not a well-formed
+        // section is refused below, so this relaxation cannot accept junk.
+        if buf.len() < HEADER_SIZE + entry_count * ENTRY_SIZE + floor_count * FLOOR_SIZE {
             return None;
         }
         let mut entries = Vec::with_capacity(entry_count);
         let mut pos = HEADER_SIZE;
         for _ in 0..entry_count {
-            let id_slot = &buf[pos..pos + RAPP_MAX_PACKAGE_ID_LEN];
-            pos += RAPP_MAX_PACKAGE_ID_LEN;
-            let id = Self::unpad_id(id_slot)?;
-            if !is_valid_package_id(&id) || entries.iter().any(|e: &PackageEntry| e.package_id == id) {
+            let (entry, new_pos) = Self::read_entry_record(buf, pos, buf.len())?;
+            if entries.iter().any(|e: &PackageEntry| e.package_id == entry.package_id) {
                 return None;
             }
-            let state = PackageState::from_byte(buf[pos])?;
-            pos += 1;
-            if buf[pos] != KIND_NATIVE_RAPP {
-                return None;
-            }
-            pos += 1;
-            let version = (
-                u16::from_le_bytes([buf[pos], buf[pos + 1]]),
-                u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]),
-                u16::from_le_bytes([buf[pos + 4], buf[pos + 5]]),
-            );
-            pos += 6;
-            let mut code_digest = [0u8; 32];
-            code_digest.copy_from_slice(&buf[pos..pos + 32]);
-            pos += 32;
-            let mut signer_identity = [0u8; 32];
-            signer_identity.copy_from_slice(&buf[pos..pos + 32]);
-            pos += 32;
-            let app_uid = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
-            pos += 4;
-            let mut principal = [0u8; 8];
-            principal.copy_from_slice(&buf[pos..pos + 8]);
-            let principal_id = u64::from_le_bytes(principal);
-            pos += 8;
-            let mut mask_bytes = [0u8; 8];
-            mask_bytes.copy_from_slice(&buf[pos..pos + 8]);
-            let capability_mask = u64::from_le_bytes(mask_bytes);
-            pos += 8;
-            // Every set bit must be an id the manifest ladder admits; a stray
-            // bit is an image this parser's vocabulary cannot explain.
-            for bit in 0..64u16 {
-                if capability_mask & (1u64 << bit) != 0
-                    && !(RAPP_LADDER.contains(&bit) )
-                {
-                    return None;
-                }
-            }
-            let format_version = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
-            pos += 2;
-            if buf[pos] != PROTECTION_CLASSICAL_ONLY {
-                return None;
-            }
-            pos += 1;
-            entries.push(PackageEntry {
-                package_id: id,
-                state,
-                version,
-                kind: PackageKind::NativeRapp,
-                app_uid,
-                principal_id,
-                code_digest,
-                signer_identity,
-                capability_mask,
-                format_version,
-                protection: Protection::ClassicalOnly,
-            });
+            pos = new_pos;
+            entries.push(entry);
         }
         let mut floors = Vec::with_capacity(floor_count);
         for _ in 0..floor_count {
@@ -566,8 +757,46 @@ impl PackageRegistry {
             pos += 6;
             floors.push(VersionFloor { package_id: id, version });
         }
-        debug_assert_eq!(pos, buf.len());
-        Some((entries, floors, next_app_uid, next_principal_id))
+
+        // Optional trailing previous-active snapshot section (tag + u8 count
+        // + entry records). WHY optional: an image written before this section
+        // ended right after the floors and decodes with an empty snapshot; an
+        // image that carries the section must begin with the tag, carry a
+        // count that fits, be duplicate-free, and account for every remaining
+        // byte exactly, or it is corrupt and fails closed -- no silent
+        // truncation, and no accepting of trailing junk.
+        let mut previous_active: Vec<PackageEntry> = Vec::new();
+        if pos < buf.len() {
+            if pos + 2 > buf.len() || buf[pos] != PREVIOUS_ACTIVE_SECTION_TAG {
+                return None;
+            }
+            let prev_count = buf[pos + 1] as usize;
+            pos += 2;
+            if prev_count > MAX_ENTRIES {
+                return None;
+            }
+            for _ in 0..prev_count {
+                let (entry, new_pos) = Self::read_entry_record(buf, pos, buf.len())?;
+                if previous_active
+                    .iter()
+                    .any(|p: &PackageEntry| p.package_id == entry.package_id)
+                {
+                    return None;
+                }
+                pos = new_pos;
+                previous_active.push(entry);
+            }
+        }
+        if pos != buf.len() {
+            return None;
+        }
+        Some((
+            entries,
+            floors,
+            next_app_uid,
+            next_principal_id,
+            previous_active,
+        ))
     }
 
     /// Decodes the NUL-padded fixed id slot; an empty id, a second NUL before
@@ -797,11 +1026,19 @@ impl PackageRegistry {
         // Snapshot for the journal-failure rollback.
         let old_entries = self.entries.clone();
         let old_floors = self.floors.clone();
+        let old_previous = self.previous_active.clone();
         let old_uid = self.next_app_uid;
         let old_principal = self.next_principal_id;
 
         match existing_idx {
             Some(idx) => {
+                // Preserve the Active this candidate replaces so a crash
+                // between the stage commit and the activate commit can roll
+                // back to the last-known-good install at boot. The helper
+                // snapshots only when the replaced record is Active, so a
+                // candidate staged over another Staged keeps the older
+                // snapshot. Done before the in-place overwrite.
+                self.snapshot_replaced_active(idx);
                 let entry = &mut self.entries[idx];
                 entry.state = PackageState::Staged;
                 entry.version = manifest.version;
@@ -842,6 +1079,7 @@ impl PackageRegistry {
         if self.persist().is_err() {
             self.entries = old_entries;
             self.floors = old_floors;
+            self.previous_active = old_previous;
             self.next_app_uid = old_uid;
             self.next_principal_id = old_principal;
             return Err(RegistryError::PersistenceFailed);
@@ -904,12 +1142,19 @@ impl PackageRegistry {
     /// replaced, or removes the staged candidate when there was none. Floors
     /// are left alone — they only ever rise, and a failed transaction's version
     /// was never launched.
-    pub fn rollback_install(
+    /// Applies an in-transaction rollback to the registry: restores the prior
+    /// entry (or removes the candidate when there was none) and prunes any now
+    /// orphaned snapshot. WHY separate from the commit: the host harness has no
+    /// block device for the journal, so the mutation is testable without one;
+    /// `rollback_install` applies this and then commits, restoring both the
+    /// entries and the snapshot if the commit fails. WHY prune here: the
+    /// candidate is gone (or restored Active), so its snapshot is orphaned and
+    /// must not be persisted.
+    fn apply_rollback(
         &mut self,
         package_id: &str,
         previous: Option<PackageEntry>,
     ) -> Result<(), ()> {
-        let old = self.entries.clone();
         match previous {
             Some(previous) => {
                 let idx = self
@@ -928,8 +1173,30 @@ impl PackageRegistry {
                 self.entries.remove(idx);
             }
         }
+        self.prune_previous_active();
+        Ok(())
+    }
+
+    /// Undoes a failed install transaction: restores the record the candidate
+    /// replaced, or removes the staged candidate when there was none. Floors
+    /// are left alone — they only ever rise, and a failed transaction's version
+    /// was never launched. The mutation is [`Self::apply_rollback`] (which also
+    /// prunes the orphaned snapshot); the commit is retried here and both are
+    /// restored if the journal refuses, so a failed commit never leaves a
+    /// half-applied restore behind.
+    pub fn rollback_install(
+        &mut self,
+        package_id: &str,
+        previous: Option<PackageEntry>,
+    ) -> Result<(), ()> {
+        let old = self.entries.clone();
+        let old_previous = self.previous_active.clone();
+        if self.apply_rollback(package_id, previous).is_err() {
+            return Err(());
+        }
         if self.persist().is_err() {
             self.entries = old;
+            self.previous_active = old_previous;
             return Err(());
         }
         Ok(())
@@ -947,12 +1214,17 @@ impl PackageRegistry {
             return Err(());
         }
         let old = self.entries.clone();
+        let old_previous = self.previous_active.clone();
         match existing_idx {
             Some(idx) => self.entries[idx] = entry,
             None => self.entries.push(entry),
         }
+        // A reinstated record is not a stalled Staged candidate, so drop any
+        // orphaned snapshot for its id.
+        self.prune_previous_active();
         if self.persist().is_err() {
             self.entries = old;
+            self.previous_active = old_previous;
             return Err(());
         }
         Ok(())
@@ -974,11 +1246,16 @@ impl PackageRegistry {
         let removed_version = self.entries[idx].version;
         let old_entries = self.entries.clone();
         let old_floors = self.floors.clone();
+        let old_previous = self.previous_active.clone();
         self.record_version_floor(package_id, removed_version);
         self.entries.remove(idx);
+        // The removed record is not a stalled Staged candidate, so drop any
+        // orphaned snapshot for its id.
+        self.prune_previous_active();
         if self.persist().is_err() {
             self.entries = old_entries;
             self.floors = old_floors;
+            self.previous_active = old_previous;
             return Err(());
         }
         Ok(())
@@ -1133,8 +1410,12 @@ mod tests {
         reg.next_principal_id = DEFAULT_PRINCIPAL_ID + 2;
         let mut image = vec![0u8; HEADER_SIZE + MAX_ENTRIES * ENTRY_SIZE + MAX_FLOORS * FLOOR_SIZE];
         let len = reg.encode_image(&mut image).expect("encode");
-        let (entries, floors, uid, principal) =
+        let (entries, floors, uid, principal, previous_active) =
             PackageRegistry::decode_image(&image[..len]).expect("decode");
+        assert!(
+            previous_active.is_empty(),
+            "an image with no staged candidate carries no snapshot"
+        );
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].package_id, "com.example.one");
         assert_eq!(entries[0].version, (1, 2, 3));
@@ -1587,7 +1868,7 @@ mod tests {
         let mut image =
             vec![0u8; HEADER_SIZE + MAX_ENTRIES * ENTRY_SIZE + MAX_FLOORS * FLOOR_SIZE];
         let len = reg.encode_image(&mut image).expect("encode");
-        let (entries, _floors, _uid, _principal) =
+        let (entries, _floors, _uid, _principal, _previous_active) =
             PackageRegistry::decode_image(&image[..len]).expect("decode");
         let entry = entries
             .iter()
@@ -1601,6 +1882,244 @@ mod tests {
         assert_eq!(
             entry.version, (1, 0, 0),
             "the demoted record keeps its version"
+        );
+    }
+
+    // ---- previous-active snapshot: last-known-good across an update crash ----
+    //
+    // These build the post-stage, post-crash image in memory (the host journal
+    // stub does not retain records, so the durable path is exercised through
+    // encode_image/decode_image rather than the journal) and drive the same
+    // recovery `restore()` performs. The snapshot rule itself is covered by
+    // snapshot_replaced_active_only_captures_an_active.
+
+    /// Worst-case encoded image length: header + entries + floors + a full
+    /// previous-active snapshot section (tag + count + one entry per slot).
+    fn worst_case_image_len() -> usize {
+        HEADER_SIZE
+            + MAX_ENTRIES * ENTRY_SIZE
+            + MAX_FLOORS * FLOOR_SIZE
+            + 2
+            + MAX_ENTRIES * ENTRY_SIZE
+    }
+
+    /// Encodes `reg` and decodes it back, returning the decoded parts (entries,
+    /// floors, counters, and the previous-active snapshot section). The buffer
+    /// is sized for the worst case so encode need not grow it; encode_image
+    /// resizes regardless.
+    fn encode_decode(
+        reg: &PackageRegistry,
+    ) -> (Vec<PackageEntry>, Vec<VersionFloor>, u32, u64, Vec<PackageEntry>) {
+        let mut image = vec![0u8; worst_case_image_len()];
+        let len = reg.encode_image(&mut image).expect("encode");
+        PackageRegistry::decode_image(&image[..len]).expect("decode")
+    }
+
+    /// Assembles a mutable registry from decoded parts -- the boot-restore
+    /// equivalent minus the journal read, which the host stub does not retain.
+    fn registry_from_decoded(
+        entries: Vec<PackageEntry>,
+        floors: Vec<VersionFloor>,
+        uid: u32,
+        principal: u64,
+        previous_active: Vec<PackageEntry>,
+    ) -> PackageRegistry {
+        let mut reg = PackageRegistry::new();
+        reg.entries = entries;
+        reg.floors = floors;
+        reg.previous_active = previous_active;
+        reg.next_app_uid = uid;
+        reg.next_principal_id = principal;
+        reg
+    }
+
+    /// A Staged candidate over a snapshotted Active, as `stage` leaves it and
+    /// as a crash between the stage commit and the activate commit leaves it:
+    /// the new version Staged in place, the prior Active snapshotted.
+    fn staged_over_snapshot(
+        id: &str,
+        active_version: (u16, u16, u16),
+        staged_version: (u16, u16, u16),
+    ) -> PackageRegistry {
+        let mut reg = PackageRegistry::new();
+        reg.previous_active.push(entry(id, active_version, PackageState::Active));
+        reg.entries
+            .push(staged_record(id, staged_version, [0xAA; 32], [0xBB; 32]));
+        reg
+    }
+
+    #[test]
+    fn snapshot_replaced_active_only_captures_an_active() {
+        let id = "com.example.snapshot.helper";
+        let mut reg = PackageRegistry::new();
+        reg.entries.push(entry(id, (1, 0, 0), PackageState::Active));
+        reg.snapshot_replaced_active(0);
+        assert_eq!(reg.previous_active.len(), 1, "the Active is snapshotted");
+        assert_eq!(reg.previous_active[0].version, (1, 0, 0));
+        // Overwrite the slot with a Staged candidate; re-snapping must NOT
+        // replace the older Active snapshot with the Staged candidate.
+        reg.entries[0] = staged_record(id, (2, 0, 0), [0xAA; 32], [0xBB; 32]);
+        reg.snapshot_replaced_active(0);
+        assert_eq!(
+            reg.previous_active.len(),
+            1,
+            "a Staged candidate is not snapshotted over the Active"
+        );
+        assert_eq!(
+            reg.previous_active[0].version,
+            (1, 0, 0),
+            "the older Active snapshot is kept"
+        );
+        // Snapping the Active again replaces, not duplicates, the snapshot.
+        reg.entries[0] = entry(id, (1, 0, 0), PackageState::Active);
+        reg.snapshot_replaced_active(0);
+        assert_eq!(reg.previous_active.len(), 1, "re-snapping replaces, not duplicates");
+    }
+
+    #[test]
+    fn snapshot_section_round_trips_and_recovers_to_last_known_good() {
+        let id = "com.example.snapshot.recovery";
+        let reg = staged_over_snapshot(id, (1, 0, 0), (2, 0, 0));
+        let (entries, floors, uid, principal, previous_active) = encode_decode(&reg);
+        assert_eq!(
+            previous_active.len(),
+            1,
+            "the replaced Active is carried in the snapshot section"
+        );
+        assert_eq!(previous_active[0].package_id, id);
+        assert_eq!(previous_active[0].version, (1, 0, 0));
+        assert_eq!(previous_active[0].state, PackageState::Active);
+        assert_eq!(entries.len(), 1, "the live entry is the stalled candidate");
+        assert_eq!(entries[0].version, (2, 0, 0));
+
+        let mut restored =
+            registry_from_decoded(entries, floors, uid, principal, previous_active);
+        assert!(restored.recover_previous_active_staged(), "recovery changed the registry");
+        let live = restored.find(id).expect("id present after recovery");
+        assert_eq!(live.state, PackageState::Active, "rolled back to the last-known-good Active");
+        assert_eq!(live.version, (1, 0, 0), "the stalled v2 candidate is NOT activated");
+        assert!(restored.previous_active.is_empty(), "the consumed snapshot is pruned");
+    }
+
+    #[test]
+    fn first_install_staged_without_snapshot_is_not_replaced() {
+        let id = "com.example.snapshot.first";
+        let mut reg = PackageRegistry::new();
+        reg.entries
+            .push(staged_record(id, (1, 0, 0), [0xAA; 32], [0xBB; 32]));
+        let (entries, floors, uid, principal, previous_active) = encode_decode(&reg);
+        assert!(previous_active.is_empty(), "a first install has no prior Active");
+        let mut restored =
+            registry_from_decoded(entries, floors, uid, principal, previous_active);
+        assert!(!restored.recover_previous_active_staged(), "nothing to recover");
+        assert_eq!(
+            restored.find(id).expect("id").state,
+            PackageState::Staged,
+            "a first-install Staged stays pending, not promoted"
+        );
+    }
+
+    #[test]
+    fn chained_update_recovers_to_the_older_active_snapshot() {
+        let id = "com.example.snapshot.chained";
+        // v3 Staged in place (v2 was overwritten by v3, so neither is Active and
+        // neither is snapshotted); the last Active before the chain, v1, is the
+        // snapshot. Recovery must land on v1, not the stalled v3.
+        let reg = {
+            let mut r = PackageRegistry::new();
+            r.previous_active.push(entry(id, (1, 0, 0), PackageState::Active));
+            r.entries
+                .push(staged_record(id, (3, 0, 0), [0xCC; 32], [0xDD; 32]));
+            r
+        };
+        let (entries, floors, uid, principal, previous_active) = encode_decode(&reg);
+        let mut restored =
+            registry_from_decoded(entries, floors, uid, principal, previous_active);
+        assert!(restored.recover_previous_active_staged());
+        assert_eq!(
+            restored.find(id).expect("id").version,
+            (1, 0, 0),
+            "recovers to v1, the last Active before the chain"
+        );
+    }
+
+    #[test]
+    fn rollback_clears_the_snapshot_and_restores_the_active() {
+        let id = "com.example.snapshot.rollback";
+        let mut reg = staged_over_snapshot(id, (1, 0, 0), (2, 0, 0));
+        assert_eq!(reg.previous_active.len(), 1, "snapshot present before rollback");
+        let v1 = reg.previous_active[0].clone();
+        // The in-transaction core (the part the host journal cannot commit):
+        // restores the prior Active and prunes the now-orphaned snapshot.
+        reg.apply_rollback(id, Some(v1)).expect("apply_rollback");
+        assert_eq!(
+            reg.find(id).expect("id").state,
+            PackageState::Active,
+            "the prior Active is restored"
+        );
+        assert_eq!(reg.find(id).expect("id").version, (1, 0, 0));
+        assert!(reg.previous_active.is_empty(), "the orphaned snapshot is pruned");
+    }
+
+    #[test]
+    fn rollback_install_leaves_no_partial_state() {
+        let id = "com.example.snapshot.atomic";
+        let mut reg = staged_over_snapshot(id, (1, 0, 0), (2, 0, 0));
+        // The host journal has no block device, so the commit fails and
+        // rollback_install must roll the in-memory change back too: the result
+        // is either fully rolled back (commit ok) or fully unchanged (commit
+        // failed) -- never a half-applied restore left with a stale snapshot.
+        let _ = reg.rollback_install(id, Some(reg.previous_active[0].clone()));
+        let live = reg.find(id).expect("id");
+        let snapshot_present = !reg.previous_active.is_empty();
+        let fully_rolled_back = live.state == PackageState::Active
+            && live.version == (1, 0, 0)
+            && !snapshot_present;
+        let fully_unchanged = live.state == PackageState::Staged
+            && live.version == (2, 0, 0)
+            && snapshot_present
+            && reg.previous_active.len() == 1
+            && reg.previous_active[0].version == (1, 0, 0);
+        assert!(
+            fully_rolled_back || fully_unchanged,
+            "rollback_install is atomic: fully rolled back or fully unchanged, never partial"
+        );
+    }
+
+    #[test]
+    fn recover_is_idempotent() {
+        let id = "com.example.snapshot.idempotent";
+        let mut reg = staged_over_snapshot(id, (1, 0, 0), (2, 0, 0));
+        assert!(reg.recover_previous_active_staged(), "first recovery changes something");
+        assert_eq!(reg.find(id).expect("id").version, (1, 0, 0));
+        assert!(
+            !reg.recover_previous_active_staged(),
+            "second recovery is a no-op"
+        );
+        assert_eq!(reg.find(id).expect("id").version, (1, 0, 0));
+        assert!(reg.previous_active.is_empty());
+    }
+
+    #[test]
+    fn snapshot_section_tampering_is_refused() {
+        let id = "com.example.snapshot.tamper";
+        let reg = staged_over_snapshot(id, (1, 0, 0), (2, 0, 0));
+        let mut image = vec![0u8; worst_case_image_len()];
+        let len = reg.encode_image(&mut image).expect("encode");
+        // The snapshot section is the trailing bytes; flipping the final byte
+        // (the last snapshot entry's protection byte) must not decode.
+        let mut bad = image[..len].to_vec();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xFF;
+        assert!(
+            PackageRegistry::decode_image(&bad).is_none(),
+            "a corrupted snapshot section is refused, not silently accepted"
+        );
+        // Truncating into the section must also be refused.
+        let truncated = &image[..len - 4];
+        assert!(
+            PackageRegistry::decode_image(truncated).is_none(),
+            "a truncated snapshot section is refused"
         );
     }
 }
