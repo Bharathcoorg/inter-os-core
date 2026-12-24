@@ -157,25 +157,25 @@ contract fails if the kernel does not mint them to that application.
 
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
-| `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2262` |
-| `ipc_send` | `ai.inference`, `ai.resource_discovery`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:3403` |
-| `receive_any` | `ipc.receive` | `apps/agent_manager/src/main.rs:2112` |
-| `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:3466` |
-| `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:3539` |
-| `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:3551` |
+| `service_list` | `system.control` | `apps/agent_manager/src/lib.rs:2279` |
+| `ipc_send` | `ai.inference`, `ai.resource_discovery`, `ipc.send`, `search.service` | `apps/agent_manager/src/lib.rs:3420` |
+| `receive_any` | `ipc.receive` | `apps/agent_manager/src/main.rs:2135` |
+| `settings_get` | `fs.read`, `fs.write` | `apps/agent_manager/src/lib.rs:3483` |
+| `rtc_get_time` | `rtc.read` | `apps/agent_manager/src/lib.rs:3556` |
+| `storage_query` | `fs.read`, `storage.raw_block` | `apps/agent_manager/src/lib.rs:3568` |
 | `shm_pipe_receive` | `shm.consumer` | `apps/agent_manager/src/main.rs:926` |
-| `log` | `serial.output` | `apps/agent_manager/src/main.rs:1546` |
-| `package_install` | `fs.read`, `fs.write` | `apps/agent_manager/src/main.rs:1728` |
-| `get_ticks` | `timer.tick` | `apps/agent_manager/src/main.rs:1806` |
-| `event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:1836` |
-| `package_uninstall` | `fs.write` | `apps/agent_manager/src/main.rs:2850` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:7264` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:7277` |
-| `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:7317` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:7366` |
-| `content_index_list` | `content.index_read` | `apps/agent_manager/src/lib.rs:4014` |
-| `intent_list` | `content.index_read` | `apps/agent_manager/src/lib.rs:4042` |
-| `voice_service_handle` | `voice.service` | `apps/agent_manager/src/main.rs:2579` |
+| `log` | `serial.output` | `apps/agent_manager/src/main.rs:1569` |
+| `package_install` | `fs.read`, `fs.write` | `apps/agent_manager/src/main.rs:1751` |
+| `get_ticks` | `timer.tick` | `apps/agent_manager/src/main.rs:1829` |
+| `event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:1859` |
+| `package_uninstall` | `fs.write` | `apps/agent_manager/src/main.rs:2873` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:7336` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:7349` |
+| `input_event_poll` | `event.poll` | `apps/agent_manager/src/main.rs:7389` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_manager/src/main.rs:7438` |
+| `content_index_list` | `content.index_read` | `apps/agent_manager/src/lib.rs:4031` |
+| `intent_list` | `content.index_read` | `apps/agent_manager/src/lib.rs:4059` |
+| `voice_service_handle` | `voice.service` | `apps/agent_manager/src/main.rs:2602` |
 
 **Declared but not exercised**: none
 
@@ -194,17 +194,17 @@ contract fails if the kernel does not mint them to that application.
 | SDK entry point | Capability checked by the kernel | Evidence |
 | --- | --- | --- |
 | `surface_write` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:79` |
-| `log` | `serial.output` | `apps/agent_store/src/main.rs:86` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:101` |
-| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:114` |
-| `event_poll` | `event.poll` | `apps/agent_store/src/main.rs:118` |
-| `input_event_poll` | `event.poll` | `apps/agent_store/src/main.rs:129` |
-| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:156` |
-| `package_registry` | `fs.read` | `apps/agent_store/src/lib.rs:1794` |
-| `fs_list` | `fs.read` | `apps/agent_store/src/lib.rs:1449` |
-| `verify_package` | `fs.read` | `apps/agent_store/src/lib.rs:1414` |
-| `package_install` | `fs.read`, `fs.write` | `apps/agent_store/src/lib.rs:1772` |
-| `package_uninstall` | `fs.write` | `apps/agent_store/src/lib.rs:1650` |
+| `log` | `serial.output` | `apps/agent_store/src/main.rs:97` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:133` |
+| `surface_flip` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:146` |
+| `event_poll` | `event.poll` | `apps/agent_store/src/main.rs:150` |
+| `input_event_poll` | `event.poll` | `apps/agent_store/src/main.rs:161` |
+| `surface_destroy` | `framebuffer.direct`, `surface.create` | `apps/agent_store/src/main.rs:188` |
+| `package_registry` | `fs.read` | `apps/agent_store/src/lib.rs:2369` |
+| `fs_list` | `fs.read` | `apps/agent_store/src/lib.rs:2024` |
+| `verify_package` | `fs.read` | `apps/agent_store/src/lib.rs:1989` |
+| `package_install` | `fs.read`, `fs.write` | `apps/agent_store/src/lib.rs:2290` |
+| `package_uninstall` | `fs.write` | `apps/agent_store/src/lib.rs:2225` |
 
 The package registry (`package_registry`) is an exercised row: the syscall 76
 arm authorises `FileSystemRead` by type
@@ -492,20 +492,20 @@ the answer for being unparseable.
 | `service_list` | `system.control` | `apps/launcher/src/main.rs:1895` |
 | `app_launch` | `process.spawn`, `system.control` | `apps/launcher/src/main.rs:2915` |
 | `settings_set` | `fs.write` | `apps/launcher/src/main.rs:2929` |
-| `window_list` | `framebuffer.direct` | `apps/launcher/src/main.rs:2996` |
-| `window_set_geometry` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:3795` |
-| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:4265` |
-| `event_poll` | `event.poll` | `apps/launcher/src/main.rs:4351` |
-| `input_event_poll` | `event.poll` | `apps/launcher/src/main.rs:4436` |
+| `window_list` | `framebuffer.direct` | `apps/launcher/src/main.rs:3006` |
+| `window_set_geometry` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:3918` |
+| `surface_create` | `framebuffer.direct`, `surface.create` | `apps/launcher/src/main.rs:4388` |
+| `event_poll` | `event.poll` | `apps/launcher/src/main.rs:4474` |
+| `input_event_poll` | `event.poll` | `apps/launcher/src/main.rs:4559` |
 | `ipc_send` | `ai.inference`, `ipc.send`, `search.service` | `apps/launcher/src/search.rs:904` |
 | `shm_pipe_receive` | `shm.consumer` | `apps/launcher/src/search.rs:962` |
 | `receive_any` | `ipc.receive` | `apps/launcher/src/search.rs:710` |
-| `surface_capture` | `surface.capture` | `apps/launcher/src/screens/activity.rs:100` |
+| `surface_capture` | `surface.capture` | `apps/launcher/src/screens/activity.rs:158` |
 | `Reading::now` | `rtc.read` | `apps/launcher/src/main.rs:1422` |
-| `audio_query_volume` | `system.control` | `apps/launcher/src/main.rs:3771` |
-| `audio_set_volume` | `system.control` | `apps/launcher/src/main.rs:3787` |
-| `audio_haptic_click` | `system.control` | `apps/launcher/src/main.rs:5619` |
-| `device_power` | `system.control` | `apps/launcher/src/main.rs:4283` |
+| `audio_query_volume` | `system.control` | `apps/launcher/src/main.rs:3894` |
+| `audio_set_volume` | `system.control` | `apps/launcher/src/main.rs:3910` |
+| `audio_haptic_click` | `system.control` | `apps/launcher/src/main.rs:5742` |
+| `device_power` | `system.control` | `apps/launcher/src/main.rs:4406` |
 
 **Declared but not exercised**: none
 
