@@ -906,10 +906,11 @@ impl PackageRegistry {
     /// revocation list), and the boot must not promote it.
     ///
     /// WHY this registry needs no kind filter and no first-party skip (the x86
-    /// pass has both): this registry admits only the native RAPP kind — its
-    /// decoder refuses any other kind byte — so every record is a NativeRapp,
-    /// and it carries no built-in catalog: every record it holds came through
-    /// the capability-41 stage path, so no id is system-managed.
+    /// pass has both): there is no seed/backfill path here (x86's first-party
+    /// records come from one, with a zero signer), and `stage()` — the only
+    /// writer of new records — refuses a zero or untrusted publisher, so no
+    /// system-managed id can exist in this registry. The kind restriction
+    /// (the decoder admits only NativeRapp) is secondary.
     ///
     /// WHY scoped to Staged and not Active: an Active record is only reachable
     /// through `activate`, which runs after the payload put, and the launch
