@@ -1138,10 +1138,6 @@ impl PackageRegistry {
         Ok(())
     }
 
-    /// Undoes a failed install transaction: restores the record the candidate
-    /// replaced, or removes the staged candidate when there was none. Floors
-    /// are left alone — they only ever rise, and a failed transaction's version
-    /// was never launched.
     /// Applies an in-transaction rollback to the registry: restores the prior
     /// entry (or removes the candidate when there was none) and prunes any now
     /// orphaned snapshot. WHY separate from the commit: the host harness has no
