@@ -1,0 +1,28 @@
+[package]
+license = "AGPL-3.0-only"
+name = "interos-pkg-reconcile-hosttest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Host-side tests for the AArch64 and RISC-V package registries' boot
+# reconciliation of Staged NativeRapp records. The production registry and
+# parser sources are included directly (see src/lib.rs) so these tests
+# exercise the exact code that runs on the kernels — including the
+# parse-based store binding and the Ed25519 verification — rather than a
+# reimplementation. The architecture kernel crates themselves are `#![no_main]`
+# binaries whose `asm!` blocks do not assemble for the host target, so this
+# harness is how their `#[cfg(test)]` modules run on the host (the same
+# discipline `tests/rust/fdt` uses for the shipped FDT parser).
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+spin = "0.9.8"
+# WHY this crate family: the architecture kernels' RAPP verifiers go through
+# `crate::crypto`, a thin ed25519-dalek wrapper on both kernels. The shim in
+# src/lib.rs reproduces that seam with the same backend and version the
+# kernels pin, so a container verifies (or is refused) by the same rules here
+# as on the device.
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc"] }
+interos-kernel-core = { path = "../../../kernel-aarch64/kernel-core" }

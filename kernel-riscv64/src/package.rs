@@ -346,7 +346,10 @@ pub fn restore_trust_state() {
 }
 
 /// Restores the durable package state at boot: the blob-store payloads from
-/// the newest kind-5 record and the registry from the newest kind-1 image.
+/// the newest kind-5 record and the registry from the newest kind-1 image,
+/// then reconciles the restored Staged NativeRapp records against the restored
+/// payload store (see
+/// [`registry::PackageRegistry::reconcile_staged_native_rapp_records`]).
 ///
 /// Called once during boot after [`install`] (so the store's backend seam is
 /// in place) and before any package-lifecycle surface is exercised. Both
@@ -354,7 +357,9 @@ pub fn restore_trust_state() {
 /// (the shipped state), and a corrupt or unreadable registry image leaves the
 /// registry empty and latches durable writes off inside
 /// [`registry::PackageRegistry::restore`] rather than letting a later mutation
-/// silently overwrite media this boot could not read.
+/// silently overwrite media this boot could not read. The reconcile pass runs
+/// after both restores and before any lifecycle or launch surface, so no
+/// surface observes a Staged record the store cannot bind.
 ///
 /// The publisher trust roots and CRL (journal kinds 3 and 2) are restored by
 /// [`restore_trust_state`], which runs **before** this pass: no registry or
@@ -401,6 +406,21 @@ pub fn restore_durable_state() {
             "[WARN] package registry: the kind-{} image could not be read; the registry starts empty and durable package writes are refused until reboot.",
             registry::JOURNAL_KIND_PACKAGE_REGISTRY
         ),
+    }
+
+    // Staged NativeRapp ghost reconciliation: the capability-41 install
+    // transaction commits the Staged registry record (journal kind 1) BEFORE
+    // the payload is put to the blob store (journal kind 5), so a power loss
+    // in that window leaves a Staged record whose payload the store cannot
+    // bind. Demote those to RolledBack now — after the restore pass above and
+    // before any lifecycle or launch surface runs — under the same
+    // registry-then-store lock order the x86 boot pass uses. A Staged record
+    // whose payload binds is left pending for explicit activation; the boot
+    // never promotes.
+    {
+        let mut registry = crate::package::registry::PACKAGE_REGISTRY.lock();
+        let store = interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock();
+        registry.reconcile_staged_native_rapp_records(&store);
     }
 }
 

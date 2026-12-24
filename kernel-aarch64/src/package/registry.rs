@@ -15,7 +15,10 @@
 //! signed-section decoding, not here. What must match x86 today is the
 //! lifecycle contract: stage -> activate with rollback, version floors, signer
 //! and digest continuity, authority that may shrink but never widen on update,
-//! and a journal that is the only durable state.
+//! and a journal that is the only durable state. The x86 boot reconcile of
+//! Staged NativeRapp ghosts has its counterpart here too:
+//! [`PackageRegistry::reconcile_staged_native_rapp_records`] demotes a Staged
+//! record the payload store cannot bind, at boot.
 //!
 //! ## Journal kind allocation (decided and pinned here)
 //!
@@ -82,6 +85,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use interos_kernel_core::package::rapp::{is_valid_package_id, RAPP_MAX_PACKAGE_ID_LEN};
+use interos_kernel_core::package::store::PackageBlobStore;
 use interos_kernel_core::storage::persistent::{self, PersistentError};
 
 use super::rapp::{self, Protection, RappManifest};
@@ -613,6 +617,103 @@ impl PackageRegistry {
         });
     }
 
+    // ---------------------------------------------------------------- boot reconciliation
+
+    /// Whether the store blob for a Staged NativeRapp record parses and binds
+    /// to that record, the same way the launch path binds a blob (the Step 5
+    /// launch integration binds the re-parsed manifest to the record by id,
+    /// version, signer and payload digest).
+    ///
+    /// WHY this is parse-based and not a digest comparison: the two
+    /// `code_digest` fields live in different namespaces. The registry record's
+    /// `code_digest` is the manifest's *inner payload* digest (`stage` stores
+    /// `manifest.payload_digest`), while the core blob store's `code_digest` is
+    /// the SHA-256 of the whole stored container (the store's `put` path).
+    /// Comparing them directly would demote every healthy NativeRapp record on
+    /// every boot, so the blob is read through the store's verified read,
+    /// parsed with the Step 3 verifier, and bound field by field exactly as
+    /// the launch path does: package id, version, publisher key == record
+    /// signer, inner payload digest == record digest, and a nonzero payload.
+    /// `parse_rapp` also re-runs the signature/trust and revocation checks, so
+    /// a blob that binds is genuinely verified, not just present.
+    fn staged_rapp_blob_binds(entry: &PackageEntry, store: &PackageBlobStore) -> bool {
+        let blob = match store.get(&entry.package_id) {
+            Some(blob) => blob,
+            None => return false,
+        };
+        let Ok(bytes) = blob.read_all_verified() else {
+            return false;
+        };
+        let Ok(manifest) = rapp::parse_rapp(&bytes) else {
+            return false;
+        };
+        manifest.package_id == entry.package_id
+            && manifest.version == entry.version
+            && manifest.publisher_key == entry.signer_identity
+            && manifest.payload_digest == entry.code_digest
+            && manifest.payload_len > 0
+    }
+
+    /// Reconcile persisted Staged NativeRapp records against the payload store
+    /// at boot.
+    ///
+    /// WHY this exists: the capability-41 install transaction stages the
+    /// registry record (journal kind 1) BEFORE the payload is put to the blob
+    /// store (journal kind 5) — see `lifecycle::install_package_candidate` —
+    /// so a power loss in that window leaves a Staged record whose payload the
+    /// store cannot bind: the payload never landed (a first install) or the
+    /// store still holds an older generation (an update that crashed before
+    /// its put). Left in place, such a record reads as a pending install that
+    /// can never activate and accumulates across reboots.
+    ///
+    /// WHAT this does: demotes each Staged record whose stored payload does not
+    /// parse and bind to `RolledBack` — never deletes, so the version floor
+    /// stamped on the stage commit survives and a reinstall stays bounded —
+    /// and persists when it changed something. A Staged record whose payload
+    /// binds is left exactly as it is: it is a complete pending install, not
+    /// launchable (activation is an explicit transaction that re-reads the
+    /// revocation list), and the boot must not promote it.
+    ///
+    /// WHY this registry needs no kind filter and no first-party skip (the x86
+    /// pass has both): this registry admits only the native RAPP kind — its
+    /// decoder refuses any other kind byte — so every record is a NativeRapp,
+    /// and it carries no built-in catalog: every record it holds came through
+    /// the capability-41 stage path, so no id is system-managed.
+    ///
+    /// WHY scoped to Staged and not Active: an Active record is only reachable
+    /// through `activate`, which runs after the payload put, and the launch
+    /// path verifies its blob by parsing it. Demoting an Active record here
+    /// would discard a last-known-good record whose payload the store no
+    /// longer holds — exactly what the "do not lose the last known-good"
+    /// requirement forbids. Active ghosts that fail closed at launch are a
+    /// separate truthfulness follow-up.
+    ///
+    /// WHY this runs only at boot: at boot the restored blob store is the
+    /// complete launchability picture. The pass runs once per boot, after the
+    /// registry restore in `package::restore_durable_state`, under the same
+    /// registry-then-store lock order the x86 boot pass uses.
+    pub fn reconcile_staged_native_rapp_records(&mut self, store: &PackageBlobStore) {
+        let mut demoted: Vec<String> = Vec::new();
+        for entry in self.entries.iter_mut() {
+            if !matches!(entry.state, PackageState::Staged) {
+                continue;
+            }
+            if !Self::staged_rapp_blob_binds(entry, store) {
+                entry.state = PackageState::RolledBack;
+                demoted.push(entry.package_id.clone());
+            }
+        }
+        for id in &demoted {
+            crate::kprintln!(
+                "[PACKAGE] Reconciled a staged NativeRapp record for '{}': the store holds no payload that binds to it; demoted to RolledBack. Re-stage or re-install to restore.",
+                id
+            );
+        }
+        if !demoted.is_empty() {
+            let _ = self.persist();
+        }
+    }
+
     // ---------------------------------------------------------------- lifecycle
 
     /// Stages a verified manifest: the candidate becomes the registry's record
@@ -994,6 +1095,15 @@ impl core::fmt::Write for SliceWriter<'_> {
 mod tests {
     use super::*;
 
+    // WHY these tests run through a host harness and not `cargo test` on this
+    // crate: this crate is a `#![no_main]` binary whose `asm!` blocks do not
+    // assemble for the host target, so the crate itself has no test target.
+    // The `tests/rust/pkg-reconcile` harness includes these exact sources by
+    // path and runs every test below on the host against the production code
+    // (the same discipline `tests/rust/fdt` uses for the shipped FDT parser).
+    // The real kernel additionally exercises the lifecycle end to end in
+    // `package::lifecycle::boot_selftest` over the real journal.
+
     fn entry(id: &str, version: (u16, u16, u16), state: PackageState) -> PackageEntry {
         PackageEntry {
             package_id: id.to_string(),
@@ -1068,6 +1178,429 @@ mod tests {
         assert!(
             PackageRegistry::decode_image(&hand).is_none(),
             "a floor for a live id must be refused"
+        );
+    }
+
+    // ------------------------------------------------- staged NativeRapp boot reconciliation
+
+    use interos_kernel_core::package::store::{
+        install_package_store_backend, PackageBlobStore, PackageStoreBackend, PackageStoreError,
+    };
+
+    // Host stand-ins for the platform journal seam. WHY a stub and not the
+    // real journal: the host has no block device, and the store fails closed
+    // without a backend, so `put` could never land a blob. The stub accepts
+    // the commit (the record bytes are dropped — no test in this module reads
+    // one back) and answers the content-addressed filesystem operations with
+    // the same `Unavailable` the architecture backend gives until an InterFS
+    // mount exists.
+    fn host_commit_record(_payload: &[u8]) -> Result<(), PackageStoreError> {
+        Ok(())
+    }
+
+    fn host_load_record(_buf: &mut [u8]) -> Result<Option<(u64, usize)>, PackageStoreError> {
+        Ok(None)
+    }
+
+    fn host_fs_reserve(_path: &str, _capacity: u64) -> Result<(), PackageStoreError> {
+        Err(PackageStoreError::Unavailable)
+    }
+
+    fn host_fs_write_range(
+        _path: &str,
+        _offset: u64,
+        _data: &[u8],
+    ) -> Result<usize, PackageStoreError> {
+        Err(PackageStoreError::Unavailable)
+    }
+
+    fn host_fs_truncate(_path: &str, _new_size: u64) -> Result<(), PackageStoreError> {
+        Err(PackageStoreError::Unavailable)
+    }
+
+    fn host_fs_load_range(
+        _path: &str,
+        _offset: u64,
+        _out: &mut [u8],
+    ) -> Result<usize, PackageStoreError> {
+        Err(PackageStoreError::Unavailable)
+    }
+
+    fn host_fs_len(_path: &str) -> Result<u64, PackageStoreError> {
+        Err(PackageStoreError::Unavailable)
+    }
+
+    fn host_fs_remove(_path: &str) -> Result<(), PackageStoreError> {
+        Err(PackageStoreError::Unavailable)
+    }
+
+    /// Installs the host journal stand-in once for the whole test run. The
+    /// core refuses a second install, so parallel tests share the first one,
+    /// exactly like the process-global seam in production.
+    fn ensure_host_backend() {
+        let _ = install_package_store_backend(PackageStoreBackend {
+            commit_record: host_commit_record,
+            load_record: host_load_record,
+            fs_reserve: host_fs_reserve,
+            fs_write_range: host_fs_write_range,
+            fs_truncate: host_fs_truncate,
+            fs_load_range: host_fs_load_range,
+            fs_len: host_fs_len,
+            fs_remove: host_fs_remove,
+            record_capacity: ((interos_kernel_core::storage::SLOT_SECTORS - 1) as usize)
+                * interos_kernel_core::storage::SECTOR_SIZE,
+        });
+    }
+
+    /// A Staged record fixture binding the given inner payload digest and
+    /// signer, as `stage` would leave it after a verified manifest.
+    fn staged_record(
+        id: &str,
+        version: (u16, u16, u16),
+        payload_digest: [u8; 32],
+        signer: [u8; 32],
+    ) -> PackageEntry {
+        PackageEntry {
+            package_id: id.to_string(),
+            state: PackageState::Staged,
+            version,
+            kind: PackageKind::NativeRapp,
+            app_uid: DEFAULT_APP_UID,
+            principal_id: DEFAULT_PRINCIPAL_ID,
+            code_digest: payload_digest,
+            signer_identity: signer,
+            capability_mask: 1u64 << 1,
+            format_version: 2,
+            protection: Protection::ClassicalOnly,
+        }
+    }
+
+    /// Builds a signed v2 container for `id` at `version` over `payload`,
+    /// grants its publisher trust root in memory (this process only) and
+    /// returns the container with the manifest `parse_rapp` proves about it.
+    fn signed_trusted_container(
+        id: &str,
+        version: (u16, u16, u16),
+        payload: &[u8],
+        seed: u8,
+    ) -> (Vec<u8>, RappManifest) {
+        let secret = [seed; 32];
+        let pub_key = crate::crypto::ed25519_public_key(&secret);
+        let caps = [1u16];
+        let container = rapp::build_signed_test_package_v2_with_version(
+            id,
+            rapp::RappArch::Aarch64,
+            &caps,
+            payload,
+            version,
+            seed,
+        );
+        rapp::PACKAGE_TRUST
+            .lock()
+            .grant_trust_root(pub_key, "reconcile-hosttest")
+            .expect("the trust store has room for the host-test root");
+        let manifest = rapp::parse_rapp(&container).expect("the signed container parses");
+        (container, manifest)
+    }
+
+    /// A Staged NativeRapp ghost with no payload in the store is demoted to
+    /// RolledBack, never deleted: the record keeps its version, the version
+    /// floor stamped at stage survives, and the record stays unlaunchable.
+    #[test]
+    fn staged_rapp_ghost_without_payload_is_demoted_with_floor_intact() {
+        ensure_host_backend();
+        let mut reg = PackageRegistry::new();
+        let id = "com.example.reconcile.ghost";
+        reg.entries.push(staged_record(id, (1, 0, 0), [0xAA; 32], [0xBB; 32]));
+        // The stage commit stamps the floor in production; seed it here so the
+        // test also asserts the floor survives the demotion.
+        reg.record_version_floor(id, (1, 0, 0));
+        let store = PackageBlobStore::new();
+
+        reg.reconcile_staged_native_rapp_records(&store);
+
+        let entry = reg.find(id).expect("the record is demoted, not deleted");
+        assert_eq!(
+            entry.state,
+            PackageState::RolledBack,
+            "a staged record with no binding payload is demoted, not left as a pending install"
+        );
+        assert_eq!(
+            entry.version, (1, 0, 0),
+            "the demoted record keeps its version"
+        );
+        assert_eq!(
+            reg.floor_version(id),
+            Some((1, 0, 0)),
+            "the version floor stamped by the stage survives the demotion"
+        );
+    }
+
+    /// A Staged NativeRapp whose stored payload parses and binds to the record
+    /// (same id, version, publisher and inner payload digest) is left pending:
+    /// not demoted, not promoted. It stays unlaunchable until an explicit
+    /// activation, which re-reads the revocation list.
+    #[test]
+    fn staged_rapp_with_binding_payload_is_left_pending() {
+        ensure_host_backend();
+        let id = "com.example.reconcile.binding";
+        let (container, manifest) = signed_trusted_container(
+            id,
+            (1, 0, 0),
+            b"\x7fELF_RECONCILE_BINDING_PAYLOAD",
+            0x71,
+        );
+        let mut reg = PackageRegistry::new();
+        reg.entries.push(staged_record(
+            id,
+            manifest.version,
+            manifest.payload_digest,
+            manifest.publisher_key,
+        ));
+        let mut store = PackageBlobStore::new();
+        store
+            .put(id, manifest.version, &container)
+            .expect("the payload lands in the store");
+
+        reg.reconcile_staged_native_rapp_records(&store);
+
+        let entry = reg.find(id).expect("record present");
+        assert_eq!(
+            entry.state,
+            PackageState::Staged,
+            "a binding staged candidate stays pending, not Active and not demoted"
+        );
+        assert_eq!(
+            entry.code_digest, manifest.payload_digest,
+            "the pending record is never rewritten"
+        );
+    }
+
+    /// The pass is idempotent: a second run over a binding record changes
+    /// nothing, and a second run over a demoted ghost leaves the demotion and
+    /// the floor intact.
+    #[test]
+    fn staged_rapp_reconcile_is_idempotent() {
+        ensure_host_backend();
+        let id = "com.example.reconcile.idempotent";
+        let (container, manifest) = signed_trusted_container(
+            id,
+            (1, 0, 0),
+            b"\x7fELF_RECONCILE_IDEMPOTENT_PAYLOAD",
+            0x72,
+        );
+        let mut reg = PackageRegistry::new();
+        reg.entries.push(staged_record(
+            id,
+            manifest.version,
+            manifest.payload_digest,
+            manifest.publisher_key,
+        ));
+        reg.record_version_floor(id, manifest.version);
+        let mut store = PackageBlobStore::new();
+        store
+            .put(id, manifest.version, &container)
+            .expect("the payload lands in the store");
+
+        reg.reconcile_staged_native_rapp_records(&store);
+        reg.reconcile_staged_native_rapp_records(&store);
+
+        let entry = reg.find(id).expect("record present");
+        assert_eq!(
+            entry.state,
+            PackageState::Staged,
+            "a binding record stays pending across repeated reconciles"
+        );
+        assert_eq!(
+            reg.floor_version(id),
+            Some(manifest.version),
+            "the floor is intact"
+        );
+
+        // The demotion half of idempotency: a ghost demoted by the first run
+        // is not re-touched (and not promoted) by the second.
+        let ghost = "com.example.reconcile.idempotent.ghost";
+        reg.entries
+            .push(staged_record(ghost, (2, 0, 0), [0xAA; 32], [0xBB; 32]));
+        reg.record_version_floor(ghost, (2, 0, 0));
+        reg.reconcile_staged_native_rapp_records(&store);
+        reg.reconcile_staged_native_rapp_records(&store);
+        let entry = reg.find(ghost).expect("record present");
+        assert_eq!(entry.state, PackageState::RolledBack);
+        assert_eq!(reg.floor_version(ghost), Some((2, 0, 0)));
+    }
+
+    /// An update staged at v2 after a crash before its put leaves the store
+    /// holding a container for the previous payload: it does not bind to the
+    /// staged v2 record, so the ghost is demoted while the stored container
+    /// stays intact for the reinstall.
+    #[test]
+    fn staged_rapp_with_stale_payload_is_demoted_and_store_left_intact() {
+        ensure_host_backend();
+        let id = "com.example.reconcile.stale";
+        // Both containers share the fixed test publisher seed, so the only
+        // difference is the payload: the record is v2, the store holds v1.
+        let (stale_container, _) =
+            signed_trusted_container(id, (1, 0, 0), b"\x7fELF_RECONCILE_STALE_V1", 0x73);
+        let (_, staged_manifest) =
+            signed_trusted_container(id, (2, 0, 0), b"\x7fELF_RECONCILE_STAGED_V2", 0x73);
+        let mut reg = PackageRegistry::new();
+        reg.entries.push(staged_record(
+            id,
+            staged_manifest.version,
+            staged_manifest.payload_digest,
+            staged_manifest.publisher_key,
+        ));
+        reg.record_version_floor(id, (2, 0, 0));
+        let mut store = PackageBlobStore::new();
+        store
+            .put(id, (1, 0, 0), &stale_container)
+            .expect("the stale payload lands in the store");
+
+        reg.reconcile_staged_native_rapp_records(&store);
+
+        let entry = reg.find(id).expect("record present");
+        assert_eq!(
+            entry.state,
+            PackageState::RolledBack,
+            "a staged v2 ghost against a non-binding stale payload is demoted"
+        );
+        assert_eq!(
+            entry.version, (2, 0, 0),
+            "the demoted candidate keeps its version and floor"
+        );
+        let stored = store.get(id).expect("the stale container stays in the store");
+        assert!(
+            stored.read_all_verified().is_ok(),
+            "the stored payload is left intact for the reinstall"
+        );
+    }
+
+    /// A store blob that is well-formed and trusted but signed by a DIFFERENT
+    /// publisher than the record is still rejected: the publisher conjunct is
+    /// isolated (id, version and payload digest all match, only the signer
+    /// differs).
+    #[test]
+    fn staged_rapp_publisher_mismatch_is_demoted() {
+        ensure_host_backend();
+        let id = "com.example.reconcile.signer";
+        let payload = b"\x7fELF_RECONCILE_SAME_PAYLOAD_DIFFERENT_SIGNER";
+        // Record signed by publisher P (seed 0x74)...
+        let (_, record_manifest) = signed_trusted_container(id, (1, 0, 0), payload, 0x74);
+        // ...while the store holds the same id/version/payload signed by
+        // publisher Q (seed 0x75): same digest, different signer.
+        let (store_container, _) = signed_trusted_container(id, (1, 0, 0), payload, 0x75);
+        let mut reg = PackageRegistry::new();
+        reg.entries.push(staged_record(
+            id,
+            record_manifest.version,
+            record_manifest.payload_digest,
+            record_manifest.publisher_key,
+        ));
+        let mut store = PackageBlobStore::new();
+        store
+            .put(id, record_manifest.version, &store_container)
+            .expect("the payload lands in the store");
+
+        reg.reconcile_staged_native_rapp_records(&store);
+
+        let entry = reg.find(id).expect("record present");
+        assert_eq!(
+            entry.state,
+            PackageState::RolledBack,
+            "a blob from a different publisher does not bind and is demoted"
+        );
+    }
+
+    /// A stored blob that is readable but not a parseable RAPP container is
+    /// unbound and demoted; no trust is required because parsing fails first.
+    #[test]
+    fn staged_rapp_unparseable_blob_is_demoted() {
+        ensure_host_backend();
+        let id = "com.example.reconcile.unparseable";
+        let mut reg = PackageRegistry::new();
+        reg.entries.push(staged_record(
+            id,
+            (1, 0, 0),
+            interos_kernel_core::crypto::Sha256::digest(b"record-payload"),
+            [0xEE; 32],
+        ));
+        let mut store = PackageBlobStore::new();
+        store
+            .put(id, (1, 0, 0), b"this is not a rapp container")
+            .expect("the junk payload lands in the store");
+
+        reg.reconcile_staged_native_rapp_records(&store);
+
+        let entry = reg.find(id).expect("record present");
+        assert_eq!(
+            entry.state,
+            PackageState::RolledBack,
+            "an unparseable stored blob is demoted"
+        );
+    }
+
+    /// The pass is Staged-only: an Active record is left exactly as it is,
+    /// even with no payload in the store — demoting it would discard a
+    /// last-known-good record the launch path fails closed on by parsing.
+    #[test]
+    fn active_rapp_is_untouched_by_staged_pass() {
+        ensure_host_backend();
+        let id = "com.example.reconcile.active";
+        let mut reg = PackageRegistry::new();
+        let mut active = staged_record(id, (1, 0, 0), [0xAA; 32], [0xBB; 32]);
+        active.state = PackageState::Active;
+        reg.entries.push(active);
+        let store = PackageBlobStore::new();
+
+        reg.reconcile_staged_native_rapp_records(&store);
+
+        let entry = reg.find(id).expect("record present");
+        assert_eq!(
+            entry.state,
+            PackageState::Active,
+            "the Staged-only pass never demotes an Active record"
+        );
+    }
+
+    /// The demotion is durable: after demoting a Staged ghost, encoding the
+    /// registry image and decoding it back (the boot restore mechanism) still
+    /// shows the record RolledBack at its version. This is the persistence
+    /// half of the guarantee the in-memory demotion tests do not cover.
+    #[test]
+    fn demoted_staged_rapp_survives_image_round_trip() {
+        ensure_host_backend();
+        let mut reg = PackageRegistry::new();
+        let id = "com.example.reconcile.durable";
+        reg.entries.push(staged_record(id, (1, 0, 0), [0xAA; 32], [0xBB; 32]));
+        let store = PackageBlobStore::new();
+
+        reg.reconcile_staged_native_rapp_records(&store);
+        assert!(
+            matches!(
+                reg.find(id).expect("record present").state,
+                PackageState::RolledBack
+            ),
+            "precondition: the ghost is demoted before the round-trip"
+        );
+
+        let mut image =
+            vec![0u8; HEADER_SIZE + MAX_ENTRIES * ENTRY_SIZE + MAX_FLOORS * FLOOR_SIZE];
+        let len = reg.encode_image(&mut image).expect("encode");
+        let (entries, _floors, _uid, _principal) =
+            PackageRegistry::decode_image(&image[..len]).expect("decode");
+        let entry = entries
+            .iter()
+            .find(|e| e.package_id == id)
+            .expect("record present after decode");
+        assert_eq!(
+            entry.state,
+            PackageState::RolledBack,
+            "the demotion survives the image round-trip"
+        );
+        assert_eq!(
+            entry.version, (1, 0, 0),
+            "the demoted record keeps its version"
         );
     }
 }
