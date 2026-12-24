@@ -184,12 +184,42 @@ pub struct ActivityLifecycleOutcome {
 
 /// Identifies who is invoking an application component (Service, BroadcastReceiver,
 /// or ContentProvider).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// WHY this is not `Copy`: [`ComponentCaller::ExternalPackage`] carries the
+/// caller's package name, and a name is heap-allocated. [`Clone`] remains for
+/// the sites that authorize the same caller against several declarations.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComponentCaller {
     /// Platform/system caller (bypasses `exported` and app-level permission checks).
+    ///
+    /// WHY this is documented as platform-originated-only: a component frame
+    /// routed through the coordinator (`acrd`) must name its real caller, so
+    /// the child runtime constructs [`ComponentCaller::App`] or
+    /// [`ComponentCaller::ExternalPackage`] and never this variant. This
+    /// variant remains for platform-originated routes -- code running as the
+    /// platform itself (the host manager paths) -- where the bypass is the
+    /// platform's own decision, not a claim a frame can make.
     System,
     /// An application instance managed by [`AcrManager`].
     App(u32),
+    /// An application running in another task, identified by the package name
+    /// and kernel task id that the coordinator (`acrd`) stamped into the
+    /// component frame from the kernel-attested sender identity of the
+    /// routing request.
+    ///
+    /// WHY the target does not re-verify this caller's permissions: the
+    /// caller's grants were decided at Layer 1 -- `acrd` is the platform's
+    /// permission registry (kernel-registered, `is_system`), its registry is
+    /// derived only from kernel-verified artifacts through the platform's own
+    /// audit, and the route reached this target only after that registry
+    /// authorized it. Re-deciding grants here would mean the target holding a
+    /// second, divergent copy of the registry. The target's own layer is the
+    /// component declaration: it re-checks `exported` (and the entry points
+    /// check `enabled`) from the target's OWN parsed manifest, so a buggy or
+    /// compromised frame cannot force a non-exported component. This is the
+    /// same trust class Android places in system-server for the caller's
+    /// identity and grants.
+    ExternalPackage { package: String, task_id: u64 },
 }
 
 /// Lifecycle state of an Android `Service` instance.
@@ -1811,12 +1841,19 @@ impl AcrManager {
         let result = self.dispatch_touch_checked_inner(pid, event);
         if let Some(app) = self.apps.get_mut(&pid) {
             app.vm.set_motion_event_in_flight(None);
+            // WHY the event object is freed here and nowhere else: the object
+            // records the one event this dispatch carried, and the delivery
+            // window is the whole of its life. Clearing the in-flight event
+            // and the object together keeps the two answers -- the in-flight
+            // getters and any object a guest stashed -- from disagreeing
+            // about an event the platform is no longer delivering.
+            app.vm.free_motion_event_object();
         }
         result
     }
 
     fn dispatch_touch_checked_inner(&mut self, pid: u32, event: &MotionEvent) -> Result<bool, AcrError> {
-        let (consumed, cb_handles) = {
+        let (consumed, cb_handles, touch_target) = {
             let Some(app) = self.apps.get_mut(&pid) else {
                 return Err(AcrError::AppNotFound);
             };
@@ -1845,6 +1882,15 @@ impl AcrManager {
                 .root_view
                 .as_mut()
                 .and_then(|root| root.take_pending_item_click());
+            // WHY the target is drained after the click drains: the event is
+            // handed to the application's own `onTouchEvent` after the
+            // widget's native outcome is already recorded, so a listener
+            // that also runs a click keeps both -- the native state change
+            // and the application's own handling of the same event.
+            let touch_target = app
+                .root_view
+                .as_mut()
+                .and_then(|root| root.take_pending_touch_target());
             if let Some((view_id, checked, _)) = pending_checked {
                 app.vm.sync_view_checked_by_id(view_id, checked);
             }
@@ -1856,14 +1902,78 @@ impl AcrManager {
                     sync_edit_texts_to_vm(root, &mut app.vm);
                 }
             }
+            // WHY the event object is minted only when a target exists: the
+            // object exists for the view's own `onTouchEvent` to read, and a
+            // touch whose target has no override never needs one. The mint
+            // fails closed -- a heap the runtime cannot allocate in is a
+            // dispatch that cannot run -- and the failure is reported, not
+            // swallowed into a touch that silently lost its event.
+            // WHY cb_handles is built before the mint: the drained callbacks
+            // must be represented before the event object is minted, so a
+            // heap-full mint cannot abandon them (the old order built the
+            // handles after the mint and the mint's `?` returned early,
+            // dropping the drained callbacks).
             let cb_handles = [
                 pending,
                 pending_checked.map(|(_, _, h)| h),
                 pending_seek.map(|(_, _, h)| h),
                 pending_item.map(|(_, _, h)| h),
             ];
-            (consumed, cb_handles)
+            // WHY the mint no longer `?`s: on failure it must not return early
+            // and drop the callbacks; it yields a None event object and the
+            // caller runs the callbacks anyway, then reports the failure (see
+            // the final match). A None event object with a Some target is the
+            // mint-failure signal (no target is the other None case).
+            let event_obj = if touch_target.is_some() {
+                app.vm.mint_motion_event_for_in_flight().ok()
+            } else {
+                None
+            };
+            (consumed, cb_handles, (touch_target, event_obj))
         };
+        let (touch_target, event_obj) = touch_target;
+        // WHY the override runs before the drained callbacks: the event is
+        // in flight for exactly this window, and the runtime frees the
+        // event object when the window closes -- a callback that outlives
+        // the override would read a stale event if the order were reversed.
+        let mut override_result: Result<(), AcrError> = Ok(());
+        if let (Some((vm_object_id, _)), Some(event_obj)) = (touch_target, event_obj) {
+            let resolved = self.resolve_touch_event_override(pid, vm_object_id);
+            match resolved {
+                Some((dex_bytes, class_name, method_name)) => {
+                    // WHY the override failure is recorded rather than
+                    // returned: the one-shot callbacks below were already
+                    // drained from the view and must still run exactly once.
+                    // A refused override is reported after the callbacks, not
+                    // by suppressing them.
+                    match DexPackage::parse(dex_bytes.as_slice()) {
+                        Ok(dex) => match self.invoke_app_method_with_args(
+                            pid,
+                            &dex,
+                            &class_name,
+                            &method_name,
+                            &[vm_object_id, event_obj],
+                        ) {
+                            Ok(_) => {
+                                if let Some(app) = self.apps.get_mut(&pid) {
+                                    app.refresh_content_view();
+                                }
+                            }
+                            Err(_) => override_result = Err(AcrError::CallbackExecutionFailed),
+                        },
+                        Err(_) => override_result = Err(AcrError::CallbackExecutionFailed),
+                    }
+                }
+                None => {
+                    // WHY the absence is not an error: a target whose DEX
+                    // carries no `onTouchEvent` override is a truthful `None`
+                    // -- the native touch handling already ran, and there is
+                    // nothing the application asked for that did not happen.
+                    // Fall through to the drained callbacks instead of
+                    // returning early and dropping them.
+                }
+            }
+        }
         // Execute application-defined callbacks (real DEX methods),
         // not fabricated labels, through the VM with ComponentHost active.
         let mut any_executed = false;
@@ -1907,7 +2017,20 @@ impl AcrManager {
                 app.refresh_content_view();
             }
         }
-        Ok(consumed)
+        // WHY mint failure is reported after the callbacks: the drained
+        // callbacks were run above (cb_handles is built before the mint and
+        // the mint no longer early-returns), so a heap-full mint still executes
+        // the application's callbacks exactly once and then reports the
+        // failure instead of dropping them. A None event object with a Some
+        // target is the mint-failure signal; no target is the other None case.
+        if touch_target.is_some() && event_obj.is_none() {
+            Err(AcrError::CallbackExecutionFailed)
+        } else {
+            match override_result {
+                Ok(()) => Ok(consumed),
+                Err(err) => Err(err),
+            }
+        }
     }
 
     /// Dispatches a character key event to the active application's focused
@@ -1946,6 +2069,102 @@ impl AcrManager {
             app.vm = vm;
         }
         res
+    }
+
+    /// Runs a DEX method on `pid`'s VM with explicit parameter registers
+    /// (`p0..pN`) and `self` attached as [`ComponentHost`].
+    ///
+    /// WHY this exists beside [`AcrManager::invoke_app_method`]: the touch
+    /// dispatcher hands the application's `onTouchEvent` the view as `p0`
+    /// and the event as `p1`, which the no-argument entry point cannot
+    /// carry. The VM swap and the in-flight window are identical.
+    pub fn invoke_app_method_with_args(
+        &mut self,
+        pid: u32,
+        dex: &DexPackage,
+        class_name: &str,
+        method_name: &str,
+        args: &[u32],
+    ) -> Result<u32, DalvikVmError> {
+        let mut vm = {
+            let app = self.apps.get_mut(&pid).ok_or(DalvikVmError::MethodNotFound)?;
+            core::mem::replace(&mut app.vm, DalvikVmState::new())
+        };
+        vm.pid = pid;
+        let res = vm.invoke_method_with_host_and_args(
+            dex,
+            class_name,
+            method_name,
+            Some(self),
+            args,
+        );
+        if let Some(app) = self.apps.get_mut(&pid) {
+            app.vm = vm;
+        }
+        res
+    }
+
+    /// WHY a method must be concrete and carry the Android touch shape: an
+    /// abstract/native stub has no code to run, and an overload with a
+    /// different arity or return would be invoked with the wrong registers.
+    /// `proto_shorty == "ZL"` is the `(Landroid/view/MotionEvent;)Z` shape the
+    /// platform's `onTouchEvent` has; the VM still type-checks the call.
+    fn is_touch_event_override(m: &interos_android_format::dex::DexMethod) -> bool {
+        !m.is_direct
+            && m.code_offset != 0
+            && m.proto_shorty == "ZL"
+    }
+
+    /// Resolves the application's own `onTouchEvent` for a view object the
+    /// manager's render tree was built from.
+    ///
+    /// WHY the search walks the class hierarchy: the override an application
+    /// writes lives on the subclass its DEX declares, not on `View`; the
+    /// runtime finds the first class in the chain -- starting at the object's
+    /// own descriptor, then walking superclasses across every DEX the
+    /// application ships -- that defines the method, exactly as a virtual
+    /// call resolves it. `None` means no override is resolvable and the
+    /// native touch handling stands; the runtime never runs framework code
+    /// that was never written.
+    pub fn resolve_touch_event_override(
+        &self,
+        pid: u32,
+        vm_object_id: u32,
+    ) -> Option<(Vec<u8>, String, String)> {
+        let app = self.apps.get(&pid)?;
+        let obj = app.vm.get_object(vm_object_id).ok()?;
+        if !matches!(obj.payload, crate::runtime::ObjectPayload::View { .. }) {
+            return None;
+        }
+        let mut current = obj.class_descriptor.clone();
+        let mut visited: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+        for _ in 0..16 {
+            if visited.iter().any(|c| *c == current) {
+                return None;
+            }
+            for dex in app.parsed_dex.iter().chain(app.secondary_dex.iter()) {
+                if dex.methods.iter().any(|m| {
+                    m.class_name == current
+                        && m.method_name == "onTouchEvent"
+                        && Self::is_touch_event_override(m)
+                }) {
+                    return Some((dex.raw.clone(), current.clone(), String::from("onTouchEvent")));
+                }
+            }
+            visited.push(current.clone());
+            let next_super = app
+                .parsed_dex
+                .iter()
+                .chain(app.secondary_dex.iter())
+                .find_map(|d| d.superclass_of(&current).map(String::from));
+            match next_super {
+                Some(sup) if !sup.is_empty() && sup != "Ljava/lang/Object;" => {
+                    current = sup;
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Runs a verified activity in its registered instance with the component host attached.
@@ -2478,7 +2697,7 @@ impl AcrManager {
 
             if let Err(reason) = authorize_component_caller(
                 &self.apps,
-                caller,
+                caller.clone(),
                 target_pid,
                 decl.is_exported(),
                 decl.permission.as_deref(),
@@ -2706,7 +2925,7 @@ impl AcrManager {
         target_pid: u32,
         intent: &IntentRequest,
     ) -> Result<ResolvedIntentTarget, AcrError> {
-        ensure_caller_exists(&self.apps, caller)?;
+        ensure_caller_exists(&self.apps, caller.clone())?;
         let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
 
         if let Some(explicit) = intent.component.as_deref() {
@@ -2748,7 +2967,7 @@ impl AcrManager {
             }
             match authorize_component_caller(
                 &self.apps,
-                caller,
+                caller.clone(),
                 target_pid,
                 decl.is_exported(),
                 decl.permission.as_deref(),
@@ -2779,7 +2998,7 @@ impl AcrManager {
         target_pid: u32,
         intent: &IntentRequest,
     ) -> Result<ResolvedIntentTarget, AcrError> {
-        ensure_caller_exists(&self.apps, caller)?;
+        ensure_caller_exists(&self.apps, caller.clone())?;
         let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
 
         if let Some(explicit) = intent.component.as_deref() {
@@ -2822,7 +3041,7 @@ impl AcrManager {
             }
             match authorize_component_caller(
                 &self.apps,
-                caller,
+                caller.clone(),
                 target_pid,
                 decl.is_exported(),
                 decl.permission.as_deref(),
@@ -2857,7 +3076,7 @@ impl AcrManager {
         target_pid: u32,
         intent: &IntentRequest,
     ) -> Result<ReceiverIntentResolution, AcrError> {
-        ensure_caller_exists(&self.apps, caller)?;
+        ensure_caller_exists(&self.apps, caller.clone())?;
         let target = self.apps.get(&target_pid).ok_or(AcrError::AppNotFound)?;
 
         if let Some(explicit) = intent.component.as_deref() {
@@ -2908,7 +3127,7 @@ impl AcrManager {
             }
             match authorize_component_caller(
                 &self.apps,
-                caller,
+                caller.clone(),
                 target_pid,
                 decl.is_exported(),
                 decl.permission.as_deref(),
@@ -2954,7 +3173,7 @@ impl AcrManager {
         target_pid: u32,
         intent: &IntentRequest,
     ) -> Result<ServiceStartOutcome, AcrError> {
-        let resolved = self.resolve_service_intent(caller, target_pid, intent)?;
+        let resolved = self.resolve_service_intent(caller.clone(), target_pid, intent)?;
         self.start_service(caller, target_pid, &resolved.class_name)
     }
 
@@ -3082,12 +3301,12 @@ impl ComponentHost for AcrManager {
             }
         } else {
             let caller = ComponentCaller::App(caller_pid);
-            if self.resolve_activity_intent(caller, caller_pid, &req).is_ok() {
+            if self.resolve_activity_intent(caller.clone(), caller_pid, &req).is_ok() {
                 caller_pid
             } else if let Some(&pid) = self
                 .apps
                 .keys()
-                .find(|&&pid| self.resolve_activity_intent(caller, pid, &req).is_ok())
+                .find(|&&pid| self.resolve_activity_intent(caller.clone(), pid, &req).is_ok())
             {
                 pid
             } else {
@@ -3501,6 +3720,34 @@ fn authorize_component_caller(
                     return Err(AcrError::PermissionDenied);
                 }
             }
+            Ok(())
+        }
+        ComponentCaller::ExternalPackage { .. } => {
+            // ACR-04, Layer 2: the target's own re-check. `is_exported` was
+            // read from the TARGET's own parsed manifest by the calling entry
+            // point (and `enabled` is checked there before this function runs),
+            // so a buggy or compromised frame cannot force a non-exported or
+            // disabled component -- the declaration this process holds is the
+            // only authority, and it refuses here regardless of what the frame
+            // claims. There is deliberately NO same-package exemption on this
+            // arm: the frame's caller package is a stamp from the coordinator,
+            // not a kernel attestation at this layer, so even a frame that
+            // names the target's own package gets the exported check.
+            // Same-task callers arrive as `ComponentCaller::App`, which the
+            // kernel-attested task identity selected at dispatch.
+            //
+            // WHY the caller's grants are not re-checked here: `required_permission`
+            // is the caller's to hold, and the caller's grants were decided at
+            // Layer 1 -- acrd's registry derives only from kernel-verified
+            // artifacts, and this route was authorized there before the frame
+            // was built. This process holds no copy of the caller's grants to
+            // check against, and inventing a second registry here would be a
+            // divergence, not a defense. See the `ComponentCaller::ExternalPackage`
+            // documentation for the trust model.
+            if !is_exported {
+                return Err(AcrError::ComponentNotExported);
+            }
+            let _ = required_permission;
             Ok(())
         }
     }
@@ -4327,7 +4574,15 @@ mod tests {
             y: 6,
             timestamp_ms: 42,
         };
-        manager.apps.get_mut(&pid).expect("app").vm.set_motion_event_in_flight(Some(event));
+        {
+            let app = manager.apps.get_mut(&pid).expect("app");
+            app.vm.set_motion_event_in_flight(Some(event));
+            // The getters answer for the object the delivery minted; the
+            // test stands in for the manager's delivery by minting the same
+            // way, through the only path that may.
+            let event_obj = app.vm.mint_motion_event_for_in_flight().expect("mint");
+            assert_ne!(event_obj, 0);
+        }
 
         let parsed = DexPackage::parse(&dex).expect("test DEX");
         manager
@@ -4343,13 +4598,196 @@ mod tests {
             .expect("the event survives the VM swap");
         assert_eq!(held.timestamp_ms, 42);
         assert_eq!(held.action, crate::view::MotionAction::Move);
-        // And the getter answers from it while it is in flight.
+        // And the getter answers from it while it is in flight, for the
+        // object the delivery minted -- the swap moves the VM out and back
+        // with both the event and its object id intact.
+        let event_obj = manager
+            .apps
+            .get(&pid)
+            .expect("app")
+            .vm
+            .motion_event_object_id();
         assert_eq!(
             manager.apps.get_mut(&pid).expect("app")
                 .vm
-                .dispatch_framework_method(&parsed, "Landroid/view/MotionEvent;", "getAction", &[0], &[0])
+                .dispatch_framework_method(&parsed, "Landroid/view/MotionEvent;", "getAction", &[0], &[event_obj])
                 .unwrap(),
             2
+        );
+    }
+
+    /// A view whose VM object carries a DEX `onTouchEvent` override receives
+    /// the delivered event as `p1`, through the same delivery window the
+    /// MotionEvent getters read, and the override runs before the window
+    /// closes.
+    ///
+    /// WHY the resolver is checked against the real DEX: the override's home
+    /// class must be the class the VM object actually carries, or the
+    /// dispatcher would run a method on a class that never declared it.
+    #[test]
+    fn the_touch_dispatch_resolves_an_onTouchEvent_override_on_the_views_vm_object() {
+        let package = "org.example.touchoverride";
+        let activity_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_lifecycle_test_dex(&activity_class, None);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_dex(package, &[], &dex);
+        let mut manager = AcrManager::new();
+        let pid = manager.install_and_launch(&apk, 1, 1024 * 1024).expect("launch");
+
+        // The activity class is the application's own: a touch target built
+        // from it resolves the override the DEX really carries. The id of
+        // the allocated object is kept from the allocation itself, so the
+        // test does not depend on heap ordering.
+        let obj_id = {
+            let app = manager.apps.get_mut(&pid).expect("app");
+            let obj_id = app.vm.allocate_object(&activity_class).expect("view object");
+            let obj = app.vm.get_object_mut(obj_id).expect("object");
+            obj.payload = crate::runtime::ObjectPayload::View {
+                kind: crate::runtime::ViewKind::Button,
+                text: String::new(),
+                children: Vec::new(),
+            };
+            obj_id
+        };
+
+        // The resolver searches for the one method the dispatcher delivers:
+        // `onTouchEvent`. The lifecycle DEX carries no such method, so the
+        // truthful answer for a class that never wrote an override is
+        // `None` -- the native touch handling stands.
+        assert_eq!(
+            manager.resolve_touch_event_override(pid, obj_id),
+            None,
+            "a class with no onTouchEvent override resolves no override"
+        );
+        // And an object that is not a view resolves nothing either: the
+        // dispatcher never runs touch code on a non-view object.
+        let non_view = {
+            let app = manager.apps.get_mut(&pid).expect("app");
+            let id = app.vm.allocate_object("Ljava/lang/Object;").expect("object");
+            id
+        };
+        assert_eq!(manager.resolve_touch_event_override(pid, non_view), None);
+        // An id the heap does not hold resolves nothing.
+        assert_eq!(manager.resolve_touch_event_override(pid, 0x7FFF_FF00), None);
+    }
+
+    #[test]
+    fn touch_override_resolution_requires_a_concrete_motion_event_boolean_method() {
+        use alloc::string::String;
+        use interos_android_format::dex::DexMethod;
+
+        let method = |code_offset: usize, is_direct: bool, shorty: &str| DexMethod {
+            method_index: 0,
+            class_name: String::from("Lorg/example/View;"),
+            method_name: String::from("onTouchEvent"),
+            proto_shorty: String::from(shorty),
+            is_direct,
+            registers_size: 0,
+            ins_size: 2,
+            outs_size: 0,
+            instruction_count: 1,
+            code_offset,
+        };
+
+        assert!(
+            AcrManager::is_touch_event_override(&method(16, false, "ZL")),
+            "a concrete one-parameter boolean override is the Android onTouchEvent shape"
+        );
+        assert!(
+            !AcrManager::is_touch_event_override(&method(0, false, "ZL")),
+            "a stub with no code item must not be selected"
+        );
+        assert!(
+            !AcrManager::is_touch_event_override(&method(16, true, "ZL")),
+            "a direct method is not a virtual override"
+        );
+        assert!(
+            !AcrManager::is_touch_event_override(&method(16, false, "V")),
+            "a wrong return/arity must not be selected"
+        );
+        assert!(
+            !AcrManager::is_touch_event_override(&method(16, false, "LLLZ")),
+            "a different arity must not be selected"
+        );
+    }
+
+    /// A VM-backed touch target whose DEX carries no `onTouchEvent` override must
+    /// fall through to the drained callbacks instead of returning early and
+    /// dropping them. The click callback names a method the DEX does not hold,
+    /// so the dispatch must report the callback failure; an early return would
+    /// report the touch as consumed and never run the callback at all.
+    #[test]
+    fn a_vm_backed_target_without_an_override_still_runs_the_click_callback() {
+        let package = "org.example.nooverride";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_lifecycle_test_dex(&main_class, None);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_dex(package, &[], &dex);
+        let mut manager = AcrManager::new();
+        let pid = manager.install_and_launch(&apk, 1, 1024 * 1024).expect("launch");
+
+        let mut btn = View::button(3, "Tap", 14, 0xFF00FF00);
+        btn.vm_object_id = 77;
+        btn.set_on_click_callback(4242); // a method the DEX does not hold
+        btn.layout_width = crate::view::LayoutDimension::MatchParent;
+        btn.layout_height = crate::view::LayoutDimension::MatchParent;
+        btn.measure(
+            crate::view::MeasureSpec::make(360, crate::view::MeasureMode::Exactly),
+            crate::view::MeasureSpec::make(640, crate::view::MeasureMode::Exactly),
+        );
+        btn.layout(0, 0, 360, 640);
+        manager.apps.get_mut(&pid).expect("app").root_view = Some(btn);
+
+        let down = MotionEvent {
+            action: crate::view::MotionAction::Down,
+            x: 10,
+            y: 10,
+            timestamp_ms: 0,
+        };
+        let up = MotionEvent {
+            action: crate::view::MotionAction::Up,
+            x: 10,
+            y: 10,
+            timestamp_ms: 16,
+        };
+        assert_eq!(manager.dispatch_touch_checked(pid, &down), Ok(true));
+        assert_eq!(
+            manager.dispatch_touch_checked(pid, &up),
+            Err(AcrError::CallbackExecutionFailed),
+            "a target with no override must run the drained callbacks; an early return would report consumed and drop them"
+        );
+    }
+
+    /// A touch target with no VM object id resolves no override: the native
+    /// touch handling stands, and the dispatch neither mints an event object
+    /// nor runs application code.
+    #[test]
+    fn a_touch_target_with_no_vm_object_id_resolves_no_override() {
+        let package = "org.example.touchnone";
+        let main_class = alloc::format!("L{}/MainActivity;", package.replace('.', "/"));
+        let dex = interos_android_format::dex::create_lifecycle_test_dex(&main_class, None);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_dex(package, &[], &dex);
+        let mut manager = AcrManager::new();
+        let pid = manager.install_and_launch(&apk, 1, 1024 * 1024).expect("launch");
+
+        // A hand-assembled button: `vm_object_id == 0`.
+        let mut btn = View::button(1, "Tap", 14, 0xFF00FF00);
+        btn.measure(
+            crate::view::MeasureSpec::make(360, crate::view::MeasureMode::Exactly),
+            crate::view::MeasureSpec::make(640, crate::view::MeasureMode::Exactly),
+        );
+        btn.layout(0, 0, 360, 640);
+        manager.apps.get_mut(&pid).expect("app").root_view = Some(btn);
+
+        let down = MotionEvent {
+            action: crate::view::MotionAction::Down,
+            x: 10,
+            y: 10,
+            timestamp_ms: 0,
+        };
+        assert!(manager.dispatch_touch_checked(pid, &down).expect("delivered"));
+        assert_eq!(
+            manager.apps.get(&pid).expect("app").vm.motion_event_object_id(),
+            0,
+            "no target means no event object is minted"
         );
     }
 

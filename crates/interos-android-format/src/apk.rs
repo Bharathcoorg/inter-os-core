@@ -13,6 +13,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use sha2::{Digest, Sha256};
 use super::manifest::{AndroidManifest, DeclaredComponents, LauncherActivity};
 use super::xml::{AxmlDocument, AxmlError};
 
@@ -89,6 +90,10 @@ pub enum ApkError {
     CentralDirectoryNotFound,
     TruncatedCentralDirectory,
     UnsupportedSignatureAlgorithm,
+    /// The attested artifact bytes do not hash to the kernel-bound digest the
+    /// audit was given. The audit refuses rather than grant from bytes it has
+    /// not bound to the digest.
+    DigestMismatch,
     /// A member refused against a measured output budget. `bytes` is the
     /// quantity measured (declared size, filled buffer, or produced output)
     /// and `limit` is the budget it was measured against.
@@ -965,12 +970,80 @@ impl ApkPackage {
     }
 
     /// Translates APK manifest declared permissions into an Inter OS ACR Container Profile.
-    /// Rejects forbidden ambient privileges (e.g. `android.permission.INSTALL_PACKAGES`).
+    ///
+    /// WHY the forbidden list is not spelled out here: it lives in exactly one
+    /// function (`forbidden_ambient_permission`), the same function the
+    /// attested audit calls, so no entry point -- and no document that
+    /// paraphrases it -- can drift from the platform's decision.
     pub fn audit_and_create_container(&self, _base_cap_id: u64) -> AcrContainerProfile {
-        let mut granted_caps_count = 0;
-        let mut denied_perms_count = 0;
-        let mut granted_permissions: Vec<String> = Vec::new();
+        self.run_permission_audit(false)
+    }
 
+    /// Audits the manifest's declared permissions for bytes whose digest the
+    /// caller has already proven against the kernel-bound code digest.
+    ///
+    /// WHY this exists beside [`ApkPackage::audit_and_create_container`]: the
+    /// production child runtime parses with `parse_for_runtime`, which skips
+    /// signing-block re-verification by design, so `is_signed` is false there
+    /// even for a genuinely signed artifact. The child's bytes are not
+    /// untrusted, though: the runtime verified their SHA-256 against the
+    /// kernel-bound code digest, and package registration passed the kernel's
+    /// full cryptographic checks. The attestation parameter is that proof --
+    /// it satisfies the signature gate ONLY because the caller proved the
+    /// bytes' digest against the kernel-bound code digest. Every other gate
+    /// (package identity, forbidden ambient authority, DEX presence, the
+    /// permission allowlist) runs identically to the unattested path.
+    ///
+    /// WHY both entry points share one audit core: the grants a package
+    /// receives must not depend on which end of the launch path asks. The
+    /// coordinator derives its registry at registration from the verified
+    /// parse; the child derives its own instance grants from the same
+    /// manifest bytes -- identical inputs, identical decisions, one
+    /// implementation.
+    /// Audits a parsed APK whose bytes the caller has already proven are the
+    /// kernel-bound artifact.
+    ///
+    /// WHY the artifact is a parameter: the attestation must be a check, not a
+    /// label. Recomputing SHA-256 over the audited bytes and comparing it with
+    /// the kernel-bound digest means a caller cannot pass a digest for different
+    /// bytes and obtain the signature-gate bypass. The production child has the
+    /// full artifact and the kernel digest in hand at exactly this point; the
+    /// audit is the last thing before grants are bound.
+    ///
+    /// WHY both entry points share one audit core: the grants a package
+    /// receives must not depend on which end of the launch path asks. The
+    /// coordinator derives its registry at registration from the verified
+    /// parse; the child derives its own instance grants from the same manifest
+    /// bytes -- identical inputs, identical decisions, one implementation.
+    pub fn audit_permissions_with_attestation(
+        &self,
+        artifact: &[u8],
+        kernel_verified_digest: &[u8; 32],
+    ) -> Result<PermissionAudit, ApkError> {
+        let computed: [u8; 32] = Sha256::digest(artifact).into();
+        if computed != *kernel_verified_digest {
+            return Err(ApkError::DigestMismatch);
+        }
+        Ok(PermissionAudit {
+            profile: self.run_permission_audit(true),
+            attested_code_digest: *kernel_verified_digest,
+        })
+    }
+
+    /// The one permission-audit core both public entry points call.
+    ///
+    /// WHY the signature gate is a parameter and not a branch outside this
+    /// function: the gates, the counts, the refusal shapes and the approved
+    /// profile are one decision. Only the proof that satisfies the signature
+    /// gate differs -- `false` demands this package's own `is_signed` flag
+    /// (the registration and host paths, which verified the signing block
+    /// during parse), while `true` accepts the caller's kernel-digest
+    /// attestation (the child runtime path, whose bytes were digest-bound to
+    /// the kernel registry).
+    fn run_permission_audit(
+        &self,
+        kernel_attestation_proved_signature: bool,
+    ) -> AcrContainerProfile {
         // WHY the package name is checked here: the name the manifest
         // declares becomes a directory the application's private files live
         // in. A name carrying a path separator or a parent reference would
@@ -986,33 +1059,22 @@ impl ApkPackage {
                 granted_caps_count: 0,
                 denied_perms_count: self.manifest.permissions.len(),
                 memory_quota_bytes: 0,
-                granted_permissions,
+                granted_permissions: Vec::new(),
             };
         }
 
         // Verify that the APK does NOT request forbidden ambient authority
-        let forbidden_ambient_perms = [
-            "android.permission.INSTALL_PACKAGES",
-            "android.permission.DELETE_PACKAGES",
-            "android.permission.BIND_ACCESSIBILITY_SERVICE",
-            "android.permission.WRITE_SECURE_SETTINGS",
-            "android.permission.DEVICE_POWER",
-            "android.permission.MASTER_CLEAR",
-        ];
-
-        for perm in &self.manifest.permissions {
-            if forbidden_ambient_perms.contains(&perm.as_str()) {
-                return AcrContainerProfile {
-                    package_name: self.manifest.package_name.clone(),
-                    version_code: self.manifest.version_code,
-                    target_sdk: self.manifest.target_sdk,
-                    status: AcrAuditStatus::AmbientAuthorityDenied,
-                    granted_caps_count: 0,
-                    denied_perms_count: 1,
-                    memory_quota_bytes: 0,
-                    granted_permissions,
-                };
-            }
+        if forbidden_ambient_permission(&self.manifest.permissions).is_some() {
+            return AcrContainerProfile {
+                package_name: self.manifest.package_name.clone(),
+                version_code: self.manifest.version_code,
+                target_sdk: self.manifest.target_sdk,
+                status: AcrAuditStatus::AmbientAuthorityDenied,
+                granted_caps_count: 0,
+                denied_perms_count: 1,
+                memory_quota_bytes: 0,
+                granted_permissions: Vec::new(),
+            };
         }
 
         if !self.has_classes_dex {
@@ -1024,11 +1086,11 @@ impl ApkPackage {
                 granted_caps_count: 0,
                 denied_perms_count: self.manifest.permissions.len(),
                 memory_quota_bytes: 0,
-                granted_permissions,
+                granted_permissions: Vec::new(),
             };
         }
 
-        if !self.is_signed {
+        if !self.is_signed && !kernel_attestation_proved_signature {
             return AcrContainerProfile {
                 package_name: self.manifest.package_name.clone(),
                 version_code: self.manifest.version_code,
@@ -1037,33 +1099,13 @@ impl ApkPackage {
                 granted_caps_count: 0,
                 denied_perms_count: self.manifest.permissions.len(),
                 memory_quota_bytes: 0,
-                granted_permissions,
+                granted_permissions: Vec::new(),
             };
         }
 
         // Map allowable permissions into unforgeable capability tokens
-        for perm in &self.manifest.permissions {
-            match perm.as_str() {
-                "android.permission.INTERNET"
-                | "android.permission.ACCESS_FINE_LOCATION"
-                | "android.permission.READ_EXTERNAL_STORAGE"
-                | "android.permission.WRITE_EXTERNAL_STORAGE"
-                | "android.permission.CAMERA"
-                | "android.permission.RECORD_AUDIO"
-                | "android.permission.CALL_PHONE" => {
-                    granted_caps_count += 1;
-                    // WHY the name is kept and not only the count: a count says
-                    // how many permissions the application was given and not
-                    // which ones, and a service that answers an application
-                    // has to be able to say whether the application asked for
-                    // that service at all.
-                    granted_permissions.push(perm.clone());
-                }
-                _ => {
-                    denied_perms_count += 1;
-                }
-            }
-        }
+        let (granted_caps_count, denied_perms_count, granted_permissions) =
+            map_allowlisted_permissions(&self.manifest.permissions);
 
         AcrContainerProfile {
             package_name: self.manifest.package_name.clone(),
@@ -1082,6 +1124,86 @@ impl ApkPackage {
         let zip = ZipArchive::parse(apk_bytes)?;
         zip.get_file("classes.dex").ok_or(ApkError::MissingDex)
     }
+}
+
+/// The platform's forbidden ambient permissions: privileges no application
+/// may be granted through a manifest declaration, because each one confers
+/// authority over the platform itself rather than over the declaring
+/// application's own sandbox.
+///
+/// WHY this is one function beside the allowlist: the audit runs from two
+/// entry points -- the registration/host audit over a verified parse and the
+/// child runtime's attested audit over digest-bound bytes -- and a
+/// forbidden-privilege list that could differ between them would be a
+/// downgrade path. One list, one decision, for every end of the launch path.
+fn forbidden_ambient_permission(permissions: &[String]) -> Option<&str> {
+    const FORBIDDEN_AMBIENT_PERMISSIONS: [&str; 6] = [
+        "android.permission.INSTALL_PACKAGES",
+        "android.permission.DELETE_PACKAGES",
+        "android.permission.BIND_ACCESSIBILITY_SERVICE",
+        "android.permission.WRITE_SECURE_SETTINGS",
+        "android.permission.DEVICE_POWER",
+        "android.permission.MASTER_CLEAR",
+    ];
+    permissions
+        .iter()
+        .map(|perm| perm.as_str())
+        .find(|perm| FORBIDDEN_AMBIENT_PERMISSIONS.contains(perm))
+}
+
+/// Maps the manifest's declared permissions through the platform allowlist.
+///
+/// Returns `(granted_caps_count, denied_perms_count, granted_permissions)`.
+///
+/// WHY this is one function: the allowlist is the platform's decision about
+/// what a manifest declaration may become, and it must be the same decision
+/// at registration and at child launch. A declaration outside the list is
+/// denied and never appears in `granted_permissions`; a declaration inside
+/// it is granted by name, so a service can answer whether the application
+/// asked for that service at all.
+fn map_allowlisted_permissions(permissions: &[String]) -> (usize, usize, Vec<String>) {
+    let mut granted_caps_count = 0;
+    let mut denied_perms_count = 0;
+    let mut granted_permissions: Vec<String> = Vec::new();
+    for perm in permissions {
+        match perm.as_str() {
+            "android.permission.INTERNET"
+            | "android.permission.ACCESS_FINE_LOCATION"
+            | "android.permission.READ_EXTERNAL_STORAGE"
+            | "android.permission.WRITE_EXTERNAL_STORAGE"
+            | "android.permission.CAMERA"
+            | "android.permission.RECORD_AUDIO"
+            | "android.permission.CALL_PHONE" => {
+                granted_caps_count += 1;
+                // WHY the name is kept and not only the count: a count says
+                // how many permissions the application was given and not
+                // which ones, and a service that answers an application
+                // has to be able to say whether the application asked for
+                // that service at all.
+                granted_permissions.push(perm.clone());
+            }
+            _ => {
+                denied_perms_count += 1;
+            }
+        }
+    }
+    (granted_caps_count, denied_perms_count, granted_permissions)
+}
+
+/// The outcome of a permission audit run against kernel-attested bytes.
+///
+/// WHY the attested digest travels with the profile: the audit's grants are
+/// only as trustworthy as the proof that the audited manifest is the manifest
+/// of the bytes the kernel verified. Carrying the digest beside the profile
+/// binds the two together in one value, so an honest log of a granted launch
+/// can name the exact kernel-bound artifact the grants were derived from.
+#[derive(Debug, Clone)]
+pub struct PermissionAudit {
+    /// The sealed container profile: audit status, grant and denial counts,
+    /// the memory quota, and the granted permission names.
+    pub profile: AcrContainerProfile,
+    /// The kernel-verified code digest the audited bytes were proven to be.
+    pub attested_code_digest: [u8; 32],
 }
 
 /// Sealed ACR container security profile returned to Ring 3 userspace on APK audit.
@@ -1892,6 +2014,126 @@ mod tests {
             ],
             "the granted permissions are named, and the refused one is not among them"
         );
+    }
+
+    #[test]
+    fn test_apk_attested_audit_grants_identically_to_signed_audit() {
+        // WHY this equivalence is the contract: the coordinator derives its
+        // permission registry at registration from the verified parse
+        // (unattested audit), and the production child derives its own
+        // instance grants from the same manifest bytes through the attested
+        // audit (its parse skips signing-block re-verification because the
+        // kernel already bound the bytes' digest). Identical inputs must
+        // yield identical decisions -- one audit core, two entry points --
+        // or the two ends of one launch would disagree about what the
+        // application holds.
+        let apk_bytes = create_signed_test_apk(
+            "org.interos.permissions",
+            &[
+                "android.permission.INTERNET",
+                "android.permission.ACCESS_FINE_LOCATION",
+                "android.permission.READ_CONTACTS",
+            ],
+        );
+        let attested_digest: [u8; 32] = Sha256::digest(&apk_bytes).into();
+        let signed_pkg = ApkPackage::parse(&apk_bytes).expect("parse signed APK");
+        let runtime_pkg =
+            ApkPackage::parse_for_runtime(&apk_bytes).expect("parse runtime APK");
+        assert!(
+            signed_pkg.is_signed,
+            "the registration parse verifies the signing block"
+        );
+        assert!(
+            !runtime_pkg.is_signed,
+            "the runtime parse skips signing-block verification by design"
+        );
+
+        let signed_profile = signed_pkg.audit_and_create_container(900);
+        let attested = runtime_pkg
+            .audit_permissions_with_attestation(&apk_bytes, &attested_digest)
+            .expect("the attested digest matches the audited bytes");
+
+        // WHY the negative is here: a digest for different bytes must refuse
+        // before the signature gate is satisfied. The old one-argument API
+        // accepted any digest; this is the regression that closes it.
+        assert_eq!(
+            runtime_pkg
+                .audit_permissions_with_attestation(&apk_bytes, &[0x42; 32])
+                .err(),
+            Some(ApkError::DigestMismatch),
+            "a digest that does not match the audited bytes must refuse"
+        );
+
+        assert_eq!(signed_profile.status, AcrAuditStatus::Approved);
+        assert_eq!(attested.profile.status, signed_profile.status);
+        assert_eq!(
+            attested.profile.granted_permissions,
+            signed_profile.granted_permissions,
+            "both audit ends grant exactly the same named permissions"
+        );
+        assert_eq!(
+            attested.profile.granted_caps_count,
+            signed_profile.granted_caps_count
+        );
+        assert_eq!(
+            attested.profile.denied_perms_count,
+            signed_profile.denied_perms_count
+        );
+        assert_eq!(
+            attested.profile.memory_quota_bytes,
+            signed_profile.memory_quota_bytes
+        );
+        assert_eq!(attested.attested_code_digest, attested_digest);
+        // WHY the denied permission is asserted absent here too: a permission
+        // outside the allowlist was DECLARED by the manifest and DENIED by
+        // the audit; it must never appear in granted_permissions on either
+        // end, however the audit was reached.
+        assert!(
+            !attested
+                .profile
+                .granted_permissions
+                .iter()
+                .any(|p| p == "android.permission.READ_CONTACTS"),
+            "a denied permission never appears in granted_permissions"
+        );
+    }
+
+    #[test]
+    fn test_apk_attested_audit_forbidden_ambient_still_refuses() {
+        // WHY: the attestation proves the bytes are the kernel-verified ones;
+        // it is not a licence. A forbidden ambient privilege refuses the
+        // whole container on the attested path exactly as it does on the
+        // unattested path, and nothing is granted.
+        let apk_bytes =
+            create_test_apk("com.rogue.installer", &["android.permission.INSTALL_PACKAGES"]);
+        let pkg = ApkPackage::parse(&apk_bytes).expect("parse APK with forbidden perm");
+        let digest: [u8; 32] = Sha256::digest(&apk_bytes).into();
+
+        let attested = pkg
+            .audit_permissions_with_attestation(&apk_bytes, &digest)
+            .expect("the attested digest matches the audited bytes");
+        assert_eq!(attested.profile.status, AcrAuditStatus::AmbientAuthorityDenied);
+        assert!(attested.profile.granted_permissions.is_empty());
+        assert_eq!(attested.profile.granted_caps_count, 0);
+
+        let profile = pkg.audit_and_create_container(950);
+        assert_eq!(profile.status, AcrAuditStatus::AmbientAuthorityDenied);
+        assert!(profile.granted_permissions.is_empty());
+    }
+
+    #[test]
+    fn test_apk_attested_audit_keeps_identity_gate() {
+        // WHY: the attested path shares the whole audit core, so the package
+        // identity gate refuses a name that cannot be an application
+        // identity even when the bytes carry a kernel-digest attestation.
+        let apk_bytes = create_test_apk("singlesegment", &["android.permission.INTERNET"]);
+        let pkg = ApkPackage::parse(&apk_bytes).expect("parse APK with invalid identity");
+        let digest: [u8; 32] = Sha256::digest(&apk_bytes).into();
+        let attested = pkg
+            .audit_permissions_with_attestation(&apk_bytes, &digest)
+            .expect("the attested digest matches the audited bytes");
+        assert_eq!(attested.profile.status, AcrAuditStatus::InvalidApkFormat);
+        assert!(attested.profile.granted_permissions.is_empty());
     }
 
     #[test]

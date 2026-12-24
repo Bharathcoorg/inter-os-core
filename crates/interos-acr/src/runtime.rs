@@ -1749,6 +1749,21 @@ pub enum ObjectPayload {
         id: String,
         offset_minutes: i32,
     },
+    /// An `android.view.MotionEvent` handed to the application's own
+    /// `onTouchEvent` for the one event a touch dispatch is delivering.
+    /// The getters answer from this record only while the same event is in
+    /// flight on the VM; the dispatch frees the object when the window
+    /// closes, so the runtime never answers from an event it is not
+    /// delivering.
+    MotionEvent {
+        action: super::view::MotionAction,
+        x: i32,
+        y: i32,
+        timestamp_ms: u64,
+        /// The event id (`next_object_id` value) the in-flight record holds,
+        /// or `0` when this object was not the one in flight.
+        event_id: u32,
+    },
 }
 
 /// Flattened pull-parser event produced from a decoded Android binary XML document.
@@ -2585,18 +2600,24 @@ pub struct DalvikVmState {
     pub shown_toasts: Vec<ShownToast>,
     /// The touch event the manager is delivering to this VM right now, if any.
     ///
-    /// WHY the VM holds it: the bounded model has no `MotionEvent` heap
-    /// object — the runtime must not mint one app-side — so the event a
-    /// touch dispatch is delivering is dispatch context, held here for
-    /// exactly the window in which the manager runs the application's own
-    /// callbacks. The `android/view/MotionEvent` getter arm answers only
-    /// from this field, so the window in which those getters can answer is
-    /// precisely the window in which a real event is being delivered.
+    /// WHY the VM holds it: the event a touch dispatch is delivering is
+    /// dispatch context, held here for exactly the window in which the
+    /// manager runs the application's own callbacks. The
+    /// `android/view/MotionEvent` getter arm answers only from this field
+    /// and the object minted from it, so the window in which those getters
+    /// can answer is precisely the window in which a real event is being
+    /// delivered.
     ///
     /// WHY only the manager may set it: the event comes from real input at
     /// the system service; application bytecode has no path to place an
     /// event into its own VM.
     motion_event_in_flight: Option<super::view::MotionEvent>,
+    /// The id of the `android.view.MotionEvent` object minted for the event
+    /// in flight, or `0` when no such object exists. The manager mints it
+    /// only when the touch's target view can run an application
+    /// `onTouchEvent`, and frees it when the delivery window closes, so the
+    /// runtime never answers a getter from an event it is not delivering.
+    motion_event_object_id: u32,
     /// Messages drained from the main Looper that carried neither a
     /// Runnable nor a handler target, so no guest callback could run.
     /// Counted separately from dispatched messages because a count of these
@@ -4939,6 +4960,7 @@ impl DalvikVmState {
             posted_notifications: Vec::new(),
             shown_toasts: Vec::new(),
             motion_event_in_flight: None,
+            motion_event_object_id: 0,
             undispatchable_messages: 0,
             notification_channels: BTreeSet::new(),
             native_libraries: BTreeMap::new(),
@@ -5215,6 +5237,91 @@ impl DalvikVmState {
     /// The touch event in flight for this VM, if a delivery is in progress.
     pub fn motion_event_in_flight(&self) -> Option<super::view::MotionEvent> {
         self.motion_event_in_flight
+    }
+
+    /// The id of the `android.view.MotionEvent` object minted for the event
+    /// in flight, or `0` when no object was minted.
+    pub fn motion_event_object_id(&self) -> u32 {
+        self.motion_event_object_id
+    }
+
+    /// Mints the `android.view.MotionEvent` object the application's own
+    /// `onTouchEvent` receives for the event in flight, and records its id.
+    ///
+    /// WHY this is the only path that mints one: the object exists for
+    /// exactly one event the platform is delivering to exactly one view, so
+    /// only the manager's delivery window may create it. The returned id is
+    /// `0` when no event is in flight: there is nothing truthful to hand
+    /// the application, and the runtime never fabricates an event object.
+    /// Allocating a fresh object per delivered event is the bounded model's
+    /// per-tap churn, recorded in docs/ANDROID_COMPATIBILITY.md.
+    pub fn mint_motion_event_for_in_flight(&mut self) -> Result<u32, DalvikVmError> {
+        let Some(event) = self.motion_event_in_flight else {
+            return Ok(0);
+        };
+        // WHY a repeated mint reuses the object: the delivery window owns one
+        // event object. A second mint for the same in-flight event must not
+        // orphan the first (losing its GC root and double-counting the heap);
+        // minting after the event changed replaces the stale object.
+        let existing = self.motion_event_object_id;
+        let mut reuse = false;
+        if existing != 0 {
+            if let Ok(obj) = self.get_object(existing) {
+                if let ObjectPayload::MotionEvent {
+                    action,
+                    x,
+                    y,
+                    timestamp_ms,
+                    event_id,
+                } = &obj.payload
+                {
+                    reuse = *action == event.action
+                        && *x == event.x
+                        && *y == event.y
+                        && *timestamp_ms == event.timestamp_ms
+                        && *event_id == existing;
+                }
+            }
+        }
+        if reuse {
+            return Ok(existing);
+        }
+        if existing != 0 {
+            self.free_motion_event_object();
+        }
+        let id = self.allocate_object("Landroid/view/MotionEvent;")?;
+        if let Ok(obj) = self.get_object_mut(id) {
+            obj.payload = ObjectPayload::MotionEvent {
+                action: event.action,
+                x: event.x,
+                y: event.y,
+                timestamp_ms: event.timestamp_ms,
+                event_id: id,
+            };
+        }
+        self.motion_event_object_id = id;
+        Ok(id)
+    }
+
+    /// Frees the `MotionEvent` object minted for a delivery that is ending.
+    ///
+    /// WHY the object does not outlive the delivery: the event it records is
+    /// the one the platform was delivering, and a getter that answered from
+    /// it after the window closed would answer from an event the runtime is
+    /// no longer delivering. Clearing the id first means a failing free
+    /// still cannot leave the runtime answering from the stale object. The
+    /// object's bytes are returned to the heap accounting so a per-tap
+    /// delivery does not leak a phantom reservation until the next GC.
+    pub fn free_motion_event_object(&mut self) {
+        let id = self.motion_event_object_id;
+        self.motion_event_object_id = 0;
+        if id != 0 {
+            if let Some(obj) = self.objects.iter().find(|o| o.id == id) {
+                self.heap_used_bytes =
+                    self.heap_used_bytes.saturating_sub(obj.estimated_size_bytes());
+            }
+            self.objects.retain(|o| o.id != id);
+        }
     }
 
     /// Returns the number of compiled XML resources currently attached.
@@ -6348,6 +6455,12 @@ impl DalvikVmState {
             if cl_id > 0 && cl_id < self.next_object_id {
                 marked.insert(cl_id);
             }
+        }
+        // The MotionEvent object of the delivery in flight is reachable only
+        // through the guest's own register (or nowhere, for a direct manager
+        // call); without this root a collection mid-delivery would sweep it.
+        if self.motion_event_object_id > 0 && self.motion_event_object_id < self.next_object_id {
+            marked.insert(self.motion_event_object_id);
         }
 
         // Traverse fields and stateful payloads of marked objects
@@ -10995,6 +11108,19 @@ impl DalvikVmState {
                 | "getBottom"
                 | "layout"
                 | "forceLayout" => {
+                    // WHY `performClick` fails closed here: the Android shape
+                    // of this call is "run the click and report whether it
+                    // ran", and this runtime never executes a click on
+                    // request -- the click is the touch dispatch's own
+                    // outcome, reported through the pending-click drain.
+                    // Answering the Android shape would claim a click that
+                    // did not happen.
+                    if method_name == "performClick" {
+                        if receiver == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in View.performClick")));
+                        }
+                        return Err(DalvikVmError::UnsupportedFrameworkApi);
+                    }
                     match method_name {
                         "setLayoutTransition" => {
                             let transition = arg_values.get(1).copied().unwrap_or(0);
@@ -12352,6 +12478,12 @@ impl DalvikVmState {
         } else {
             id as i32
         };
+        // WHY the node carries the VM object id: the touch dispatcher records
+        // which view the application's `onTouchEvent` ran on, and resolving
+        // that override starts from the object the node was built from. The
+        // id is the VM heap's own address for this node, never a synthetic
+        // one, so a stale tree cannot resolve an override on a different
+        // object than the one that consumed the touch.
         let text_size_override = obj.get_field(FIELD_VIEW_TEXT_SIZE);
         let has_text_color = obj.get_field(FIELD_VIEW_HAS_TEXT_COLOR) != 0;
         let text_color_override = obj.get_field(FIELD_VIEW_TEXT_COLOR);
@@ -12499,6 +12631,7 @@ impl DalvikVmState {
         if obj.get_field(FIELD_VIEW_CLICKABLE_OVERRIDE) != 0 {
             view.is_clickable = obj.get_field(FIELD_VIEW_CLICKABLE) != 0;
         }
+        view.vm_object_id = id;
         for &child_id in children {
             if let Some(child) = self.build_view_inner(child_id, depth + 1, visited) {
                 view.add_child(child);
@@ -29799,21 +29932,44 @@ impl DalvikVmState {
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
-            // WHY this arm answers from dispatch context instead of a
-            // receiver object: the bounded model has no `MotionEvent` heap
-            // object -- the runtime must not mint one app-side -- so the
-            // event being delivered is the VM's in-flight field, set by the
-            // manager for exactly the window in which guest callbacks run.
-            // The getters below answer from that event and never consult
-            // the receiver register. Outside the delivery window, and for
-            // every method outside the closed set below (`<init>`,
-            // `obtain`, `recycle`, ...), the call fails closed with
-            // `UnsupportedFrameworkApi`: the runtime never answers with
-            // coordinates it never observed.
+            // WHY this arm answers from the minted object and the dispatch
+            // context: the runtime mints exactly one `MotionEvent` heap
+            // object per delivered event -- for the view's own
+            // `onTouchEvent` to read -- and the event it records is the
+            // VM's in-flight field, set by the manager for exactly the
+            // window in which guest callbacks run. The getters below answer
+            // only when the receiver is that object and the window is open,
+            // and never from a receiver the platform never handed an event
+            // to. Outside the delivery window, and for every method outside
+            // the closed set below (`<init>`, `obtain`, `recycle`, ...), the
+            // call fails closed with `UnsupportedFrameworkApi`: the runtime
+            // never answers with coordinates it never observed.
             "android/view/MotionEvent" => {
+                // WHY the receiver must be the minted object: the runtime
+                // mints exactly one `MotionEvent` per delivered event, for
+                // the view's own `onTouchEvent` to read. A receiver that is
+                // not that object -- `0`, a stale id from a closed window,
+                // or any other object -- is refused: the getters answer
+                // from the event in flight and never from a receiver the
+                // platform never handed an event to.
+                let receiver = arg_values.first().copied().unwrap_or(0);
+                if receiver == 0 || receiver != self.motion_event_object_id {
+                    return Err(DalvikVmError::UnsupportedFrameworkApi);
+                }
                 let Some(event) = self.motion_event_in_flight else {
                     return Err(DalvikVmError::UnsupportedFrameworkApi);
                 };
+                // WHY the in-flight event and the minted object must agree:
+                // the object records the event the platform delivered, and
+                // a mismatch means the window closed between the mint and
+                // this call -- the getters then answer from neither.
+                let matches_in_flight = match &self.objects.iter().find(|o| o.id == receiver).map(|o| &o.payload) {
+                    Some(ObjectPayload::MotionEvent { event_id, .. }) => *event_id == receiver,
+                    _ => false,
+                };
+                if !matches_in_flight {
+                    return Err(DalvikVmError::UnsupportedFrameworkApi);
+                }
                 match method_name {
                     "getAction" | "getActionMasked" => {
                         // The bounded model carries one pointer, so the
@@ -39934,62 +40090,101 @@ mod tests {
             y: 34,
             timestamp_ms: 99,
         }));
+        // The getters answer for the object the delivery minted; a receiver
+        // the platform never handed an event to is refused below.
+        let event_obj = vm.mint_motion_event_for_in_flight().unwrap();
+        assert_ne!(event_obj, 0);
 
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getX", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getX", &[0], &[event_obj]).unwrap(),
             12.0f32.to_bits()
         );
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getY", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getY", &[0], &[event_obj]).unwrap(),
             34.0f32.to_bits()
         );
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getRawX", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getRawX", &[0], &[event_obj]).unwrap(),
             12.0f32.to_bits()
         );
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getRawY", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getRawY", &[0], &[event_obj]).unwrap(),
             34.0f32.to_bits()
         );
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getAction", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getAction", &[0], &[event_obj]).unwrap(),
             0
         );
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getActionMasked", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getActionMasked", &[0], &[event_obj]).unwrap(),
             0
         );
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getPointerId", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getPointerId", &[0], &[event_obj]).unwrap(),
             0
         );
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getPointerCount", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getPointerCount", &[0], &[event_obj]).unwrap(),
             1
         );
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getHistorySize", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getHistorySize", &[0], &[event_obj]).unwrap(),
             0
         );
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getDownTime", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getDownTime", &[0], &[event_obj]).unwrap(),
             99
         );
         assert_eq!(vm.last_return_wide_hi, 0);
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getEventTime", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getEventTime", &[0], &[event_obj]).unwrap(),
             99
         );
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getTimestamp", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getTimestamp", &[0], &[event_obj]).unwrap(),
             99
         );
         // The getters read the dispatch context; they do not consume it.
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getAction", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getAction", &[0], &[event_obj]).unwrap(),
             0
         );
         assert_eq!(vm.motion_event_in_flight().map(|e| e.timestamp_ms), Some(99));
+    }
+
+    /// A MotionEvent getter with a receiver that is not the object the
+    /// delivery minted fails closed even while an event is in flight: the
+    /// runtime never answers from a receiver the platform never handed an
+    /// event to.
+    #[test]
+    fn motion_event_getters_refuse_a_receiver_that_is_not_the_minted_object() {
+        let dex_bytes = create_test_dex("Lorg/interos/Test;", "onCreate", "test");
+        let dex = DexPackage::parse(&dex_bytes).expect("test DEX");
+        let mut vm = DalvikVmState::new();
+        vm.set_motion_event_in_flight(Some(crate::view::MotionEvent {
+            action: crate::view::MotionAction::Down,
+            x: 5,
+            y: 6,
+            timestamp_ms: 7,
+        }));
+        let event_obj = vm.mint_motion_event_for_in_flight().unwrap();
+
+        // The minted object answers.
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getX", &[0], &[event_obj]).unwrap(),
+            5.0f32.to_bits()
+        );
+        // A zero receiver -- the old "no receiver" shape -- is refused.
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getX", &[0], &[0]),
+            Err(DalvikVmError::UnsupportedFrameworkApi)
+        );
+        // Any other object is refused too, even one that exists on the heap.
+        let other = vm.allocate_object("Landroid/view/MotionEvent;").unwrap();
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getX", &[0], &[other]),
+            Err(DalvikVmError::UnsupportedFrameworkApi)
+        );
     }
 
     /// The runtime never mints a MotionEvent app-side, and every method
@@ -40006,10 +40201,11 @@ mod tests {
             y: 7,
             timestamp_ms: 1234,
         }));
+        let event_obj = vm.mint_motion_event_for_in_flight().unwrap();
 
         for method in ["<init>", "obtain", "recycle", "getMetaState", "getActionIndex"] {
             assert_eq!(
-                vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", method, &[0], &[0]),
+                vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", method, &[0], &[event_obj]),
                 Err(DalvikVmError::UnsupportedFrameworkApi),
                 "{method} is outside the bounded model and must fail closed"
             );
@@ -40017,20 +40213,86 @@ mod tests {
         // Negative coordinates round-trip through the float register bits,
         // and the Move discriminant is Android's ACTION_MOVE value.
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getX", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getX", &[0], &[event_obj]).unwrap(),
             (-5.0f32).to_bits()
         );
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getAction", &[0], &[0]).unwrap(),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getAction", &[0], &[event_obj]).unwrap(),
             2
         );
         // Clearing the event closes the getters again: nothing outlives the
         // delivery window.
         vm.set_motion_event_in_flight(None);
         assert_eq!(
-            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getX", &[0], &[0]),
+            vm.dispatch_framework_method(&dex, "Landroid/view/MotionEvent;", "getX", &[0], &[event_obj]),
             Err(DalvikVmError::UnsupportedFrameworkApi)
         );
+        // The freed object is gone from the heap: a stashed receiver is a
+        // dead id, and freeing twice changes nothing.
+        vm.free_motion_event_object();
+        assert_eq!(vm.motion_event_object_id(), 0);
+        assert!(vm.get_object(event_obj).is_err(), "the freed event object must not survive");
+        vm.free_motion_event_object();
+    }
+
+    /// The minted MotionEvent object carries the in-flight event's own
+    /// fields, so an application reading the object it was handed reads the
+    /// event the platform actually delivered.
+    #[test]
+    fn motion_event_object_records_the_in_flight_event() {
+        let mut vm = DalvikVmState::new();
+        vm.set_motion_event_in_flight(Some(crate::view::MotionEvent {
+            action: crate::view::MotionAction::Up,
+            x: -3,
+            y: 8,
+            timestamp_ms: 555,
+        }));
+        let id = vm.mint_motion_event_for_in_flight().unwrap();
+        match &vm.get_object(id).expect("minted object").payload {
+            ObjectPayload::MotionEvent { action, x, y, timestamp_ms, event_id } => {
+                assert_eq!(*action, crate::view::MotionAction::Up);
+                assert_eq!(*x, -3);
+                assert_eq!(*y, 8);
+                assert_eq!(*timestamp_ms, 555);
+                assert_eq!(*event_id, id);
+            }
+            other => panic!("expected a MotionEvent payload, got {other:?}"),
+        }
+        // With no event in flight there is nothing truthful to mint, and the
+        // runtime says so with `0` rather than fabricating an object.
+        let mut vm2 = DalvikVmState::new();
+        assert_eq!(vm2.mint_motion_event_for_in_flight().unwrap(), 0);
+    }
+
+    #[test]
+    fn motion_event_mint_is_idempotent_and_free_returns_its_bytes() {
+        let mut vm = DalvikVmState::new();
+        vm.set_motion_event_in_flight(Some(crate::view::MotionEvent {
+            action: crate::view::MotionAction::Down,
+            x: 4,
+            y: 5,
+            timestamp_ms: 77,
+        }));
+        let before = vm.heap_used_bytes;
+        let id = vm.mint_motion_event_for_in_flight().unwrap();
+        assert_eq!(
+            vm.mint_motion_event_for_in_flight().unwrap(),
+            id,
+            "a second mint for the same in-flight event reuses the delivery object"
+        );
+        assert!(
+            vm.heap_used_bytes > before,
+            "the minted object must be accounted while it is alive"
+        );
+
+        vm.free_motion_event_object();
+        assert_eq!(vm.heap_used_bytes, before, "free must return the object's bytes");
+        assert_eq!(vm.motion_event_object_id(), 0);
+
+        let id2 = vm.mint_motion_event_for_in_flight().unwrap();
+        assert_ne!(id2, id, "object ids are never reused");
+        vm.free_motion_event_object();
+        assert_eq!(vm.heap_used_bytes, before, "a replaced object must not leak its bytes");
     }
 
     #[test]

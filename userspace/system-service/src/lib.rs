@@ -1223,7 +1223,16 @@ pub struct AcrSpawnedApp {
     pub task_id: u64,
     pub app_uid: u32,
     pub declared_components: interos_android_format::manifest::DeclaredComponents,
-    pub uses_permissions: alloc::vec::Vec<alloc::string::String>,
+    /// The permissions the platform's audit GRANTED this package, by name.
+    ///
+    /// WHY grants and not declarations: the manifest says what an application
+    /// asked for; the audit says what it was given. The registry that
+    /// answers "may this caller use this component's permission" must hold
+    /// the granted set, or a declared-but-denied permission would route as
+    /// if it had been approved. The registration site derives this from the
+    /// same `audit_and_create_container` the child runtime's attested audit
+    /// mirrors, so both ends of one launch agree on every grant.
+    pub granted_permissions: alloc::vec::Vec<alloc::string::String>,
 }
 
 /// Coordinates component IPC routing (`SVCE` / `BRCS` / `PROV`) from `acrd`
@@ -1247,7 +1256,7 @@ impl AcrComponentCoordinator {
         task_id: u64,
         app_uid: u32,
         declared_components: interos_android_format::manifest::DeclaredComponents,
-        uses_permissions: alloc::vec::Vec<alloc::string::String>,
+        granted_permissions: alloc::vec::Vec<alloc::string::String>,
     ) {
         self.apps.insert(
             alloc::string::String::from(package_name),
@@ -1255,9 +1264,26 @@ impl AcrComponentCoordinator {
                 task_id,
                 app_uid,
                 declared_components,
-                uses_permissions,
+                granted_permissions,
             },
         );
+    }
+
+    /// Resolves the full registered package name for a kernel-attested task id.
+    ///
+    /// WHY this exists: `TaskIdentityInfo.package_id` is a fixed 32-byte field,
+    /// while the platform accepts APK package names up to 128 bytes. Stamping
+    /// the identity directly would truncate a long caller name and authorize or
+    /// route it under a different identity than the one the registry granted.
+    /// The coordinator already learned the full name when it registered the
+    /// app, so it maps the kernel-attested task id back to that name before it
+    /// authorizes a route or stamps a child frame. The task id, not the name,
+    /// is the kernel-attested key; the name is the registry's own value.
+    pub fn registered_package_for_task(&self, task_id: u64) -> Option<&str> {
+        self.apps
+            .iter()
+            .find(|(_, app)| app.task_id == task_id)
+            .map(|(package_name, _)| package_name.as_str())
     }
 
     fn caller_authorized(
@@ -1284,7 +1310,10 @@ impl AcrComponentCoordinator {
             let Some(caller_app) = self.apps.get(caller_pkg) else {
                 return Err(AcrComponentRouteStatus::UnauthorizedCaller);
             };
-            if !caller_app.uses_permissions.iter().any(|p| p == perm) {
+            // ACR-03: the check consults what the audit GRANTED, never what
+            // the manifest declared. A caller whose declaration the audit
+            // denied holds nothing here and is refused.
+            if !caller_app.granted_permissions.iter().any(|p| p == perm) {
                 return Err(AcrComponentRouteStatus::PermissionDenied);
             }
         }
@@ -1371,42 +1400,193 @@ impl AcrComponentCoordinator {
     }
 }
 
+/// The wire version of a child component frame.
+///
+/// WHY a version byte: the frame carries the real caller's identity (ACR-04),
+/// and a future format that carries more must not be misread by a target that
+/// only knows this layout. A target refuses any version it does not speak.
+const ACR_CHILD_FRAME_VERSION: u8 = 1;
+
+/// Builds the component frame `acrd` forwards to the target child, carrying
+/// the kernel-attested caller identity beside the command.
+///
+/// WHY the caller travels in the frame: the sender check at the target
+/// authenticates `acrd` as the messenger -- the real caller's identity would
+/// otherwise be lost, and the target would have to guess it. The coordinator
+/// stamps the frame from `task_identity_query` on the routing request's
+/// sender, an identity the kernel attests and userspace cannot forge, so the
+/// target receives "who asked for this component" as a fact, not a claim.
+///
+/// Layout: `[magic(4)][version(1)][caller_pkg_len(1)][caller_pkg_utf8]
+/// [caller_task_id(8 LE)][command body..]`, where the body keeps the
+/// per-magic shape it always had (SVCE: `[op(1)][name]`; BRCS/PROV: the
+/// action / authority).
+///
+/// WHY the length byte is safe here: the stamped package is the
+/// coordinator's full registered name (resolved from the kernel-attested task
+/// id, because `TaskIdentityInfo.package_id` itself is a 32-byte field and
+/// would truncate longer APK names), and the platform's package rule
+/// (`is_valid_package_name`) caps names at 128 bytes, so the `u8` length
+/// cannot overflow. The target re-validates every field strictly regardless
+/// (see `parse_acr_child_component_frame`); a frame is a fact to be checked,
+/// never trusted for its shape alone.
 pub fn build_acr_child_component_frame(
     kind: AcrComponentRouteKind,
     component_or_authority: &str,
-) -> alloc::vec::Vec<u8> {
+    caller_package: &str,
+    caller_task_id: u64,
+) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    // WHY the length is checked here and not only asserted: the frame carries a
+    // `u8` package length. A caller that bypasses the coordinator's valid-name
+    // filter and passes a >255-byte package must not silently truncate it into
+    // a different, valid identity in a release build. The coordinator stamps
+    // names bounded by `is_valid_package_name` (<=128), but this public helper
+    // is a fact-building API and must refuse rather than mis-frame.
+    if caller_package.len() > u8::MAX as usize {
+        return Err("caller_package_too_long");
+    }
     let mut frame = alloc::vec::Vec::new();
+    let magic: &[u8; 4] = match kind {
+        AcrComponentRouteKind::ServiceStart
+        | AcrComponentRouteKind::ServiceStop
+        | AcrComponentRouteKind::ServiceBind
+        | AcrComponentRouteKind::ServiceUnbind => b"SVCE",
+        AcrComponentRouteKind::Broadcast => b"BRCS",
+        AcrComponentRouteKind::ProviderQuery => b"PROV",
+    };
+    frame.extend_from_slice(magic);
+    frame.push(ACR_CHILD_FRAME_VERSION);
+    frame.push(caller_package.len() as u8);
+    frame.extend_from_slice(caller_package.as_bytes());
+    frame.extend_from_slice(&caller_task_id.to_le_bytes());
     match kind {
         AcrComponentRouteKind::ServiceStart => {
-            frame.extend_from_slice(b"SVCE");
             frame.push(1);
             frame.extend_from_slice(component_or_authority.as_bytes());
         }
         AcrComponentRouteKind::ServiceStop => {
-            frame.extend_from_slice(b"SVCE");
             frame.push(2);
             frame.extend_from_slice(component_or_authority.as_bytes());
         }
         AcrComponentRouteKind::ServiceBind => {
-            frame.extend_from_slice(b"SVCE");
             frame.push(3);
             frame.extend_from_slice(component_or_authority.as_bytes());
         }
         AcrComponentRouteKind::ServiceUnbind => {
-            frame.extend_from_slice(b"SVCE");
             frame.push(4);
             frame.extend_from_slice(component_or_authority.as_bytes());
         }
         AcrComponentRouteKind::Broadcast => {
-            frame.extend_from_slice(b"BRCS");
             frame.extend_from_slice(component_or_authority.as_bytes());
         }
         AcrComponentRouteKind::ProviderQuery => {
-            frame.extend_from_slice(b"PROV");
             frame.extend_from_slice(component_or_authority.as_bytes());
         }
     }
-    frame
+    Ok(frame)
+}
+
+/// Largest child component frame the kernel's microkernel IPC transport
+/// accepts. WHY a local constant: the frame is sent with the platform's IPC
+/// send, which refuses payloads above the kernel's `IPC_MAX_PAYLOAD` (64);
+/// the coordinator must refuse with an honest status before that send instead
+/// of surfacing the transport's generic not-found.
+const ACR_CHILD_FRAME_IPC_LIMIT: usize = 64;
+
+/// WHY the frame is checked before the send: an authorized route whose frame
+/// exceeds the transport limit is a delivery failure, not a missing target or
+/// a bad caller identity. Refusing with `Malformed` and a log keeps the two
+/// distinguishable for the caller and the log.
+fn child_frame_fits_ipc(frame: &[u8]) -> bool {
+    frame.len() <= ACR_CHILD_FRAME_IPC_LIMIT
+}
+
+/// The caller identity and command body a validated child frame carries.
+struct AcrChildComponentFrame<'a> {
+    /// The caller's kernel-attested package name.
+    package: alloc::string::String,
+    /// The caller's kernel-attested task id. Never 0: task 0 is the
+    /// primordial kernel thread, which is not an application caller.
+    task_id: u64,
+    /// The command body after the caller block (SVCE op+name, or the
+    /// broadcast action / provider authority).
+    body: &'a [u8],
+}
+
+/// Parses and strictly validates a child component frame's caller block.
+///
+/// WHY validation is strict and total: the frame arrives from `acrd`, but a
+/// frame is checked, not trusted -- a buggy coordinator, a corrupted hop or a
+/// forged message must not be able to drive the target's component machinery.
+/// The target enforces: the version it speaks, bounded lengths that fit the
+/// payload, the platform's own package-name rule (`is_valid_package_name`:
+/// non-empty, dot-separated segments, at most 128 bytes), UTF-8, and a
+/// non-zero caller task id. Anything else is refused with an honest status;
+/// the caller performs no side effect on refusal.
+/// Parses a child component frame, checking its magic against itself.
+    ///
+    /// WHY a separate expected-magic entry point: the dispatcher knows which
+    /// command the platform asked for. A frame whose magic does not match that
+    /// request must be refused before its body is interpreted, so a body from a
+    /// different component kind cannot be read as a service operation. Tests
+    /// use the self-checking wrapper; production uses the expected-magic entry
+    /// point.
+    fn parse_acr_child_component_frame(payload: &[u8]) -> Result<AcrChildComponentFrame<'_>, &'static str> {
+        if payload.len() < 4 {
+            return Err("malformed_caller_frame");
+        }
+        let magic = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        parse_acr_child_component_frame_expected(magic, payload)
+    }
+
+    fn parse_acr_child_component_frame_expected(
+        magic: u32,
+        payload: &[u8],
+    ) -> Result<AcrChildComponentFrame<'_>, &'static str> {
+        // [magic(4)][version(1)][pkg_len(1)][pkg][task_id(8 LE)], then body.
+        const CALLER_BLOCK_MIN: usize = 1 + 1 + 8;
+        if payload.len() < 4 + CALLER_BLOCK_MIN {
+            return Err("malformed_caller_frame");
+        }
+        let actual_magic = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        if actual_magic != magic {
+            return Err("magic_mismatch");
+        }
+        if payload[4] != ACR_CHILD_FRAME_VERSION {
+        return Err("unsupported_frame_version");
+    }
+    let pkg_len = payload[5] as usize;
+    let body_start = 4 + 1 + 1 + pkg_len + 8;
+    if body_start > payload.len() {
+        // Truncated frame, or a length byte that claims more than the payload
+        // carries -- both are malformed; neither may read past the buffer.
+        return Err("malformed_caller_frame");
+    }
+    let package_bytes = &payload[6..6 + pkg_len];
+    let package = core::str::from_utf8(package_bytes).map_err(|_| "invalid_caller_package")?;
+    if !interos_android_format::apk::is_valid_package_name(package) {
+        return Err("invalid_caller_package");
+    }
+    let task_id = u64::from_le_bytes([
+        payload[6 + pkg_len],
+        payload[7 + pkg_len],
+        payload[8 + pkg_len],
+        payload[9 + pkg_len],
+        payload[10 + pkg_len],
+        payload[11 + pkg_len],
+        payload[12 + pkg_len],
+        payload[13 + pkg_len],
+    ]);
+    if task_id == 0 {
+        // Task 0 is the primordial kernel thread; no application caller is
+        // it, so a frame naming it is not a caller identity at all.
+        return Err("malformed_caller_frame");
+    }
+    Ok(AcrChildComponentFrame {
+        package: alloc::string::String::from(package),
+        task_id,
+        body: &payload[body_start..],
+    })
 }
 
 /// Admission decision for the out-of-band "INST" install arm's IPC sender.
@@ -1547,6 +1727,33 @@ pub fn run_acr() -> ! {
                                     continue;
                                 }
 
+                                // ACR-03: the registry this coordinator keeps -- and
+                                // the grants the child runtime mirrors through the
+                                // attested audit -- must be what the platform's audit
+                                // GRANTED, never what the manifest DECLARED. This arm
+                                // parsed with the full signing-block verification, so
+                                // the ordinary audit runs here unmodified. A
+                                // non-Approved status is a refusal point at
+                                // registration: nothing is committed to the kernel
+                                // registry, nothing is launched, and the reason is
+                                // logged. (The audit runs before the kernel commit so
+                                // a refused candidate leaves no registration behind.)
+                                // WHY 0 for the base cap id: the audit ignores
+                                // it (the grants come from the manifest's own
+                                // declarations), and no capability id exists
+                                // yet at registration time.
+                                let permission_profile =
+                                    apk.audit_and_create_container(0);
+                                if permission_profile.status
+                                    != interos_android_format::apk::AcrAuditStatus::Approved
+                                {
+                                    let _ = std::log(&alloc::format!(
+                                        "[acrd] REJECT candidate APK permission audit (status={:?})",
+                                        permission_profile.status
+                                    ));
+                                    continue;
+                                }
+
                                 let version_code = apk.manifest.version_code as u64;
                                 let min_sdk = 21u32;
                                 let target_sdk = apk.manifest.target_sdk;
@@ -1569,12 +1776,17 @@ pub fn run_acr() -> ! {
                                     let _ = std::log("[acrd] verified and registered Android package with stable UID");
                                     if let Ok(task_id) = std::app_launch(&apk.manifest.package_name) {
                                         let _ = std::log("[acrd] spawned isolated Android child task");
+                                        // ACR-03: the registry holds the audit's
+                                        // grants -- the same `granted_permissions`
+                                        // the child derives for its own instance
+                                        // from the same manifest bytes through the
+                                        // attested audit.
                                         coordinator.register_app(
                                             &apk.manifest.package_name,
                                             task_id,
                                             app_uid,
                                             interos_acr::manager::report_package_components(&apk),
-                                            apk.manifest.permissions.clone(),
+                                            permission_profile.granted_permissions,
                                         );
                                         // Construct compact bounded 54-byte LNCH descriptor:
                                         // magic "LNCH" (4) + version (2) + surface_id (4) + memory_quota (4) + target_sdk (4) + app_uid (4) + code_digest (32) = 54 bytes
@@ -1660,11 +1872,32 @@ pub fn run_acr() -> ! {
                                 ) {
                                     match std::task_identity_query(sender) {
                                         Ok(caller_id) => {
-                                            let caller_pkg = if caller_id.package_name().is_empty() {
-                                                None
+                                            // The kernel's identity struct carries the
+                                            // package in a fixed 32-byte field, while the
+                                            // platform accepts APK names up to 128 bytes.
+                                            // Stamping the identity directly would truncate a
+                                            // long caller name and authorize/route it under a
+                                            // different identity than the registry granted.
+                                            // Resolve the full registered name from the
+                                            // kernel-attested task id; an application caller
+                                            // that is not registered is refused rather than
+                                            // stamped with a truncated name. A system caller
+                                            // with no registration uses its identity only when
+                                            // it is a valid package name.
+                                            let caller_pkg = if caller_id.is_application != 0 {
+                                                coordinator.registered_package_for_task(caller_id.task_id)
+                                            } else if caller_id.is_system != 0 {
+                                                let pkg = caller_id.package_name();
+                                                if interos_android_format::apk::is_valid_package_name(pkg) {
+                                                    Some(pkg)
+                                                } else {
+                                                    None
+                                                }
                                             } else {
-                                                Some(caller_id.package_name())
+                                                None
                                             };
+                                            let caller_pkg = caller_pkg
+                                                .filter(|pkg| interos_android_format::apk::is_valid_package_name(pkg));
                                             match coordinator.authorize_route(
                                                 caller_pkg,
                                                 caller_id.is_system != 0,
@@ -1673,12 +1906,66 @@ pub fn run_acr() -> ! {
                                                 comp,
                                             ) {
                                                 Ok(target_task_id) => {
-                                                    let child_frame = build_acr_child_component_frame(kind, comp);
-                                                    if std::ipc_send(target_task_id, 0x0052_4341, &child_frame).is_ok() {
-                                                        resp[8..16].copy_from_slice(&target_task_id.to_le_bytes());
-                                                        AcrComponentRouteStatus::Routed
+                                                    // ACR-04: the child frame carries
+                                                    // the real caller. The sender check
+                                                    // at the target authenticates acrd as
+                                                    // the messenger; without this stamp
+                                                    // the target could not tell an
+                                                    // application caller from any other,
+                                                    // and the route would run on a
+                                                    // fabricated system identity. The
+                                                    // stamp is the kernel-attested
+                                                    // identity of the routing sender --
+                                                    // unforgeable from userspace.
+                                                    //
+                                                    // WHY a sender with no package
+                                                    // identity is refused here rather
+                                                    // than stamped with an empty name:
+                                                    // the frame contract requires a real
+                                                    // caller package, the target's strict
+                                                    // validation would refuse an empty
+                                                    // one, and fabricating a name would
+                                                    // be the platform inventing an
+                                                    // identity. Refusing with an honest
+                                                    // status tells the sender the truth:
+                                                    // this route cannot be stamped.
+                                                    if let Some(caller_pkg) = caller_pkg {
+                                                        match build_acr_child_component_frame(
+                                                            kind,
+                                                            comp,
+                                                            caller_pkg,
+                                                            caller_id.task_id,
+                                                        ) {
+                                                            Ok(child_frame) => {
+                                                                if !child_frame_fits_ipc(&child_frame) {
+                                                                    let _ = std::log(&alloc::format!(
+                                                                        "[acrd] REJECT component frame: {} bytes exceeds the {}-byte IPC limit",
+                                                                        child_frame.len(),
+                                                                        ACR_CHILD_FRAME_IPC_LIMIT
+                                                                    ));
+                                                                    AcrComponentRouteStatus::Malformed
+                                                                } else if std::ipc_send(target_task_id, 0x0052_4341, &child_frame).is_ok() {
+                                                                    resp[8..16].copy_from_slice(&target_task_id.to_le_bytes());
+                                                                    AcrComponentRouteStatus::Routed
+                                                                } else {
+                                                                    AcrComponentRouteStatus::NotFound
+                                                                }
+                                                            }
+                                                            Err(err) => {
+                                                                // WHY this is a refusal, not a
+                                                                // fallback: a frame that cannot be
+                                                                // built would be a truncated or
+                                                                // mis-framed identity if it were
+                                                                // sent anyway. Refuse honestly.
+                                                                let _ = std::log(&alloc::format!(
+                                                                    "[acrd] REJECT component frame: {err}"
+                                                                ));
+                                                                AcrComponentRouteStatus::Malformed
+                                                            }
+                                                        }
                                                     } else {
-                                                        AcrComponentRouteStatus::NotFound
+                                                        let _ = std::log("[acrd] REJECT component route: kernel-attested sender carries no package identity to stamp into the child frame");
+                                                        AcrComponentRouteStatus::UnauthorizedCaller
                                                     }
                                                 }
                                                 Err(err_status) => {
@@ -1844,8 +2131,45 @@ pub fn run_acr_app_runtime() -> ! {
                                 let mut primary_dex_bytes = alloc::vec::Vec::new();
                                 let mut parsed_apk: Option<interos_android_format::apk::ApkPackage> = None;
                                 let mut runtime_resources: Option<interos_acr::manager::AcrRuntimeResources> = None;
+                                let mut audit_granted_permissions: alloc::vec::Vec<alloc::string::String> =
+                                    alloc::vec::Vec::new();
                                 if let Ok(mut apk) = interos_android_format::apk::ApkPackage::parse_for_runtime(&full_artifact) {
                                     let _ = std::log("[acr-app-runtime] STATE: ApkParsed");
+                                    // ACR-03: the permissions this instance runs with
+                                    // are derived HERE from the manifest of the bytes
+                                    // that were just digest-verified against the
+                                    // kernel-bound code digest. The audit takes the
+                                    // artifact and recomputes its SHA-256, so the
+                                    // attestation cannot be satisfied by a digest for
+                                    // different bytes; a mismatch refuses before any
+                                    // grant exists. The same audit core the
+                                    // coordinator used at registration decides the
+                                    // grants. A bare DEX artifact carries no
+                                    // manifest, declares nothing, and is audited as
+                                    // an app that asked for nothing: zero grants.
+                                    let audit = match apk.audit_permissions_with_attestation(
+                                        &full_artifact,
+                                        &self_id.code_digest,
+                                    ) {
+                                        Ok(audit) => audit,
+                                        Err(err) => {
+                                            let _ = std::log(&alloc::format!(
+                                                "[acr-app-runtime] STATE: Failed(AuditRejected) - attested artifact digest check failed ({err:?})"
+                                            ));
+                                            continue;
+                                        }
+                                    };
+                                    if audit.profile.status
+                                        != interos_android_format::apk::AcrAuditStatus::Approved
+                                    {
+                                        let _ = std::log(&alloc::format!(
+                                            "[acr-app-runtime] STATE: Failed(AuditRejected) - permission audit refused the kernel-verified artifact (status={:?})",
+                                            audit.profile.status
+                                        ));
+                                        continue;
+                                    }
+                                    audit_granted_permissions = audit.profile.granted_permissions;
+
                                     // The runtime resource set is part of the
                                     // same digest-verified artifact as the DEX.
                                     // It is attached before the activity
@@ -2013,6 +2337,19 @@ pub fn run_acr_app_runtime() -> ! {
                                 // Cross-process dispatch remains coordinator-owned.
                                 inst.parsed_dex = Some(parsed_dexes.remove(0));
                                 inst.secondary_dex = parsed_dexes;
+                                // ACR-03: the audit's grants are bound BEFORE
+                                // the storage context, so the sandboxed
+                                // identity the bytecode observes from
+                                // instruction 0 already carries exactly what
+                                // the platform's audit granted -- no permission
+                                // gate and no storage capability can observe
+                                // an instance whose grants are not yet final.
+                                // (The host launch path binds grants and
+                                // caller context in the same order; this is
+                                // the child path's equivalent. The instance
+                                // setter is manager-only: nothing reachable
+                                // from DEX bytecode calls it.)
+                                inst.grant_permissions(audit_granted_permissions);
                                 inst.bind_storage_context();
                                 let pid = inst.pid;
                                 let mut manager = interos_acr::manager::AcrManager::new();
@@ -2185,8 +2522,8 @@ pub fn run_acr_app_runtime() -> ! {
                                 }
                             }
                         }
-                        // "SVCE" (0x5356_4345), "BRCS" (0x4252_4353), "PROV" (0x5052_4F56) component lifecycle IPC from acrd
-                        0x5356_4345 | 0x4252_4353 | 0x5052_4F56 => {
+                        // "SVCE" (0x4543_5653), "BRCS" (0x5343_5242), "PROV" (0x564F_5250) component lifecycle IPC from acrd
+                        0x4543_5653 | 0x5343_5242 | 0x564F_5250 => {
                             let sender_info = match std::task_identity_query(sender) {
                                 Ok(info) => info,
                                 Err(_) => continue,
@@ -2384,11 +2721,23 @@ pub fn route_acr_input_event(
                 action: MotionAction::Move, x, y, timestamp_ms: now,
             });
             let scrolled = root.dispatch_scroll(x, y, input_event.dy.saturating_neg());
+            // WHY drain: the direct path records the target but bypasses the
+            // manager, which is what drains it; without this the recorded target
+            // would be stale for the next event (a Tap would resolve against the
+            // Pan's view). Dropping it here keeps the next dispatch's target
+            // correct. Override delivery on Move/Cancel is a separate gap.
+            let _ = root.take_pending_touch_target();
             Ok(moved || scrolled)
         }
-        9 => Ok(root.dispatch_touch_event(&MotionEvent {
-            action: MotionAction::Cancel, x, y, timestamp_ms: now,
-        })),
+        9 => {
+            let consumed = root.dispatch_touch_event(&MotionEvent {
+                action: MotionAction::Cancel, x, y, timestamp_ms: now,
+            });
+            // WHY drain: same stale-target reason as the Move arm; Cancel also
+            // records a target that would otherwise leak to the next event.
+            let _ = root.take_pending_touch_target();
+            Ok(consumed)
+        }
         std::INPUT_EVENT_KIND_KEY => {
             let Some(ch) = char::from_u32(input_event.x) else { return Ok(false); };
             let consumed = root.dispatch_key_event(ch);
@@ -2407,28 +2756,50 @@ pub fn route_acr_input_event(
 
 /// Dispatches an authenticated component lifecycle command (`SVCE`, `BRCS`, or `PROV`)
 /// against the running `AcrAppInstance` via `AcrManager`.
+///
+/// ACR-04: the payload is a versioned child frame whose caller block carries
+/// the kernel-attested identity of the task that asked for this component
+/// (stamped by `acrd` from `task_identity_query` on the routing sender). The
+/// frame is parsed and strictly validated BEFORE the instance is touched, so
+/// a malformed or hostile frame refuses with an honest status and performs no
+/// side effect. The caller is then either this instance's own task
+/// (`ComponentCaller::App`, selected by kernel-attested task id equality) or
+/// an `ExternalPackage` -- whose `exported` component check Layer 2 re-runs
+/// from this process's own parsed manifest. `ComponentCaller::System` is
+/// deliberately never constructed here: system authority is something the
+/// platform claims about itself on platform-originated routes, never
+/// something a frame can assert.
 pub fn dispatch_acr_component_command(
     instance: &mut Option<interos_acr::manager::AcrAppInstance>,
     magic: u32,
     payload: &[u8],
 ) -> Result<&'static str, &'static str> {
+    let frame = parse_acr_child_component_frame_expected(magic, payload)?;
     let Some(inst) = instance.take() else {
         return Err("no_instance");
     };
-    let mut mgr = interos_acr::manager::AcrManager::new();
     let runtime_pid = inst.pid;
+    let runtime_task_id = inst.task_id;
+    let caller = if frame.task_id == runtime_task_id {
+        interos_acr::manager::ComponentCaller::App(runtime_pid)
+    } else {
+        interos_acr::manager::ComponentCaller::ExternalPackage {
+            package: frame.package.clone(),
+            task_id: frame.task_id,
+        }
+    };
+    let mut mgr = interos_acr::manager::AcrManager::new();
     mgr.apps.insert(runtime_pid, inst);
 
     let outcome = match magic {
-        // "SVCE": [magic(4)][op(1): 1=start,2=stop,3=bind,4=unbind][name_utf8..]
-        0x5356_4345 => {
-            if payload.len() < 6 {
+        // "SVCE" body: [op(1): 1=start,2=stop,3=bind,4=unbind][name_utf8..]
+        0x4543_5653 => {
+            if frame.body.len() < 2 {
                 Err("invalid_service_payload")
             } else {
-                let op = payload[4];
-                match core::str::from_utf8(&payload[5..]) {
+                let op = frame.body[0];
+                match core::str::from_utf8(&frame.body[1..]) {
                     Ok(name) if !name.is_empty() => {
-                        let caller = interos_acr::manager::ComponentCaller::System;
                         match op {
                             1 => mgr.start_service(caller, runtime_pid, name).map(|_| "service_started").map_err(|_| "service_start_failed"),
                             2 => mgr.stop_service(caller, runtime_pid, name).map(|_| "service_stopped").map_err(|_| "service_stop_failed"),
@@ -2441,37 +2812,28 @@ pub fn dispatch_acr_component_command(
                 }
             }
         }
-        // "BRCS": [magic(4)][action_utf8..]
-        0x4252_4353 => {
-            if payload.len() < 5 {
+        // "BRCS" body: [action_utf8..]
+        0x5343_5242 => {
+            if frame.body.is_empty() {
                 Err("invalid_broadcast_payload")
             } else {
-                match core::str::from_utf8(&payload[4..]) {
+                match core::str::from_utf8(frame.body) {
                     Ok(action) if !action.is_empty() => mgr
-                        .send_broadcast(
-                            interos_acr::manager::ComponentCaller::System,
-                            runtime_pid,
-                            action,
-                            None,
-                        )
+                        .send_broadcast(caller, runtime_pid, action, None)
                         .map(|_| "broadcast_delivered")
                         .map_err(|_| "broadcast_failed"),
                     _ => Err("invalid_broadcast_action"),
                 }
             }
         }
-        // "PROV": [magic(4)][authority_utf8..]
-        0x5052_4F56 => {
-            if payload.len() < 5 {
+        // "PROV" body: [authority_utf8..]
+        0x564F_5250 => {
+            if frame.body.is_empty() {
                 Err("invalid_provider_payload")
             } else {
-                match core::str::from_utf8(&payload[4..]) {
+                match core::str::from_utf8(frame.body) {
                     Ok(authority) if !authority.is_empty() => mgr
-                        .query_provider(
-                            interos_acr::manager::ComponentCaller::System,
-                            runtime_pid,
-                            authority,
-                        )
+                        .query_provider(caller, runtime_pid, authority)
                         .map(|_| "provider_queried")
                         .map_err(|_| "provider_query_failed"),
                     _ => Err("invalid_provider_authority"),
@@ -2485,6 +2847,20 @@ pub fn dispatch_acr_component_command(
     if outcome.is_ok() {
         if let Some(inst) = instance.as_mut() {
             inst.refresh_content_view();
+        }
+        // ACR-04 attribution record: "who started my service" becomes a real
+        // answer -- the target logs the kernel-attested caller the frame
+        // carried beside the outcome. Device-only: the host has no serial
+        // console, and the same cfg pattern as `monotonic_ms` keeps host
+        // runs from issuing device syscalls for a log line.
+        #[cfg(target_os = "none")]
+        {
+            if let Ok(tag) = outcome {
+                let _ = std::log(&alloc::format!(
+                    "[acr-app-runtime] component attribution: {} invoked by {} (kernel task {})",
+                    tag, frame.package, frame.task_id
+                ));
+            }
         }
     }
     outcome
@@ -16302,13 +16678,74 @@ mod acr_component_ipc_tests {
     extern crate std as rust_std;
     use super::*;
 
+    fn make_frame(
+        kind: AcrComponentRouteKind,
+        comp: &str,
+        pkg: &str,
+        task: u64,
+    ) -> alloc::vec::Vec<u8> {
+        super::build_acr_child_component_frame(kind, comp, pkg, task)
+            .expect("a valid component frame")
+    }
+
     static TEST_AUTH_KV_LOCK: rust_std::sync::Mutex<()> = rust_std::sync::Mutex::new(());
 
     #[test]
+    fn a_component_frame_dispatched_through_the_live_le_decode_reaches_the_dispatcher() {
+        // WHY: the live app-runtime loop decodes the 4-byte type LE (:2039) and
+        // the coordinator writes ASCII; the dispatcher and parser must agree on
+        // that LE convention. Deriving the magic here exactly as the loop does
+        // pins the endianness end to end, so a BE/LE regression cannot silently
+        // drop a routed frame again (the old BE constants left the live path
+        // falling through to `_ => {}` while direct-call tests passed).
+        let inst = interos_acr::manager::AcrAppInstance::new_with_uid(
+            10001,
+            42,
+            0,
+            "org.example.app",
+            34,
+            0,
+            64 * 1024 * 1024,
+            alloc::vec::Vec::new(),
+        );
+        let mut some_inst = Some(inst);
+        let frame = make_frame(
+            AcrComponentRouteKind::Broadcast,
+            "com.victim.ACTION_PING",
+            "org.example.caller",
+            43,
+        );
+        let live_magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        assert_eq!(live_magic, 0x5343_5242, "BRCS decoded LE");
+        let via_le = dispatch_acr_component_command(&mut some_inst, live_magic, &frame);
+        assert!(
+            !matches!(via_le, Err("magic_mismatch") | Err("unknown_component_magic")),
+            "LE dispatch must reach the dispatcher, got {via_le:?}",
+        );
+        // WHY the mirrored BE case: the test is only meaningful if it also
+        // rejects the wrong endianness, so the convention is pinned both ways.
+        let via_be = dispatch_acr_component_command(&mut some_inst, 0x4252_4353, &frame);
+        assert_eq!(via_be, Err("magic_mismatch"), "BE magic must be rejected against the LE frame");
+        assert!(some_inst.is_some(), "instance restored after dispatch");
+    }
+
+    #[test]
     fn acr_component_command_requires_instance_and_valid_payloads() {
+        // A valid version-1 frame for an external caller (task 43 != the
+        // instance's task 42), so the payload checks below are reached through
+        // the wire format the coordinator actually sends.
+        let valid_svce = |name: &str| {
+            make_frame(
+                AcrComponentRouteKind::ServiceStart,
+                name,
+                "org.example.caller",
+                43,
+            )
+        };
+
         let mut none_inst = None;
         assert_eq!(
-            dispatch_acr_component_command(&mut none_inst, 0x5356_4345, b"SVCE\x01.Sync"),
+            dispatch_acr_component_command(&mut none_inst, 0x4543_5653, &valid_svce(".Sync")),
             Err("no_instance")
         );
 
@@ -16324,17 +16761,315 @@ mod acr_component_ipc_tests {
         );
         let mut some_inst = Some(inst);
         assert_eq!(
-            dispatch_acr_component_command(&mut some_inst, 0x5356_4345, b"SVCE\x01.Missing"),
+            dispatch_acr_component_command(&mut some_inst, 0x4543_5653, &valid_svce(".Missing")),
             Err("service_start_failed")
         );
         assert!(some_inst.is_some(), "instance must always be restored after dispatch");
+
+        // ACR-04: a frame whose caller block is truncated, oversized, or names
+        // task 0 refuses before the instance is touched -- and the instance
+        // survives every refusal untouched.
+        let brcs_with_caller = |action: &str| {
+            make_frame(
+                AcrComponentRouteKind::Broadcast,
+                action,
+                "org.example.caller",
+                43,
+            )
+        };
+        let truncated = &brcs_with_caller("com.victim.ACTION_PING")[..12];
         assert_eq!(
-            dispatch_acr_component_command(&mut some_inst, 0x4252_4353, b"BRCS"),
-            Err("invalid_broadcast_payload")
+            dispatch_acr_component_command(&mut some_inst, 0x5343_5242, truncated),
+            Err("malformed_caller_frame")
+        );
+        let mut lying_len = brcs_with_caller("com.victim.ACTION_PING");
+        lying_len[5] = 200; // claims a package longer than the payload carries
+        assert_eq!(
+            dispatch_acr_component_command(&mut some_inst, 0x5343_5242, &lying_len),
+            Err("malformed_caller_frame")
+        );
+        let mut task_zero = brcs_with_caller("com.victim.ACTION_PING");
+        // Zero the kernel task id: task 0 is the primordial kernel thread.
+        for byte in task_zero
+            .iter_mut()
+            .skip(6 + "org.example.caller".len())
+            .take(8)
+        {
+            *byte = 0;
+        }
+        assert_eq!(
+            dispatch_acr_component_command(&mut some_inst, 0x5343_5242, &task_zero),
+            Err("malformed_caller_frame")
+        );
+        let mut wrong_version = brcs_with_caller("com.victim.ACTION_PING");
+        wrong_version[4] = 2;
+        assert_eq!(
+            dispatch_acr_component_command(&mut some_inst, 0x5343_5242, &wrong_version),
+            Err("unsupported_frame_version")
+        );
+        assert!(some_inst.is_some(), "a refused frame must not consume the instance");
+
+        // Valid caller block, empty command body: the body checks still apply.
+        let empty_action = make_frame(
+            AcrComponentRouteKind::Broadcast,
+            "",
+            "org.example.caller",
+            43,
         );
         assert_eq!(
-            dispatch_acr_component_command(&mut some_inst, 0x5052_4F56, b"PROV"),
+            dispatch_acr_component_command(&mut some_inst, 0x5343_5242, &empty_action),
+            Err("invalid_broadcast_payload")
+        );
+        let empty_authority = make_frame(
+            AcrComponentRouteKind::ProviderQuery,
+            "",
+            "org.example.caller",
+            43,
+        );
+        assert_eq!(
+            dispatch_acr_component_command(&mut some_inst, 0x564F_5250, &empty_authority),
             Err("invalid_provider_payload")
+        );
+        assert!(some_inst.is_some(), "instance must always be restored after dispatch");
+    }
+
+    #[test]
+    fn acr_child_component_frame_round_trips_the_kernel_attested_caller() {
+        // WHY the round trip is the contract: the coordinator stamps the
+        // frame from the kernel-attested sender identity, and the target must
+        // read back exactly that identity -- package and task id -- or the
+        // caller it enforces is not the caller that asked.
+        let frame = make_frame(
+            AcrComponentRouteKind::ServiceStart,
+            ".GuardedService",
+            "com.authorized.caller",
+            103,
+        );
+        // The exact wire layout is pinned, byte for byte:
+        // [magic(4)][version(1)][pkg_len(1)][pkg][task_id(8 LE)][op(1)][name]
+        let mut expected = alloc::vec::Vec::new();
+        expected.extend_from_slice(b"SVCE");
+        expected.push(1); // frame version
+        expected.push(21); // "com.authorized.caller" is 21 bytes
+        expected.extend_from_slice(b"com.authorized.caller");
+        expected.extend_from_slice(&103u64.to_le_bytes());
+        expected.push(1); // service op: start
+        expected.extend_from_slice(b".GuardedService");
+        assert_eq!(frame, expected);
+
+        let parsed = parse_acr_child_component_frame(&frame).expect("valid frame parses");
+        assert_eq!(parsed.package, "com.authorized.caller");
+        assert_eq!(parsed.task_id, 103);
+        assert_eq!(parsed.body, b"\x01.GuardedService".as_slice());
+
+        // The other four service ops and the broadcast/provider bodies carry
+        // the same caller block; the body keeps its per-magic shape.
+        for (op, kind) in [
+            (2u8, AcrComponentRouteKind::ServiceStop),
+            (3, AcrComponentRouteKind::ServiceBind),
+            (4, AcrComponentRouteKind::ServiceUnbind),
+        ] {
+            let frame = make_frame(
+                kind,
+                ".GuardedService",
+                "com.authorized.caller",
+                103,
+            );
+            let parsed = parse_acr_child_component_frame(&frame).expect("valid frame parses");
+            assert_eq!(parsed.task_id, 103);
+            assert_eq!(parsed.body[0], op);
+            assert_eq!(&parsed.body[1..], b".GuardedService");
+        }
+        let frame = make_frame(
+            AcrComponentRouteKind::Broadcast,
+            "com.victim.ACTION_PING",
+            "com.authorized.caller",
+            103,
+        );
+        assert_eq!(&frame[..4], b"BRCS");
+        let parsed = parse_acr_child_component_frame(&frame).expect("valid frame parses");
+        assert_eq!(parsed.body, b"com.victim.ACTION_PING");
+        let frame = make_frame(
+            AcrComponentRouteKind::ProviderQuery,
+            "com.victim.notes",
+            "com.authorized.caller",
+            103,
+        );
+        assert_eq!(&frame[..4], b"PROV");
+        let parsed = parse_acr_child_component_frame(&frame).expect("valid frame parses");
+        assert_eq!(parsed.body, b"com.victim.notes");
+    }
+
+    #[test]
+    fn acr_child_component_frame_refuses_malformed_caller_blocks() {
+        // WHY each refusal exists: the frame is checked, not trusted. A
+        // truncated frame, a length byte that lies, a task-0 caller, an
+        // unknown version, or a package the platform's own rule rejects must
+        // each refuse with an honest status and never read past the payload.
+        let good = make_frame(
+            AcrComponentRouteKind::ServiceStart,
+            ".Svc",
+            "org.example.caller",
+            42,
+        );
+
+        // Truncated: the caller block claims a package the payload lacks.
+        assert_eq!(
+            parse_acr_child_component_frame(&good[..10]).err(),
+            Some("malformed_caller_frame")
+        );
+        // Oversized length byte.
+        let mut lying = good.clone();
+        lying[5] = 250;
+        assert_eq!(
+            parse_acr_child_component_frame(&lying).err(),
+            Some("malformed_caller_frame")
+        );
+        // Caller task id 0: the primordial kernel thread is not an app caller.
+        let mut zero_task = good.clone();
+        let task_off = 6 + "org.example.caller".len();
+        for byte in zero_task.iter_mut().skip(task_off).take(8) {
+            *byte = 0;
+        }
+        assert_eq!(
+            parse_acr_child_component_frame(&zero_task).err(),
+            Some("malformed_caller_frame")
+        );
+        // Unknown frame version.
+        let mut versioned = good.clone();
+        versioned[4] = 9;
+        assert_eq!(
+            parse_acr_child_component_frame(&versioned).err(),
+            Some("unsupported_frame_version")
+        );
+        // Empty package.
+        let empty_pkg = make_frame(
+            AcrComponentRouteKind::ServiceStart,
+            ".Svc",
+            "",
+            42,
+        );
+        assert_eq!(
+            parse_acr_child_component_frame(&empty_pkg).err(),
+            Some("invalid_caller_package")
+        );
+        // A package the platform's rule rejects (single segment, path-like).
+        for bad_pkg in ["singlesegment", "org.example../etc", "org.1nvalid.x"] {
+            let frame = make_frame(
+                AcrComponentRouteKind::ServiceStart,
+                ".Svc",
+                bad_pkg,
+                42,
+            );
+            assert_eq!(
+                parse_acr_child_component_frame(&frame).err(),
+                Some("invalid_caller_package"),
+                "package {bad_pkg} must fail the platform's identity rule"
+            );
+        }
+        // Bare magic, no caller block at all.
+        assert_eq!(
+            parse_acr_child_component_frame(b"SVCE").err(),
+            Some("malformed_caller_frame")
+        );
+    }
+
+    #[test]
+    fn a_child_frame_must_match_the_requested_command_magic() {
+        let brcs = make_frame(
+            AcrComponentRouteKind::Broadcast,
+            "com.victim.ACTION_PING",
+            "org.example.caller",
+            43,
+        );
+        assert_eq!(
+            parse_acr_child_component_frame_expected(0x4543_5653, &brcs).err(),
+            Some("magic_mismatch"),
+            "a broadcast frame must not be read as a service command"
+        );
+        let svce = make_frame(
+            AcrComponentRouteKind::ServiceStart,
+            ".Svc",
+            "org.example.caller",
+            43,
+        );
+        assert_eq!(
+            parse_acr_child_component_frame_expected(0x5343_5242, &svce).err(),
+            Some("magic_mismatch"),
+            "a service frame must not be read as a broadcast"
+        );
+
+        // The dispatcher refuses before it takes the instance or touches it.
+        let inst = interos_acr::manager::AcrAppInstance::new_with_uid(
+            10001,
+            42,
+            0,
+            "org.example.target",
+            34,
+            0,
+            64 * 1024 * 1024,
+            alloc::vec::Vec::new(),
+        );
+        let mut some_inst = Some(inst);
+        assert_eq!(
+            dispatch_acr_component_command(&mut some_inst, 0x4543_5653, &brcs),
+            Err("magic_mismatch")
+        );
+        assert!(some_inst.is_some(), "a refused frame must not consume the instance");
+    }
+
+    #[test]
+    fn the_child_frame_ipc_limit_refuses_only_oversized_frames() {
+        let small = make_frame(
+            AcrComponentRouteKind::Broadcast,
+            "com.victim.ACTION_PING",
+            "org.example.caller",
+            43,
+        );
+        assert!(super::child_frame_fits_ipc(&small));
+        let big = make_frame(
+            AcrComponentRouteKind::Broadcast,
+            &"a".repeat(200),
+            "org.example.caller",
+            43,
+        );
+        assert!(
+            !super::child_frame_fits_ipc(&big),
+            "a frame above the kernel's 64-byte IPC limit must be refused before send"
+        );
+    }
+
+    #[test]
+    fn coordinator_resolves_the_full_registered_package_for_a_long_name() {
+        // The kernel's identity struct carries the package in a fixed 32-byte
+        // field, while the platform accepts APK names up to 128 bytes. A long
+        // caller stamped from the raw identity would be truncated and authorized
+        // under a different name than the registry granted. The coordinator
+        // resolves the full registered name from the kernel-attested task id.
+        use interos_android_format::manifest::DeclaredComponents;
+
+        let long_package = "com.example.a.really.long.package.name.over.thirtytwo.bytes";
+        assert!(long_package.len() > 32);
+        let truncated: alloc::string::String = long_package.chars().take(32).collect();
+        assert_ne!(truncated, long_package);
+
+        let mut coord = AcrComponentCoordinator::new();
+        coord.register_app(
+            long_package,
+            4242,
+            10001,
+            DeclaredComponents::default(),
+            alloc::vec![alloc::string::String::from("android.permission.CAMERA")],
+        );
+        assert_eq!(
+            coord.registered_package_for_task(4242),
+            Some(long_package),
+            "the full registered name must survive the 32-byte kernel identity field"
+        );
+        assert_eq!(
+            coord.registered_package_for_task(1),
+            None,
+            "an unmapped task id must not resolve to a stale or truncated name"
         );
     }
 
@@ -16389,6 +17124,10 @@ mod acr_component_ipc_tests {
             }],
         };
 
+        // ACR-03: the registry holds what the audit GRANTED. The
+        // "authorized" caller's entry is the granted set -- the permissions
+        // the platform's audit approved for it -- and the route decisions
+        // below consult exactly this set, never a manifest's declarations.
         coord.register_app("com.victim.app", 101, 10001, target_components, alloc::vec::Vec::new());
         coord.register_app(
             "com.unprivileged.caller",
@@ -16452,9 +17191,21 @@ mod acr_component_ipc_tests {
             ),
             Ok(101)
         );
+        // The forwarded frame carries the real caller's kernel-attested
+        // identity beside the command (ACR-04), in the pinned wire layout.
         assert_eq!(
-            build_acr_child_component_frame(AcrComponentRouteKind::ServiceStart, ".GuardedService"),
-            b"SVCE\x01.GuardedService"
+            make_frame(
+                AcrComponentRouteKind::ServiceStart,
+                ".GuardedService",
+                "com.authorized.caller",
+                103,
+            ),
+            [
+                b'S', b'V', b'C', b'E', 0x01, 0x15, b'c', b'o', b'm', b'.', b'a', b'u', b't',
+                b'h', b'o', b'r', b'i', b'z', b'e', b'd', b'.', b'c', b'a', b'l', b'l', b'e',
+                b'r', 0x67, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, b'.', b'G', b'u',
+                b'a', b'r', b'd', b'e', b'd', b'S', b'e', b'r', b'v', b'i', b'c', b'e',
+            ]
         );
         // Exported broadcast via intent filter and guarded provider query enforce permissions.
         assert_eq!(
@@ -16488,8 +17239,277 @@ mod acr_component_ipc_tests {
             Ok(101)
         );
         assert_eq!(
-            build_acr_child_component_frame(AcrComponentRouteKind::ProviderQuery, "com.victim.notes"),
-            b"PROVcom.victim.notes"
+            make_frame(
+                AcrComponentRouteKind::ProviderQuery,
+                "com.victim.notes",
+                "com.authorized.caller",
+                103,
+            ),
+            [
+                b'P', b'R', b'O', b'V', 0x01, 0x15, b'c', b'o', b'm', b'.', b'a', b'u', b't',
+                b'h', b'o', b'r', b'i', b'z', b'e', b'd', b'.', b'c', b'a', b'l', b'l', b'e',
+                b'r', 0x67, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, b'c', b'o', b'm', b'.',
+                b'v', b'i', b'c', b't', b'i', b'm', b'.', b'n', b'o', b't', b'e', b's',
+            ]
+        );
+    }
+
+    #[test]
+    fn acrd_registry_refuses_declared_but_denied_permissions() {
+        // ACR-03, hostile scenario (a): an attacker DECLARES a permission the
+        // audit does not grant. The registration-time audit derives the
+        // registry's grants from the same manifest the attacker wrote; the
+        // denied declaration never reaches the registry, so the route that
+        // requires it is refused with PermissionDenied -- while the route the
+        // audit DID grant routes. The chain here is the production chain:
+        // signed fixture manifest -> audit_and_create_container -> registry ->
+        // authorize_route.
+        use interos_android_format::apk::{create_signed_test_apk, ApkPackage};
+
+        let attacker_apk = create_signed_test_apk(
+            "com.attacker.app",
+            &[
+                "android.permission.CAMERA",       // allowlisted: granted
+                "android.permission.SEND_SMS",     // not allowlisted: denied
+                "android.permission.INSTALL_PACKAGES", // forbidden ambient: whole-container refusal
+            ],
+        );
+        // WHY the forbidden declaration is part of this fixture: an attacker
+        // declaring ambient authority must not merely lose that one request --
+        // the audit refuses the whole container, so registration itself is a
+        // refusal point and no registry entry can exist at all.
+        let attacker_pkg = ApkPackage::parse(&attacker_apk).expect("parse attacker APK");
+        let attacker_profile = attacker_pkg.audit_and_create_container(10004);
+        assert_eq!(
+            attacker_profile.status,
+            interos_android_format::apk::AcrAuditStatus::AmbientAuthorityDenied,
+            "a forbidden ambient declaration refuses the whole container"
+        );
+
+        // A second attacker that declares only non-forbidden permissions: one
+        // granted, one denied. Its registry entry carries ONLY the grant.
+        let mixed_apk = create_signed_test_apk(
+            "com.mixed.attacker",
+            &["android.permission.CAMERA", "android.permission.SEND_SMS"],
+        );
+        let mixed_pkg = ApkPackage::parse(&mixed_apk).expect("parse mixed APK");
+        let mixed_profile = mixed_pkg.audit_and_create_container(10005);
+        assert_eq!(
+            mixed_profile.status,
+            interos_android_format::apk::AcrAuditStatus::Approved
+        );
+        assert_eq!(
+            mixed_profile.granted_permissions,
+            alloc::vec![alloc::string::String::from("android.permission.CAMERA")],
+            "the registry derives only from granted permissions"
+        );
+
+        let mut coord = AcrComponentCoordinator::new();
+        use interos_android_format::manifest::{
+            DeclaredComponents, ServiceDeclaration,
+        };
+        let guarded_components = DeclaredComponents {
+            services: alloc::vec![
+                ServiceDeclaration {
+                    name: alloc::string::String::from(".CameraService"),
+                    class_name: alloc::string::String::from("com.victim.app.CameraService"),
+                    exported: Some(true),
+                    enabled: Some(true),
+                    permission: Some(alloc::string::String::from("android.permission.CAMERA")),
+                    intent_filters: alloc::vec::Vec::new(),
+                },
+                ServiceDeclaration {
+                    name: alloc::string::String::from(".SmsService"),
+                    class_name: alloc::string::String::from("com.victim.app.SmsService"),
+                    exported: Some(true),
+                    enabled: Some(true),
+                    permission: Some(alloc::string::String::from("android.permission.SEND_SMS")),
+                    intent_filters: alloc::vec::Vec::new(),
+                },
+            ],
+            receivers: alloc::vec::Vec::new(),
+            providers: alloc::vec::Vec::new(),
+        };
+        coord.register_app(
+            "com.victim.app",
+            101,
+            10001,
+            guarded_components,
+            alloc::vec::Vec::new(),
+        );
+        coord.register_app(
+            "com.mixed.attacker",
+            105,
+            10005,
+            DeclaredComponents::default(),
+            mixed_profile.granted_permissions,
+        );
+
+        // The granted permission routes...
+        assert_eq!(
+            coord.authorize_route(
+                Some("com.mixed.attacker"),
+                false,
+                AcrComponentRouteKind::ServiceStart,
+                "com.victim.app",
+                ".CameraService",
+            ),
+            Ok(101),
+        );
+        // ...and the declared-but-denied one does not, however loudly the
+        // manifest asked for it.
+        assert_eq!(
+            coord.authorize_route(
+                Some("com.mixed.attacker"),
+                false,
+                AcrComponentRouteKind::ServiceStart,
+                "com.victim.app",
+                ".SmsService",
+            ),
+            Err(AcrComponentRouteStatus::PermissionDenied),
+        );
+    }
+
+    #[test]
+    fn layer_two_rechecks_exported_and_enabled_for_external_packages() {
+        // ACR-04, Layer 2: the target's OWN parsed manifest is the only
+        // authority a frame-dispatched caller meets. A buggy or compromised
+        // frame -- one that names a plausible package, or even the target's
+        // own package -- cannot force a non-exported or disabled component.
+        // The target does NOT re-verify the caller's grants: that is Layer
+        // 1's documented responsibility (acrd's kernel-registered registry,
+        // derived only from kernel-verified artifacts).
+        use interos_acr::manager::{
+            AcrAppInstance, AcrError, AcrManager, ComponentCaller, IntentRequest,
+        };
+        use interos_android_format::manifest::{DeclaredComponents, ServiceDeclaration};
+
+        let mut target = AcrAppInstance::new_with_uid(
+            10001,
+            42,
+            10001,
+            "org.example.target",
+            34,
+            0,
+            64 * 1024 * 1024,
+            alloc::vec::Vec::new(),
+        );
+        target.declared_components = DeclaredComponents {
+            services: alloc::vec![
+                ServiceDeclaration {
+                    name: alloc::string::String::from(".PrivateService"),
+                    class_name: alloc::string::String::from("org.example.target.PrivateService"),
+                    exported: Some(false),
+                    enabled: Some(true),
+                    permission: None,
+                    intent_filters: alloc::vec::Vec::new(),
+                },
+                ServiceDeclaration {
+                    name: alloc::string::String::from(".DisabledService"),
+                    class_name: alloc::string::String::from("org.example.target.DisabledService"),
+                    exported: Some(true),
+                    enabled: Some(false),
+                    permission: None,
+                    intent_filters: alloc::vec::Vec::new(),
+                },
+                ServiceDeclaration {
+                    name: alloc::string::String::from(".OpenService"),
+                    class_name: alloc::string::String::from("org.example.target.OpenService"),
+                    exported: Some(true),
+                    enabled: Some(true),
+                    permission: None,
+                    intent_filters: alloc::vec::Vec::new(),
+                },
+                ServiceDeclaration {
+                    name: alloc::string::String::from(".GuardedOpenService"),
+                    class_name: alloc::string::String::from("org.example.target.GuardedOpenService"),
+                    exported: Some(true),
+                    enabled: Some(true),
+                    permission: Some(alloc::string::String::from("org.example.PERF")),
+                    intent_filters: alloc::vec::Vec::new(),
+                },
+            ],
+            receivers: alloc::vec::Vec::new(),
+            providers: alloc::vec::Vec::new(),
+        };
+        let mut mgr = AcrManager::new();
+        mgr.apps.insert(10001, target);
+
+        let external = ComponentCaller::ExternalPackage {
+            package: alloc::string::String::from("org.example.attacker"),
+            task_id: 77,
+        };
+
+        // Non-exported: refused at Layer 2.
+        assert!(matches!(
+            mgr.resolve_service_intent(
+                external.clone(),
+                10001,
+                &IntentRequest::explicit("", ".PrivateService"),
+            ),
+            Err(AcrError::ComponentNotExported)
+        ));
+        // WHY the spoofed-package case matters: the frame's caller package is
+        // a coordinator stamp, not a kernel attestation at this layer, so an
+        // ExternalPackage that names the target's own package gets NO
+        // same-package exemption. Same-task callers arrive as App, selected
+        // by the kernel-attested task id at dispatch.
+        let spoofed = ComponentCaller::ExternalPackage {
+            package: alloc::string::String::from("org.example.target"),
+            task_id: 78,
+        };
+        assert!(matches!(
+            mgr.resolve_service_intent(
+                spoofed,
+                10001,
+                &IntentRequest::explicit("", ".PrivateService"),
+            ),
+            Err(AcrError::ComponentNotExported)
+        ));
+        // Disabled: refused before the caller is even consulted.
+        assert!(matches!(
+            mgr.resolve_service_intent(
+                external.clone(),
+                10001,
+                &IntentRequest::explicit("", ".DisabledService"),
+            ),
+            Err(AcrError::ComponentDisabled)
+        ));
+        // Exported + enabled: allowed.
+        assert!(
+            mgr.resolve_service_intent(
+                external.clone(),
+                10001,
+                &IntentRequest::explicit("", ".OpenService"),
+            )
+            .is_ok(),
+            "an exported+enabled component resolves for an external caller"
+        );
+        // WHY the guarded component still resolves: the target does not
+        // re-verify the caller's grants -- the required permission was
+        // Layer 1's decision, made by acrd's registry from kernel-verified
+        // artifacts before the frame was ever built. (Who started the
+        // component is recorded by the dispatch layer's attribution log,
+        // pinned by tests/test_acr_permission_wiring_contract.py.)
+        assert!(
+            mgr.resolve_service_intent(
+                external,
+                10001,
+                &IntentRequest::explicit("", ".GuardedOpenService"),
+            )
+            .is_ok(),
+            "Layer 2 enforces the declaration, not the caller's grants"
+        );
+        // Same-task callers are unaffected: App(own pid) reaches the
+        // instance's own non-exported components.
+        assert!(
+            mgr.resolve_service_intent(
+                ComponentCaller::App(10001),
+                10001,
+                &IntentRequest::explicit("", ".PrivateService"),
+            )
+            .is_ok(),
+            "a same-task App caller is unaffected by the exported check"
         );
     }
 

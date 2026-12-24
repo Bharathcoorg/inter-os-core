@@ -274,6 +274,18 @@ pub struct View {
     /// `None` means nothing is on screen; this is presentation state, so it
     /// takes no part in measure or layout.
     pub toast_overlay: Option<ToastOverlay>,
+    /// The VM object id this render node was built from, or `0` when the node
+    /// was not built from the VM (hand-assembled test trees). The touch
+    /// dispatcher uses it to resolve an application `onTouchEvent` override
+    /// on the node that consumed the touch: `0` means no override is
+    /// resolvable and the native touch handling stands.
+    pub vm_object_id: u32,
+    /// The view the application's own `onTouchEvent` ran on for the last
+    /// delivered event, and the event's handle: `(vm_object_id, handle)`.
+    /// Drained by the owner via `take_pending_touch_target` exactly once
+    /// per delivered event, following the same one-shot pattern as
+    /// [`View::take_pending_click`].
+    pub pending_touch_target: Option<(u32, u32)>,
 }
 
 #[inline(always)]
@@ -325,6 +337,8 @@ impl View {
             on_item_click_callback: None,
             pending_item_click: None,
             toast_overlay: None,
+            vm_object_id: 0,
+            pending_touch_target: None,
         }
     }
 
@@ -434,6 +448,23 @@ impl View {
             for child in children.iter_mut() {
                 if let Some(ev) = child.take_pending_item_click() {
                     return Some(ev);
+                }
+            }
+        }
+        None
+    }
+
+    /// Depth-first drain of the touch target the application's own
+    /// `onTouchEvent` last ran on, clearing it so each delivered event
+    /// hands the runtime exactly one execution.
+    pub fn take_pending_touch_target(&mut self) -> Option<(u32, u32)> {
+        if let Some(t) = self.pending_touch_target.take() {
+            return Some(t);
+        }
+        if let ViewType::ViewGroup { children, .. } = &mut self.view_type {
+            for child in children.iter_mut() {
+                if let Some(t) = child.take_pending_touch_target() {
+                    return Some(t);
                 }
             }
         }
@@ -1078,8 +1109,31 @@ impl View {
         self.draw_toast_overlay(draw_list);
     }
 
+    /// Records that this view consumed the current touch, when the view is backed
+    /// by a VM object the application's own `onTouchEvent` can be resolved for.
+    ///
+    /// WHY the handle is zero: the manager owns the delivered event object and
+    /// passes it as the event argument; the tuple's second element is a reserved
+    /// per-event handle that this delivery does not need. Recording it keeps the
+    /// target's shape stable for the manager's drain and for future per-event
+    /// tokens without pretending a handle exists.
+    fn note_touch_target(&mut self) {
+        if self.vm_object_id != 0 {
+            self.pending_touch_target = Some((self.vm_object_id, 0));
+        }
+    }
+
     /// Dispatches a touch MotionEvent down the view hierarchy.
+    ///
+    /// WHY the target is recorded here: the manager hands the consumed view's
+    /// own `onTouchEvent` the delivered event. The target is recorded on the
+    /// view that consumed the event (not on the root) so the manager's
+    /// depth-first drain finds exactly the view that handled the touch, and a
+    /// stale target from a previous event cannot survive the dispatch. Views
+    /// assembled without a VM object id have no resolvable override and record
+    /// nothing; the native handling stands.
     pub fn dispatch_touch_event(&mut self, event: &MotionEvent) -> bool {
+        self.pending_touch_target = None;
         if self.visibility != ViewVisibility::Visible {
             return false;
         }
@@ -1142,6 +1196,7 @@ impl View {
                         }
                         _ => {}
                     }
+                    self.note_touch_target();
                     return true;
                 }
                 MotionAction::Move => {
@@ -1153,6 +1208,7 @@ impl View {
                             self.pending_seek_change = Some((self.id, *progress, cb));
                         }
                     }
+                    self.note_touch_target();
                     return true;
                 }
                 MotionAction::Up => {
@@ -1181,12 +1237,14 @@ impl View {
                     if let Some(cb) = self.on_click_callback {
                         self.pending_click_callback = Some(cb);
                     }
+                    self.note_touch_target();
                     return true;
                 }
                 MotionAction::Cancel => {
                     if let ViewType::Button { is_pressed, .. } = &mut self.view_type {
                         *is_pressed = false;
                     }
+                    self.note_touch_target();
                     return true;
                 }
             }
@@ -1717,6 +1775,85 @@ mod tests {
 
         assert!(lv.dispatch_touch_event(&MotionEvent { action: MotionAction::Up, x: 20, y: 20, timestamp_ms: 1 }));
         assert_eq!(lv.take_pending_item_click(), Some((5, 1, 0x5678)));
+    }
+
+    /// A view the dispatcher recorded a touch target on hands that target to
+    /// the owner exactly once: the drain is one-shot, like every pending
+    /// drain on this struct.
+    #[test]
+    fn take_pending_touch_target_drains_once_per_recorded_target() {
+        let mut root = View::linear_layout(1, true);
+        let mut child = View::button(2, "Tap", 14, 0xFF00FF00);
+        child.vm_object_id = 77;
+        root.add_child(child);
+        root.measure(MeasureSpec::make(200, MeasureMode::Exactly), MeasureSpec::make(200, MeasureMode::Exactly));
+        root.layout(0, 0, 200, 200);
+
+        // Nothing is pending before any dispatch recorded a target.
+        assert_eq!(root.take_pending_touch_target(), None);
+
+        root.pending_touch_target = Some((77, 5));
+        assert_eq!(root.take_pending_touch_target(), Some((77, 5)));
+        assert_eq!(
+            root.take_pending_touch_target(),
+            None,
+            "the target is delivered exactly once"
+        );
+    }
+
+    #[test]
+    fn dispatch_records_the_vm_backed_consumer_and_its_click_callback() {
+        let mut root = View::linear_layout(1, true);
+        let mut child = View::button(2, "Tap", 14, 0xFF00FF00);
+        child.vm_object_id = 77;
+        child.set_on_click_callback(4242);
+        root.add_child(child);
+        root.measure(
+            MeasureSpec::make(200, MeasureMode::Exactly),
+            MeasureSpec::make(200, MeasureMode::Exactly),
+        );
+        root.layout(0, 0, 200, 200);
+
+        assert!(root.dispatch_touch_event(&MotionEvent {
+            action: MotionAction::Down,
+            x: 10,
+            y: 10,
+            timestamp_ms: 1,
+        }));
+        assert_eq!(
+            root.take_pending_touch_target(),
+            Some((77, 0)),
+            "the consuming VM-backed view records itself as the touch target"
+        );
+        assert_eq!(root.take_pending_click(), None, "a press carries no click yet");
+
+        assert!(root.dispatch_touch_event(&MotionEvent {
+            action: MotionAction::Up,
+            x: 10,
+            y: 10,
+            timestamp_ms: 2,
+        }));
+        assert_eq!(
+            root.take_pending_touch_target(),
+            Some((77, 0)),
+            "the release keeps the same VM-backed target"
+        );
+        assert_eq!(
+            root.take_pending_click(),
+            Some(4242),
+            "the click callback is recorded alongside the target, not dropped by it"
+        );
+    }
+
+    /// A view assembled by hand carries no VM object id: `0` means no
+    /// override is resolvable, and the native touch handling stands.
+    #[test]
+    fn hand_assembled_views_carry_no_vm_object_id() {
+        let plain = View::new(1, ViewType::Plain);
+        assert_eq!(plain.vm_object_id, 0);
+        let btn = View::button(2, "Tap", 14, 0xFF00FF00);
+        assert_eq!(btn.vm_object_id, 0);
+        assert_eq!(btn.pending_touch_target, None);
     }
 }
 
