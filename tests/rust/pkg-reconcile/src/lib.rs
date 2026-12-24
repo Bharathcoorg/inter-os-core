@@ -84,14 +84,30 @@ pub mod crypto {
 /// state, not console lines.
 #[macro_export]
 macro_rules! kprintln {
-    ($($arg:tt)*) => {};
+    // WHY a parenthesized block: the parentheses force the expansion to be
+    // parsed as an expression in every position — a bare block is ambiguous
+    // and is rejected in match-arm position, while a semicolon-terminated
+    // form is rejected as a statement. The block evaluates to `()` like the
+    // real println macros, and format_args! consumes the arguments so no
+    // log-only variable reads as unused in the host harness build (that
+    // artifact does not occur in the real kernel builds, whose macros
+    // consume their arguments).
+    ($($arg:tt)*) => ({ let _ = format_args!($($arg)*); })
 }
 
 /// Host stand-in for the RISC-V kernel's `println!` console macro (same
 /// reasoning as [`kprintln`]).
 #[macro_export]
 macro_rules! println {
-    ($($arg:tt)*) => {};
+    // WHY a parenthesized block: the parentheses force the expansion to be
+    // parsed as an expression in every position — a bare block is ambiguous
+    // and is rejected in match-arm position, while a semicolon-terminated
+    // form is rejected as a statement. The block evaluates to `()` like the
+    // real println macros, and format_args! consumes the arguments so no
+    // log-only variable reads as unused in the host harness build (that
+    // artifact does not occur in the real kernel builds, whose macros
+    // consume their arguments).
+    ($($arg:tt)*) => ({ let _ = format_args!($($arg)*); })
 }
 
 /// The AArch64 package subsystem sources, included by path so the host tests

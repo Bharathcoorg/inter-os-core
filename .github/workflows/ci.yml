@@ -102,6 +102,7 @@ jobs:
           echo "  - kernel/src/compat/android/shared"
           echo "  - tools/mkbootimg"
           echo "  - tests/rust/fdt"
+          echo "  - tests/rust/pkg-reconcile"
           echo ""
           echo "Other Public SDKs (NOT Cargo members; validated by the"
           echo "'Tier 1: Public SDK Build & Test' job, not by cargo):"

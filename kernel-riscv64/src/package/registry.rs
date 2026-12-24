@@ -1508,7 +1508,7 @@ mod tests {
     #[test]
     fn staged_rapp_unparseable_blob_is_demoted() {
         ensure_host_backend();
-        let id = "com.example.reconcile.unparseable";
+        let id = "com.example.rapp_unparseable";
         let mut reg = PackageRegistry::new();
         reg.entries.push(staged_record(
             id,
