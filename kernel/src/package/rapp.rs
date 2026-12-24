@@ -768,6 +768,39 @@ pub fn build_rapp(package_id:&str,publisher_key:&[u8;32],version:(u16,u16,u16),a
     for &cap in capabilities{b.extend_from_slice(&cap.to_le_bytes())} b.extend_from_slice(elf_payload); b
 }
 
+/// Builds a signed, self-contained test RAPP container with the given id,
+/// version and ELF payload, returning the container and the publisher key.
+///
+/// WHY this exists at module level: the reconcile tests in `registry` need a
+/// blob that actually parses and binds to a registry record, which the
+/// container fixtures in this file's own test module cannot share across
+/// modules. The construction mirrors `create_signed_test_package_with_id`
+/// (same `build_rapp` plus one Ed25519 signature over the signed message) but
+/// takes the id, version, payload and a per-call seed so a registry test can
+/// stage and store a binding payload with an isolated key (the seed keeps
+/// parallel tests from sharing one trust entry). The caller must grant the
+/// returned key trust before `parse_rapp` accepts it.
+#[cfg(test)]
+pub(crate) fn signed_test_container(
+    package_id: &str,
+    version: (u16, u16, u16),
+    payload: &[u8],
+    seed: u8,
+) -> (Vec<u8>, [u8; 32]) {
+    use ed25519_dalek::{Signer, SigningKey};
+    let signing_key = SigningKey::from_bytes(&[seed; 32]);
+    let pub_key = signing_key.verifying_key().to_bytes();
+    let caps = [1u16];
+    let placeholder_sig = [0u8; 64];
+    let mut pkg = build_rapp(package_id, &pub_key, version, RappArch::X86_64, &caps, payload, &placeholder_sig);
+    let payload_offset = RAPP_HEADER_SIZE + caps.len() * 2;
+    let msg = signed_message(&pkg, payload_offset, payload.len());
+    let sig = signing_key.sign(&msg);
+    pkg[RAPP_SIGNATURE_OFFSET..RAPP_SIGNATURE_OFFSET + RAPP_SIGNATURE_SIZE]
+        .copy_from_slice(&sig.to_bytes());
+    (pkg, pub_key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

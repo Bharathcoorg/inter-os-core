@@ -437,6 +437,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         let mut registry = kernel::package::PACKAGE_REGISTRY.lock();
         let store = kernel::package::PACKAGE_BLOB_STORE.lock();
         registry.reconcile_installed_records_with_store(&store);
+        // WHY the second pass runs in the same boot window: it covers the
+        // NativeRapp crash window the APK pass cannot -- a Staged RAPP record
+        // committed by `stage_verified` before its payload put -- and is scoped
+        // to Staged records, so it never touches an Active RAPP that the launch
+        // path would otherwise run. The lock order (registry, then store) and
+        // single-threaded boot context match the APK pass above.
+        registry.reconcile_staged_native_rapp_records(&store);
     }
     // WHY the intent registry is seeded here: a package's declared handlers
     // are part of what the device is, so they have to exist before the first

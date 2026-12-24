@@ -1463,6 +1463,122 @@ impl PackageRegistry {
         }
     }
 
+    /// Decides whether the store blob for a Staged NativeRapp record parses and
+    /// binds to that record, the same way the launch path binds a blob.
+    ///
+    /// WHY this is parse-based and not a digest comparison: the two `code_digest`
+    /// fields live in different namespaces. The registry record's `code_digest`
+    /// is the manifest's *inner payload* digest (`stage_verified` stores
+    /// `manifest.payload_digest`), while the blob store's `code_digest` is the
+    /// SHA-256 of the whole `.rapp` container (the store put path). Comparing
+    /// them directly would demote every healthy NativeRapp record on every boot,
+    /// so the blob is read, parsed, and bound field by field exactly as
+    /// `rapp_blob_matches_registry` does at launch: package id, version,
+    /// publisher key == record signer, inner payload digest == record digest,
+    /// and a nonzero payload. `parse_rapp` also re-runs the signature/trust and
+    /// revocation checks, so a blob that binds is genuinely verified, not just
+    /// present.
+    fn staged_rapp_blob_binds(entry: &PackageEntry, store: &super::store::PackageBlobStore) -> bool {
+        let blob = match store.get(&entry.package_id) {
+            Some(blob) => blob,
+            None => return false,
+        };
+        let Ok(bytes) = blob.read_all_verified() else {
+            return false;
+        };
+        let Ok(manifest) = crate::package::parse_rapp(&bytes) else {
+            return false;
+        };
+        manifest.package_id == entry.package_id
+            && manifest.version == entry.version
+            && manifest.publisher_key == entry.signer_identity
+            && manifest.payload_digest == entry.code_digest
+            && manifest.payload_len > 0
+    }
+
+    /// Reconcile persisted Staged NativeRapp records against the payload store at boot.
+    ///
+    /// WHY this exists: the NativeRapp install transaction is stage -> put ->
+    /// activate, and `stage_verified` commits the Staged registry record (journal
+    /// kind 1, the same commit as the APK path) before the payload is written to
+    /// the blob store. A power loss in that window leaves a Staged record whose
+    /// payload the store cannot bind -- the payload never landed (a first
+    /// install) or the store still holds an older generation (an update that
+    /// crashed before its put). The Active-APK pass in
+    /// `reconcile_installed_records_with_store` is scoped to Active records
+    /// because a RAPP only turns Active *after* its payload is stored; the Staged
+    /// record has no such guarantee and was previously left in place, where it
+    /// reads as a pending install that can never activate and accumulates across
+    /// reboots. The P0 backlog item for NativeRapp staged-record recovery names
+    /// exactly this gap.
+    ///
+    /// WHAT this does: demotes each Staged NativeRapp ghost whose stored payload
+    /// does not parse and bind to the record to `RolledBack` -- never deletes,
+    /// so the version floor stamped on the stage commit survives and a reinstall
+    /// stays bounded -- and persists when it changed something. A Staged record
+    /// whose payload binds is left exactly as it is: it is a complete pending
+    /// install, not launchable (activation is an explicit transaction that
+    /// re-reads the revocation list), and the boot must not promote it -- the
+    /// same philosophy that keeps an activation which never committed from
+    /// replacing the last known-good Active record.
+    ///
+    /// WHY demote and not restore: for a staged update the restore path in
+    /// `restore_from_image` already replaces the Staged entry with the snapshotted
+    /// previous Active when one exists, so a complete update candidate is rolled
+    /// back to last known-good before this pass runs; the cases reaching here are
+    /// first installs (no snapshot to restore) and corrupted staging. Demotion
+    /// keeps the record truthful and the floor intact in both. The demotion does
+    /// not bump the generation, matching the existing APK demote, because the
+    /// record's version/digest still bound the re-staging attempt.
+    ///
+    /// WHY scoped to Staged NativeRapp and not Active: an Active RAPP record is
+    /// only reachable through `activate_version`, which runs after the payload
+    /// put, and its launch path verifies the blob by parsing it. Leaving Active
+    /// records untouched is deliberate: in the update crash between put and
+    /// activate, the boot restore can replace the Staged candidate with the
+    /// snapshotted previous Active while the store has already moved to the new
+    /// generation, and demoting that restored Active would discard a
+    /// last-known-good record whose payload the store no longer holds -- exactly
+    /// what the "do not lose the last known-good" requirement forbids. Active
+    /// ghosts that fail closed at launch (such as the uninstall-rollback
+    /// reinstatement without a blob) are a separate truthfulness follow-up, not
+    /// part of this boot pass. First-party ids are skipped because the system
+    /// manages their records directly.
+    ///
+    /// WHY this runs only at boot: the launch path also reads a VFS `/packages`
+    /// fallback that is not persistent, so a mid-session reconcile would need
+    /// that source too; at boot the restored blob store is the complete
+    /// launchability picture. The pass therefore runs once, after `seed()`'s
+    /// previous-active recovery and before any launch, under the same
+    /// registry-then-store lock order as the APK pass.
+    pub fn reconcile_staged_native_rapp_records(&mut self, store: &super::store::PackageBlobStore) {
+        let mut demoted: Vec<String> = Vec::new();
+        for entry in self.entries.iter_mut() {
+            if !matches!(entry.state, PackageState::Staged) {
+                continue;
+            }
+            if !matches!(entry.kind, PackageKind::NativeRapp) {
+                continue;
+            }
+            if crate::package::first_party_package(&entry.package_id).is_some() {
+                continue;
+            }
+            if !Self::staged_rapp_blob_binds(entry, store) {
+                entry.state = PackageState::RolledBack;
+                demoted.push(entry.package_id.clone());
+            }
+        }
+        for id in &demoted {
+            crate::serial_println!(
+                "[PACKAGE] Reconciled a staged NativeRapp record for '{}': the store holds no payload that binds to it; demoted to RolledBack. Activate or re-install to restore.",
+                id
+            );
+        }
+        if !demoted.is_empty() {
+            let _ = self.persist();
+        }
+    }
+
     /// The persisted anti-rollback floor for an uninstalled package identifier.
     fn floor_version(&self, package_id: &str) -> Option<(u16, u16, u16)> {
         self.floors
@@ -3473,17 +3589,20 @@ mod tests {
         assert!(registry.launch_allowed(id, (1, 0, 0)), "a healthy record stays launchable");
     }
 
-    /// The reconcile is scoped to AndroidApk: a NativeRapp record with no
-    /// matching payload is left alone, because a RAPP record only turns Active
-    /// after its payload is stored and its launch path verifies the blob by
-    /// parsing it, not by a bare digest comparison.
+    /// The APK pass is scoped to Active AndroidApk records: a NativeRapp record
+    /// with no matching payload is left alone by *that* pass, because a RAPP
+    /// record only turns Active after its payload is stored and its launch path
+    /// verifies the blob by parsing it, not by a bare digest comparison. The
+    /// Staged NativeRapp crash window is covered by the separate boot pass
+    /// `reconcile_staged_native_rapp_records`, tested below.
     #[test]
     fn reconcile_ignores_native_rapp_records() {
         let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x42u8; 32])));
         let mut registry = registry_with_journal(&journal);
         registry.seed();
         registry.insert_active_for_test("com.example.rapp_untouched", (1, 0, 0));
-        // The store holds nothing for this id, but the record is a NativeRapp.
+        // The store holds nothing for this id, but the record is a NativeRapp
+        // and is Active, so the APK pass must not demote it.
         let store = crate::package::store::PackageBlobStore::new();
 
         registry.reconcile_installed_records_with_store(&store);
@@ -3494,6 +3613,123 @@ mod tests {
             .find(|e| e.package_id == "com.example.rapp_untouched")
             .expect("record present");
         assert!(matches!(entry.state, PackageState::Active), "a NativeRapp record is never demoted by the APK reconcile");
+    }
+
+    impl PackageRegistry {
+        /// Test-only helper: inserts a NativeRapp record in the given state with
+        /// an explicit code digest and signer, so a reconcile test can build a
+        /// record whose digest binds a specific stored blob without depending on
+        /// the journal-bound staging path on a host machine.
+        fn insert_rapp_record_for_test(
+            &mut self,
+            package_id: &str,
+            version: (u16, u16, u16),
+            state: PackageState,
+            code_digest: [u8; 32],
+            signer: [u8; 32],
+        ) {
+            self.entries.retain(|e| e.package_id != package_id);
+            let uid = 1000 + (self.entries.len() as u32);
+            self.entries.push(PackageEntry {
+                package_id: package_id.to_string(),
+                generation: 1,
+                state,
+                version,
+                kind: PackageKind::NativeRapp,
+                app_uid: uid,
+                code_digest,
+                version_code: 1,
+                min_sdk: 0,
+                target_sdk: 0,
+                signer_identity: signer,
+                principal_id: uid as u64,
+                protection: interos_pqc::ProtectionLevel::ClassicalOnly,
+                capabilities: alloc::vec::Vec::new(),
+                intents: alloc::vec::Vec::new(),
+            });
+        }
+    }
+
+    /// A Staged NativeRapp ghost with no binding payload in the store is demoted
+    /// to RolledBack by the boot pass, never deleted: the version floor stamped
+    /// on the stage survives the demotion and the record is not launchable.
+    #[test]
+    fn staged_native_rapp_ghost_without_payload_is_demoted() {
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x43u8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+        let id = "com.example.rapp_staged_ghost";
+        let signer = [0xE8u8; 32];
+        let digest = crate::crypto::Sha256::digest(b"ghost-payload");
+        registry.insert_rapp_record_for_test(id, (1, 0, 0), PackageState::Staged, digest, signer);
+        // The stage commit stamps the floor in production; seed it here so the
+        // test also asserts the floor survives the demotion.
+        registry.record_version_floor(id, (1, 0, 0));
+        let store = crate::package::store::PackageBlobStore::new();
+
+        registry.reconcile_staged_native_rapp_records(&store);
+
+        let entry = registry.entries().iter().find(|e| e.package_id == id).expect("record present");
+        assert!(matches!(entry.state, PackageState::RolledBack), "a staged RAPP with no binding payload is demoted, not left as a pending install");
+        assert_eq!(entry.version, (1, 0, 0), "the demoted record keeps its version");
+        assert_eq!(registry.floor_version(id), Some((1, 0, 0)), "the version floor stamped by the stage survives the demotion");
+        assert!(!registry.launch_allowed(id, (1, 0, 0)), "a demoted record is not launchable");
+    }
+
+    /// A Staged NativeRapp whose stored payload parses and binds to the record
+    /// (same id, version, publisher and inner payload digest) is left pending:
+    /// not demoted, not promoted. It stays unlaunchable until an explicit
+    /// activation, which re-reads the revocation list.
+    #[test]
+    fn staged_native_rapp_with_binding_payload_is_left_pending() {
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x44u8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+        let id = "com.example.rapp_staged_complete";
+        let payload = b"\x7fELF_USER_BINARY_SAMPLE";
+        let (container, publisher) = crate::package::rapp::signed_test_container(id, (1, 0, 0), payload, 0x5A);
+        let _trusted = TrustedKeyGuard::new(publisher, "rapp_reconcile_pending");
+        let manifest = crate::package::parse_rapp(&container).expect("test container parses");
+        registry.insert_rapp_record_for_test(id, (1, 0, 0), PackageState::Staged, manifest.payload_digest, manifest.publisher_key);
+        let mut store = crate::package::store::PackageBlobStore::new();
+        store.insert_for_test(id, (1, 0, 0), &container);
+
+        registry.reconcile_staged_native_rapp_records(&store);
+
+        let entry = registry.entries().iter().find(|e| e.package_id == id).expect("record present");
+        assert!(matches!(entry.state, PackageState::Staged), "a binding staged candidate stays pending, not Active and not demoted");
+        assert_eq!(entry.code_digest, manifest.payload_digest, "the pending record is never rewritten");
+        assert!(!registry.launch_allowed(id, (1, 0, 0)), "a pending candidate is not launchable until explicitly activated");
+    }
+
+    /// An update staged at v2 after a crash before its put leaves the store
+    /// holding a container for a different payload: it does not bind to the
+    /// staged record, so the Staged v2 ghost is demoted while the stored
+    /// container stays intact for the reinstall.
+    #[test]
+    fn staged_native_rapp_with_stale_payload_is_demoted() {
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x45u8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+        let id = "com.example.rapp_staged_update";
+        // Both containers share the fixed test publisher, so the only difference
+        // is the payload digest: the record is v2, the store holds v1.
+        let (stale_container, stale_publisher) = crate::package::rapp::signed_test_container(id, (1, 0, 0), b"\x7fELF_STALE_V1_PAYLOAD", 0x5B);
+        let (staged_container, staged_publisher) = crate::package::rapp::signed_test_container(id, (2, 0, 0), b"\x7fELF_STAGED_V2_PAYLOAD", 0x5B);
+        let _trusted_stale = TrustedKeyGuard::new(stale_publisher, "rapp_reconcile_stale");
+        let _trusted_staged = TrustedKeyGuard::new(staged_publisher, "rapp_reconcile_staged");
+        let staged_manifest = crate::package::parse_rapp(&staged_container).expect("staged container parses");
+        registry.insert_rapp_record_for_test(id, (2, 0, 0), PackageState::Staged, staged_manifest.payload_digest, staged_manifest.publisher_key);
+        let mut store = crate::package::store::PackageBlobStore::new();
+        store.insert_for_test(id, (1, 0, 0), &stale_container);
+
+        registry.reconcile_staged_native_rapp_records(&store);
+
+        let entry = registry.entries().iter().find(|e| e.package_id == id).expect("record present");
+        assert!(matches!(entry.state, PackageState::RolledBack), "a staged v2 ghost against a non-binding stale payload is demoted");
+        assert_eq!(entry.version, (2, 0, 0), "the demoted candidate keeps its version and floor");
+        let stored = store.get(id).expect("the stale container stays in the store for the reinstall");
+        assert!(stored.read_all_verified().is_ok(), "the stored payload is left intact");
     }
 
     /// A corrupted image whose previous-active tag is the final byte must be
