@@ -314,7 +314,15 @@ class SystemContractTests(unittest.TestCase):
 
     def test_package_install_is_a_real_transaction(self):
         syscall = (ROOT / "kernel/src/syscall/mod.rs").read_text(encoding="utf-8")
-        self.assertIn("stage_verified(&verified)", syscall)
+        # The stage-first transaction lives in commit_verified_rapp_install --
+        # the function the syscall-27 path and the debug fault-injection
+        # install (tests/verify_staged_rapp_crash_window.py) share, so the
+        # pins name the shared transaction's shape, not the syscall's own.
+        self.assertIn(
+            "pub fn commit_verified_rapp_install(verified: &RappManifest, rapp: &[u8])",
+            syscall,
+        )
+        self.assertIn(".stage_verified(verified)", syscall)
         self.assertIn("PACKAGE_BLOB_STORE", syscall)
         self.assertIn("activate_version_with_policy(pkg_id, verified.version, &verified.policy)", syscall)
         self.assertIn("store.remove(pkg_id)", syscall)
