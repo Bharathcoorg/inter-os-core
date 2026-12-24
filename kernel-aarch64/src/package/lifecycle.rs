@@ -549,7 +549,12 @@ pub(crate) fn restore_registry_image(previous: Option<&[u8]>, label: &str) {
 /// Reads the newest kind-3 (trust roots) and kind-2 (CRL) images for the
 /// snapshot/restore that makes the durability proof state-neutral on a device
 /// that already holds trust state.
-fn snapshot_trust_images() -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+/// `pub(crate)`: the Step 5 launch self-test (`super::launch`) runs the same
+/// snapshot/restore discipline over its own RAM-only trust grant, so a later
+/// owner trust verb (which commits the WHOLE in-memory store) can never commit
+/// the launch self-test's withdrawn test root as durable device state (the
+/// leak this pairing closes, observed and fixed on RISC-V and mirrored here).
+pub(crate) fn snapshot_trust_images() -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     fn load(kind: u8) -> Option<Vec<u8>> {
         let mut buf = vec![0u8; super::PACKAGE_RECORD_CAPACITY];
         match persistent::load_latest_kind(&mut buf, kind) {
@@ -572,7 +577,11 @@ fn snapshot_trust_images() -> (Option<Vec<u8>>, Option<Vec<u8>>) {
 /// images must be the *pre-test* ones, because a durable revocation left on the
 /// device would win over every later grant of the same key (revocation always
 /// wins), poisoning the fixed test seeds on every subsequent boot.
-fn restore_trust_images(previous_trust: Option<&[u8]>, previous_crl: Option<&[u8]>) {
+/// `pub(crate)`: the Step 5 launch self-test (`super::launch`) re-commits the
+/// pre-test images over its own RAM-only grant/withdrawal pair, so the store an
+/// owner trust verb later commits holds exactly the device's genuine trust
+/// state. See [`snapshot_trust_images`] for the leak this closes.
+pub(crate) fn restore_trust_images(previous_trust: Option<&[u8]>, previous_crl: Option<&[u8]>) {
     let trust_image: Vec<u8> = match previous_trust {
         Some(bytes) => bytes.to_vec(),
         None => rapp::PublisherTrustStore::empty_trust_image(),

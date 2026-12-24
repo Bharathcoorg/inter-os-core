@@ -77,8 +77,11 @@
 //! through EL0 so the payload's own instructions execute (SYS_GET_TASK_ID,
 //! then SYS_EXIT), reaps it with zero frame/task residue, proves the uninstall
 //! succeeds after exit, and leaves the device exactly as found (pre-test
-//! registry image re-committed, trust root withdrawn, candidate file removed,
-//! blob store round-tripped by the install/uninstall pair).
+//! registry image re-committed, the pre-test trust/CRL images re-committed and
+//! the in-memory trust store re-restored from them so the RAM-only test root
+//! and its withdrawal leave no durable trace a later owner trust verb could
+//! commit, trust root withdrawn, candidate file removed, blob store
+//! round-tripped by the install/uninstall pair).
 //!
 //! WHAT IT DELIBERATELY DOES NOT DO: it does not stage through a host-side
 //! supply path (the `.rapp` candidate is staged through the VFS like the
@@ -90,6 +93,21 @@
 //! exactly as the established 50-cycle process-lifecycle test drives its
 //! children, because the boot self-test runs before the service loop that
 //! would schedule it.
+//!
+//! ## The trust-leak this self-test closes (Step 5b)
+//!
+//! The grant is RAM-only but the store is not: the in-memory withdrawal removes
+//! the key from the revocation list while it stays in `trusted_keys` (revocation
+//! does not remove a granted root), and the owner-facing `RAPP_TRUST` verb
+//! commits the WHOLE in-memory trust store. A verb fired after this self-test's
+//! grant would therefore make the publicly-known self-test seed a durable root,
+//! restored as a trusted publisher root on the next boot — a backdoor-shaped
+//! state from a self-test key. So the self-test snapshots the pre-self-test
+//! kind-3 (trust roots) and kind-2 (CRL) images at once and re-commits and
+//! re-restores them at EVERY exit (all early returns and the final path), the
+//! same pairing the RISC-V launch self-test uses (see
+//! `kernel-riscv64/src/package/launch.rs`). The in-memory withdrawal is kept;
+//! the image restore is what closes the leak.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -444,7 +462,10 @@ static SELFTEST_PAYLOAD_ELF: [u8; 4096] = {
 ///   removed the launch authority;
 /// * the device is left exactly as this boot found it: the pre-self-test
 ///   registry image is re-committed and the in-memory registry re-restored
-///   from it, the self-test trust root is withdrawn for the rest of the boot
+///   from it, the pre-self-test trust/CRL images are re-committed and the
+///   in-memory trust store re-restored from them (so the RAM-only test root
+///   and its withdrawal leave no durable trace a later owner trust verb could
+///   commit), the self-test trust root is withdrawn for the rest of the boot
 ///   (RAM-only), the candidate file is removed from the in-RAM VFS, and the
 ///   blob store's content is unchanged by the put/remove pair.
 ///
@@ -504,6 +525,15 @@ pub fn boot_selftest() {
     // Snapshot the durable registry image so the whole self-test can run
     // against the real journal and still leave the device as found.
     let previous_image = lifecycle::snapshot_registry_image();
+    // Snapshot the durable trust images (kind 3 roots, kind 2 CRL) for the same
+    // reason, and for a second reason specific to this self-test: its trust
+    // grant is RAM-only but stays in the store's `trusted_keys` (the in-memory
+    // withdrawal revokes the key without removing it from `trusted_keys`), and
+    // an owner trust verb commits the WHOLE in-memory store. Restoring the
+    // pre-test images at every exit below wipes the test root from memory and
+    // disk, so no later owner verb can make it durable — the leak this pairing
+    // closes (the same discipline the RISC-V launch self-test uses).
+    let (previous_trust, previous_crl) = lifecycle::snapshot_trust_images();
 
     // The owner-installed trust root for the self-test publisher (in memory,
     // this boot only; withdrawn at the end).
@@ -546,6 +576,7 @@ pub fn boot_selftest() {
         crate::kprintln!("[WARN] package launch: could not stage the self-test candidate in the VFS.");
         withdraw_selftest_root(pub_key);
         lifecycle::restore_registry_image(previous_image.as_deref(), "launch");
+        lifecycle::restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
         return;
     }
     if lifecycle::install_package_candidate(&manager, SELFTEST_PKG, true).is_err() {
@@ -554,6 +585,7 @@ pub fn boot_selftest() {
         );
         withdraw_selftest_root(pub_key);
         lifecycle::restore_registry_image(previous_image.as_deref(), "launch");
+        lifecycle::restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
         let mut cleanup = CapabilityTable::new();
         cleanup.mint(CapabilityType::FileSystemWrite, Rights::WRITE, None);
         let _ = crate::vfs::GLOBAL_VFS.lock().unlink(&candidate_path, &cleanup);
@@ -596,6 +628,7 @@ pub fn boot_selftest() {
             );
             withdraw_selftest_root(pub_key);
             lifecycle::restore_registry_image(previous_image.as_deref(), "launch");
+            lifecycle::restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
             cleanup_candidate(&candidate_path);
             return;
         }
@@ -604,6 +637,7 @@ pub fn boot_selftest() {
         crate::kprintln!("[WARN] package launch: the launch path regressed — the spawn returned no task id.");
         withdraw_selftest_root(pub_key);
         lifecycle::restore_registry_image(previous_image.as_deref(), "launch");
+        lifecycle::restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
         cleanup_candidate(&candidate_path);
         return;
     }
@@ -773,6 +807,11 @@ pub fn boot_selftest() {
         "[OK] package launch: the self-test trust root is withdrawn for the rest of this boot (RAM-only; a reboot withdraws it regardless)."
     );
     lifecycle::restore_registry_image(previous_image.as_deref(), "launch");
+    // Leave the trust state exactly as this boot found it: the pre-test images
+    // replace anything this self-test's grant/withdrawal pair left in the
+    // store, in memory and on the journal, so no later owner trust verb (which
+    // commits the WHOLE in-memory store) can carry the fixed test seed.
+    lifecycle::restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
     // WHY no blob-store restore line: the install/uninstall pair round-trips
     // the store's content (the self-test payload is put, then removed), so the
     // in-memory store and the newest kind-5 image agree with the state this
@@ -780,6 +819,9 @@ pub fn boot_selftest() {
     cleanup_candidate(&candidate_path);
     crate::kprintln!(
         "[OK] package launch: the pre-self-test registry image is restored; the launch self-test leaves no durable trace on the device."
+    );
+    crate::kprintln!(
+        "[OK] package launch: the pre-self-test trust and CRL images are restored; the launch self-test leaves no durable trust trace on the device."
     );
 }
 

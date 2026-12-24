@@ -92,6 +92,7 @@ REQUIRED_SIGNALS = [
     "[OK] package launch: relaunch of the uninstalled id is refused (file_not_found)",
     "[OK] package launch: the self-test trust root is withdrawn for the rest of this boot",
     "[OK] package launch: the pre-self-test registry image is restored; the launch self-test leaves no durable trace on the device.",
+    "[OK] package launch: the pre-self-test trust and CRL images are restored; the launch self-test leaves no durable trust trace on the device.",
     "[TEST] AArch64 Architectural Timer:",
     "[TEST] GICv3 Robustness: Bounds enforcement, truncated window rejection, and SPI routing validation VERIFIED.",
     "[TEST] AArch64 Sovereign TRNG: Generated 32 random bytes from firmware-seeded pool VERIFIED.",
