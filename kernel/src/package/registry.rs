@@ -1570,7 +1570,7 @@ impl PackageRegistry {
         }
         for id in &demoted {
             crate::serial_println!(
-                "[PACKAGE] Reconciled a staged NativeRapp record for '{}': the store holds no payload that binds to it; demoted to RolledBack. Activate or re-install to restore.",
+                "[PACKAGE] Reconciled a staged NativeRapp record for '{}': the store holds no payload that binds to it; demoted to RolledBack. Re-stage or re-install to restore.",
                 id
             );
         }
@@ -3730,6 +3730,182 @@ mod tests {
         assert_eq!(entry.version, (2, 0, 0), "the demoted candidate keeps its version and floor");
         let stored = store.get(id).expect("the stale container stays in the store for the reinstall");
         assert!(stored.read_all_verified().is_ok(), "the stored payload is left intact");
+    }
+
+    /// The pending path is idempotent and does not bump the generation: a second
+    /// run over a binding record changes nothing, mirroring the APK idempotency
+    /// test for the RAPP pass.
+    #[test]
+    fn staged_rapp_reconcile_is_idempotent_and_keeps_generation() {
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x46u8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+        let id = "com.example.rapp_idempotent";
+        let payload = b"\x7fELF_IDEMPOTENT_PAYLOAD";
+        let (container, publisher) = crate::package::rapp::signed_test_container(id, (1, 0, 0), payload, 0x5C);
+        let _trusted = TrustedKeyGuard::new(publisher, "rapp_idempotent");
+        let manifest = crate::package::parse_rapp(&container).expect("container parses");
+        registry.insert_rapp_record_for_test(id, (1, 0, 0), PackageState::Staged, manifest.payload_digest, manifest.publisher_key);
+        registry.record_version_floor(id, (1, 0, 0));
+        let mut store = crate::package::store::PackageBlobStore::new();
+        store.insert_for_test(id, (1, 0, 0), &container);
+        let generation_before = {
+            registry
+                .entries()
+                .iter()
+                .find(|e| e.package_id == id)
+                .expect("record present")
+                .generation
+        };
+
+        registry.reconcile_staged_native_rapp_records(&store);
+        registry.reconcile_staged_native_rapp_records(&store);
+
+        let entry = registry.entries().iter().find(|e| e.package_id == id).expect("record present");
+        assert!(matches!(entry.state, PackageState::Staged), "a binding record stays pending across repeated reconciles");
+        assert_eq!(entry.generation, generation_before, "reconciliation does not bump the generation");
+        assert_eq!(registry.floor_version(id), Some((1, 0, 0)), "the floor is intact");
+        assert!(!registry.launch_allowed(id, (1, 0, 0)), "still not launchable while pending");
+    }
+
+    /// A store blob that is well-formed and trusted but signed by a DIFFERENT
+    /// publisher than the record binds to the same id/version/payload is still
+    /// rejected: the publisher conjunct is isolated (digest and version match,
+    /// only the publisher differs).
+    #[test]
+    fn staged_rapp_publisher_mismatch_is_demoted() {
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x47u8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+        let id = "com.example.rapp_publisher_mismatch";
+        let payload = b"\x7fELF_SAME_PAYLOAD_DIFFERENT_SIGNER";
+        // Record signed by publisher P (seed 0x5D)...
+        let (record_container, publisher_p) = crate::package::rapp::signed_test_container(id, (1, 0, 0), payload, 0x5D);
+        // ...while the store holds the same id/version/payload signed by publisher
+        // Q (seed 0x5E): same digest, different signer.
+        let (store_container, publisher_q) = crate::package::rapp::signed_test_container(id, (1, 0, 0), payload, 0x5E);
+        // Grant both before parsing the record container (parse_rapp requires the
+        // publisher to be trusted at parse time).
+        let _trusted_p = TrustedKeyGuard::new(publisher_p, "rapp_publisher_p");
+        let _trusted_q = TrustedKeyGuard::new(publisher_q, "rapp_publisher_q");
+        let record_manifest = crate::package::parse_rapp(&record_container).expect("record container parses");
+        registry.insert_rapp_record_for_test(
+            id,
+            (1, 0, 0),
+            PackageState::Staged,
+            record_manifest.payload_digest,
+            record_manifest.publisher_key,
+        );
+        let mut store = crate::package::store::PackageBlobStore::new();
+        store.insert_for_test(id, (1, 0, 0), &store_container);
+
+        registry.reconcile_staged_native_rapp_records(&store);
+
+        let entry = registry.entries().iter().find(|e| e.package_id == id).expect("record present");
+        assert!(matches!(entry.state, PackageState::RolledBack), "a blob from a different publisher does not bind and is demoted");
+    }
+
+    /// A digest mismatch at the SAME version is isolated: the record and the
+    /// stored container share id, version and publisher, so only the payload
+    /// digest differs and that alone drives the demotion.
+    #[test]
+    fn staged_rapp_digest_mismatch_at_equal_version_is_demoted() {
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x48u8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+        let id = "com.example.rapp_digest_equal_version";
+        let publisher_seed = 0x5F;
+        // Record holds payload A, store holds payload B, both version 2.0.0 and
+        // the same publisher, so the only difference is the payload digest.
+        let (record_container, publisher) = crate::package::rapp::signed_test_container(id, (2, 0, 0), b"\x7fELF_PAYLOAD_A", publisher_seed);
+        let _trusted = TrustedKeyGuard::new(publisher, "rapp_digest_equal_version");
+        let record_manifest = crate::package::parse_rapp(&record_container).expect("record container parses");
+        registry.insert_rapp_record_for_test(
+            id,
+            (2, 0, 0),
+            PackageState::Staged,
+            record_manifest.payload_digest,
+            record_manifest.publisher_key,
+        );
+        let (store_container, _) = crate::package::rapp::signed_test_container(id, (2, 0, 0), b"\x7fELF_PAYLOAD_B", publisher_seed);
+        let mut store = crate::package::store::PackageBlobStore::new();
+        store.insert_for_test(id, (2, 0, 0), &store_container);
+
+        registry.reconcile_staged_native_rapp_records(&store);
+
+        let entry = registry.entries().iter().find(|e| e.package_id == id).expect("record present");
+        assert!(matches!(entry.state, PackageState::RolledBack), "a digest mismatch at equal version is demoted");
+    }
+
+    /// A stored blob that is readable but not a parseable RAPP container is
+    /// unbound and demoted; no trust is required because parsing fails first.
+    #[test]
+    fn staged_rapp_unparseable_blob_is_demoted() {
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x49u8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+        let id = "com.example.rapp_unparseable";
+        registry.insert_rapp_record_for_test(id, (1, 0, 0), PackageState::Staged, crate::crypto::Sha256::digest(b"record-payload"), [0xEEu8; 32]);
+        let mut store = crate::package::store::PackageBlobStore::new();
+        store.insert_for_test(id, (1, 0, 0), b"this is not a rapp container");
+
+        registry.reconcile_staged_native_rapp_records(&store);
+
+        let entry = registry.entries().iter().find(|e| e.package_id == id).expect("record present");
+        assert!(matches!(entry.state, PackageState::RolledBack), "an unparseable stored blob is demoted");
+    }
+
+    /// The new pass is Staged-only: an Active NativeRapp record is left exactly
+    /// as it is, pinning the intentional scope that complements the APK-pass
+    /// test (which likewise leaves Active RAPPs alone).
+    #[test]
+    fn active_rapp_is_untouched_by_staged_pass() {
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x4Au8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+        let id = "com.example.rapp_active_untouched";
+        registry.insert_rapp_record_for_test(id, (1, 0, 0), PackageState::Active, crate::crypto::Sha256::digest(b"active-payload"), [0xEDu8; 32]);
+        let store = crate::package::store::PackageBlobStore::new();
+
+        registry.reconcile_staged_native_rapp_records(&store);
+
+        let entry = registry.entries().iter().find(|e| e.package_id == id).expect("record present");
+        assert!(matches!(entry.state, PackageState::Active), "the Staged-only pass never demotes an Active record");
+    }
+
+    /// The demotion is durable: after demoting a Staged ghost, encoding the
+    /// registry and restoring it into a fresh registry (the boot restore
+    /// mechanism) still shows the record RolledBack and unlaunchable. This is
+    /// the persistence half of the boot-recovery guarantee that the in-memory
+    /// demotion tests do not cover.
+    #[test]
+    fn demoted_staged_rapp_survives_restore_round_trip() {
+        let journal = alloc::sync::Arc::new(Mutex::new(TestRegistryJournal::new([0x4Bu8; 32])));
+        let mut registry = registry_with_journal(&journal);
+        registry.seed();
+        let id = "com.example.rapp_durable_ghost";
+        registry.insert_rapp_record_for_test(id, (1, 0, 0), PackageState::Staged, crate::crypto::Sha256::digest(b"durable-payload"), [0xECu8; 32]);
+        registry.record_version_floor(id, (1, 0, 0));
+        let store = crate::package::store::PackageBlobStore::new();
+
+        registry.reconcile_staged_native_rapp_records(&store);
+        assert!(
+            matches!(
+                registry.entries().iter().find(|e| e.package_id == id).expect("record present").state,
+                PackageState::RolledBack
+            ),
+            "precondition: the ghost is demoted before the round-trip"
+        );
+
+        let mut buf = [0u8; 8192];
+        let len = registry.encode(&mut buf).expect("registry encodes");
+        let mut restored = PackageRegistry::new();
+        assert!(restored.restore_from_image(&buf[..len]), "the encoded registry restores");
+
+        let entry = restored.entries().iter().find(|e| e.package_id == id).expect("record present after restore");
+        assert!(matches!(entry.state, PackageState::RolledBack), "the demotion survives the restore round-trip");
+        assert_eq!(entry.version, (1, 0, 0), "the demoted record keeps its version across restore");
+        assert!(!restored.launch_allowed(id, (1, 0, 0)), "the restored demoted record is not launchable");
     }
 
     /// A corrupted image whose previous-active tag is the final byte must be
