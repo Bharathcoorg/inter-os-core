@@ -12,6 +12,11 @@ pub mod registry;
 pub mod store;
 pub mod dependency;
 pub mod transaction;
+/// The debug-control-plane-only fault seam for the install transaction.
+/// Compiled out of every production image: without the feature the module --
+/// and the halt point the journey pins -- does not exist in the binary.
+#[cfg(feature = "debug-control-plane")]
+pub mod fault;
 
 use alloc::vec;
 use alloc::vec::Vec;

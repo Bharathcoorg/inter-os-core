@@ -1326,6 +1326,105 @@ fn handle_rapp_command(s: &str) -> bool {
         return true;
     }
 
+    // WHY these two verbs exist, and WHY they are gated exactly like
+    // RAPP_STAGE*: they are the fault-injection half of the install
+    // transaction's test surface. `RAPP_FAULT_SEAM` arms the debug-only halt
+    // point that `commit_verified_rapp_install` (the syscall-27 transaction)
+    // checks between its stage commit and its payload put, and
+    // `RAPP_FAULT_INSTALL` drives that same transaction over a console
+    // transfer, so tests/verify_staged_rapp_crash_window.py can land a
+    // simulated power loss in the documented crash window deterministically
+    // instead of racing a real install against a kill. The seam flag is RAM
+    // only, the halt is not a panic (no panic marker, no panic policy), and
+    // production images refuse both verbs by name -- the fault module itself
+    // is compiled out there.
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("RAPP_FAULT_SEAM") {
+        let Some(mode) = parts.next() else {
+            serial_println!("[RAPP_FAULT] REJECT missing mode (arm|disarm|status)");
+            return true;
+        };
+        if mode.eq_ignore_ascii_case("arm") {
+            crate::package::fault::set_install_stage_fault_seam(true);
+            serial_println!("[RAPP_FAULT] SEAM ARMED: the next stage-first install halts after its stage commit, before the payload put");
+        } else if mode.eq_ignore_ascii_case("disarm") {
+            crate::package::fault::set_install_stage_fault_seam(false);
+            serial_println!("[RAPP_FAULT] SEAM DISARMED");
+        } else if mode.eq_ignore_ascii_case("status") {
+            serial_println!(
+                "[RAPP_FAULT] SEAM {}",
+                if crate::package::fault::install_stage_fault_seam_armed() { "ARMED" } else { "DISARMED" }
+            );
+        } else {
+            serial_println!("[RAPP_FAULT] REJECT unknown mode '{}'", mode);
+        }
+        return true;
+    }
+
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("RAPP_FAULT_SEAM") {
+        serial_println!("[RAPP_FAULT] REJECT production fault seam requires the debug-control-plane feature");
+        return true;
+    }
+
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("RAPP_FAULT_INSTALL") {
+        let mut transfer = RAPP_TRANSFER.lock();
+        let Some(state) = transfer.take() else {
+            serial_println!("[RAPP_FAULT] REJECT no transfer");
+            return true;
+        };
+        if state.received.iter().any(|v| !*v) {
+            serial_println!("[RAPP_FAULT] REJECT incomplete transfer");
+            return true;
+        }
+        // WHY the same chain as the install path, in the install path's order:
+        // a fault-injection install must not admit a package the syscall-27
+        // path would refuse, or the journey would pin a window the real path
+        // never has. Signature, digest, publisher trust, revocation, the
+        // identifier the host named, the platform-publisher gate, the device
+        // architecture, and the empty-payload rule are the RAPP_COMMIT chain
+        // verbatim, with [RAPP_FAULT] reply markers.
+        let verified = match crate::package::parse_rapp(&state.bytes) {
+            Ok(manifest) if manifest.package_id == state.package_id => manifest,
+            Ok(_) => { serial_println!("[RAPP_FAULT] REJECT package id mismatch"); return true; }
+            Err(err) => { serial_println!("[RAPP_FAULT] REJECT verification failed: {:?}", err); return true; }
+        };
+        if crate::syscall::authorize_manifest_for_install(&verified).is_err() {
+            serial_println!("[RAPP_FAULT] REJECT manifest requires a platform publisher");
+            return true;
+        }
+        if !crate::package::rapp::arch_matches_device(verified.arch) {
+            serial_println!("[RAPP_FAULT] REJECT architecture does not match this kernel");
+            return true;
+        }
+        if verified.payload_len == 0 {
+            serial_println!("[RAPP_FAULT] REJECT empty payload");
+            return true;
+        }
+        let pkg_id = state.package_id.clone();
+        let version = verified.version;
+        drop(transfer);
+        // The transaction is the syscall-27 transaction: stage first, then
+        // payload put, then activate, with the same rollback on a failed step.
+        // With the seam armed this call does not return -- the guest halts
+        // between the stage commit and the put.
+        match crate::syscall::commit_verified_rapp_install(&verified, &state.bytes) {
+            Ok(()) => serial_println!(
+                "[RAPP_FAULT] INSTALL COMMITTED id={} version={}.{}.{}",
+                pkg_id, version.0, version.1, version.2
+            ),
+            Err(err) => serial_println!("[RAPP_FAULT] INSTALL FAILED id={} error={:?}", pkg_id, err),
+        }
+        return true;
+    }
+
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("RAPP_FAULT_INSTALL") {
+        serial_println!("[RAPP_FAULT] REJECT production fault install requires the debug-control-plane feature");
+        return true;
+    }
+
     // WHY these verbs are gated like RAPP_STAGE*: the candidate staging
     // pipeline is an unauthenticated COM1 supply path. An APK_STAGE_BEGIN
     // allocates one of eight candidate sessions, and an unclaimed session

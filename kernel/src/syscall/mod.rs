@@ -5401,9 +5401,36 @@ pub fn sys_package_install(_cap_slot: usize, pkg_id: &str, user_consent: bool) -
         }
     }
 
-    // Stage the registry first. If payload persistence or activation fails, the
-    // registry transaction is rolled back and no partially installed package is
-    // left launchable.
+    commit_verified_rapp_install(&verified, &rapp)?;
+
+    serial_println!(
+        "[PACKAGE] Task {} installed verified package '{}' version {}.{}.{}",
+        task_id.0,
+        pkg_id,
+        verified.version.0,
+        verified.version.1,
+        verified.version.2
+    );
+    Ok(())
+}
+
+/// The durable stage -> put -> activate transaction of a verified install.
+///
+/// WHY this is one function instead of inline syscall code: the app-driven
+/// install (syscall 27) and the debug-control-plane fault-injection install
+/// (`RAPP_FAULT_INSTALL`, tests/verify_staged_rapp_crash_window.py) must
+/// commit through exactly the same transaction -- the same stage-first order
+/// (the Staged registry record on journal kind 1 before the payload on kind
+/// 5, then activation), the same rollback of both halves on a failed step --
+/// so the crash window the fault seam pins is the window the real install
+/// path has, not a replica of it. A replica could drift from the syscall and
+/// turn the journey's recovery proof into a proof about the replica.
+///
+/// Stage the registry first. If payload persistence or activation fails, the
+/// registry transaction is rolled back and no partially installed package is
+/// left launchable.
+pub fn commit_verified_rapp_install(verified: &RappManifest, rapp: &[u8]) -> Result<(), SyscallResult> {
+    let pkg_id = verified.package_id.as_str();
     let previous_registry_entry = {
         let registry = crate::package::PACKAGE_REGISTRY.lock();
         registry.entries().iter().find(|entry| entry.package_id == pkg_id).cloned()
@@ -5411,9 +5438,17 @@ pub fn sys_package_install(_cap_slot: usize, pkg_id: &str, user_consent: bool) -
     {
         let mut registry = crate::package::PACKAGE_REGISTRY.lock();
         registry
-            .stage_verified(&verified)
+            .stage_verified(verified)
             .map_err(|_| SyscallResult::DeviceError)?;
     }
+
+    // WHY the seam sits exactly here: the Staged record is committed (journal
+    // kind 1) and the payload put (journal kind 5) has not started -- the
+    // documented crash window. With the seam armed (debug builds only) the
+    // guest halts here; disarmed, as it is on every real install and after
+    // every reboot, this is a no-op and the transaction continues.
+    #[cfg(feature = "debug-control-plane")]
+    crate::package::fault::maybe_halt_after_stage_commit(pkg_id);
 
     let previous_blob = {
         let store = crate::package::PACKAGE_BLOB_STORE.lock();
@@ -5422,7 +5457,7 @@ pub fn sys_package_install(_cap_slot: usize, pkg_id: &str, user_consent: bool) -
 
     let blob_result = crate::package::PACKAGE_BLOB_STORE
         .lock()
-        .put(pkg_id, verified.version, &rapp);
+        .put(pkg_id, verified.version, rapp);
 
     if blob_result.is_err() {
         let _ = crate::package::PACKAGE_REGISTRY.lock().rollback_install(pkg_id, previous_registry_entry.clone());
@@ -5448,14 +5483,6 @@ pub fn sys_package_install(_cap_slot: usize, pkg_id: &str, user_consent: bool) -
         return Err(SyscallResult::DeviceError);
     }
 
-    serial_println!(
-        "[PACKAGE] Task {} installed verified package '{}' version {}.{}.{}",
-        task_id.0,
-        pkg_id,
-        verified.version.0,
-        verified.version.1,
-        verified.version.2
-    );
     // WHY the handlers are registered here and not at launch: the declaration
     // is part of the signed manifest, so it is part of what the package is the
     // moment the package is installed. A package that declares a media type
