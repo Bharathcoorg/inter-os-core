@@ -1174,6 +1174,16 @@ fn handle_rapp_command(s: &str) -> bool {
             serial_println!("[RAPP_STAGE] REJECT architecture does not match this kernel");
             return true;
         }
+        // WHY the empty-payload check lives here too: staging must not accept an
+        // artifact the install path refuses. A zero-length payload is not a
+        // launchable package; accepting it at staging would leave an inert blob
+        // that staging reports as fine while the install gate would still
+        // refuse, so staging refuses it by the same rule the legacy commit and
+        // the syscall use.
+        if verified.payload_len == 0 {
+            serial_println!("[RAPP_STAGE] REJECT empty payload");
+            return true;
+        }
         let staged = {
             let mut vfs = crate::fs::VFS.lock();
             vfs.install_package_blob(&verified.package_id, &state.bytes)
