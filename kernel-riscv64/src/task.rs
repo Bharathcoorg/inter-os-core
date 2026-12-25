@@ -15,7 +15,25 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use spin::Mutex;
 
-pub const STACK_SIZE: usize = 16384; // 16 KiB per kernel task stack
+/// Per-task kernel stack size, in bytes.
+///
+/// WHY 64 KiB and not the original 16 KiB: a spawned task's traps AND its
+/// syscall work run on this one heap-allocated block (its `RiscvContext` sp is
+/// the block top). The package-install transaction driven from a console poll
+/// (SYS_EVENT_POLL / SYS_TOUCH_POLL -> `service_serial_commands` ->
+/// `install_package_candidate`: trap frame, syscall dispatch, container parse,
+/// Ed25519 verify, registry stage, journal commit, println formatting) does not
+/// fit a 16 KiB budget. The overflow ran past the block into the adjacent heap
+/// -- whose neighbours include live `TaskControlBlock` slots -- and the next
+/// cooperative switch restored a corrupted `RiscvContext` (garbage `ra`/`sp`/
+/// s-registers) and returned into it: an S-mode instruction page fault at a
+/// garbage address, the kernel panic, and the SBI shutdown that takes QEMU
+/// down with it. 64 KiB is the budget the 64 KiB boot stack already proves for
+/// the same chain (the boot self-tests run it there every boot); the shared
+/// trap stack in `trap.rs` (`TRAP_KERNEL_STACK_SIZE`) carries the same budget
+/// for the boot-task path. Worst case 256 tasks x 64 KiB = 16 MiB of the
+/// 64 MiB heap, and the spawn/reap churn reuses the blocks.
+pub const STACK_SIZE: usize = 65536; // 64 KiB per kernel task stack
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskId(pub usize);

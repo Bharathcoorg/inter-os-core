@@ -19,13 +19,37 @@ pub struct TrapFrame {
     pub stval: usize,
 }
 
+/// Size of the shared trap kernel stack. Named so [`kernel_stack_top`] and
+/// the array cannot drift apart.
+///
+/// WHY 64 KiB and not the original 16 KiB: boot-spawned tasks (PID1 and the
+/// boot-time services) trap onto this one stack -- entry into U-mode arms
+/// `sscratch` with this top -- and the console's package-install verbs run the
+/// full install transaction in whatever polling task's syscall context picks
+/// the line up: parse, classical Ed25519 verify, registry stage, journal
+/// commit, blob put. That chain does not fit a 16 KiB budget: with the old
+/// size, a console install on a first boot deterministically killed the guest
+/// seconds later (an S-mode instruction page fault at a garbage address,
+/// scause 12 with sepc == stval == the garbage, then the kernel panic and the
+/// SBI shutdown that exits QEMU), and raising this stack to 64 KiB removed
+/// that death. The objects directly below this stack's base in .bss are
+/// `KERNEL_SAVED_CTX` (a saved `ra`/`sp`) and the PLIC `IRQ_HANDLERS` table,
+/// so an overflow here lands on saved control data; the same overflow on a
+/// spawned task's per-task stack lands on adjacent heap instead and was
+/// caught red-handed corrupting a live `RiscvContext` slot (see
+/// `task::STACK_SIZE`, which carries the same budget for the same reason).
+/// The boot self-test runs the SAME transaction chain on the 64 KiB boot
+/// stack every boot without incident, so this stack now carries the same
+/// budget as the proven boot stack. The .bss growth is 48 KiB out of 1 GiB.
+const TRAP_KERNEL_STACK_SIZE: usize = 65536;
+
 // Global kernel stack for trap handling if task stack is unavailable.
 // Must be word-aligned: fat pointers formed on this stack (e.g. the `&[fmt::rt::Argument]`
 // slice a `println!` builds in a trap handler) must never be odd, or `core::fmt`'s
 // tagged-pointer encoding reads the pointer as a literal length and floods the console.
 #[repr(C, align(16))]
-struct TrapKernelStack([u8; 16384]);
-static mut TRAP_KERNEL_STACK: TrapKernelStack = TrapKernelStack([0; 16384]);
+struct TrapKernelStack([u8; TRAP_KERNEL_STACK_SIZE]);
+static mut TRAP_KERNEL_STACK: TrapKernelStack = TrapKernelStack([0; TRAP_KERNEL_STACK_SIZE]);
 
 /// Initializes RISC-V trap vectors by setting `stvec` and clearing `sscratch`.
 /// `sscratch == 0` indicates S-mode execution; non-zero holds the active U-mode task kernel stack.
@@ -470,7 +494,7 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame) {
 
 /// Returns the top address of the primordial kernel trap stack.
 pub fn kernel_stack_top() -> usize {
-    (&raw const TRAP_KERNEL_STACK) as usize + 16384
+    (&raw const TRAP_KERNEL_STACK) as usize + TRAP_KERNEL_STACK_SIZE
 }
 
 /// Drops CPU privilege from S-mode to U-mode with user arguments in a0 and a1.

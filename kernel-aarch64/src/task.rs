@@ -16,7 +16,34 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-pub const STACK_SIZE: usize = 16384; // 16 KiB per kernel task stack
+/// Per-task kernel stack size, in bytes.
+///
+/// WHY 64 KiB and not the original 16 KiB: on this architecture every trap
+/// runs on the CURRENT stack -- the exception vectors' `save_all_regs` pushes
+/// the 800-byte `ExceptionFrame` onto whatever SP was interrupted (there is no
+/// dedicated trap stack; the boot stack in `linker.ld` is already 64 KiB) --
+/// and a spawned task's syscalls execute on this one heap-allocated block (its
+/// `ArmContext` sp is the block top). `sys_dispatch` calls
+/// `input_queue::poll_all_input` -> `service_serial_commands` for EVERY
+/// syscall, so a console RAPP verb (trust, fault-seam, fault-install,
+/// package list) can be picked up by whichever EL0 task's polling syscall is
+/// running when the line arrives, and the full install transaction (container
+/// parse, Ed25519 verify, registry stage, journal commit, println formatting)
+/// then executes on that task's 16 KiB budget -- as does syscall 27
+/// (`SYS_PACKAGE_INSTALL`), which calls `install_package_candidate` directly.
+/// That chain does not fit 16 KiB. The overflow ran past the block into the
+/// adjacent heap -- whose neighbours include live `TaskControlBlock` slots and
+/// neighbouring task stacks (e.g. the `ui_compositor` daemon) -- and the next
+/// `switch_context` restored a corrupted `ArmContext` (garbage `lr`/`sp`) and
+/// returned into it: an EL1 instruction abort at a wild address (EC=0x21,
+/// ELR == FAR == the garbage), the kernel panic. A shallow SP at abort time
+/// does NOT rule this out: the corruption happened EARLIER, on the overflowed
+/// stack, and only the next context switch surfaces it. 64 KiB is the budget
+/// the 64 KiB boot stack already proves for the same chain (the boot
+/// self-tests run `install_package_candidate` there every boot). Worst case
+/// 256 tasks x 64 KiB = 16 MiB of the 64 MiB heap, and the spawn/reap churn
+/// reuses the blocks.
+pub const STACK_SIZE: usize = 65536; // 64 KiB per kernel task stack
 pub const MAX_CPUS: usize = 8;
 pub const DEFAULT_TIME_SLICE: u8 = 4;
 
