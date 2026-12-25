@@ -43,6 +43,12 @@ pub mod lifecycle;
 // signer and digest, real AArch64 ELF load, task named after the package id so
 // the lifecycle's live-task uninstall check binds — plus its boot self-test.
 pub mod launch;
+// The test-only fault seam (debug-control-plane): a deterministic halt point
+// inside the install transaction's stage -> put window. Compiled out of
+// production, where the install keeps its real ordering and the console has no
+// verb that can pin a crash.
+#[cfg(feature = "debug-control-plane")]
+pub mod fault;
 
 use interos_kernel_core::package::store::{
     install_package_store_backend, package_store_backend, PackageStoreBackend, PackageStoreError,

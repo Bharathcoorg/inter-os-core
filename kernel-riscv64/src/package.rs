@@ -59,6 +59,11 @@ pub mod lifecycle;
 // ELF load and a parent-bound spawn named exactly the package id (the name
 // binds the lifecycle's uninstall live-task check).
 pub mod launch;
+// The debug-control-plane-only fault seam for the install transaction.
+// Compiled out of every production image: without the feature the module --
+// and the halt point the journey pins -- does not exist in the binary.
+#[cfg(feature = "debug-control-plane")]
+pub mod fault;
 
 use interos_kernel_core::package::store::{
     install_package_store_backend, package_store_backend, PackageStoreBackend, PackageStoreError,

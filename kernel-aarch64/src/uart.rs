@@ -27,6 +27,11 @@ pub const PL011_ICR: usize = 0x44;
 
 pub const PL011_FR_TXFF: u32 = 1 << 5;
 pub const PL011_FR_RXFE: u32 = 1 << 4;
+/// Frame Status bit 7: the transmit FIFO is empty. The drain-after-print
+/// idiom in the debug fault seam (kernel-aarch64/src/package/fault.rs) polls
+/// this bit. It is NOT TXFF (bit 5), which means "the transmit holding
+/// register is full" -- the opposite readiness condition.
+pub const PL011_FR_TXFE: u32 = 1 << 7;
 
 pub const PL011_LCR_H_FEN: u32 = 1 << 4;
 pub const PL011_LCR_H_WLEN_8: u32 = 3 << 5;

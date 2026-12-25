@@ -342,6 +342,35 @@ fn process_line(line: &[u8]) {
         handle_rapp_trust(parts);
     } else if verb.eq_ignore_ascii_case("PUBLISHER_REVOKE") {
         handle_publisher_revoke(parts);
+    } else if verb.eq_ignore_ascii_case("RAPP_BEGIN") {
+        #[cfg(not(feature = "debug-control-plane"))]
+        crate::kprintln!(
+            "[RAPP_HOST] REJECT production package upload requires the debug-control-plane feature"
+        );
+        #[cfg(feature = "debug-control-plane")]
+        handle_rapp_begin(parts);
+    } else if verb.eq_ignore_ascii_case("RAPP_CHUNK") {
+        #[cfg(not(feature = "debug-control-plane"))]
+        crate::kprintln!(
+            "[RAPP_HOST] REJECT production chunk upload requires the debug-control-plane feature"
+        );
+        #[cfg(feature = "debug-control-plane")]
+        handle_rapp_chunk(parts);
+    } else if verb.eq_ignore_ascii_case("RAPP_COMMIT") {
+        #[cfg(not(feature = "debug-control-plane"))]
+        crate::kprintln!(
+            "[RAPP_HOST] REJECT legacy commit: production install control requires the debug-control-plane feature"
+        );
+        #[cfg(feature = "debug-control-plane")]
+        handle_rapp_commit(parts);
+    } else if verb.eq_ignore_ascii_case("RAPP_FAULT_SEAM") {
+        handle_rapp_fault_seam(parts);
+    } else if verb.eq_ignore_ascii_case("RAPP_FAULT_INSTALL") {
+        handle_rapp_fault_install(parts);
+    } else if verb.eq_ignore_ascii_case("RAPP_LAUNCH") {
+        handle_rapp_launch(parts);
+    } else if verb.eq_ignore_ascii_case("STUDIO_PKG_LIST") {
+        handle_studio_pkg_list();
     }
 }
 
@@ -478,9 +507,244 @@ fn handle_publisher_revoke<'a>(mut parts: impl Iterator<Item = &'a str>) {
     }
 }
 
-/// Decodes one hex nibble (the x86 console helper, same shape). Only the
-/// debug-control-plane trust verbs decode keys; production builds compile the
-/// helpers out with them.
+/// The debug-control-plane fault-seam verb: arm, disarm or report the
+/// stage-commit halt point.
+///
+/// WHY it exists: the same seam the x86 port has, so the aarch64 journey can
+/// land a simulated power loss in the documented stage -> put window
+/// deterministically instead of racing a real install against a kill. The flag
+/// is RAM-only; production images refuse the verb by name and do not carry the
+/// module at all.
+#[cfg_attr(not(feature = "debug-control-plane"), allow(unused_mut))]
+fn handle_rapp_fault_seam<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        let _ = parts;
+        crate::kprintln!(
+            "[RAPP_FAULT] REJECT production fault seam requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        let Some(mode) = parts.next() else {
+            crate::kprintln!("[RAPP_FAULT] REJECT missing mode (arm|disarm|status)");
+            return;
+        };
+        if mode.eq_ignore_ascii_case("arm") {
+            crate::package::fault::set_install_stage_fault_seam(true);
+            crate::kprintln!(
+                "[RAPP_FAULT] SEAM ARMED: the next stage-first install halts after its stage commit, before the payload put"
+            );
+        } else if mode.eq_ignore_ascii_case("disarm") {
+            crate::package::fault::set_install_stage_fault_seam(false);
+            crate::kprintln!("[RAPP_FAULT] SEAM DISARMED");
+        } else if mode.eq_ignore_ascii_case("status") {
+            crate::kprintln!(
+                "[RAPP_FAULT] SEAM {}",
+                if crate::package::fault::install_stage_fault_seam_armed() {
+                    "ARMED"
+                } else {
+                    "DISARMED"
+                }
+            );
+        } else {
+            crate::kprintln!("[RAPP_FAULT] REJECT unknown mode '{}'", mode);
+        }
+    }
+}
+
+/// The debug-control-plane fault-injection install.
+///
+/// WHY it exists: it drives the SAME transaction the syscall-27 arm uses on
+/// this architecture -- `install_package_candidate` -- through the console
+/// transfer, so the pinned window is the real one and not a replica. A
+/// fault-injection install must not admit a package the install path would
+/// refuse, or the journey would pin a window the real path never has: this
+/// verb runs the install's own verification (parser, trust store, arch gate)
+/// inside `install_package_candidate` and refuses with the same markers.
+///
+/// The candidate is first written into the in-RAM VFS at `/packages/<id>.rapp`
+/// (the same path the syscall reads), then the install runs against the real
+/// VFS bytes with a fabricated PackageInstall capability, the boot-self-test
+/// pattern. The seam inside the transaction does the halting.
+fn handle_rapp_fault_install<'a>(parts: impl Iterator<Item = &'a str>) {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        let _ = parts;
+        crate::kprintln!(
+            "[RAPP_FAULT] REJECT production fault install requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        let _ = parts;
+        // The same "no transfer / incomplete transfer" refusals as the x86
+        // verb and as a bare RAPP_COMMIT without a transfer.
+        {
+            let transfer = RAPP_TRANSFER.lock();
+            if transfer.is_none() {
+                crate::kprintln!("[RAPP_FAULT] REJECT no transfer");
+                return;
+            }
+            if let Some(state) = transfer.as_ref() {
+                if state.received.iter().any(|v| !*v) {
+                    drop(transfer);
+                    crate::kprintln!("[RAPP_FAULT] REJECT incomplete transfer");
+                    return;
+                }
+            }
+        }
+        // Take the buffer out so the install path owns it; the transaction
+        // re-verifies it, so this is only an ownership move.
+        let state = {
+            let mut transfer = RAPP_TRANSFER.lock();
+            transfer.take()
+        };
+        let Some(state) = state else {
+            crate::kprintln!("[RAPP_FAULT] REJECT no transfer");
+            return;
+        };
+        let pkg_id = state.package_id.clone();
+
+        // Write the candidate to the in-RAM VFS at the path the install reads.
+        // /packages is non-persistent, so the VFS never treats it as durable
+        // and never rejects it on persistence grounds; 60000 is inside the
+        // 64 KiB snapshot bound. The install re-verifies these exact bytes, so
+        // a transport that mangled a byte would be refused as a digest mismatch
+        // rather than silently accepted.
+        let path = alloc::format!("/packages/{}.rapp", pkg_id);
+        if crate::vfs::GLOBAL_VFS
+            .lock()
+            .create_file(&path, &state.bytes, false)
+            .is_err()
+        {
+            crate::kprintln!(
+                "[RAPP_FAULT] INSTALL FAILED id={} error=vfs_write_refused",
+                pkg_id
+            );
+            return;
+        }
+
+        // Fabricated PackageInstall capability: the boot self-test pattern in
+        // lifecycle.rs (~:736). The authority under test is the gate itself,
+        // and the console carries no CapHandle, so the fault verb grants the
+        // one capability the install requires, exactly as the self-test does.
+        let mut manager = crate::capability::CapabilityTable::new();
+        manager.mint(
+            crate::capability::CapabilityType::PackageInstall,
+            crate::capability::Rights::WRITE,
+            None,
+        );
+
+        let version = crate::package::rapp::parse_rapp(&state.bytes)
+            .ok()
+            .map(|manifest| manifest.version);
+        match crate::package::lifecycle::install_package_candidate(&manager, &pkg_id, true) {
+            Ok(()) => {
+                let (maj, min, pat) = version.unwrap_or((0, 0, 0));
+                crate::kprintln!(
+                    "[RAPP_FAULT] INSTALL COMMITTED id={} version={}.{}.{}",
+                    pkg_id,
+                    maj,
+                    min,
+                    pat
+                )
+            }
+            Err(err) => crate::kprintln!(
+                "[RAPP_FAULT] INSTALL FAILED id={} error={}",
+                pkg_id,
+                err.reason_token()
+            ),
+        }
+    }
+}
+
+/// The debug-control-plane launch verb.
+///
+/// WHY it exists: the journey's fail-closed assertion needs a launch attempt
+/// that goes through the real launch gate, so the console must reach
+/// `launch_registered_package` the same way the app path does. It is gated like
+/// the other fault verbs: the console carries no CapHandle, and production
+/// refuses it by name.
+#[cfg_attr(not(feature = "debug-control-plane"), allow(unused_mut))]
+fn handle_rapp_launch<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        let _ = parts;
+        crate::kprintln!(
+            "[RAPP_HOST] REJECT production launch verb requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        let Some(id) = parts.next() else {
+            crate::kprintln!("[RAPP_HOST] REJECT launch id missing");
+            return;
+        };
+        match crate::package::launch::launch_registered_package(id, 0) {
+            Ok(tid) => crate::kprintln!("[RAPP_HOST] LAUNCHED id={} task={}", id, tid),
+            Err(err) => crate::kprintln!(
+                "[RAPP_HOST] LAUNCH_FAILED id={} error={:?}",
+                id,
+                err
+            ),
+        }
+    }
+}
+
+/// The read-only studio listing: every registry entry as
+/// `[STUDIO_PKG] id=<id> version=<Maj.Min.Pat> state=<state>`, terminated by
+/// `[STUDIO_PKG] END`.
+///
+/// WHY ungated like x86: it is read-only and exposes no authority. WHY the
+/// tokens are x86-compatible: the journey (and its x86 sibling) parse
+/// `state=rolledback` with no hyphen, so this arch normalizes the registry's
+/// `rolled-back` spelling to `rolledback` rather than changing the shared
+/// parser. WHY it compiles warning-free in production: it needs no debug-only
+/// state and no capability, so it is plain code with no unused bindings.
+fn handle_studio_pkg_list() {
+    let registry = crate::package::registry::PACKAGE_REGISTRY.lock();
+    for entry in registry.entries().iter() {
+        let state = match entry.state {
+            crate::package::registry::PackageState::RolledBack => "rolledback",
+            other => other.as_str(),
+        };
+        crate::kprintln!(
+            "[STUDIO_PKG] id={} version={}.{}.{} state={}",
+            entry.package_id,
+            entry.version.0,
+            entry.version.1,
+            entry.version.2,
+            state
+        );
+    }
+    drop(registry);
+    crate::kprintln!("[STUDIO_PKG] END");
+}
+
+/// A package arriving over more console lines than one line can hold.
+///
+/// WHY the x86 shape is ported verbatim: the console is a queue, so the same
+/// chunk can arrive twice. Rewriting the same bytes at the same position is
+/// harmless, while an offset that trusted line order would slide the artifact
+/// and store a container that is neither the original nor anything
+/// recognisable. The bitmap (rather than a running offset) is what makes a
+/// retried chunk safe, and it is what `RAPP_FAULT_INSTALL` consumes to prove
+/// every byte arrived before it starts the install transaction.
+#[cfg(feature = "debug-control-plane")]
+struct RappTransfer {
+    package_id: alloc::string::String,
+    expected_len: usize,
+    bytes: alloc::vec::Vec<u8>,
+    received: alloc::vec::Vec<bool>,
+}
+
+#[cfg(feature = "debug-control-plane")]
+static RAPP_TRANSFER: Mutex<Option<RappTransfer>> = Mutex::new(None);
+
+/// Decodes one hex nibble (the x86 console helper, same shape). Needed by the
+/// RAPP chunk verbs and the trust verbs; production compiles the chunk verbs
+/// out with it, but the decoder itself is shared and stays.
 #[cfg(feature = "debug-control-plane")]
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
@@ -491,8 +755,167 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Decodes a 64-hex-digit publisher key into its 32 bytes (debug-control-plane
-/// only, with [`hex_nibble`]).
+/// Decodes a hex run into `out`, returning the number of bytes written.
+#[cfg(feature = "debug-control-plane")]
+fn decode_hex(hex: &str, out: &mut [u8]) -> Option<usize> {
+    let raw = hex.as_bytes();
+    if raw.len() % 2 != 0 || raw.len() / 2 > out.len() {
+        return None;
+    }
+    let mut written = 0usize;
+    for i in 0..raw.len() / 2 {
+        let hi = hex_nibble(raw[i * 2])?;
+        let lo = hex_nibble(raw[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+        written += 1;
+    }
+    Some(written)
+}
+
+/// Starts a RAPP transfer: allocates the buffer and the receive bitmap.
+///
+/// WHY the same validation as x86: the id grammar, the 128-id ceiling and the
+/// `MAX_BLOB_SIZE` bound are the install path's own limits, so a transfer that
+/// admits more than the install would refuse would make the console promise
+/// something the device cannot act on.
+#[cfg(feature = "debug-control-plane")]
+fn handle_rapp_begin<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    let Some(id) = parts.next() else {
+        crate::kprintln!("[RAPP_HOST] REJECT package id missing");
+        return;
+    };
+    let Some(len) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {
+        crate::kprintln!("[RAPP_HOST] REJECT length missing");
+        return;
+    };
+    if id.is_empty()
+        || id.len() > 128
+        || len == 0
+        || len > interos_kernel_core::package::store::MAX_BLOB_SIZE
+    {
+        crate::kprintln!("[RAPP_HOST] REJECT invalid package dimensions");
+        return;
+    }
+    *RAPP_TRANSFER.lock() = Some(RappTransfer {
+        package_id: alloc::string::String::from(id),
+        expected_len: len,
+        bytes: alloc::vec![0u8; len],
+        received: alloc::vec![false; len],
+    });
+    crate::kprintln!("[RAPP_HOST] READY package={} bytes={}", id, len);
+}
+
+/// Writes one hex chunk into the in-flight transfer at `offset`.
+///
+/// WHY the bitmap and not a running offset: the console is a queue, so the same
+/// chunk can arrive twice (a re-sent line whose ack scrolled past). Rewriting
+/// the same bytes at the same position is harmless, while an offset that
+/// trusted line order would slide the artifact.
+#[cfg(feature = "debug-control-plane")]
+fn handle_rapp_chunk<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    let Some(offset) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {
+        crate::kprintln!("[RAPP_HOST] REJECT chunk offset missing");
+        return;
+    };
+    let Some(hex) = parts.next() else {
+        crate::kprintln!("[RAPP_HOST] REJECT chunk hex missing");
+        return;
+    };
+    if hex.is_empty() || hex.len() > 48 || hex.len() % 2 != 0 {
+        crate::kprintln!("[RAPP_HOST] REJECT chunk");
+        return;
+    }
+    let mut transfer = RAPP_TRANSFER.lock();
+    let Some(state) = transfer.as_mut() else {
+        crate::kprintln!("[RAPP_HOST] REJECT no transfer");
+        return;
+    };
+    let chunk_len = hex.len() / 2;
+    if offset.checked_add(chunk_len).map(|end| end <= state.expected_len) != Some(true) {
+        crate::kprintln!("[RAPP_HOST] REJECT chunk bounds");
+        return;
+    }
+    let Some(written) = decode_hex(hex, &mut state.bytes[offset..offset + chunk_len]) else {
+        crate::kprintln!("[RAPP_HOST] REJECT hex");
+        return;
+    };
+    if written != chunk_len {
+        crate::kprintln!("[RAPP_HOST] REJECT hex");
+        return;
+    }
+    for i in offset..(offset + chunk_len) {
+        state.received[i] = true;
+    }
+    crate::kprintln!("[RAPP_HOST] CHUNK offset={} len={}", offset, chunk_len);
+}
+
+/// Commits the in-flight transfer through the install transaction.
+///
+/// WHY it exists: the journey's legacy_install path and the boot-2/3/4
+/// convergence installs all use the console commit, and it must produce the
+/// same INSTALLED marker the x86 commit does. This is the install path's own
+/// transaction (`install_package_candidate`) over the VFS candidate, so the
+/// commit cannot accept a package the install would refuse.
+#[cfg(feature = "debug-control-plane")]
+fn handle_rapp_commit<'a>(parts: impl Iterator<Item = &'a str>) {
+    {
+        let _ = parts;
+        let state = {
+            let mut transfer = RAPP_TRANSFER.lock();
+            transfer.take()
+        };
+        let Some(state) = state else {
+            crate::kprintln!("[RAPP_HOST] REJECT no transfer");
+            return;
+        };
+        if state.received.iter().any(|v| !*v) {
+            crate::kprintln!("[RAPP_HOST] REJECT incomplete transfer");
+            return;
+        }
+        let pkg_id = state.package_id.clone();
+        // The version the journey asserts on the INSTALLED marker, read from
+        // the exact bytes just transferred (the install re-verifies them, so
+        // this is the version the registry will record).
+        let version = crate::package::rapp::parse_rapp(&state.bytes)
+            .ok()
+            .map(|manifest| manifest.version);
+        let path = alloc::format!("/packages/{}.rapp", pkg_id);
+        if crate::vfs::GLOBAL_VFS
+            .lock()
+            .create_file(&path, &state.bytes, false)
+            .is_err()
+        {
+            crate::kprintln!("[RAPP_HOST] REJECT package namespace write failed");
+            return;
+        }
+        let mut manager = crate::capability::CapabilityTable::new();
+        manager.mint(
+            crate::capability::CapabilityType::PackageInstall,
+            crate::capability::Rights::WRITE,
+            None,
+        );
+        match crate::package::lifecycle::install_package_candidate(&manager, &pkg_id, true) {
+            Ok(()) => {
+                let (maj, min, pat) = version.unwrap_or((0, 0, 0));
+                crate::kprintln!(
+                    "[RAPP_HOST] INSTALLED id={} version={}.{}.{}",
+                    pkg_id,
+                    maj,
+                    min,
+                    pat
+                )
+            }
+            Err(_) => crate::kprintln!("[RAPP_HOST] REJECT registry activation failed"),
+        }
+    }
+}
+
+/// Decodes a 64-hex-digit publisher key into its 32 bytes.
+///
+/// WHY it stays debug-only: it is the trust verb's parser, and the trust verbs
+/// are compiled out of production; an ungated decoder would be an unused
+/// helper in the production build, so the whole trust-verb family is gated
+/// together.
 #[cfg(feature = "debug-control-plane")]
 fn parse_key_hex(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 {

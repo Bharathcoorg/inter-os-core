@@ -324,6 +324,14 @@ pub fn install_package_candidate(
             .map_err(map_registry_error)?;
     }
 
+    // Debug-control-plane fault seam: halt after the stage commit and before
+    // the payload put. No lock is held here (the registry guard was dropped
+    // above, the blob store is untouched and the stage record is durable),
+    // which is exactly the crash window the journey pins. Compiled out of
+    // every production image; see package/fault.rs.
+    #[cfg(feature = "debug-control-plane")]
+    crate::package::fault::maybe_halt_after_stage_commit(pkg_id);
+
     // 7. The blob put through the Step 2 backend (journal kind 5). The
     //    previous payload is snapshotted before the put so the rollback path
     //    is total for both the update and the fresh-install case.
