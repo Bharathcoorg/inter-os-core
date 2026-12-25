@@ -1030,6 +1030,11 @@ def _build_canonical_data_disk(args):
     return 0
 
 
+def _debug_control_plane_enabled():
+    """True when INTEROS_DEBUG_CONTROL_PLANE opts into the unauthenticated COM1 verbs."""
+    return os.environ.get("INTEROS_DEBUG_CONTROL_PLANE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def cmd_build(args):
     target_arg = getattr(args, "target", None) or getattr(args, "name", "all")
     target_lower = target_arg.lower().replace("-", "_")
@@ -1103,31 +1108,63 @@ def cmd_build(args):
             if not _build_arch_userspace("aarch64"):
                 return 1
             log(f"Building InterOS Kernel [{AARCH64_TARGET_TRIPLE}]...")
-            res = subprocess.run([
-                "cargo", "build", "--locked", "--manifest-path", "kernel-aarch64/Cargo.toml",
-                "--target", AARCH64_TARGET_TRIPLE
-            ], cwd=str(WORKSPACE_ROOT))
-            if res.returncode != 0:
-                log_error("aarch64 kernel build failed")
-                return res.returncode
-            # WHY the build does not stop at the ELF: only the flat arm64 Image
-            # can reach the device tree under QEMU's direct boot, so an ELF-only
-            # build leaves the aarch64 boot contract untestable. See the packing
-            # block above for the protocol detail that makes the ELF a dead end.
-            rc = _pack_aarch64_image()
-            if rc != 0:
-                return rc
+            if _debug_control_plane_enabled():
+                log_warn("DEBUG CONTROL PLANE ENABLED (INTEROS_DEBUG_CONTROL_PLANE=1) for aarch64 -- DEVELOPMENT ONLY, never ship or demo this image.")
+                env = dict(os.environ)
+                env["CARGO_TARGET_DIR"] = str(WORKSPACE_ROOT / "target" / "kernel-aarch64-debugcp")
+                res = subprocess.run([
+                    "cargo", "build", "--locked", "--manifest-path", "kernel-aarch64/Cargo.toml",
+                    "--target", AARCH64_TARGET_TRIPLE, "--features", "debug-control-plane"
+                ], cwd=str(WORKSPACE_ROOT), env=env)
+                if res.returncode != 0:
+                    log_error("aarch64 kernel build failed (debug control plane)")
+                    return res.returncode
+                elf = Path(env["CARGO_TARGET_DIR"]) / AARCH64_TARGET_TRIPLE / "debug" / "kernel-aarch64"
+                img = WORKSPACE_ROOT / "target" / "verify" / "e2e_acceptance" / "kernel-aarch64-debugcp.img"
+                log(f"Packing flat arm64 Image for QEMU direct boot from {elf.name}...")
+                if pack_aarch64_flat_image(elf, img) is None:
+                    log_error("aarch64 debug-cp image packing failed")
+                    return 1
+                log_success(f"AArch64 flat Image ready (debug control plane): {img.relative_to(WORKSPACE_ROOT)} ({img.stat().st_size} bytes)")
+            else:
+                res = subprocess.run([
+                    "cargo", "build", "--locked", "--manifest-path", "kernel-aarch64/Cargo.toml",
+                    "--target", AARCH64_TARGET_TRIPLE
+                ], cwd=str(WORKSPACE_ROOT))
+                if res.returncode != 0:
+                    log_error("aarch64 kernel build failed")
+                    return res.returncode
+                # WHY the build does not stop at the ELF: only the flat arm64 Image
+                # can reach the device tree under QEMU's direct boot, so an ELF-only
+                # build leaves the aarch64 boot contract untestable. See the packing
+                # block above for the protocol detail that makes the ELF a dead end.
+                rc = _pack_aarch64_image()
+                if rc != 0:
+                    return rc
         elif t == "riscv64":
             if not _build_arch_userspace("riscv64"):
                 return 1
             log("Building InterOS Kernel [riscv64gc-unknown-none-elf]...")
-            res = subprocess.run([
-                "cargo", "build", "--locked", "--manifest-path", "kernel-riscv64/Cargo.toml",
-                "--target", "riscv64gc-unknown-none-elf"
-            ], cwd=str(WORKSPACE_ROOT))
-            if res.returncode != 0:
-                log_error("riscv64 kernel build failed")
-                return res.returncode
+            if _debug_control_plane_enabled():
+                log_warn("DEBUG CONTROL PLANE ENABLED (INTEROS_DEBUG_CONTROL_PLANE=1) for riscv64 -- DEVELOPMENT ONLY, never ship or demo this image.")
+                env = dict(os.environ)
+                env["CARGO_TARGET_DIR"] = str(WORKSPACE_ROOT / "target" / "kernel-riscv64-debugcp")
+                res = subprocess.run([
+                    "cargo", "build", "--locked", "--manifest-path", "kernel-riscv64/Cargo.toml",
+                    "--target", "riscv64gc-unknown-none-elf", "--features", "debug-control-plane"
+                ], cwd=str(WORKSPACE_ROOT), env=env)
+                if res.returncode != 0:
+                    log_error("riscv64 kernel build failed (debug control plane)")
+                    return res.returncode
+                log_success(f"riscv64 kernel ELF ready (debug control plane): {Path(env['CARGO_TARGET_DIR']) / 'riscv64gc-unknown-none-elf' / 'debug' / 'kernel-riscv64'}")
+            else:
+                res = subprocess.run([
+                    "cargo", "build", "--locked", "--manifest-path", "kernel-riscv64/Cargo.toml",
+                    "--target", "riscv64gc-unknown-none-elf"
+                ], cwd=str(WORKSPACE_ROOT))
+                if res.returncode != 0:
+                    log_error("riscv64 kernel build failed")
+                    return res.returncode
 
     log_success("Requested build(s) completed successfully.")
     return 0
