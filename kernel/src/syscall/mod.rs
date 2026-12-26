@@ -2312,8 +2312,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
                 Some(t) => t,
                 None => return SyscallResult::PermissionDenied as i64,
             };
-            let is_authorized = caller_task.cap_table.holds_capability_type(CapabilityType::PackageInstall, Rights::WRITE)
-                || caller_task.cap_table.verify_object(0, CapabilityType::SystemControl, Rights::WRITE, 0x504B_4749).is_ok();
+            let is_authorized = authorize_package_blob_store(&caller_task.cap_table);
             if !is_authorized {
                 return SyscallResult::PermissionDenied as i64;
             }
@@ -2370,8 +2369,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             };
             let is_authorized = match owner {
                 CandidateOwner::System => true,
-                CandidateOwner::Process(_) => caller_task.cap_table
-                    .holds_capability_type(CapabilityType::PackageInstall, Rights::WRITE),
+                CandidateOwner::Process(_) => authorize_candidate_stage(&caller_task.cap_table),
             };
             if !is_authorized {
                 return SyscallResult::PermissionDenied as i64;
@@ -2425,10 +2423,7 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             };
             let is_authorized = match owner {
                 CandidateOwner::System => true,
-                CandidateOwner::Process(_) => caller_task.cap_table
-                    .holds_capability_type(CapabilityType::PackageInstall, Rights::READ)
-                    || caller_task.cap_table
-                        .holds_capability_type(CapabilityType::PackageInstall, Rights::WRITE),
+                CandidateOwner::Process(_) => authorize_candidate_read(&caller_task.cap_table),
             };
             if !is_authorized {
                 return SyscallResult::PermissionDenied as i64;
@@ -2892,6 +2887,23 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
                 Ok(s) => s,
                 Err(_) => return SyscallResult::InvalidArguments as i64,
             };
+            // WHY gated: the verdict discloses whether the platform has revoked
+            // a package id, which turns this entry into a revocation oracle for
+            // any caller that can guess or enumerate ids. The gate is the read
+            // right of the same package authority that governs the install
+            // path, so every legitimate caller -- the package coordinator
+            // (`acrd`) and the store app, both minted with `PackageInstall
+            // READ|WRITE`, and manifest capability 41, which is
+            // platform-publisher gated -- keeps working unchanged.
+            let audit_authorized = {
+                let sched = SCHEDULER.lock();
+                sched
+                    .current_task()
+                    .is_some_and(|task| authorize_package_audit(&task.cap_table))
+            };
+            if !audit_authorized {
+                return SyscallResult::PermissionDenied as i64;
+            }
             match sys_package_audit(pkg_id) {
                 Ok(verdict) => verdict as i64,
                 Err(e) => e as i64,
@@ -5325,6 +5337,69 @@ fn authorize_package_manager(caps: &crate::capability::CapabilityTable) -> Resul
     } else {
         Err(SyscallResult::PermissionDenied)
     }
+}
+
+/// Gate for the read-only package pre-flight audit (syscall 26).
+///
+/// WHY `PackageInstall` READ and not `SystemControl`: the audit answers one
+/// question -- has the platform revoked this package id -- and the callers
+/// that legitimately need it are the package authorities: `acrd` and the
+/// store app, both minted with `PackageInstall READ|WRITE`, plus manifest
+/// capability 41, which is platform-publisher gated. Every `SystemControl`
+/// mint carries `INVOKE`, so a `SystemControl` gate would admit nobody, and
+/// device administration is broader authority than a pre-flight read. READ is
+/// the least right that keeps the legitimate callers working, and
+/// `authorize_capability` spends one invocation of a delegated lease here
+/// like every other security decision (ordinary holders are never charged).
+fn authorize_package_audit(caps: &crate::capability::CapabilityTable) -> bool {
+    caps.authorize_capability(CapabilityType::PackageInstall, Rights::READ)
+}
+
+/// Gate for the package blob store write path (syscall 170).
+///
+/// WHY quota-consuming: this site used to ask `holds_capability_type`, which
+/// is deliberately quota-blind, so an exhausted delegated lease would still
+/// have been admitted to write blobs. `authorize_capability` spends exactly
+/// one invocation of a delegated lease and never charges an ordinary holder,
+/// and the `||` short-circuit means at most one disjunct ever charges.
+///
+/// WHY the second disjunct is `authorize_object` and not
+/// `authorize_capability_object`: the site's original object check was exact
+/// (`verify_object` against the package-control object), and an unscoped
+/// `SystemControl` token is broader authority than that one object, so the
+/// exact object match preserves the original intent. What changes is the
+/// removal of the slot-0 layout dependence the old check carried: a
+/// capability's slot depends on insertion order and must not decide
+/// authorization. No production mint carries `SystemControl|WRITE` today, so
+/// this branch is a hardened fallback, not a live path.
+fn authorize_package_blob_store(caps: &crate::capability::CapabilityTable) -> bool {
+    caps.authorize_capability(CapabilityType::PackageInstall, Rights::WRITE)
+        || caps.authorize_object(CapabilityType::SystemControl, Rights::WRITE, PACKAGE_CONTROL_OBJECT)
+}
+
+/// Process-owner gate for candidate staging (syscall 171).
+///
+/// WHY quota-consuming: same reason as `authorize_package_blob_store` -- the
+/// site asked the quota-blind `holds_capability_type`. The `System` owner
+/// branch is resolved by `candidate_owner_for` before this gate is reached
+/// and is unchanged; an ordinary `PackageInstall|WRITE` holder (the shape
+/// `acrd` and the store app are minted with) is admitted exactly as before,
+/// without any quota charge.
+fn authorize_candidate_stage(caps: &crate::capability::CapabilityTable) -> bool {
+    caps.authorize_capability(CapabilityType::PackageInstall, Rights::WRITE)
+}
+
+/// Process-owner gate for candidate reads (syscall 172).
+///
+/// WHY quota-consuming and WHY two rights probes: the site accepted READ or
+/// WRITE, and `authorize_capability` matches a capability whose rights
+/// contain the required right and checks rights before consuming, so a single
+/// lease carrying both rights is charged exactly once (the first probe
+/// succeeds and short-circuits the second), a WRITE-only lease is never
+/// charged for the READ probe, and an exhausted lease refuses both probes.
+fn authorize_candidate_read(caps: &crate::capability::CapabilityTable) -> bool {
+    caps.authorize_capability(CapabilityType::PackageInstall, Rights::READ)
+        || caps.authorize_capability(CapabilityType::PackageInstall, Rights::WRITE)
 }
 
 /// The package-id gate shared by the install and uninstall syscall entries.
@@ -9380,7 +9455,10 @@ pub fn sys_mem_transfer(
 
 /// Spawns a new execution thread sharing the process's address space (CR3) with its
 /// own user stack, kernel stack, and TLS base (FS_BASE). Requires `CapType::ProcessThreads`.
-/// Strictly enforces per-process thread limit (max 16 threads).
+/// Strictly enforces the process record's declared per-process thread limit
+/// (`ResourceLimits::max_threads`) -- the same bound the reservation path in
+/// `task::process::account_thread` enforces, so the enforced limit and the
+/// declared quota are one number.
 pub fn sys_thread_spawn(
     entry_point: u64,
     stack_ptr: u64,
@@ -9397,10 +9475,17 @@ pub fn sys_thread_spawn(
         (current_task.id, pid, current_task.cap_table.clone(), current_task.priority)
     };
 
-    // Enforce per-process thread limit: max 16 threads
+    // Enforce the process record's declared per-process thread limit. WHY the
+    // declared limit and not a hardcoded count: the reservation path reached
+    // through `spawn_user_thread_with_tls` -> `reserve_thread` ->
+    // `account_thread` already refuses at `limits.max_threads`, so a different
+    // hardcoded bound here could only disagree with the quota the process
+    // record declares. At the bound the reservation fails closed inside the
+    // spawn path (which cancels its own reservation and cleanup slot on every
+    // failure), and a refusal here happens before any reservation exists.
     let proc_record = crate::task::process::record_for_process(process_id)
         .ok_or(SyscallResult::PermissionDenied)?;
-    if proc_record.thread_count >= 16 {
+    if proc_record.thread_count >= proc_record.limits.max_threads {
         return Err(SyscallResult::ResourceExhausted);
     }
 
@@ -11507,6 +11592,234 @@ mod tests {
             revoked,
             Ok(2),
             "a revoked id must be BlockedForbidden, not Approved"
+        );
+    }
+
+    /// WHY this test: syscall 26 used to return the package-revocation verdict
+    /// to any caller with no capability check at all -- a revocation oracle.
+    /// The entry gate is now the read right of the package authority, so the
+    /// shapes the legitimate callers are minted with (`acrd` and the store
+    /// app: `PackageInstall READ|WRITE`) pass, and every other table is
+    /// refused -- including a WRITE-only holder, because the audit is a read
+    /// and must not widen to the install right.
+    #[test]
+    fn package_audit_gate_denies_without_package_install_read() {
+        use crate::capability::{Capability, CapabilityId, CapabilityType, Rights};
+
+        let mut empty = crate::capability::CapabilityTable::new_for_task(TaskId(301), 4);
+        assert!(!authorize_package_audit(&empty), "a caller with no capability must be refused");
+
+        let mut fs_only = crate::capability::CapabilityTable::new_for_task(TaskId(302), 4);
+        fs_only
+            .insert(Capability {
+                id: CapabilityId(7201),
+                cap_type: CapabilityType::FileSystemRead,
+                rights: Rights::READ,
+                object_id: 0,
+            })
+            .unwrap();
+        fs_only
+            .insert(Capability {
+                id: CapabilityId(7202),
+                cap_type: CapabilityType::FileSystemWrite,
+                rights: Rights::WRITE,
+                object_id: 0,
+            })
+            .unwrap();
+        assert!(
+            !authorize_package_audit(&fs_only),
+            "filesystem rights must not authorize the audit"
+        );
+
+        let mut write_only = crate::capability::CapabilityTable::new_for_task(TaskId(303), 4);
+        write_only
+            .insert(Capability {
+                id: CapabilityId(7203),
+                cap_type: CapabilityType::PackageInstall,
+                rights: Rights::WRITE,
+                object_id: 0,
+            })
+            .unwrap();
+        assert!(
+            !authorize_package_audit(&write_only),
+            "the install right alone must not authorize a read-only audit"
+        );
+
+        // The shape both legitimate callers are minted with (task/user.rs:
+        // `acrd` and the agent store).
+        let mut manager = crate::capability::CapabilityTable::new_for_task(TaskId(304), 4);
+        manager
+            .insert(Capability {
+                id: CapabilityId(7204),
+                cap_type: CapabilityType::PackageInstall,
+                rights: Rights::READ.union(Rights::WRITE),
+                object_id: 0,
+            })
+            .unwrap();
+        assert!(
+            authorize_package_audit(&manager),
+            "the package coordinator's grant must authorize the audit"
+        );
+
+        // An attenuated READ-only lease shape must also pass: the audit is a
+        // read, and attenuation may only narrow authority.
+        let mut read_only = crate::capability::CapabilityTable::new_for_task(TaskId(305), 4);
+        read_only
+            .insert(Capability {
+                id: CapabilityId(7205),
+                cap_type: CapabilityType::PackageInstall,
+                rights: Rights::READ,
+                object_id: 0,
+            })
+            .unwrap();
+        assert!(
+            authorize_package_audit(&read_only),
+            "an attenuated READ grant must authorize the audit"
+        );
+    }
+
+    /// WHY this test: the blob syscalls (170/171/172) authorized through
+    /// `holds_capability_type`, which is deliberately quota-blind, so an
+    /// exhausted delegated lease would still have been admitted. The sites now
+    /// decide through `authorize_*`, which spends one invocation per
+    /// authorized call and refuses at zero. WHY a fabricated lease:
+    /// `PackageInstall` is minted without GRANT everywhere in production
+    /// (the manifest ladder, `acrd`, the store app), so no real delegation can
+    /// exist today; this pins the mechanism the gates rely on, so a future
+    /// GRANT-bearing mint cannot silently re-open the quota-blind path.
+    ///
+    /// The lease carries three invocations so the registry observations stay
+    /// stable: a concurrent case's `register_lease` prunes only exhausted or
+    /// expired leases, and this case never observes the registry while the
+    /// lease is at zero. The final refusals hold whether the exhausted lease
+    /// is still registered (quota refusal) or already pruned (registry miss).
+    #[test]
+    fn package_blob_gates_consume_delegated_quota_and_refuse_exhausted_leases() {
+        use crate::capability::delegation::{allocate_lease_id, register_lease, DELEGATION_REGISTRY};
+        use crate::capability::{Capability, CapabilityId, CapabilityType, Rights, DelegatedLease};
+
+        let grantee = TaskId::new();
+        let mut grantor_caps = crate::capability::CapabilityTable::new_for_task(TaskId(311), 4);
+        // A GRANT-bearing parent is the only way to derive a lease at all; the
+        // fixture stands in for a future authority that delegates.
+        grantor_caps
+            .insert(Capability {
+                id: CapabilityId(7301),
+                cap_type: CapabilityType::PackageInstall,
+                rights: Rights::READ.union(Rights::WRITE).union(Rights::GRANT),
+                object_id: 0,
+            })
+            .unwrap();
+
+        let lease = DelegatedLease::new(
+            allocate_lease_id(),
+            grantor_caps.get(0).unwrap(),
+            TaskId(311),
+            grantee,
+            Rights::WRITE,
+            3, // three invocations keep the observations prune-stable
+            10_000,
+            crate::interrupts::get_system_ticks(),
+        )
+        .unwrap();
+        let lease_id = lease.lease_id;
+        let derived = lease.to_capability();
+        register_lease(lease);
+
+        let mut grantee_caps = crate::capability::CapabilityTable::new_for_task(grantee, 4);
+        grantee_caps.insert(derived).unwrap();
+
+        let remaining =
+            || DELEGATION_REGISTRY.lock().iter().find(|l| l.lease_id == lease_id).map(|l| l.remaining_invocations);
+
+        // The first authorized call spends exactly one invocation of the lease.
+        assert!(authorize_package_blob_store(&grantee_caps), "a funded lease must authorize");
+        assert_eq!(remaining(), Some(2), "the blob store gate must charge exactly one invocation");
+
+        // The candidate stage gate charges the same lease, not a second one.
+        assert!(authorize_candidate_stage(&grantee_caps), "a funded lease must authorize staging");
+        assert_eq!(remaining(), Some(1), "the stage gate must charge exactly one invocation");
+
+        // The read gate accepts WRITE (its second probe) and spends the last
+        // invocation; the registry is deliberately not observed at zero,
+        // because a concurrent case's prune may already have reclaimed it.
+        assert!(authorize_candidate_read(&grantee_caps), "a funded lease must authorize reads");
+
+        // At zero the lease authorizes nothing further -- whether it is still
+        // registered (quota refusal) or already pruned (registry miss), every
+        // gate refuses. This is the hardening: the old quota-blind predicate
+        // would have admitted all three.
+        assert!(!authorize_package_blob_store(&grantee_caps), "an exhausted lease must not write blobs");
+        assert!(!authorize_candidate_stage(&grantee_caps), "an exhausted lease must not stage candidates");
+        assert!(!authorize_candidate_read(&grantee_caps), "an exhausted lease must not read candidates");
+
+        // Retire only this case's lease, never another case's authority.
+        DELEGATION_REGISTRY.lock().retain(|l| l.lease_id != lease_id);
+    }
+
+    /// WHY this test: the blob store's second authority used to be
+    /// `verify_object(0, SystemControl, WRITE, PACKAGE_CONTROL_OBJECT)` --
+    /// exact object match, but pinned to slot 0, so the same grant authorized
+    /// or refused depending on insertion order. The gate now matches by type
+    /// and object anywhere in the table and keeps the exact object match: an
+    /// unscoped `SystemControl` token is broader authority than the
+    /// package-control object and must not ride along.
+    #[test]
+    fn package_blob_store_system_control_authority_is_object_scoped_and_slot_independent() {
+        use crate::capability::{Capability, CapabilityId, CapabilityType, Rights};
+
+        // The grant sits at slot 1 behind an unrelated capability: the old
+        // slot-0 check refused this table; the gate must admit it.
+        let mut table = crate::capability::CapabilityTable::new_for_task(TaskId(321), 4);
+        table
+            .insert(Capability {
+                id: CapabilityId(7401),
+                cap_type: CapabilityType::SerialOutput,
+                rights: Rights::WRITE,
+                object_id: 0,
+            })
+            .unwrap();
+        table
+            .insert(Capability {
+                id: CapabilityId(7402),
+                cap_type: CapabilityType::SystemControl,
+                rights: Rights::WRITE,
+                object_id: PACKAGE_CONTROL_OBJECT,
+            })
+            .unwrap();
+        assert!(
+            authorize_package_blob_store(&table),
+            "the package-control grant must authorize regardless of its slot"
+        );
+
+        // An unscoped SystemControl|WRITE is not the package-control object.
+        let mut unscoped = crate::capability::CapabilityTable::new_for_task(TaskId(322), 4);
+        unscoped
+            .insert(Capability {
+                id: CapabilityId(7403),
+                cap_type: CapabilityType::SystemControl,
+                rights: Rights::WRITE,
+                object_id: 0,
+            })
+            .unwrap();
+        assert!(
+            !authorize_package_blob_store(&unscoped),
+            "an unscoped SystemControl token is broader than the package-control object"
+        );
+
+        // A different admin object is not the package-control object either.
+        let mut other_object = crate::capability::CapabilityTable::new_for_task(TaskId(323), 4);
+        other_object
+            .insert(Capability {
+                id: CapabilityId(7404),
+                cap_type: CapabilityType::SystemControl,
+                rights: Rights::WRITE,
+                object_id: crate::services::SERVICE_POWER_CONTROL_OBJECT,
+            })
+            .unwrap();
+        assert!(
+            !authorize_package_blob_store(&other_object),
+            "a grant scoped to another admin object must not authorize the blob store"
         );
     }
 

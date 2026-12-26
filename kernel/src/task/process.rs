@@ -883,4 +883,38 @@ mod lifecycle_regressions {
         mark_zombie(leader, 0);
         reap(leader).unwrap();
     }
+
+    /// WHY this test: `sys_thread_spawn` used to pre-check a hardcoded bound
+    /// of 16 threads while the process record declares `max_threads` (64 by
+    /// default, 4-8 for built-in services) and the reservation path
+    /// (`reserve_thread` -> `account_thread`) enforces that declared bound.
+    /// The syscall now reads the same declared field, and this pins the bound
+    /// itself at the accounting layer both paths share: the predicate and the
+    /// reservation stop exactly at `limits.max_threads`, and the refused
+    /// reservation leaves no debt behind (the counter does not move).
+    #[test]
+    fn thread_reservation_stops_at_the_declared_limit() {
+        let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (leader, _owned) = OwnedLeader::fresh();
+        let process = process_for_task(leader).expect("the owned leader has a process record");
+
+        // The leader occupies one thread slot. Declare the bound as three so
+        // the case exercises the boundary instead of the default 64.
+        let mut limits = record_for_process(process).unwrap().limits;
+        limits.max_threads = 3;
+        set_limits(process, limits).unwrap();
+
+        assert!(can_create_thread(process).is_ok());
+        account_thread(process).unwrap(); // slot 2
+        assert!(can_create_thread(process).is_ok());
+        account_thread(process).unwrap(); // slot 3 == the declared bound
+
+        // At the bound both the pre-check predicate and the reservation fail
+        // closed, and the refused reservation did not move the counter.
+        assert_eq!(can_create_thread(process), Err("thread limit exceeded"));
+        assert_eq!(account_thread(process), Err("thread limit exceeded"));
+        let record = record_for_process(process).unwrap();
+        assert_eq!(record.thread_count, 3);
+        assert_eq!(record.limits.max_threads, 3);
+    }
 }
