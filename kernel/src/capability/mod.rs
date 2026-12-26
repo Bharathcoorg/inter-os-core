@@ -697,6 +697,34 @@ pub fn next_instance_capability_id() -> u64 {
 }
 
 /// Guarded capability table assigned to each process/task.
+///
+/// CUMULATIVE BOUND (the quota this table enforces): a task's simultaneous
+/// capability holdings are bounded by this table's fixed `max_slots`, sized at
+/// spawn to the task's legitimate grant set -- 8..=24 slots for the built-in
+/// spawners and PID 1, `ids.len()` for a verified RAPP manifest,
+/// `policy.len()` for a service, 16 for the kernel thread (`task::user`,
+/// `main.rs`). Every runtime path that installs into a live table fails closed
+/// at the bound and leaves the table's state untouched: `insert` and
+/// `insert_handle` return `CapError::TableFull` without consuming a slot; the
+/// reservation pair refuses at the bound and `reserve_slots` rolls back
+/// transactionally; `syscall::sys_cap_delegate` has its target-table insert
+/// refused before any lease is registered, and rolls the insert back if
+/// registration then fails; and the consent-mint insert
+/// (`syscall::install_consent_capability`) dedupes by identity and then
+/// refuses with `ResourceExhausted`. Delegated-lease holdings consume the same
+/// slots, so holding leases cannot accumulate authority beyond the bound; the
+/// device-wide delegation surface is separately bounded by
+/// `delegation::MAX_GLOBAL_DELEGATIONS`. Nothing resizes a table after
+/// construction and no path mints beyond `max_slots`, so the bound is
+/// structural rather than advisory.
+///
+/// WHY the bound is on simultaneous holdings and not on lifetime mints: a
+/// task may delegate, revoke, and re-delegate in a loop without ever holding
+/// more than its capacity, and capping lifetime mints could strand a
+/// long-lived daemon that legitimately cycles grants. Lifetime churn is
+/// bounded where it actually accumulates -- revoked identities fold into
+/// ranges in `revocation`, and dead leases are pruned from the delegation
+/// registry -- not by refusing to mint.
 #[derive(Debug, Clone)]
 pub struct CapabilityTable {
     slots: Vec<CapSlot>,
@@ -2356,6 +2384,267 @@ mod tests {
         let res = table.reserve_slot();
         assert_eq!(res, Err(CapError::GenerationExhausted));
         assert!(!table.is_slot_reserved(0));
+    }
+
+    /// WHY this test exists: the cumulative per-task bound on capability
+    /// holdings is this table's fixed capacity, and every mint shape must fail
+    /// closed at the bound without leaving partial state behind. The spawn
+    /// ladder sizes tables against exactly this bound (`task::user`: 8..=24
+    /// for the built-ins, `ids.len()` for a RAPP manifest, `policy.len()` for
+    /// a service), so a refusal here that consumed a slot or displaced a held
+    /// capability would brick a legitimate task.
+    #[test]
+    fn cumulative_mints_are_bounded_by_table_capacity() {
+        const CAP: usize = 8;
+        let mut table = CapabilityTable::new_for_task(crate::task::TaskId(700), CAP);
+
+        // Mint up to the bound: every insert succeeds and takes its own slot.
+        for i in 0..CAP {
+            let slot = table
+                .insert(Capability {
+                    id: CapabilityId(0x6000 + i as u64),
+                    cap_type: CapabilityType::TimerTickRead,
+                    rights: Rights::READ,
+                    object_id: 0,
+                })
+                .expect("an insert below the bound must succeed");
+            assert_eq!(slot, i);
+        }
+        assert_eq!(table.count(), CAP);
+
+        // At bound+1, every mint shape is refused with the table's own error.
+        assert_eq!(
+            table.insert(Capability {
+                id: CapabilityId(0x6100),
+                cap_type: CapabilityType::SerialOutput,
+                rights: Rights::WRITE,
+                object_id: 0,
+            }),
+            Err(CapError::TableFull)
+        );
+        assert_eq!(
+            table.insert_handle(Capability {
+                id: CapabilityId(0x6101),
+                cap_type: CapabilityType::SerialOutput,
+                rights: Rights::WRITE,
+                object_id: 0,
+            }),
+            Err(CapError::TableFull)
+        );
+        assert_eq!(table.reserve_slot(), Err(CapError::TableFull));
+
+        // The refusal left no partial state: the count is unchanged, no slot
+        // became reserved, and every held capability still authorizes.
+        assert_eq!(table.count(), CAP);
+        for slot in 0..CAP {
+            assert!(!table.is_slot_reserved(slot));
+            assert!(table
+                .verify(slot, CapabilityType::TimerTickRead, Rights::READ)
+                .is_ok());
+        }
+
+        // The bound is on simultaneous holdings, not lifetime mints: a freed
+        // slot admits exactly one more.
+        table.revoke(0).expect("revoke a held capability");
+        assert_eq!(table.count(), CAP - 1);
+        assert_eq!(
+            table.insert(Capability {
+                id: CapabilityId(0x6102),
+                cap_type: CapabilityType::SerialOutput,
+                rights: Rights::WRITE,
+                object_id: 0,
+            }),
+            Ok(0),
+            "a revoked slot is free again"
+        );
+        assert_eq!(table.count(), CAP);
+    }
+
+    /// WHY this test exists: a delegated-lease holding occupies a table slot
+    /// like any other capability, so the per-task bound cannot be accumulated
+    /// around by holding leases. The fixture is the exact shape
+    /// `sys_cap_delegate` installs -- a lease derived from a GRANT-bearing
+    /// parent, registered, then inserted into the grantee's table -- so the
+    /// proof covers the real transfer-accept path's holdings, not a
+    /// look-alike. The over-bound lease is refused at the table insert and
+    /// never reaches the registry: the refusal leaves no partial state on
+    /// either side.
+    #[test]
+    fn delegated_lease_holdings_count_against_the_same_bound() {
+        use crate::capability::delegation::{allocate_lease_id, register_lease, DELEGATION_REGISTRY};
+
+        const CAP: usize = 4;
+        let grantee = crate::task::TaskId(710);
+        let mut table = CapabilityTable::new_for_task(grantee, CAP);
+        let parent = Capability {
+            id: CapabilityId(0x6200),
+            cap_type: CapabilityType::IpcSend,
+            rights: Rights::WRITE.union(Rights::GRANT),
+            object_id: 42,
+        };
+        let now = crate::interrupts::get_system_ticks();
+
+        let mut lease_ids: Vec<u64> = Vec::new();
+        for i in 0..CAP {
+            let lease = DelegatedLease::new(
+                allocate_lease_id(),
+                &parent,
+                crate::task::TaskId(711),
+                grantee,
+                Rights::WRITE,
+                2,
+                10_000,
+                now,
+            )
+            .expect("a lease derived from a GRANT-bearing parent");
+            lease_ids.push(lease.lease_id);
+            let derived = lease.to_capability();
+            assert!(
+                register_lease(lease),
+                "the lease fixture must register; the global registry is only \
+                 full if a concurrent case filled it (see net's single_use_send_lease)"
+            );
+            let slot = table
+                .insert(derived)
+                .expect("a lease holding below the bound must occupy a slot");
+            assert_eq!(slot, i);
+        }
+        assert_eq!(table.count(), CAP, "every lease holding occupies a slot");
+
+        // An installed lease is live authority, not an opaque slot.
+        assert!(table
+            .verify_object(0, CapabilityType::IpcSend, Rights::WRITE, 42)
+            .is_ok());
+
+        // At bound+1 both mint shapes are refused, and neither the table nor
+        // the registry moves: the over-bound lease is never registered, and no
+        // held lease is displaced.
+        let over_lease = DelegatedLease::new(
+            allocate_lease_id(),
+            &parent,
+            crate::task::TaskId(711),
+            grantee,
+            Rights::WRITE,
+            1,
+            10_000,
+            now,
+        )
+        .expect("over-bound lease fixture");
+        let over_id = over_lease.lease_id;
+        assert_eq!(table.insert(over_lease.to_capability()), Err(CapError::TableFull));
+        assert_eq!(
+            table.insert(Capability {
+                id: CapabilityId(0x6201),
+                cap_type: CapabilityType::SerialOutput,
+                rights: Rights::WRITE,
+                object_id: 0,
+            }),
+            Err(CapError::TableFull)
+        );
+        assert!(
+            !DELEGATION_REGISTRY.lock().iter().any(|l| l.lease_id == over_id),
+            "a lease whose table insert was refused must not reach the registry"
+        );
+        assert_eq!(table.count(), CAP);
+        for slot in 0..CAP {
+            assert!(table.raw_slot(slot).is_some(), "a refused mint must not displace a held lease");
+        }
+
+        // Retire only this case's leases, never another case's authority.
+        DELEGATION_REGISTRY.lock().retain(|l| !lease_ids.contains(&l.lease_id));
+    }
+
+    /// WHY this test exists: the cumulative bound must never brick a
+    /// legitimate spawn. Every table the spawn funnels build is sized to its
+    /// own legitimate grant set, and this pins that the largest legitimate
+    /// shapes -- PID 1's built-in grants, the agent manager's exactly-sixteen
+    /// grants, and the full declarable RAPP ladder -- install completely into
+    /// the tables the funnel sizes for them. Each table is re-keyed exactly as
+    /// `spawn_user_process_inner` re-keys every table before scheduling, so
+    /// the assertions are independent of the revocation state other cases
+    /// published into the kernel-wide set.
+    #[test]
+    fn spawn_ladder_sized_tables_fit_their_legitimate_grants() {
+        // PID 1's shape: `spawn_user_init` builds a 24-slot table and inserts
+        // its eleven grants.
+        let mut pid1 = CapabilityTable::new(24);
+        let pid1_grants = [
+            (CapabilityType::SerialOutput, Rights::WRITE, 0u64),
+            (CapabilityType::IpcSend, Rights::WRITE, 9),
+            (CapabilityType::TimerTickRead, Rights::READ, 0),
+            (
+                CapabilityType::FileSystemWrite,
+                Rights::READ.union(Rights::WRITE).union(Rights::GRANT),
+                0,
+            ),
+            (CapabilityType::NetworkSocket, Rights::WRITE, 0),
+            (CapabilityType::NetworkSend, Rights::WRITE, 0),
+            (CapabilityType::ShmProducer, Rights::WRITE, 0),
+            (CapabilityType::ShmConsumer, Rights::READ, 0),
+            (
+                CapabilityType::SystemControl,
+                Rights::INVOKE,
+                crate::syscall::SERVICE_MANAGER_OBJECT,
+            ),
+            (CapabilityType::EventPoll, Rights::READ.union(Rights::INVOKE), 0),
+            (CapabilityType::IpcReceive, Rights::READ, 0),
+        ];
+        for (i, (cap_type, rights, object_id)) in pid1_grants.iter().enumerate() {
+            pid1
+                .insert(Capability {
+                    id: CapabilityId(901 + i as u64),
+                    cap_type: *cap_type,
+                    rights: *rights,
+                    object_id: *object_id,
+                })
+                .expect("a PID1-shaped insert must fit the 24-slot table");
+        }
+        assert_eq!(pid1.rekey_all(), pid1_grants.len());
+        assert_eq!(pid1.count(), pid1_grants.len());
+        assert!(pid1
+            .find_slot(CapabilityType::SystemControl, Rights::INVOKE)
+            .is_some());
+
+        // The agent manager's shape: the spawn-site comment pins fifteen
+        // unconditional grants plus the conditional AgentTask grant as
+        // "exactly the sixteen slots" -- a sixteen-slot table holds sixteen.
+        let mut agent_manager = CapabilityTable::new(16);
+        for i in 0..16u64 {
+            agent_manager
+                .insert(Capability {
+                    id: CapabilityId(0x6300 + i),
+                    cap_type: CapabilityType::TimerTickRead,
+                    rights: Rights::READ,
+                    object_id: 0,
+                })
+                .expect("the sixteenth grant must fit the sixteen-slot table");
+        }
+        agent_manager.rekey_all();
+        assert_eq!(agent_manager.count(), 16);
+
+        // The full declarable RAPP ladder: every id a signed container may
+        // name -- the platform-publisher-gated ids included, with the trust
+        // the gate requires -- installs completely into the table the funnel
+        // sizes for it (`ids.len().max(1)`), so the bound refuses nothing a
+        // legitimate manifest declares.
+        const FULL_LADDER: &[u16] = &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31, 32, 40, 41, 42,
+        ];
+        let mut ladder = crate::task::user::capabilities_from_rapp_with_trust(FULL_LADDER, 9, true)
+            .expect("the full declarable ladder must install into its sized table");
+        assert_eq!(ladder.capacity(), FULL_LADDER.len());
+        assert_eq!(ladder.rekey_all(), FULL_LADDER.len());
+        assert_eq!(ladder.count(), FULL_LADDER.len(), "every declared capability installed");
+        assert!(ladder
+            .find_slot(CapabilityType::SerialOutput, Rights::WRITE)
+            .is_some());
+        assert!(ladder
+            .find_slot(CapabilityType::RealtimeClockRead, Rights::READ)
+            .is_some());
+        assert!(ladder
+            .find_slot(CapabilityType::PackageInstall, Rights::WRITE)
+            .is_some());
     }
 }
 

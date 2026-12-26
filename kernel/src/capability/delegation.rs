@@ -288,16 +288,31 @@ pub fn init() {
 /// Registers a lease only after its derived capability has been installed.
 pub fn register_lease(lease: DelegatedLease) -> bool {
     let mut registry = DELEGATION_REGISTRY.lock();
+    register_lease_in(&mut registry, lease, crate::interrupts::get_system_ticks())
+}
+
+/// The admission core of [`register_lease`], parameterized over the registry.
+///
+/// WHY this exists separately from the global wrapper: `MAX_GLOBAL_DELEGATIONS`
+/// is the cumulative bound on delegated authority held device-wide, and proving
+/// that boundary against `DELEGATION_REGISTRY` itself would race every other
+/// case that registers a lease -- a case that fills the kernel-wide registry
+/// would make its peers' `register_lease` fail for reasons unrelated to what
+/// they test. The admission logic is identical; only the registry written to
+/// differs, so the boundary is pinned here against a local one instead. The
+/// `now` argument likewise exists so the expiry comparison is a single captured
+/// instant rather than two readings of the clock.
+fn register_lease_in(registry: &mut Vec<DelegatedLease>, lease: DelegatedLease, now: u64) -> bool {
     // WHY prune here rather than only on expiry: a lease with no invocations
     // left, or one that has been revoked, can never authorize again, so keeping
     // it only delays reclaiming it until its expiry. The registry is kernel
     // state about authority that nothing can use, and it must not grow without
     // bound.
-    prune_locked(&mut registry, crate::interrupts::get_system_ticks());
+    prune_locked(registry, now);
     if registry.len() >= MAX_GLOBAL_DELEGATIONS
         || lease.lease_id == 0 || lease.lease_id > 0x7FFF_FFFF_FFFF_FFFF
         || lease.revoked || lease.remaining_invocations == 0
-        || lease.expiry_ticks <= crate::interrupts::get_system_ticks()
+        || lease.expiry_ticks <= now
         || registry.iter().any(|existing| existing.lease_id == lease.lease_id)
     {
         return false;
@@ -476,5 +491,109 @@ mod lease_bounds_tests {
         }
         assert!(DelegatedLease::new(1, &parent, TaskId(1), TaskId(2),
             Rights::WRITE, 1, 5, u64::MAX - 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod registry_bound_tests {
+    use super::*;
+
+    /// A synthetic live lease: unrevoked, unexpired, and with invocations
+    /// left, so admission is decided only by the fields the case varies.
+    fn synthetic_lease(lease_id: u64, now: u64) -> DelegatedLease {
+        DelegatedLease {
+            lease_id,
+            parent_cap_id: CapabilityId(1),
+            grantor_task: TaskId(1),
+            grantee_task: TaskId(2),
+            cap_type: CapabilityType::IpcSend,
+            object_id: 0,
+            attenuated_rights: Rights::WRITE,
+            max_invocations: 1,
+            remaining_invocations: 1,
+            created_at_ticks: now,
+            expiry_ticks: now.saturating_add(10_000),
+            revoked: false,
+        }
+    }
+
+    /// WHY this test exists: `MAX_GLOBAL_DELEGATIONS` is the cumulative bound
+    /// on delegated authority held device-wide, and the boundary had no test.
+    /// The proof runs against a local registry so it cannot race the
+    /// kernel-wide one: admits exactly up to the cap, refuses the lease past
+    /// it, and the refusal leaves the registry unchanged -- no slot consumed.
+    #[test]
+    fn registry_admits_up_to_the_global_cap_and_refuses_one_more() {
+        let now = 1_000u64;
+        let mut registry: Vec<DelegatedLease> = Vec::new();
+
+        for id in 1..=MAX_GLOBAL_DELEGATIONS as u64 {
+            assert!(
+                register_lease_in(&mut registry, synthetic_lease(id, now), now),
+                "lease {id} must be admitted: the registry holds fewer than the cap"
+            );
+        }
+        assert_eq!(registry.len(), MAX_GLOBAL_DELEGATIONS);
+
+        // At bound+1: refused, and the refusal changes nothing.
+        let overflow = synthetic_lease(MAX_GLOBAL_DELEGATIONS as u64 + 1, now);
+        assert!(
+            !register_lease_in(&mut registry, overflow, now),
+            "the lease past the global cap must be refused"
+        );
+        assert_eq!(
+            registry.len(),
+            MAX_GLOBAL_DELEGATIONS,
+            "a refused lease must not consume a registry slot"
+        );
+
+        // The bound is on simultaneous holdings, not lifetime mints: once the
+        // held leases expire and are pruned, the registry admits again. This
+        // is the refill semantics that cannot strand a legitimate grantor.
+        let later = now + 20_000;
+        assert!(
+            register_lease_in(
+                &mut registry,
+                synthetic_lease(MAX_GLOBAL_DELEGATIONS as u64 + 2, later),
+                later,
+            ),
+            "after the held leases expire, the registry must admit again"
+        );
+        assert_eq!(registry.len(), 1, "pruning reclaims every expired holding");
+    }
+
+    /// Every admission refusal leaves the registry at exactly its prior
+    /// length: a refused lease consumes no slot, whatever the refusal reason.
+    #[test]
+    fn registry_refusals_consume_no_slot() {
+        let now = 1_000u64;
+        let mut registry: Vec<DelegatedLease> = Vec::new();
+        assert!(register_lease_in(&mut registry, synthetic_lease(7, now), now));
+
+        let mut zero_id = synthetic_lease(8, now);
+        zero_id.lease_id = 0;
+        assert!(!register_lease_in(&mut registry, zero_id, now), "lease id 0 is the exhaustion sentinel");
+
+        let mut tagged = synthetic_lease(9, now);
+        tagged.lease_id = 0x8000_0000_0000_0000;
+        assert!(!register_lease_in(&mut registry, tagged, now), "the lease tag bit belongs to capability ids");
+
+        let mut revoked = synthetic_lease(10, now);
+        revoked.revoked = true;
+        assert!(!register_lease_in(&mut registry, revoked, now), "a revoked lease must not register");
+
+        let mut exhausted = synthetic_lease(11, now);
+        exhausted.remaining_invocations = 0;
+        assert!(!register_lease_in(&mut registry, exhausted, now), "an exhausted lease must not register");
+
+        let mut expired = synthetic_lease(12, now);
+        expired.expiry_ticks = now;
+        assert!(!register_lease_in(&mut registry, expired, now), "a lease expiring at now is expired");
+
+        let mut duplicate = synthetic_lease(7, now);
+        duplicate.remaining_invocations = 5;
+        assert!(!register_lease_in(&mut registry, duplicate, now), "a duplicate lease identity must not register");
+
+        assert_eq!(registry.len(), 1, "no refusal may consume a registry slot");
     }
 }
