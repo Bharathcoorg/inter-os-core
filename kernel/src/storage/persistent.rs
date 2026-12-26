@@ -68,7 +68,14 @@ pub const MAX_PERSISTENT_STORAGE_SECTORS: u32 = (6u32 * 1024 * 1024) * 2;
 /// caller as "no record", which is committed state silently vanishing. The
 /// advertised capacity has to be the real one, so an oversized commit is
 /// refused instead of lost.
-const PAYLOAD_CAPACITY: usize = ((SLOT_SECTORS - 1) as usize) * SECTOR_SIZE;
+///
+/// WHY this is `pub(crate)`: record producers must size their records to the
+/// journal's REAL capacity. `commit_kind` refuses anything larger, so a
+/// producer that bounds itself by a bigger literal promises a band every
+/// commit in it rolls back — the package store's PKG1/PKG2 records consume
+/// this constant (see `package::store::RECORD_CAPACITY`) instead of a private
+/// magic number, mirroring the shared kernel-core `record_capacity` seam.
+pub(crate) const PAYLOAD_CAPACITY: usize = ((SLOT_SECTORS - 1) as usize) * SECTOR_SIZE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersistentError {

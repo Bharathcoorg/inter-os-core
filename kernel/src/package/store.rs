@@ -12,6 +12,20 @@ use spin::Mutex;
 
 const MAX_BLOBS:usize=32;
 pub const MAX_BLOB_SIZE:usize=60000;
+
+/// The journal's real record payload capacity, which every PKG1/PKG2 record
+/// this store writes must fit inside.
+///
+/// WHY this is tied to the journal's constant and not a literal: records are
+/// committed through `commit_kind`, which refuses any payload larger than the
+/// slot's payload capacity (127 sectors = 65024 bytes). The old private
+/// 65472 literal advertised a 448-byte band the journal always refused at
+/// commit time, so a store state whose record landed in that band passed the
+/// fits check and then rolled back forever — fail-closed but permanently
+/// unpersistable. This mirrors the shared kernel-core `record_capacity` seam
+/// (`kernel-aarch64/kernel-core/src/package/store.rs`), which refuses to let
+/// the store promise more than the journal holds.
+const RECORD_CAPACITY: usize = crate::storage::persistent::PAYLOAD_CAPACITY;
 pub const MAX_RUNTIME_ARTIFACT_SIZE:usize = 16 * 1024 * 1024;
 /// Bounded total byte quota across all entries in `PackageBlobStore` (leaves safe
 /// headroom inside the 64 MiB kernel heap against cumulative allocation DoS).
@@ -517,7 +531,7 @@ impl PackageBlobStore {
                     break;
                 }
                 match need.checked_add(1 + b.package_id.len() + 6 + 4 + bytes.len()) {
-                    Some(n) if n <= 65472 => need = n,
+                    Some(n) if n <= RECORD_CAPACITY => need = n,
                     _ => {
                         ok = false;
                         break;
@@ -527,8 +541,8 @@ impl PackageBlobStore {
             ok
         };
         if fits_pkg1 {
-            let mut out = Vec::with_capacity(65472);
-            out.resize(65472, 0);
+            let mut out = Vec::with_capacity(RECORD_CAPACITY);
+            out.resize(RECORD_CAPACITY, 0);
             out[..4].copy_from_slice(b"PKG1");
             out[4] = self.blobs.len() as u8;
             let mut p = 5;
@@ -569,8 +583,8 @@ impl PackageBlobStore {
         // MAX_RUNTIME_ARTIFACT_SIZE) are persisted durably in content-addressed
         // files on the persistent block filesystem and referenced by SHA-256
         // digest + length in the PKG2 journal.
-        let mut out = Vec::with_capacity(65472);
-        out.resize(65472, 0);
+        let mut out = Vec::with_capacity(RECORD_CAPACITY);
+        out.resize(RECORD_CAPACITY, 0);
         out[..4].copy_from_slice(b"PKG2");
         out[4] = self.blobs.len() as u8;
         let mut p = 5usize;
@@ -678,8 +692,8 @@ impl PackageBlobStore {
     }
 
     pub fn restore(&mut self) {
-        let mut b = Vec::with_capacity(65472);
-        b.resize(65472, 0);
+        let mut b = Vec::with_capacity(RECORD_CAPACITY);
+        b.resize(RECORD_CAPACITY, 0);
         let len = {
             #[cfg(test)]
             let mock_len = if self.persist_mode.get() != 0 {
@@ -1203,6 +1217,107 @@ mod tests {
         // Replacing an existing entry within total quota succeeds and persists.
         assert!(store.put_runtime("pkg.one", (1, 0, 1), &[0x33u8; 64]).is_ok());
         assert_eq!(store.get("pkg.one").unwrap().len(), 64);
+    }
+
+    /// A PKG1 record that exactly fills the journal's payload capacity must
+    /// persist, pinning the store's bound to the journal's real capacity
+    /// instead of the old 65472 literal.
+    ///
+    /// Record math (PKG1): 5 header bytes plus, per blob, `1 + id_len + 6
+    /// (version) + 4 (length) + payload`. Two inline blobs of 32490 bytes
+    /// under 9- and 8-character ids encode to exactly
+    /// `RECORD_CAPACITY == (SLOT_SECTORS - 1) * SECTOR_SIZE` bytes. This is
+    /// the positive half of the bound: a record filling the whole slot is
+    /// representable and the store sizes to it. The journal half — a commit
+    /// accepts exactly the capacity and refuses one byte more — is pinned by
+    /// `storage::persistent::tests::a_full_slot_round_trips_and_one_byte_more_is_refused`.
+    #[test]
+    fn a_pkg1_record_at_exactly_the_journal_capacity_persists() {
+        let mut store = PackageBlobStore::new();
+        store.set_persist_for_test(1);
+
+        let half = alloc::vec![0x21u8; 32490];
+        assert!(store.put_runtime("pkg.alpha", (1, 0, 0), &half).is_ok());
+        assert!(store.put_runtime("pkg.beta", (1, 0, 0), &half).is_ok());
+
+        let record = store.mock_journal.borrow().clone();
+        let record = record.expect("the full-slot PKG1 record must be captured");
+        assert_eq!(
+            record.len(),
+            crate::storage::persistent::PAYLOAD_CAPACITY,
+            "the store must size PKG1 records to the journal's real capacity"
+        );
+        assert_eq!(&record[..4], b"PKG1");
+        assert_eq!(record.len(), RECORD_CAPACITY);
+    }
+
+    /// The D1 regression: a store state whose PKG1 record would land past the
+    /// journal's real capacity — inside the band the old 65472 literal
+    /// promised — must be refused BEFORE any journal commit.
+    ///
+    /// Under the old bound, a 32-blob state encoding to 65093 bytes passed
+    /// the fits check, built the record, and then `commit_kind` refused it as
+    /// TooLarge on a real device, so the mutation rolled back forever:
+    /// fail-closed but permanently unpersistable. Under the journal-tied
+    /// bound the PKG1 fast path declines the state, and the PKG2 encoder —
+    /// bounded by the same capacity — refuses it before writing a backing
+    /// file or committing anything.
+    ///
+    /// Record math (PKG1): `5 + sum(11 + id_len + payload)`. Thirty 2140-byte
+    /// blobs under 8-character ids encode to 64775; a 31st blob of 180 bytes
+    /// reaches 64974 (still inside the capacity); a 32nd blob of 100 bytes
+    /// would need 65093 — past the journal's real capacity. PKG2 adds a
+    /// 1-byte flag per blob and moves payloads that do not fit inline to
+    /// block-backed files; its own capacity bound refuses this state at
+    /// 65005 + 52 > capacity, before the journal is touched.
+    #[test]
+    fn a_record_past_the_journal_capacity_is_refused_before_the_commit() {
+        let mut store = PackageBlobStore::new();
+        store.set_persist_for_test(1);
+
+        let blob = alloc::vec![0x31u8; 2140];
+        for i in 0..30 {
+            let id = format!("pkg.a{:03}", i);
+            assert!(store.put_runtime(&id, (1, 0, 0), &blob).is_ok());
+        }
+        assert!(store
+            .put_runtime("pkg.a030", (1, 0, 0), &alloc::vec![0x32u8; 180])
+            .is_ok());
+
+        // The last successfully persisted record is the 31-blob PKG1 image.
+        let last = store.mock_journal.borrow().clone();
+        let last = last.expect("the 31-blob record must be captured");
+        assert_eq!(&last[..4], b"PKG1");
+        assert!(
+            last.len() <= crate::storage::persistent::PAYLOAD_CAPACITY,
+            "no captured record may exceed the journal's real capacity"
+        );
+
+        // Clear the mock so the refusal below is proven by "nothing was
+        // captured", not by "an older record is still lying around".
+        *store.mock_journal.borrow_mut() = None;
+
+        // The 32nd blob pushes the PKG1 encoding past the journal's capacity:
+        // the mutation must be refused before any commit, and the store must
+        // keep the last valid state.
+        assert!(
+            store
+                .put_runtime("pkg.a031", (1, 0, 0), &alloc::vec![0x33u8; 100])
+                .is_err(),
+            "a record past the journal capacity must be refused, not promised and rolled back"
+        );
+        assert!(
+            store.mock_journal.borrow().is_none(),
+            "the refused record must never reach the journal commit"
+        );
+        assert!(
+            store.get("pkg.a031").is_none(),
+            "the refused blob must roll back"
+        );
+        assert!(
+            store.get("pkg.a030").is_some(),
+            "the last valid state must survive the refusal"
+        );
     }
 
     #[test]
