@@ -629,12 +629,16 @@ fn handle_rapp_fault_install<'a>(parts: impl Iterator<Item = &'a str>) {
         // lifecycle.rs (~:736). The authority under test is the gate itself,
         // and the console carries no CapHandle, so the fault verb grants the
         // one capability the install requires, exactly as the self-test does.
+        // WHY expect: a fabricated table with this single grant can never
+        // reach MAX_CAPS; a refusal here is a kernel bug and must fail loud.
         let mut manager = crate::capability::CapabilityTable::new();
-        manager.mint(
-            crate::capability::CapabilityType::PackageInstall,
-            crate::capability::Rights::WRITE,
-            None,
-        );
+        manager
+            .mint(
+                crate::capability::CapabilityType::PackageInstall,
+                crate::capability::Rights::WRITE,
+                None,
+            )
+            .expect("fabricated gate table cannot reach MAX_CAPS");
 
         let version = crate::package::rapp::parse_rapp(&state.bytes)
             .ok()
@@ -888,12 +892,16 @@ fn handle_rapp_commit<'a>(parts: impl Iterator<Item = &'a str>) {
             crate::kprintln!("[RAPP_HOST] REJECT package namespace write failed");
             return;
         }
+        // WHY expect: a fabricated table with this single grant can never
+        // reach MAX_CAPS; a refusal here is a kernel bug and must fail loud.
         let mut manager = crate::capability::CapabilityTable::new();
-        manager.mint(
-            crate::capability::CapabilityType::PackageInstall,
-            crate::capability::Rights::WRITE,
-            None,
-        );
+        manager
+            .mint(
+                crate::capability::CapabilityType::PackageInstall,
+                crate::capability::Rights::WRITE,
+                None,
+            )
+            .expect("fabricated gate table cannot reach MAX_CAPS");
         match crate::package::lifecycle::install_package_candidate(&manager, &pkg_id, true) {
             Ok(()) => {
                 let (maj, min, pat) = version.unwrap_or((0, 0, 0));

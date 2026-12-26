@@ -1213,7 +1213,9 @@ mod tests {
 
     fn write_caps() -> CapabilityTable {
         let mut caps = CapabilityTable::new();
-        caps.mint(CapabilityType::OtaUpdateManagement, Rights::WRITE, None);
+        // Fresh one-grant table: far below MAX_CAPS, so a refusal is a bug.
+        caps.mint(CapabilityType::OtaUpdateManagement, Rights::WRITE, None)
+            .expect("fresh table cannot reach MAX_CAPS");
         caps
     }
 

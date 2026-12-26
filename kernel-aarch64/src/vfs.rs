@@ -891,7 +891,9 @@ mod tests {
     fn write_only_descriptor_cannot_be_used_for_read_or_read_at() {
         let mut vfs = Vfs::empty();
         let mut caps = CapabilityTable::new();
-        let _ = caps.mint(CapabilityType::FileSystemRead, Rights::READ, None);
+        // Fresh one-grant table: far below MAX_CAPS, so a refusal is a bug.
+        caps.mint(CapabilityType::FileSystemRead, Rights::READ, None)
+            .expect("fresh table cannot reach MAX_CAPS");
         vfs.descriptors.entry(7).or_default().insert(41, OpenFile {
             inode: 1, offset: 0, is_write: true, is_read: false,
         });

@@ -391,6 +391,162 @@ pub fn start(id: u8) -> Result<u32, ()> {
     start_internal(id)
 }
 
+/// Builds the fixed capability table for a service start.
+///
+/// WHY this helper exists, and WHY it returns a `Result`: the grant set is
+/// fixed per service id — 3 base grants, a compositor/launcher branch (id 9
+/// or 10: 5 grants) or a display branch (3 grants), 4 common grants,
+/// filesystem grants (id 3 or 10: 2; id 9 or 12: 1), and service-specific
+/// grants (id 10: 6; id 7: 1). The largest set is the launcher's, at 20
+/// entries — far below [`crate::capability::MAX_CAPS`]. Returning `Result`
+/// means that if a future grant source ever makes a set data-dependent, an
+/// exhausted table is a clean start refusal (the service is marked Crashed,
+/// no task is created) instead of a panic or an unbounded table. Callers
+/// must never silently drop the `TableFull` error.
+fn service_start_caps(
+    id: u8,
+) -> Result<crate::capability::CapabilityTable, crate::capability::CapError> {
+    let mut caps = crate::capability::CapabilityTable::new();
+    caps.mint(
+        crate::capability::CapabilityType::IpcSend,
+        crate::capability::Rights::INVOKE,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::IpcReceive,
+        crate::capability::Rights::READ,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::SerialOutput,
+        crate::capability::Rights::WRITE,
+        None,
+    )?;
+    if id == 9 || id == 10 {
+        // compositor or launcher
+        let rw_admin = crate::capability::Rights(
+            crate::capability::Rights::READ.0
+                | crate::capability::Rights::WRITE.0
+                | crate::capability::Rights::ADMIN.0,
+        );
+        caps.mint(crate::capability::CapabilityType::DisplayServer, rw_admin, None)?;
+        caps.mint(crate::capability::CapabilityType::FrameBufferDirect, rw_admin, None)?;
+        caps.mint(crate::capability::CapabilityType::SurfaceCreate, rw_admin, None)?;
+        caps.mint(
+            crate::capability::CapabilityType::SurfaceCapture,
+            crate::capability::Rights::READ,
+            None,
+        )?;
+        caps.mint(crate::capability::CapabilityType::SystemResource, rw_admin, None)?;
+    } else {
+        caps.mint(
+            crate::capability::CapabilityType::DisplayServer,
+            crate::capability::Rights::WRITE,
+            None,
+        )?;
+        caps.mint(
+            crate::capability::CapabilityType::FrameBufferDirect,
+            crate::capability::Rights(
+                crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
+            ),
+            None,
+        )?;
+        caps.mint(
+            crate::capability::CapabilityType::SurfaceCreate,
+            crate::capability::Rights::WRITE,
+            None,
+        )?;
+    }
+    caps.mint(
+        crate::capability::CapabilityType::EventPoll,
+        crate::capability::Rights::READ,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::InputDevice,
+        crate::capability::Rights::READ,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::TimerTickRead,
+        crate::capability::Rights::READ,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::MemoryHeap,
+        crate::capability::Rights(
+            crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
+        ),
+        None,
+    )?;
+    if id == 3 || id == 10 {
+        // storaged and launcher need read/write filesystem and settings access
+        caps.mint(
+            crate::capability::CapabilityType::FileSystemWrite,
+            crate::capability::Rights::WRITE,
+            None,
+        )?;
+        caps.mint(
+            crate::capability::CapabilityType::FileSystemRead,
+            crate::capability::Rights::READ,
+            None,
+        )?;
+    } else if id == 9 || id == 12 {
+        // compositor & pkgd/inferenced read filesystem assets
+        caps.mint(
+            crate::capability::CapabilityType::FileSystemRead,
+            crate::capability::Rights::READ,
+            None,
+        )?;
+    }
+    if id == 10 {
+        // launcher manages foreground apps, user/audio controls, and wall-clock/recents
+        caps.mint(
+            crate::capability::CapabilityType::ProcessSpawn,
+            crate::capability::Rights::INVOKE,
+            None,
+        )?;
+        caps.mint(
+            crate::capability::CapabilityType::ProcessKill,
+            crate::capability::Rights::INVOKE,
+            None,
+        )?;
+        caps.mint(
+            crate::capability::CapabilityType::RealtimeClockRead,
+            crate::capability::Rights::READ,
+            None,
+        )?;
+        caps.mint(
+            crate::capability::CapabilityType::AudioStreamDirect,
+            crate::capability::Rights(
+                crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
+            ),
+            None,
+        )?;
+        caps.mint(
+            crate::capability::CapabilityType::ContentIndex,
+            crate::capability::Rights::READ,
+            None,
+        )?;
+        caps.mint(
+            crate::capability::CapabilityType::ContentIntent,
+            crate::capability::Rights::INVOKE,
+            None,
+        )?;
+    }
+    if id == 7 {
+        // audiod
+        caps.mint(
+            crate::capability::CapabilityType::AudioStreamDirect,
+            crate::capability::Rights(
+                crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
+            ),
+            None,
+        )?;
+    }
+    Ok(caps)
+}
+
 fn start_internal(id: u8) -> Result<u32, ()> {
     for svc in &SERVICES {
         if svc.id as u8 == id {
@@ -488,144 +644,28 @@ fn start_internal(id: u8) -> Result<u32, ()> {
             };
 
             let mut sched = crate::task::SCHEDULER.lock();
-            let mut caps = crate::capability::CapabilityTable::new();
-            caps.mint(
-                crate::capability::CapabilityType::IpcSend,
-                crate::capability::Rights::INVOKE,
-                None,
-            );
-            caps.mint(
-                crate::capability::CapabilityType::IpcReceive,
-                crate::capability::Rights::READ,
-                None,
-            );
-            caps.mint(
-                crate::capability::CapabilityType::SerialOutput,
-                crate::capability::Rights::WRITE,
-                None,
-            );
-            if id == 9 || id == 10 {
-                // compositor or launcher
-                let rw_admin = crate::capability::Rights(
-                    crate::capability::Rights::READ.0
-                        | crate::capability::Rights::WRITE.0
-                        | crate::capability::Rights::ADMIN.0,
-                );
-                caps.mint(crate::capability::CapabilityType::DisplayServer, rw_admin, None);
-                caps.mint(crate::capability::CapabilityType::FrameBufferDirect, rw_admin, None);
-                caps.mint(crate::capability::CapabilityType::SurfaceCreate, rw_admin, None);
-                caps.mint(
-                    crate::capability::CapabilityType::SurfaceCapture,
-                    crate::capability::Rights::READ,
-                    None,
-                );
-                caps.mint(crate::capability::CapabilityType::SystemResource, rw_admin, None);
-            } else {
-                caps.mint(
-                    crate::capability::CapabilityType::DisplayServer,
-                    crate::capability::Rights::WRITE,
-                    None,
-                );
-                caps.mint(
-                    crate::capability::CapabilityType::FrameBufferDirect,
-                    crate::capability::Rights(
-                        crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
-                    ),
-                    None,
-                );
-                caps.mint(
-                    crate::capability::CapabilityType::SurfaceCreate,
-                    crate::capability::Rights::WRITE,
-                    None,
-                );
-            }
-            caps.mint(
-                crate::capability::CapabilityType::EventPoll,
-                crate::capability::Rights::READ,
-                None,
-            );
-            caps.mint(
-                crate::capability::CapabilityType::InputDevice,
-                crate::capability::Rights::READ,
-                None,
-            );
-            caps.mint(
-                crate::capability::CapabilityType::TimerTickRead,
-                crate::capability::Rights::READ,
-                None,
-            );
-            caps.mint(
-                crate::capability::CapabilityType::MemoryHeap,
-                crate::capability::Rights(
-                    crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
-                ),
-                None,
-            );
-            if id == 3 || id == 10 {
-                // storaged and launcher need read/write filesystem and settings access
-                caps.mint(
-                    crate::capability::CapabilityType::FileSystemWrite,
-                    crate::capability::Rights::WRITE,
-                    None,
-                );
-                caps.mint(
-                    crate::capability::CapabilityType::FileSystemRead,
-                    crate::capability::Rights::READ,
-                    None,
-                );
-            } else if id == 9 || id == 12 {
-                // compositor & pkgd/inferenced read filesystem assets
-                caps.mint(
-                    crate::capability::CapabilityType::FileSystemRead,
-                    crate::capability::Rights::READ,
-                    None,
-                );
-            }
-            if id == 10 {
-                // launcher manages foreground apps, user/audio controls, and wall-clock/recents
-                caps.mint(
-                    crate::capability::CapabilityType::ProcessSpawn,
-                    crate::capability::Rights::INVOKE,
-                    None,
-                );
-                caps.mint(
-                    crate::capability::CapabilityType::ProcessKill,
-                    crate::capability::Rights::INVOKE,
-                    None,
-                );
-                caps.mint(
-                    crate::capability::CapabilityType::RealtimeClockRead,
-                    crate::capability::Rights::READ,
-                    None,
-                );
-                caps.mint(
-                    crate::capability::CapabilityType::AudioStreamDirect,
-                    crate::capability::Rights(
-                        crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
-                    ),
-                    None,
-                );
-                caps.mint(
-                    crate::capability::CapabilityType::ContentIndex,
-                    crate::capability::Rights::READ,
-                    None,
-                );
-                caps.mint(
-                    crate::capability::CapabilityType::ContentIntent,
-                    crate::capability::Rights::INVOKE,
-                    None,
-                );
-            }
-            if id == 7 {
-                // audiod
-                caps.mint(
-                    crate::capability::CapabilityType::AudioStreamDirect,
-                    crate::capability::Rights(
-                        crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
-                    ),
-                    None,
-                );
-            }
+            // WHY a match and not an expect: the ladder is a fixed per-service
+            // set — the largest, the launcher's, is 20 entries <= MAX_CAPS
+            // (see `service_start_caps`) — so the bounded table cannot refuse
+            // it today. Should a future data-dependent grant source make that
+            // possible, the start is refused cleanly here: no task is created,
+            // and the service is marked Crashed exactly like any other start
+            // failure.
+            let caps = match service_start_caps(id) {
+                Ok(caps) => caps,
+                Err(err) => {
+                    crate::kprintln!(
+                        "[SERVICE ERROR] capability table bound refused the grant set for '{}' ({:?}); service start rejected.",
+                        svc.name,
+                        err
+                    );
+                    drop(sched);
+                    svc.state
+                        .store(ServiceState::Crashed as u8, Ordering::Release);
+                    svc.failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(());
+                }
+            };
             let tid = sched.spawn_service_process(
                 svc.id as u8,
                 next_gen,

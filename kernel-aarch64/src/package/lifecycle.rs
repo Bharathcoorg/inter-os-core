@@ -736,8 +736,12 @@ pub fn boot_selftest() {
     // fabricated table: the boot self-test is the only caller that exists
     // before the package/update service does, and the authority under test is
     // the gate itself, not who holds it.
+    // WHY expect: a fabricated gate table with this single grant can never
+    // reach MAX_CAPS; a refusal here is a kernel bug and must fail loud.
     let mut manager = CapabilityTable::new();
-    manager.mint(CapabilityType::PackageInstall, Rights::WRITE, None);
+    manager
+        .mint(CapabilityType::PackageInstall, Rights::WRITE, None)
+        .expect("fabricated gate table cannot reach MAX_CAPS");
 
     let payload = b"\x7fELF_AARCH64_LIFECYCLE_SELFTEST_PAYLOAD";
     let caps_plain: [u16; 1] = [1];
@@ -1074,8 +1078,12 @@ pub fn boot_selftest() {
     // same bytes as another generation.
 
     // Clean the transient candidate files out of the in-RAM VFS.
+    // WHY expect: a fabricated cleanup table with this single grant can never
+    // reach MAX_CAPS; a refusal here is a kernel bug and must fail loud.
     let mut cleanup = CapabilityTable::new();
-    cleanup.mint(CapabilityType::FileSystemWrite, Rights::WRITE, None);
+    cleanup
+        .mint(CapabilityType::FileSystemWrite, Rights::WRITE, None)
+        .expect("fabricated cleanup table cannot reach MAX_CAPS");
     for path in [candidate_path, gated_path, foreign_path] {
         let _ = crate::vfs::GLOBAL_VFS.lock().unlink(&path, &cleanup);
     }

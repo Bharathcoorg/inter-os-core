@@ -696,6 +696,149 @@ fn authorize_inference_operation(caps: &CapabilityTable, msg_type: u32) -> Resul
     }
 }
 
+/// Builds the fixed capability table for an embedded-image app spawn.
+///
+/// WHY this helper exists, and WHY it returns a `Result`: the grant set is a
+/// fixed compile-time ladder — 11 unconditional grants plus at most 5
+/// conditional grants selected by `short_name` (a fixed match list over the
+/// embedded image names, never runtime or manifest data) — so the table
+/// structurally cannot exceed 16 entries, far below
+/// [`crate::capability::MAX_CAPS`]. Returning `Result` means that if a future
+/// grant source (e.g. the deferred manifest-derived capability grants in
+/// `package::launch`) ever makes this set data-dependent, an exhausted table
+/// is a clean spawn refusal at the syscall boundary (-ENOSPC, no partial
+/// task, no partial table) instead of a panic or an unbounded table. Callers
+/// must never silently drop the `TableFull` error.
+fn embedded_app_caps(
+    short_name: &str,
+) -> Result<crate::capability::CapabilityTable, crate::capability::CapError> {
+    let mut caps = crate::capability::CapabilityTable::new();
+    caps.mint(
+        crate::capability::CapabilityType::IpcSend,
+        crate::capability::Rights::INVOKE,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::IpcReceive,
+        crate::capability::Rights::READ,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::SerialOutput,
+        crate::capability::Rights::WRITE,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::DisplayServer,
+        crate::capability::Rights::WRITE,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::FrameBufferDirect,
+        crate::capability::Rights(
+            crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
+        ),
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::SurfaceCreate,
+        crate::capability::Rights::WRITE,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::EventPoll,
+        crate::capability::Rights::READ,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::InputDevice,
+        crate::capability::Rights::READ,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::TimerTickRead,
+        crate::capability::Rights::READ,
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::MemoryHeap,
+        crate::capability::Rights(
+            crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
+        ),
+        None,
+    )?;
+    caps.mint(
+        crate::capability::CapabilityType::FileSystemRead,
+        crate::capability::Rights::READ,
+        None,
+    )?;
+    if matches!(
+        short_name,
+        "settings"
+            | "calculator"
+            | "dialer"
+            | "vault"
+            | "browser"
+            | "messages"
+            | "calendar"
+            | "music"
+            | "music_player"
+            | "file_manager"
+            | "gallery"
+            | "notes"
+            | "agentmanager"
+            | "agent_manager"
+            | "video_player"
+            | "camera"
+            | "launcher"
+    ) {
+        caps.mint(
+            crate::capability::CapabilityType::FileSystemWrite,
+            crate::capability::Rights::WRITE,
+            None,
+        )?;
+    }
+    if matches!(
+        short_name,
+        "launcher" | "compositor" | "settings" | "agent_manager" | "agentmanager"
+    ) {
+        caps.mint(
+            crate::capability::CapabilityType::SystemResource,
+            crate::capability::Rights(
+                crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
+            ),
+            None,
+        )?;
+    }
+    if matches!(short_name, "launcher" | "compositor") {
+        caps.mint(
+            crate::capability::CapabilityType::SurfaceCapture,
+            crate::capability::Rights::READ,
+            None,
+        )?;
+    }
+    if matches!(
+        short_name,
+        "browser" | "calendar" | "messages" | "vault"
+    ) {
+        caps.mint(
+            crate::capability::CapabilityType::CryptoEntropyRead,
+            crate::capability::Rights::READ,
+            None,
+        )?;
+    }
+    if matches!(short_name, "music" | "music_player" | "video_player" | "settings") {
+        caps.mint(
+            crate::capability::CapabilityType::AudioStreamDirect,
+            crate::capability::Rights(
+                crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0,
+            ),
+            None,
+        )?;
+    }
+    Ok(caps)
+}
+
 pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
     // Service pending serial & VirtIO-Input hardware events
     crate::input_queue::poll_all_input();
@@ -1528,135 +1671,25 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                     Ok(loaded) => {
                         let short_name =
                             user_img.name.strip_prefix("app_").unwrap_or(user_img.name);
-                        let mut caps = crate::capability::CapabilityTable::new();
-                        caps.mint(
-                            crate::capability::CapabilityType::IpcSend,
-                            crate::capability::Rights::INVOKE,
-                            None,
-                        );
-                        caps.mint(
-                            crate::capability::CapabilityType::IpcReceive,
-                            crate::capability::Rights::READ,
-                            None,
-                        );
-                        caps.mint(
-                            crate::capability::CapabilityType::SerialOutput,
-                            crate::capability::Rights::WRITE,
-                            None,
-                        );
-                        caps.mint(
-                            crate::capability::CapabilityType::DisplayServer,
-                            crate::capability::Rights::WRITE,
-                            None,
-                        );
-                        caps.mint(
-                            crate::capability::CapabilityType::FrameBufferDirect,
-                            crate::capability::Rights(
-                                crate::capability::Rights::READ.0
-                                    | crate::capability::Rights::WRITE.0,
-                            ),
-                            None,
-                        );
-                        caps.mint(
-                            crate::capability::CapabilityType::SurfaceCreate,
-                            crate::capability::Rights::WRITE,
-                            None,
-                        );
-                        caps.mint(
-                            crate::capability::CapabilityType::EventPoll,
-                            crate::capability::Rights::READ,
-                            None,
-                        );
-                        caps.mint(
-                            crate::capability::CapabilityType::InputDevice,
-                            crate::capability::Rights::READ,
-                            None,
-                        );
-                        caps.mint(
-                            crate::capability::CapabilityType::TimerTickRead,
-                            crate::capability::Rights::READ,
-                            None,
-                        );
-                        caps.mint(
-                            crate::capability::CapabilityType::MemoryHeap,
-                            crate::capability::Rights(
-                                crate::capability::Rights::READ.0
-                                    | crate::capability::Rights::WRITE.0,
-                            ),
-                            None,
-                        );
-                        caps.mint(
-                            crate::capability::CapabilityType::FileSystemRead,
-                            crate::capability::Rights::READ,
-                            None,
-                        );
-                        if matches!(
-                            short_name,
-                            "settings"
-                                | "calculator"
-                                | "dialer"
-                                | "vault"
-                                | "browser"
-                                | "messages"
-                                | "calendar"
-                                | "music"
-                                | "music_player"
-                                | "file_manager"
-                                | "gallery"
-                                | "notes"
-                                | "agentmanager"
-                                | "agent_manager"
-                                | "video_player"
-                                | "camera"
-                                | "launcher"
-                        ) {
-                            caps.mint(
-                                crate::capability::CapabilityType::FileSystemWrite,
-                                crate::capability::Rights::WRITE,
-                                None,
-                            );
-                        }
-                        if matches!(
-                            short_name,
-                            "launcher" | "compositor" | "settings" | "agent_manager" | "agentmanager"
-                        ) {
-                            caps.mint(
-                                crate::capability::CapabilityType::SystemResource,
-                                crate::capability::Rights(
-                                    crate::capability::Rights::READ.0
-                                        | crate::capability::Rights::WRITE.0,
-                                ),
-                                None,
-                            );
-                        }
-                        if matches!(short_name, "launcher" | "compositor") {
-                            caps.mint(
-                                crate::capability::CapabilityType::SurfaceCapture,
-                                crate::capability::Rights::READ,
-                                None,
-                            );
-                        }
-                        if matches!(
-                            short_name,
-                            "browser" | "calendar" | "messages" | "vault"
-                        ) {
-                            caps.mint(
-                                crate::capability::CapabilityType::CryptoEntropyRead,
-                                crate::capability::Rights::READ,
-                                None,
-                            );
-                        }
-                        if matches!(short_name, "music" | "music_player" | "video_player" | "settings")
-                        {
-                            caps.mint(
-                                crate::capability::CapabilityType::AudioStreamDirect,
-                                crate::capability::Rights(
-                                    crate::capability::Rights::READ.0
-                                        | crate::capability::Rights::WRITE.0,
-                                ),
-                                None,
-                            );
-                        }
+                        // WHY a match and not an expect: the ladder is a fixed
+                        // compile-time set (11 base + at most 5 conditional =
+                        // <= 16 <= MAX_CAPS, see `embedded_app_caps`), so the
+                        // bounded table cannot refuse it today. Should a future
+                        // data-dependent grant source make that possible, the
+                        // spawn is refused cleanly here — no task is created,
+                        // no partial table escapes (the table is local to this
+                        // build), and no lock is held at this point.
+                        let caps = match embedded_app_caps(short_name) {
+                            Ok(caps) => caps,
+                            Err(err) => {
+                                crate::kprintln!(
+                                    "[SPAWN ERROR] capability table bound refused the grant set for '{}' ({:?}); spawn rejected.",
+                                    user_img.name,
+                                    err
+                                );
+                                return -28; // -ENOSPC: table capacity exhausted
+                            }
+                        };
                         let tid = {
                             let mut sched = SCHEDULER.lock();
                             sched.spawn_user_process(
@@ -3993,18 +4026,26 @@ mod tests {
         assert_eq!(authorize_settings_set(&empty, "system.theme"), Err(-13));
 
         let mut reader = CapabilityTable::new();
-        reader.mint(CapabilityType::FileSystemRead, Rights::READ, None);
+        // Fresh one-grant table: far below MAX_CAPS, so a refusal is a bug.
+        reader
+            .mint(CapabilityType::FileSystemRead, Rights::READ, None)
+            .expect("fresh table cannot reach MAX_CAPS");
         assert_eq!(authorize_settings_get(&reader, "system.theme"), Ok(()));
         assert_eq!(authorize_settings_get(&reader, "auth.pin.hash"), Err(-13));
         assert_eq!(authorize_settings_set(&reader, "system.theme"), Err(-13));
 
         let mut writer = CapabilityTable::new();
-        writer.mint(CapabilityType::FileSystemWrite, Rights::WRITE, None);
+        // Fresh table: far below MAX_CAPS, so a refusal is a bug.
+        writer
+            .mint(CapabilityType::FileSystemWrite, Rights::WRITE, None)
+            .expect("fresh table cannot reach MAX_CAPS");
         assert_eq!(authorize_settings_set(&writer, "system.theme"), Ok(()));
         assert_eq!(authorize_settings_set(&writer, "credential.token"), Err(-13));
         assert_eq!(authorize_settings_get(&writer, "system.theme"), Err(-13));
 
-        writer.mint(CapabilityType::SystemResource, Rights::WRITE, None);
+        writer
+            .mint(CapabilityType::SystemResource, Rights::WRITE, None)
+            .expect("fresh table cannot reach MAX_CAPS");
         assert_eq!(authorize_settings_set(&writer, "credential.token"), Ok(()));
     }
 
@@ -4014,7 +4055,9 @@ mod tests {
         assert_eq!(resolve_storage_query_result(&empty, Some(4096)), -13);
 
         let mut caps = CapabilityTable::new();
-        caps.mint(CapabilityType::FileSystemRead, Rights::READ, None);
+        // Fresh one-grant table: far below MAX_CAPS, so a refusal is a bug.
+        caps.mint(CapabilityType::FileSystemRead, Rights::READ, None)
+            .expect("fresh table cannot reach MAX_CAPS");
         assert_eq!(resolve_storage_query_result(&caps, None), -5);
         assert_eq!(resolve_storage_query_result(&caps, Some(0)), -5);
         assert_eq!(resolve_storage_query_result(&caps, Some(64 * 1024 * 1024)), 64 * 1024 * 1024);
@@ -4023,12 +4066,17 @@ mod tests {
     #[test]
     fn background_cross_task_requires_supervisor_capability() {
         let mut plain = CapabilityTable::new();
-        plain.mint(CapabilityType::DisplayServer, Rights::WRITE, None);
+        // Fresh table: far below MAX_CAPS, so a refusal is a bug.
+        plain
+            .mint(CapabilityType::DisplayServer, Rights::WRITE, None)
+            .expect("fresh table cannot reach MAX_CAPS");
         assert_eq!(authorize_background_target(&plain, 10, 0), Ok(10));
         assert_eq!(authorize_background_target(&plain, 10, 10), Ok(10));
         assert_eq!(authorize_background_target(&plain, 10, 11), Err(-13));
 
-        plain.mint(CapabilityType::SystemResource, Rights::WRITE, None);
+        plain
+            .mint(CapabilityType::SystemResource, Rights::WRITE, None)
+            .expect("fresh table cannot reach MAX_CAPS");
         assert_eq!(authorize_background_target(&plain, 10, 11), Ok(11));
     }
 

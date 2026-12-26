@@ -374,7 +374,9 @@ mod tests {
 
     fn authority() -> CapabilityTable {
         let mut caps = CapabilityTable::new();
-        caps.mint(CapabilityType::SocialRecoveryEnclave, Rights::INVOKE | Rights::WRITE, None);
+        // Fresh one-grant table: far below MAX_CAPS, so a refusal is a bug.
+        caps.mint(CapabilityType::SocialRecoveryEnclave, Rights::INVOKE | Rights::WRITE, None)
+            .expect("fresh table cannot reach MAX_CAPS");
         caps
     }
 

@@ -553,8 +553,12 @@ pub fn boot_selftest() {
     // the same fabricated-table discipline as the lifecycle self-test: the
     // boot self-test is the only caller that exists before the package/update
     // service does, and the authority under test is the gate, not who holds it.
+    // WHY expect: a fabricated gate table with this single grant can never
+    // reach MAX_CAPS; a refusal here is a kernel bug and must fail loud.
     let mut manager = CapabilityTable::new();
-    manager.mint(CapabilityType::PackageInstall, Rights::WRITE, None);
+    manager
+        .mint(CapabilityType::PackageInstall, Rights::WRITE, None)
+        .expect("fabricated gate table cannot reach MAX_CAPS");
 
     // Case 2: stage and install a candidate whose payload is a REAL AArch64
     // ELF, through the real lifecycle (the same transaction the lifecycle
@@ -586,8 +590,12 @@ pub fn boot_selftest() {
         withdraw_selftest_root(pub_key);
         lifecycle::restore_registry_image(previous_image.as_deref(), "launch");
         lifecycle::restore_trust_images(previous_trust.as_deref(), previous_crl.as_deref());
+        // WHY expect: a fabricated cleanup table with this single grant can
+        // never reach MAX_CAPS; a refusal here is a kernel bug.
         let mut cleanup = CapabilityTable::new();
-        cleanup.mint(CapabilityType::FileSystemWrite, Rights::WRITE, None);
+        cleanup
+            .mint(CapabilityType::FileSystemWrite, Rights::WRITE, None)
+            .expect("fabricated cleanup table cannot reach MAX_CAPS");
         let _ = crate::vfs::GLOBAL_VFS.lock().unlink(&candidate_path, &cleanup);
         return;
     }
@@ -843,7 +851,11 @@ fn withdraw_selftest_root(key: [u8; 32]) {
 
 /// Removes the transient candidate file from the in-RAM VFS.
 fn cleanup_candidate(path: &str) {
+    // WHY expect: a fabricated cleanup table with this single grant can never
+    // reach MAX_CAPS; a refusal here is a kernel bug and must fail loud.
     let mut cleanup = CapabilityTable::new();
-    cleanup.mint(CapabilityType::FileSystemWrite, Rights::WRITE, None);
+    cleanup
+        .mint(CapabilityType::FileSystemWrite, Rights::WRITE, None)
+        .expect("fabricated cleanup table cannot reach MAX_CAPS");
     let _ = crate::vfs::GLOBAL_VFS.lock().unlink(path, &cleanup);
 }

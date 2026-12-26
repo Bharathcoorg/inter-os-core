@@ -151,6 +151,23 @@ pub enum CapError {
     TableFull,
 }
 
+/// Maximum number of capabilities a single [`CapabilityTable`] may hold.
+///
+/// WHY 32: the largest legitimate simultaneous holding of ANY table built by
+/// this kernel is the service-start ladder's launcher grant set — 20 entries
+/// (3 base + 5 compositor/launcher branch + 4 common + 2 filesystem + 6
+/// launcher-only grants; see `services::service_start_caps`). The next
+/// largest fixed sets are the PID 1 init set (16) and the embedded-app spawn
+/// ladder (11 base + at most 5 conditional = 16; see
+/// `syscall::embedded_app_caps`). Every other table (boot self-test probes,
+/// driver self-tests, fabricated lifecycle-gate tables) holds at most 4.
+/// 32 is the smallest power of two above the largest legitimate set (20),
+/// leaving ~60% headroom for growth of the fixed ladders, and it matches the
+/// RISC-V table's `MAX_CAPS` so both architectures bound a table identically.
+/// The bound also caps per-table `Vec` growth: `MAX_TASKS` bounds the number
+/// of tables, and this bounds each table's holdings.
+pub const MAX_CAPS: usize = 32;
+
 #[derive(Debug, Clone)]
 pub struct Capability {
     pub id: CapabilityId,
@@ -173,12 +190,30 @@ impl CapabilityTable {
         }
     }
 
+    /// Mints a new capability, refusing fail-closed once the table holds
+    /// [`MAX_CAPS`] entries.
+    ///
+    /// WHY a bound and a `Result`: the table is a plain `Vec`, so an
+    /// unbounded `mint` made per-table holdings depend purely on call-site
+    /// discipline (`MAX_TASKS` bounds the number of tables, never one
+    /// table's entries). The capacity check runs BEFORE any mutation: a
+    /// refused mint leaves `next_id` untouched and pushes nothing, so no id
+    /// is consumed and no partial state escapes — the same fail-closed
+    /// semantics as the RISC-V table's empty-slot scan. Callers handle the
+    /// error per context: spawn/lifecycle ladders propagate a clean refusal
+    /// (the syscall arm answers -ENOSPC; a service start marks the service
+    /// Crashed), while boot-internal fixed sets whose sizes are proven
+    /// `<= MAX_CAPS` use `expect` — an overflow there is a kernel bug and
+    /// must be loud, never silently dropped.
     pub fn mint(
         &mut self,
         cap_type: CapabilityType,
         rights: Rights,
         target_id: Option<u32>,
-    ) -> CapabilityId {
+    ) -> Result<CapabilityId, CapError> {
+        if self.entries.len() >= MAX_CAPS {
+            return Err(CapError::TableFull);
+        }
         let id = CapabilityId(self.next_id);
         self.next_id += 1;
         self.entries.push(Capability {
@@ -187,7 +222,7 @@ impl CapabilityTable {
             rights,
             target_id,
         });
-        id
+        Ok(id)
     }
 
     pub fn check(
@@ -249,8 +284,11 @@ mod object_identity_tests {
     #[test]
     fn check_considers_later_grants_without_combining_rights() {
         let mut caps = CapabilityTable::new();
-        let _ = caps.mint(CapabilityType::IpcSend, Rights::READ, None);
-        let _ = caps.mint(CapabilityType::IpcSend, Rights::WRITE, None);
+        // Fresh two-grant table: far below MAX_CAPS, so a refusal is a bug.
+        caps.mint(CapabilityType::IpcSend, Rights::READ, None)
+            .expect("fresh table cannot reach MAX_CAPS");
+        caps.mint(CapabilityType::IpcSend, Rights::WRITE, None)
+            .expect("fresh table cannot reach MAX_CAPS");
         assert!(caps.check(CapabilityType::IpcSend, Rights::WRITE).is_ok());
         assert!(caps.check(CapabilityType::IpcSend, Rights::READ | Rights::WRITE).is_err());
     }
@@ -258,8 +296,11 @@ mod object_identity_tests {
     #[test]
     fn targeted_lookup_considers_all_matching_grants_without_widening_scope() {
         let mut caps = CapabilityTable::new();
-        let _ = caps.mint(CapabilityType::IpcSend, Rights::READ, Some(7));
-        let _ = caps.mint(CapabilityType::IpcSend, Rights::WRITE, Some(7));
+        // Fresh two-grant table: far below MAX_CAPS, so a refusal is a bug.
+        caps.mint(CapabilityType::IpcSend, Rights::READ, Some(7))
+            .expect("fresh table cannot reach MAX_CAPS");
+        caps.mint(CapabilityType::IpcSend, Rights::WRITE, Some(7))
+            .expect("fresh table cannot reach MAX_CAPS");
         assert!(caps.authorize_object(CapabilityType::IpcSend, Rights::WRITE, 7));
         assert!(!caps.authorize_object(CapabilityType::IpcSend, Rights::WRITE, 8));
         assert!(!caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, 7));
@@ -268,7 +309,9 @@ mod object_identity_tests {
     #[test]
     fn wide_object_ids_cannot_alias_an_authorized_target() {
         let mut caps = CapabilityTable::new();
-        let _ = caps.mint(CapabilityType::IpcSend, Rights::INVOKE, Some(7));
+        // Fresh one-grant table: far below MAX_CAPS, so a refusal is a bug.
+        caps.mint(CapabilityType::IpcSend, Rights::INVOKE, Some(7))
+            .expect("fresh table cannot reach MAX_CAPS");
         assert!(caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, 7));
         assert!(!caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, (1u64 << 32) | 7));
         assert!(!caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, u64::MAX));

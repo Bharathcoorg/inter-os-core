@@ -37,6 +37,7 @@ REQUIRED_SIGNALS = [
     "[TEST] AArch64 5-Stage Reap Evacuation Protocol VERIFIED.",
     "[TEST] MMU Ownership Reclamation Errors & Quarantine Protection VERIFIED.",
     "[OK] kernel-core journal: virtio-blk bound",
+    "[OK] Capability table bound:",
     "[OK] kernel-core journal selftest: commit generation",
     "[OK] Cross-Boot VFS Persistence:",
     # Step 4 package lifecycle (capability-41 install/uninstall on the real

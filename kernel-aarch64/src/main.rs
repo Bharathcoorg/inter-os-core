@@ -642,9 +642,15 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         let mut sched = task::SCHEDULER.lock();
 
         // Daemon 0: Telemetry Daemon (Granted TimerTickRead and IpcSend -> UI Compositor ID 2)
+        // WHY expect: a fresh daemon table with two grants can never reach
+        // MAX_CAPS; a refusal here is a kernel bug and must fail loud.
         let mut telem_caps = CapabilityTable::new();
-        telem_caps.mint(CapabilityType::TimerTickRead, Rights::READ, None);
-        telem_caps.mint(CapabilityType::IpcSend, Rights::INVOKE, Some(2));
+        telem_caps
+            .mint(CapabilityType::TimerTickRead, Rights::READ, None)
+            .expect("fresh daemon table cannot reach MAX_CAPS");
+        telem_caps
+            .mint(CapabilityType::IpcSend, Rights::INVOKE, Some(2))
+            .expect("fresh daemon table cannot reach MAX_CAPS");
         sched.spawn_with_caps(
             "telemetry_daemon",
             || loop {
@@ -654,13 +660,19 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         );
 
         // Daemon 1: Telephony Service (Granted TelephonyModem and IpcSend -> UI Compositor ID 2)
+        // WHY expect: a fresh daemon table with two grants can never reach
+        // MAX_CAPS; a refusal here is a kernel bug and must fail loud.
         let mut tel_caps = CapabilityTable::new();
-        tel_caps.mint(
-            CapabilityType::TelephonyModem,
-            Rights::READ | Rights::WRITE,
-            None,
-        );
-        tel_caps.mint(CapabilityType::IpcSend, Rights::INVOKE, Some(2));
+        tel_caps
+            .mint(
+                CapabilityType::TelephonyModem,
+                Rights::READ | Rights::WRITE,
+                None,
+            )
+            .expect("fresh daemon table cannot reach MAX_CAPS");
+        tel_caps
+            .mint(CapabilityType::IpcSend, Rights::INVOKE, Some(2))
+            .expect("fresh daemon table cannot reach MAX_CAPS");
         sched.spawn_with_caps(
             "telephony_service",
             || loop {
@@ -670,9 +682,15 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         );
 
         // Daemon 2: UI Compositor (Granted FrameBufferDirect and IpcReceive)
+        // WHY expect: a fresh daemon table with two grants can never reach
+        // MAX_CAPS; a refusal here is a kernel bug and must fail loud.
         let mut comp_caps = CapabilityTable::new();
-        comp_caps.mint(CapabilityType::FrameBufferDirect, Rights::WRITE, None);
-        comp_caps.mint(CapabilityType::IpcReceive, Rights::READ, None);
+        comp_caps
+            .mint(CapabilityType::FrameBufferDirect, Rights::WRITE, None)
+            .expect("fresh daemon table cannot reach MAX_CAPS");
+        comp_caps
+            .mint(CapabilityType::IpcReceive, Rights::READ, None)
+            .expect("fresh daemon table cannot reach MAX_CAPS");
         sched.spawn_with_caps(
             "ui_compositor",
             || loop {
@@ -686,12 +704,20 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
 
     // 13. Test Capability-Guarded IPC & System Call Interface
     kprintln!("--- [Testing AArch64 Capability-Guarded IPC & Syscall Interface] ---");
+    // WHY expect: these are fresh self-test tables of one to three grants,
+    // far below MAX_CAPS; a refusal here is a kernel bug and must fail loud.
     let mut sender_caps = CapabilityTable::new();
-    sender_caps.mint(CapabilityType::IpcSend, Rights::INVOKE, Some(2));
-    sender_caps.mint(CapabilityType::TimerTickRead, Rights::READ, None);
+    sender_caps
+        .mint(CapabilityType::IpcSend, Rights::INVOKE, Some(2))
+        .expect("fresh self-test table cannot reach MAX_CAPS");
+    sender_caps
+        .mint(CapabilityType::TimerTickRead, Rights::READ, None)
+        .expect("fresh self-test table cannot reach MAX_CAPS");
 
     let mut receiver_caps = CapabilityTable::new();
-    receiver_caps.mint(CapabilityType::IpcReceive, Rights::READ, None);
+    receiver_caps
+        .mint(CapabilityType::IpcReceive, Rights::READ, None)
+        .expect("fresh self-test table cannot reach MAX_CAPS");
 
     let test_payload = b"BATTERY_100_PCT";
     let send_res = ipc::IPC_ROUTER
@@ -712,6 +738,38 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     assert_eq!(recv_msg.msg_type, 0x101);
     assert_eq!(&recv_msg.payload[..recv_msg.len], test_payload);
     kprintln!("[TEST] AArch64 Capability-Guarded IPC: Authorized send, target-bounded rejection & zero-copy delivery VERIFIED.");
+
+    // 13a. Capability table bound (F7-1b): a table refuses its
+    //      (MAX_CAPS+1)-th mint with CapError::TableFull instead of growing
+    //      without bound. This runs before PID 1 is spawned, so a regression
+    //      of the bound fails the boot self-test, not a later service start.
+    {
+        let mut bounded = CapabilityTable::new();
+        let mut minted = 0usize;
+        while minted < capability::MAX_CAPS {
+            bounded
+                .mint(CapabilityType::TimerTickRead, Rights::READ, None)
+                .expect("a fresh table accepts its first MAX_CAPS mints");
+            minted += 1;
+        }
+        let overflow = bounded.mint(CapabilityType::TimerTickRead, Rights::READ, None);
+        assert_eq!(
+            overflow,
+            Err(capability::CapError::TableFull),
+            "the (MAX_CAPS+1)-th mint must be refused with TableFull"
+        );
+        assert_eq!(
+            bounded.entries.len(),
+            capability::MAX_CAPS,
+            "a refused mint must not grow the table"
+        );
+        kprintln!(
+            "[OK] Capability table bound: {} mints accepted, the {}-th mint refused ({:?}) — per-table capacity enforced.",
+            capability::MAX_CAPS,
+            capability::MAX_CAPS + 1,
+            overflow.unwrap_err()
+        );
+    }
 
     // Test system call dispatch
     let sys_ticks = syscall::sys_dispatch(syscall::SYS_GET_TICKS, 0, 0, 0, 0, 0);
@@ -763,9 +821,14 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
 
         let mut sched = task::SCHEDULER.lock();
         let curr_idx = sched.current_task_idx;
+        // WHY expect: the boot task's probe table accumulates at most a few
+        // grants across the whole boot (the four probe mints below/above, two
+        // of them withdrawn — proven <= 4 simultaneous << MAX_CAPS); a
+        // refusal here is a kernel bug and must fail loud.
         sched.tasks[curr_idx]
             .cap_table
-            .mint(capability::CapabilityType::SystemResource, capability::Rights::READ, None);
+            .mint(capability::CapabilityType::SystemResource, capability::Rights::READ, None)
+            .expect("boot probe table cannot reach MAX_CAPS");
         drop(sched);
         let allow_res = syscall::sys_dispatch(syscall::SYS_SERVICE_LIST, 0x1000, 512, 0, 0, 0);
         assert!(
@@ -810,12 +873,16 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
 
         // The boot task is the caller: grant it the plain IPC grant an
         // ordinary app holds, and nothing else.
+        // WHY expect: the boot task's probe table is proven far below
+        // MAX_CAPS (see the SystemResource probe above); a refusal here is a
+        // kernel bug and must fail loud.
         let ipc_id = {
             let mut sched = task::SCHEDULER.lock();
             let curr_idx = sched.current_task_idx;
             sched.tasks[curr_idx]
                 .cap_table
                 .mint(capability::CapabilityType::IpcSend, capability::Rights::INVOKE, Some(probe_pid))
+                .expect("boot probe table cannot reach MAX_CAPS")
         };
         let deny_res = syscall::sys_dispatch(
             syscall::SYS_IPC_SEND,
@@ -832,12 +899,16 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
 
         // Allow: add ai.inference to the same caller. The send must now be
         // admitted (an empty payload answers 0).
+        // WHY expect: the boot task's probe table is proven far below
+        // MAX_CAPS (see the SystemResource probe above); a refusal here is a
+        // kernel bug and must fail loud.
         let ai_id = {
             let mut sched = task::SCHEDULER.lock();
             let curr_idx = sched.current_task_idx;
             sched.tasks[curr_idx]
                 .cap_table
                 .mint(capability::CapabilityType::InferenceService, capability::Rights::READ, None)
+                .expect("boot probe table cannot reach MAX_CAPS")
         };
         let allow_res = syscall::sys_dispatch(
             syscall::SYS_IPC_SEND,
@@ -877,11 +948,15 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     {
         let mut sched = task::SCHEDULER.lock();
         let curr_idx = sched.current_task_idx;
+        // WHY expect: the boot task's probe table is proven far below
+        // MAX_CAPS (see the SystemResource probe above); a refusal here is a
+        // kernel bug and must fail loud.
         sched.tasks[curr_idx].cap_table.mint(
             capability::CapabilityType::DisplayServer,
             capability::Rights::READ | capability::Rights::WRITE,
             None,
-        );
+        )
+        .expect("boot probe table cannot reach MAX_CAPS");
     }
     let surf_id = syscall::sys_dispatch(syscall::SYS_SURFACE_CREATE, 0, 100, 100, 0, 0);
     assert_eq!(
@@ -1042,7 +1117,10 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     );
 
     // Touch-initiated intent routes via capability-guarded IPC to telephony_service
-    sender_caps.mint(CapabilityType::IpcSend, Rights::INVOKE, Some(1));
+    // WHY expect: fresh self-test table, three grants total, far below MAX_CAPS.
+    sender_caps
+        .mint(CapabilityType::IpcSend, Rights::INVOKE, Some(1))
+        .expect("fresh self-test table cannot reach MAX_CAPS");
     let dial_intent = b"DIAL_+15550199234";
     let dial_ipc_res = ipc::IPC_ROUTER
         .lock()
@@ -1273,8 +1351,13 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
 
     // Capability setup for mesh operations
     let mut mesh_caps = CapabilityTable::new();
-    mesh_caps.mint(CapabilityType::MeshNetworkTransmit, Rights::WRITE, None);
-    mesh_caps.mint(CapabilityType::MeshNetworkReceive, Rights::READ, None);
+    // WHY expect: fresh self-test table, two grants, far below MAX_CAPS.
+    mesh_caps
+        .mint(CapabilityType::MeshNetworkTransmit, Rights::WRITE, None)
+        .expect("fresh self-test table cannot reach MAX_CAPS");
+    mesh_caps
+        .mint(CapabilityType::MeshNetworkReceive, Rights::READ, None)
+        .expect("fresh self-test table cannot reach MAX_CAPS");
 
     // Test 1: Authenticated P2P packet transmission
     let p2p_payload = b"OFFLINE_INTENT_DISPATCH_ENCRYPTED_CALL";
@@ -1491,7 +1574,10 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
 
     // Capability setup for WASM execution
     let mut wasm_caps = CapabilityTable::new();
-    wasm_caps.mint(CapabilityType::WasmExecute, Rights::EXECUTE, None);
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    wasm_caps
+        .mint(CapabilityType::WasmExecute, Rights::EXECUTE, None)
+        .expect("fresh self-test table cannot reach MAX_CAPS");
 
     // Test 1: Stack machine execution of compute_math(15, 25) -> (15 + 25) * 3 = 120
     let wasm_mem = wasm::WasmMemory::new(1, 2); // 1 page (64 KiB), max 2 pages
@@ -1583,12 +1669,15 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     kprintln!("[TEST] Zero Ambient Authority: Uncredentialed recovery claim initiation REJECTED (CapabilityDenied) VERIFIED.");
 
     // Mint valid capability for recovery enclave
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
     let mut recovery_caps = CapabilityTable::new();
-    recovery_caps.mint(
-        CapabilityType::SocialRecoveryEnclave,
-        Rights::INVOKE | Rights::WRITE,
-        None,
-    );
+    recovery_caps
+        .mint(
+            CapabilityType::SocialRecoveryEnclave,
+            Rights::INVOKE | Rights::WRITE,
+            None,
+        )
+        .expect("fresh self-test table cannot reach MAX_CAPS");
 
     // Test 3: Authorized recovery claim initiation
     let target_did = "did:inter:lost_phone_owner";
@@ -1810,7 +1899,10 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
 
     // Mint capability for OTA management
     let mut ota_caps = CapabilityTable::new();
-    ota_caps.mint(CapabilityType::OtaUpdateManagement, Rights::WRITE, None);
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    ota_caps
+        .mint(CapabilityType::OtaUpdateManagement, Rights::WRITE, None)
+        .expect("fresh self-test table cannot reach MAX_CAPS");
 
     // Test 2: Monotonic Anti-Rollback Protection: Downgrade attack rejected
     let mut downgrade_hdr = dummy_header.clone();
@@ -2230,7 +2322,10 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
 
     let tone_samples = audio::AudioDriver::generate_tone_440hz(128, 48000);
     let mut audio_caps = CapabilityTable::new();
-    audio_caps.mint(CapabilityType::AudioStreamDirect, Rights::WRITE, None);
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    audio_caps
+        .mint(CapabilityType::AudioStreamDirect, Rights::WRITE, None)
+        .expect("fresh self-test table cannot reach MAX_CAPS");
 
     // Protocol/ring-buffer logic may be exercised, but no physical DAC write or
     // DMA completion may be claimed while the codec backend is absent.
@@ -2265,7 +2360,10 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
 
     // Mint camera capture capability
     let mut camera_caps = CapabilityTable::new();
-    camera_caps.mint(CapabilityType::CameraCaptureDirect, Rights::READ, None);
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    camera_caps
+        .mint(CapabilityType::CameraCaptureDirect, Rights::READ, None)
+        .expect("fresh self-test table cannot reach MAX_CAPS");
 
     // Test 2: Hardware Privacy Killswitch (Principle #17)
     camera.set_privacy_killswitch(true);
@@ -2299,12 +2397,15 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     kprintln!("[TEST] Zero Ambient Authority: Uncredentialed SMS compose REJECTED (CapabilityDenied) VERIFIED.");
 
     // Mint SMS capability
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
     let mut sms_caps = CapabilityTable::new();
-    sms_caps.mint(
-        CapabilityType::SmsDispatchDirect,
-        Rights::READ | Rights::WRITE | Rights::INVOKE,
-        None,
-    );
+    sms_caps
+        .mint(
+            CapabilityType::SmsDispatchDirect,
+            Rights::READ | Rights::WRITE | Rights::INVOKE,
+            None,
+        )
+        .expect("fresh self-test table cannot reach MAX_CAPS");
 
     // Test 2: Authorized 3GPP TS 23.040 SMS-SUBMIT PDU Composition & 7-bit packing
     let (submit_pdu, cmgs_len) = sms_dispatcher
@@ -2441,11 +2542,14 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     assert!(nfc.enabled);
     assert!(!nfc.hardware_present);
     let mut nfc_caps = CapabilityTable::new();
-    nfc_caps.mint(
-        CapabilityType::NfcSecureElement,
-        Rights::READ | Rights::WRITE | Rights::INVOKE,
-        None,
-    );
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    nfc_caps
+        .mint(
+            CapabilityType::NfcSecureElement,
+            Rights::READ | Rights::WRITE | Rights::INVOKE,
+            None,
+        )
+        .expect("fresh self-test table cannot reach MAX_CAPS");
     let nfc_select = nfc.process_apdu(
         &alloc::vec![
             0x00, 0xA4, 0x04, 0x00, 0x0A, 0xF0, 0x49, 0x4E, 0x54, 0x45, 0x52, 0x44, 0x49, 0x44,
@@ -2466,7 +2570,10 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     assert!(sensors.enabled);
     assert!(!sensors.hardware_present);
     let mut sensor_caps = CapabilityTable::new();
-    sensor_caps.mint(CapabilityType::SensorTelemetryRead, Rights::READ, None);
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    sensor_caps
+        .mint(CapabilityType::SensorTelemetryRead, Rights::READ, None)
+        .expect("fresh self-test table cannot reach MAX_CAPS");
     let sample = sensors::ImuSample {
         accel_x_mg: 0,
         accel_y_mg: -1000,
@@ -2494,11 +2601,14 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     assert!(bt.powered);
     assert!(!bt.hardware_present);
     let mut bt_caps = CapabilityTable::new();
-    bt_caps.mint(
-        CapabilityType::BluetoothDirect,
-        Rights::READ | Rights::WRITE | Rights::INVOKE,
-        None,
-    );
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    bt_caps
+        .mint(
+            CapabilityType::BluetoothDirect,
+            Rights::READ | Rights::WRITE | Rights::INVOKE,
+            None,
+        )
+        .expect("fresh self-test table cannot reach MAX_CAPS");
     assert_eq!(
         bt.rotate_private_address(0, &bt_caps).err(),
         Some(bluetooth::BluetoothError::HardwareDisabled)
@@ -2529,11 +2639,14 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         .expect("NMEA parser rejected valid sentence");
     assert_eq!(fix.satellites_tracked, 8);
     let mut gps_caps = CapabilityTable::new();
-    gps_caps.mint(
-        CapabilityType::GpsTelemetryRead,
-        Rights::READ | Rights::INVOKE,
-        None,
-    );
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    gps_caps
+        .mint(
+            CapabilityType::GpsTelemetryRead,
+            Rights::READ | Rights::INVOKE,
+            None,
+        )
+        .expect("fresh self-test table cannot reach MAX_CAPS");
     assert_eq!(
         gnss.get_location(gps::AccuracyLevel::Precise, &gps_caps)
             .err(),
@@ -2551,7 +2664,10 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         1
     );
     let mut haptic_caps = CapabilityTable::new();
-    haptic_caps.mint(CapabilityType::HapticsActuatorDirect, Rights::WRITE, None);
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    haptic_caps
+        .mint(CapabilityType::HapticsActuatorDirect, Rights::WRITE, None)
+        .expect("fresh self-test table cannot reach MAX_CAPS");
     assert_eq!(
         haptics
             .play_effect(haptics::TactileEffect::LightClick, &haptic_caps)
@@ -2564,7 +2680,10 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     bio.init_hardware();
     assert!(!bio.hardware_present);
     let mut bio_caps = CapabilityTable::new();
-    bio_caps.mint(CapabilityType::BiometricAuthEnclave, Rights::INVOKE, None);
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    bio_caps
+        .mint(CapabilityType::BiometricAuthEnclave, Rights::INVOKE, None)
+        .expect("fresh self-test table cannot reach MAX_CAPS");
     assert_eq!(
         bio.enroll_finger(1, alloc::vec![], &bio_caps).err(),
         Some(biometrics::BiometricError::HardwareDisabled)
@@ -2581,7 +2700,10 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         max_current_ma: 3000,
     }]);
     let mut usb_caps = CapabilityTable::new();
-    usb_caps.mint(CapabilityType::UsbPowerDeliveryDirect, Rights::WRITE, None);
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    usb_caps
+        .mint(CapabilityType::UsbPowerDeliveryDirect, Rights::WRITE, None)
+        .expect("fresh self-test table cannot reach MAX_CAPS");
     assert_eq!(
         usb_pd.negotiate_power_contract(5000, 30, &usb_caps).err(),
         Some(usb::UsbError::NoPortConnected)
@@ -2600,11 +2722,14 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     kprintln!("[OK] SMP topology model loaded; physical PSCI/GIC backend remains unbound.");
 
     let mut smp_caps = CapabilityTable::new();
-    smp_caps.mint(
-        CapabilityType::CpuSmpGovernorDirect,
-        Rights::WRITE | Rights::INVOKE,
-        None,
-    );
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    smp_caps
+        .mint(
+            CapabilityType::CpuSmpGovernorDirect,
+            Rights::WRITE | Rights::INVOKE,
+            None,
+        )
+        .expect("fresh self-test table cannot reach MAX_CAPS");
 
     // No PSCI CPU_ON or GIC SGI MMIO is attempted until a real topology and
     // interrupt-controller backend are discovered and explicitly attached.
@@ -2861,11 +2986,14 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     assert!(sim.enabled);
     assert!(!sim.hardware_present);
     let mut sim_caps = CapabilityTable::new();
-    sim_caps.mint(
-        CapabilityType::SimCardSecureElement,
-        Rights::READ | Rights::WRITE | Rights::INVOKE,
-        None,
-    );
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    sim_caps
+        .mint(
+            CapabilityType::SimCardSecureElement,
+            Rights::READ | Rights::WRITE | Rights::INVOKE,
+            None,
+        )
+        .expect("fresh self-test table cannot reach MAX_CAPS");
     assert_eq!(
         sim.read_iccid(&sim_caps).err(),
         Some(sim::SimError::HardwareDisabled)
@@ -2882,11 +3010,14 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     assert!(!display_hal.enabled);
     assert!(!display_hal.hardware_present);
     let mut disp_caps = CapabilityTable::new();
-    disp_caps.mint(
-        CapabilityType::DisplayControllerDirect,
-        Rights::READ | Rights::WRITE,
-        None,
-    );
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    disp_caps
+        .mint(
+            CapabilityType::DisplayControllerDirect,
+            Rights::READ | Rights::WRITE,
+            None,
+        )
+        .expect("fresh self-test table cannot reach MAX_CAPS");
     assert_eq!(
         display_hal
             .set_refresh_rate(display_hal::RefreshRateHz::Hz120, 85, &disp_caps)
@@ -2904,11 +3035,14 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     assert!(strongbox.enabled);
     assert!(!strongbox.hardware_present);
     let mut sb_caps = CapabilityTable::new();
-    sb_caps.mint(
-        CapabilityType::StrongBoxSecureEnclave,
-        Rights::READ | Rights::WRITE | Rights::INVOKE,
-        None,
-    );
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    sb_caps
+        .mint(
+            CapabilityType::StrongBoxSecureEnclave,
+            Rights::READ | Rights::WRITE | Rights::INVOKE,
+            None,
+        )
+        .expect("fresh self-test table cannot reach MAX_CAPS");
     assert_eq!(
         strongbox
             .generate_key(strongbox::KeyAlgorithm::Ed25519, &sb_caps)
@@ -2924,11 +3058,14 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     assert!(killswitch.enabled);
     assert!(!killswitch.hardware_present);
     let mut ks_caps = CapabilityTable::new();
-    ks_caps.mint(
-        CapabilityType::RemoteKillSwitchDirect,
-        Rights::READ | Rights::WRITE | Rights::INVOKE,
-        None,
-    );
+    // WHY expect: fresh self-test table, one grant, far below MAX_CAPS.
+    ks_caps
+        .mint(
+            CapabilityType::RemoteKillSwitchDirect,
+            Rights::READ | Rights::WRITE | Rights::INVOKE,
+            None,
+        )
+        .expect("fresh self-test table cannot reach MAX_CAPS");
     assert_eq!(
         killswitch
             .execute_kill_command(
@@ -3023,17 +3160,21 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         let loaded =
             elf::load_elf(&TEST_PROC_AARCH64_ELF).expect("Loading test ELF for lifecycle cycle");
         let parent_id = 1;
+        // WHY expect: a fresh per-cycle test table with two grants can never
+        // reach MAX_CAPS; a refusal here is a kernel bug and must fail loud.
         let mut caps = capability::CapabilityTable::new();
         caps.mint(
             capability::CapabilityType::IpcSend,
             capability::Rights::INVOKE,
             None,
-        );
+        )
+        .expect("fresh test table cannot reach MAX_CAPS");
         caps.mint(
             capability::CapabilityType::IpcReceive,
             capability::Rights::READ,
             None,
-        );
+        )
+        .expect("fresh test table cannot reach MAX_CAPS");
 
         let (child_pid, child_ttbr0) = {
             let mut sched = task::SCHEDULER.lock();
@@ -3454,17 +3595,21 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         emit_u32_vec(&mut syscall_elf, 0x100, &insns[..n]);
 
         let loaded = elf::load_elf(&syscall_elf).expect("Load EL0 syscall test ELF");
+        // WHY expect: a fresh test table with two grants can never reach
+        // MAX_CAPS; a refusal here is a kernel bug and must fail loud.
         let mut caps = capability::CapabilityTable::new();
         caps.mint(
             capability::CapabilityType::IpcSend,
             capability::Rights::INVOKE,
             None,
-        );
+        )
+        .expect("fresh test table cannot reach MAX_CAPS");
         caps.mint(
             capability::CapabilityType::IpcReceive,
             capability::Rights::READ,
             None,
-        );
+        )
+        .expect("fresh test table cannot reach MAX_CAPS");
         let (pid_ok, ttbr0_ok) = {
             let mut sched = task::SCHEDULER.lock();
             let tt = loaded.address_space.ttbr0;
@@ -3731,32 +3876,43 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
                 let mut sched = task::SCHEDULER.lock();
                 sched.tasks.clear();
                 sched.next_pid = 1;
+                // WHY expect on every mint: the PID 1 grant set is a fixed
+                // 16-entry literal (counted at this call site), proven <=
+                // capability::MAX_CAPS (32). An overflow here is a kernel bug
+                // in this boot-internal fixed set — it must fail loud at boot,
+                // and there is no runtime path that could refuse a spawn this
+                // late (PID 1 is the boot hand-off itself).
                 let mut init_caps = capability::CapabilityTable::new();
                 init_caps.mint(
                     capability::CapabilityType::IpcSend,
                     capability::Rights::INVOKE,
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::IpcReceive,
                     capability::Rights::READ,
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::SerialOutput,
                     capability::Rights::WRITE,
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::EventPoll,
                     capability::Rights::READ,
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::DisplayServer,
                     capability::Rights(capability::Rights::WRITE.0 | capability::Rights::ADMIN.0),
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::SystemResource,
                     capability::Rights(
@@ -3765,61 +3921,72 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
                             | capability::Rights::ADMIN.0,
                     ),
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::TimerTickRead,
                     capability::Rights::READ,
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::FrameBufferDirect,
                     capability::Rights(
                         capability::Rights::READ.0 | capability::Rights::WRITE.0,
                     ),
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::SurfaceCreate,
                     capability::Rights::WRITE,
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::SurfaceCapture,
                     capability::Rights::READ,
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::MemoryHeap,
                     capability::Rights(
                         capability::Rights::READ.0 | capability::Rights::WRITE.0,
                     ),
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::FileSystemRead,
                     capability::Rights::READ,
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::FileSystemWrite,
                     capability::Rights::WRITE,
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::ProcessSpawn,
                     capability::Rights::INVOKE,
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::ProcessKill,
                     capability::Rights::INVOKE,
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 init_caps.mint(
                     capability::CapabilityType::RealtimeClockRead,
                     capability::Rights::READ,
                     None,
-                );
+                )
+                .expect("PID1 grant set is a fixed 16 entries <= MAX_CAPS");
                 let pid1 = sched.spawn_user_process(
                     0,
                     "init",
@@ -4186,9 +4353,13 @@ fn smp_coordinator_worker() -> ! {
         let num_el0 = (online_count - 1).clamp(1, 3);
         for cycle in 0..num_el0 {
             let loaded = elf::load_elf(test_elf).expect("Load EL0 ELF for SMP test");
+            // WHY expect: a fresh per-cycle test table with two grants can
+            // never reach MAX_CAPS; a refusal here is a kernel bug.
             let mut caps = CapabilityTable::new();
-            caps.mint(CapabilityType::IpcSend, Rights::INVOKE, None);
-            caps.mint(CapabilityType::IpcReceive, Rights::READ, None);
+            caps.mint(CapabilityType::IpcSend, Rights::INVOKE, None)
+                .expect("fresh test table cannot reach MAX_CAPS");
+            caps.mint(CapabilityType::IpcReceive, Rights::READ, None)
+                .expect("fresh test table cannot reach MAX_CAPS");
             let target_cpu = 1 + (cycle % (online_count - 1));
             let pid = {
                 let mut sched = task::SCHEDULER.lock();

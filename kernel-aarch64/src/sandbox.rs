@@ -82,8 +82,11 @@ impl AndroidRuntime {
         self.sandbox_fs.create_directory(&app_sdcard_dir);
 
         // Zero ambient authority: empty capability table
+        // WHY expect: a fresh table with this single grant can never reach
+        // MAX_CAPS; a refusal here is a kernel bug and must fail loud.
         let mut caps = CapabilityTable::new();
-        caps.mint(CapabilityType::AndroidContainerGuest, Rights::READ, None);
+        caps.mint(CapabilityType::AndroidContainerGuest, Rights::READ, None)
+            .expect("fresh sandbox table cannot reach MAX_CAPS");
 
         self.active_apps.insert(
             pid,
