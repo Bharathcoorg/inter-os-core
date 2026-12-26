@@ -5402,6 +5402,21 @@ fn authorize_candidate_read(caps: &crate::capability::CapabilityTable) -> bool {
         || caps.authorize_capability(CapabilityType::PackageInstall, Rights::WRITE)
 }
 
+/// Process-owner gate for APK registration (syscall 168).
+///
+/// WHY quota-consuming: same reason as `authorize_candidate_stage` -- this
+/// site asked the quota-blind `holds_capability_type`, so an exhausted
+/// delegated `PackageInstall` lease would still have been admitted to consume
+/// a staged candidate into the durable registry. `authorize_capability`
+/// spends exactly one invocation of a delegated lease and never charges an
+/// ordinary holder, so the `acrd` and store-app shape (`PackageInstall
+/// READ|WRITE`, minted without GRANT) is admitted exactly as before, and the
+/// `System` owner branch is resolved by `candidate_owner_for` before this
+/// gate is reached and is unchanged.
+fn authorize_apk_registration(caps: &crate::capability::CapabilityTable) -> bool {
+    caps.authorize_capability(CapabilityType::PackageInstall, Rights::WRITE)
+}
+
 /// The package-id gate shared by the install and uninstall syscall entries.
 ///
 /// WHY a shared entry validator: both entries used to hand-roll the same
@@ -7890,8 +7905,7 @@ pub fn sys_package_register_apk(
     let owner = candidate_owner_for_task(&caller_task)?;
     let is_authorized = match owner {
         CandidateOwner::System => true,
-        CandidateOwner::Process(_) => caller_task.cap_table
-            .holds_capability_type(CapabilityType::PackageInstall, Rights::WRITE),
+        CandidateOwner::Process(_) => authorize_apk_registration(&caller_task.cap_table),
     };
     if !is_authorized {
         return Err(SyscallResult::PermissionDenied);
@@ -11752,6 +11766,139 @@ mod tests {
         assert!(!authorize_package_blob_store(&grantee_caps), "an exhausted lease must not write blobs");
         assert!(!authorize_candidate_stage(&grantee_caps), "an exhausted lease must not stage candidates");
         assert!(!authorize_candidate_read(&grantee_caps), "an exhausted lease must not read candidates");
+
+        // Retire only this case's lease, never another case's authority.
+        DELEGATION_REGISTRY.lock().retain(|l| l.lease_id != lease_id);
+    }
+
+    /// WHY this test: syscall 168 authorized through the quota-blind
+    /// `holds_capability_type`, so an exhausted delegated `PackageInstall`
+    /// lease would still have been admitted to consume a staged candidate
+    /// into the durable registry. The gate now decides through
+    /// `authorize_apk_registration`, which spends one invocation per
+    /// authorized registration and refuses at zero. WHY a fabricated lease:
+    /// `PackageInstall` is minted without GRANT everywhere in production (the
+    /// manifest ladder, `acrd`, the store app), so no real delegation can
+    /// exist today; this pins the mechanism the gate relies on, mirroring the
+    /// blob-gate quota test, so a future GRANT-bearing mint cannot silently
+    /// re-open the quota-blind path.
+    ///
+    /// The lease carries two invocations: the observation after the first
+    /// admission stays prune-stable (the lease is neither exhausted nor
+    /// expired), and the registry is deliberately not observed at zero,
+    /// because a concurrent case's prune may already have reclaimed it.
+    #[test]
+    fn apk_registration_gate_consumes_delegated_quota_and_refuses_exhausted_lease() {
+        use crate::capability::delegation::{allocate_lease_id, register_lease, DELEGATION_REGISTRY};
+        use crate::capability::{Capability, CapabilityId, CapabilityType, Rights, DelegatedLease};
+
+        // A caller with no capability must be refused.
+        let empty = crate::capability::CapabilityTable::new_for_task(TaskId(341), 4);
+        assert!(!authorize_apk_registration(&empty), "a caller with no capability must be refused");
+
+        // Ambient filesystem write is not package authority.
+        let mut fs_only = crate::capability::CapabilityTable::new_for_task(TaskId(342), 4);
+        fs_only
+            .insert(Capability {
+                id: CapabilityId(7501),
+                cap_type: CapabilityType::FileSystemWrite,
+                rights: Rights::WRITE,
+                object_id: 0,
+            })
+            .unwrap();
+        assert!(
+            !authorize_apk_registration(&fs_only),
+            "filesystem write must not authorize a package registration"
+        );
+
+        // The read right alone is not the registration right.
+        let mut read_only = crate::capability::CapabilityTable::new_for_task(TaskId(343), 4);
+        read_only
+            .insert(Capability {
+                id: CapabilityId(7502),
+                cap_type: CapabilityType::PackageInstall,
+                rights: Rights::READ,
+                object_id: 0,
+            })
+            .unwrap();
+        assert!(
+            !authorize_apk_registration(&read_only),
+            "the read right alone must not register a package"
+        );
+
+        // The shape both legitimate callers are minted with (task/user.rs:
+        // `acrd` and the agent store): an ordinary, non-delegated
+        // `PackageInstall READ|WRITE` grant. It is admitted, and admitted
+        // again -- an ordinary holder is never charged and never exhausted.
+        let mut manager = crate::capability::CapabilityTable::new_for_task(TaskId(344), 4);
+        manager
+            .insert(Capability {
+                id: CapabilityId(7503),
+                cap_type: CapabilityType::PackageInstall,
+                rights: Rights::READ.union(Rights::WRITE),
+                object_id: 0,
+            })
+            .unwrap();
+        assert!(
+            authorize_apk_registration(&manager),
+            "the package coordinator's grant must authorize registration"
+        );
+        assert!(
+            authorize_apk_registration(&manager),
+            "an ordinary holder must never be exhausted by repeated registrations"
+        );
+
+        // A GRANT-bearing parent is the only way to derive a lease at all;
+        // the fixture stands in for a future authority that delegates.
+        let grantee = TaskId::new();
+        let mut grantor_caps = crate::capability::CapabilityTable::new_for_task(TaskId(345), 4);
+        grantor_caps
+            .insert(Capability {
+                id: CapabilityId(7504),
+                cap_type: CapabilityType::PackageInstall,
+                rights: Rights::WRITE.union(Rights::GRANT),
+                object_id: 0,
+            })
+            .unwrap();
+
+        let lease = DelegatedLease::new(
+            allocate_lease_id(),
+            grantor_caps.get(0).unwrap(),
+            TaskId(345),
+            grantee,
+            Rights::WRITE,
+            2, // two invocations keep the single observation prune-stable
+            10_000,
+            crate::interrupts::get_system_ticks(),
+        )
+        .unwrap();
+        let lease_id = lease.lease_id;
+        let derived = lease.to_capability();
+        register_lease(lease);
+
+        let mut grantee_caps = crate::capability::CapabilityTable::new_for_task(grantee, 4);
+        grantee_caps.insert(derived).unwrap();
+
+        let remaining =
+            || DELEGATION_REGISTRY.lock().iter().find(|l| l.lease_id == lease_id).map(|l| l.remaining_invocations);
+
+        // The first authorized registration spends exactly one invocation.
+        assert!(authorize_apk_registration(&grantee_caps), "a funded lease must authorize registration");
+        assert_eq!(remaining(), Some(1), "the registration gate must charge exactly one invocation");
+
+        // The second registration spends the last invocation; the registry is
+        // deliberately not observed at zero, because a concurrent case's prune
+        // may already have reclaimed the lease.
+        assert!(authorize_apk_registration(&grantee_caps), "a funded lease must authorize the next registration");
+
+        // At zero the lease authorizes nothing further -- whether it is still
+        // registered (quota refusal) or already pruned (registry miss), the
+        // gate refuses. This is the hardening: the old quota-blind predicate
+        // would have admitted it.
+        assert!(
+            !authorize_apk_registration(&grantee_caps),
+            "an exhausted lease must not register packages"
+        );
 
         // Retire only this case's lease, never another case's authority.
         DELEGATION_REGISTRY.lock().retain(|l| l.lease_id != lease_id);

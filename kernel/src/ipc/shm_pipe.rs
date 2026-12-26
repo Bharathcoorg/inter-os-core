@@ -681,6 +681,75 @@ mod tests {
             .expect("a freed slot is claimable by the next pair");
     }
 
+    /// WHY this test: the SHM pipe subsystem is bounded entirely by static
+    /// structure -- a fixed array of 8 rings (`ShmPipeManager::pipes`), 8
+    /// fixed slots per ring with one kept empty (`SHM_RING_SLOTS` /
+    /// `is_full`), and a 1 KiB per-slot payload cap (`SHM_SLOT_CAPACITY`) --
+    /// and no heap allocation anywhere in the pipe path (`SHM_PIPE_MANAGER`
+    /// is a static, and a pipe is embedded by value). This test pins the
+    /// three bounds a caller can actually hit through syscalls 59-61: an
+    /// oversized write is refused without touching the ring, a full ring
+    /// refuses the eighth in-flight packet, and a pipe id outside the fixed
+    /// array is refused by the manager itself. Syscall 59 refuses everything
+    /// outside the 3-id dynamic range (ids 5..8) before the manager is ever
+    /// asked, so the manager-level refusal is defense in depth for direct
+    /// callers.
+    #[test]
+    fn shm_pipe_bounds_refuse_oversized_writes_full_rings_and_out_of_range_ids() {
+        // Per-slot byte bound: one byte past the slot capacity is refused,
+        // the ring is untouched, and exactly the capacity is admitted.
+        let mut pipe = ShmRingBuffer::new(PIPE_DYNAMIC_FIRST, TaskId(1), TaskId(2), "test");
+        let mut oversized = [0u8; SHM_SLOT_CAPACITY + 1];
+        oversized[0] = 1;
+        assert_eq!(
+            pipe.write(TaskId(1), &oversized, 0, 1),
+            Err(ShmError::ExceedsSlotCapacity),
+            "a payload past the slot capacity must be refused"
+        );
+        assert!(pipe.is_empty(), "a refused write must leave the ring untouched");
+        assert!(
+            pipe.write(TaskId(1), &oversized[..SHM_SLOT_CAPACITY], 0, 1).is_ok(),
+            "exactly the slot capacity must be admitted"
+        );
+
+        // Per-pipe in-flight bound: the ring holds SHM_RING_SLOTS slots with
+        // one kept empty, so the eighth concurrent packet is refused and a
+        // drained ring admits writes again.
+        for i in 1..(SHM_RING_SLOTS - 1) {
+            let mut chunk = [0u8; 8];
+            chunk[0] = i as u8;
+            assert!(pipe.write(TaskId(1), &chunk, 0, 10 + i as u64).is_ok());
+        }
+        assert_eq!(
+            pipe.write(TaskId(1), b"eighth", 0, 99),
+            Err(ShmError::RingFull),
+            "the eighth in-flight packet must be refused"
+        );
+        let mut drain = [0u8; SHM_SLOT_CAPACITY];
+        for _ in 0..(SHM_RING_SLOTS - 1) {
+            assert!(pipe.read(TaskId(2), &mut drain).is_ok());
+        }
+        assert!(pipe.write(TaskId(1), b"after drain", 0, 100).is_ok());
+
+        // Global count bound: the manager owns a fixed array of 8 rings, so
+        // every dynamic id is claimable while free and the id past the array
+        // is refused. With all three dynamic channels claimed, no further
+        // dynamic channel exists for any pair to claim.
+        let mut mgr = ShmPipeManager::new();
+        let service = TaskId(12);
+        let app = TaskId(30);
+        for offset in 0..PIPE_DYNAMIC_COUNT {
+            mgr.create_pipe(PIPE_DYNAMIC_FIRST + offset, service, app, "user.dma_pipe")
+                .expect("each dynamic id is claimable while free");
+        }
+        assert!(!is_dynamic_pipe_id(PIPE_DYNAMIC_FIRST + PIPE_DYNAMIC_COUNT));
+        assert_eq!(
+            mgr.create_pipe(PIPE_DYNAMIC_FIRST + PIPE_DYNAMIC_COUNT, service, app, "user.dma_pipe"),
+            Err(ShmError::InvalidArguments),
+            "the id past the dynamic range is past the ring array too"
+        );
+    }
+
     #[test]
     fn compositor_display_list_pipe_roundtrip_transfer() {
         let mut mgr = ShmPipeManager::new();
