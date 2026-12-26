@@ -30,6 +30,37 @@ fn protected_path(path: &str) -> bool {
         || path.starts_with("/data/.vfs.")
 }
 
+/// Mandatory protected-read gate for read-only system files, mirroring the x86
+/// kernel's `protected_read_gate` + `protected_read_check` pair in one call.
+///
+/// When a system-image Merkle root has been provisioned (see
+/// [`Vfs::provision_protected_root`]), every read of a `ReadOnlySystem` object
+/// must re-hash the WHOLE object to the digest recorded at creation, and that
+/// recorded `(path, digest)` pair must be attested by the provisioned manifest.
+/// A mismatch fails closed with -EIO; unauthenticated bytes are never served.
+/// While no root is provisioned the platform reports integrity as NOT
+/// IMPLEMENTED, so this gate is inert and never fabricates.
+///
+/// WHY the whole object and not the requested slice: the attested digest covers
+/// the whole object, so a slice of a tampered object must not be served on the
+/// strength of an untouched prefix. WHY there is no block-backed branch (the
+/// x86 gate has one): every AArch64 VFS object is in-memory; this VFS has no
+/// block-backed protected object to refuse, and saying so is more honest than
+/// carrying a branch that can never fire.
+fn protected_read_gate(node: &VfsNode) -> Result<(), i64> {
+    if node.file_type == 2 /* ReadOnlySystem */
+        && interos_kernel_core::storage::verified::provisioned_root().is_some()
+    {
+        interos_kernel_core::storage::verified::verify_protected_read(
+            &node.path,
+            &node.sha256_digest,
+            &node.data,
+        )
+        .map_err(|_| -5i64)?; // -EIO: integrity refusal, fail closed
+    }
+    Ok(())
+}
+
 /// Validate the entire journal record before changing the namespace.
 fn decode_snapshot(buf: &[u8]) -> Result<Vec<(&str, bool, &[u8])>, i64> {
     if buf.len() < 6 || buf.len() > SNAPSHOT_BYTES || &buf[..4] != b"DTA1" {
@@ -84,6 +115,13 @@ pub struct VfsNode {
     pub mtime: u64,
     pub file_type: u32, // 1=RegularFile, 2=ReadOnlySystem, 3=Directory, 4=DeviceNode
     pub read_only: bool,
+    /// SHA-256 of the object's content recorded at creation, for the
+    /// protected-read gate. Only `ReadOnlySystem` objects (file_type 2) carry a
+    /// recorded digest; every other node type holds all-zero bytes and is never
+    /// gated. Mirrors the x86 inode's `sha256_digest`: the gate attests THIS
+    /// recorded value against the provisioned manifest and re-hashes the data
+    /// against it, so tampered content cannot ride on an attested name.
+    pub sha256_digest: [u8; 32],
 }
 
 #[derive(Clone, Copy)]
@@ -194,6 +232,7 @@ impl Vfs {
                 mtime: 0,
                 file_type: 3, // Directory
                 read_only: false,
+                sha256_digest: [0u8; 32],
             },
         );
     }
@@ -214,6 +253,10 @@ impl Vfs {
                 mtime: 0,
                 file_type: 2, // ReadOnlySystem
                 read_only: true,
+                // The recorded digest is computed from the kernel's own embedded
+                // content at creation; the boot provisioning arms the manifest
+                // over exactly these (path, digest) pairs.
+                sha256_digest: crate::crypto::sha256(content),
             },
         );
     }
@@ -234,6 +277,7 @@ impl Vfs {
                 mtime: 0,
                 file_type: 1, // RegularFile
                 read_only: true,
+                sha256_digest: [0u8; 32],
             },
         );
     }
@@ -302,6 +346,7 @@ impl Vfs {
                     mtime: 0,
                     file_type: 1,
                     read_only: false,
+                    sha256_digest: [0u8; 32],
                 };
                 self.nodes.insert(path.to_string(), new_node);
                 inode
@@ -344,6 +389,7 @@ impl Vfs {
             .values()
             .find(|n| n.inode == inode)
             .ok_or(-2i64)?;
+        protected_read_gate(node)?;
         if offset >= node.data.len() {
             return Ok(0);
         }
@@ -381,6 +427,7 @@ impl Vfs {
             .values()
             .find(|n| n.inode == inode)
             .ok_or(-2i64)?;
+        protected_read_gate(node)?;
         if offset >= node.data.len() {
             return Ok(0);
         }
@@ -498,6 +545,7 @@ impl Vfs {
                 mtime: 0,
                 file_type: 1,
                 read_only,
+                sha256_digest: [0u8; 32],
             },
         );
         if Self::is_persistent_path(path) {
@@ -536,6 +584,7 @@ impl Vfs {
                 mtime: 0,
                 file_type: 3,
                 read_only: false,
+                sha256_digest: [0u8; 32],
             },
         );
         if Self::is_persistent_path(path) {
@@ -744,6 +793,7 @@ impl Vfs {
                     inode, path: path.to_string(), data: file_bytes.to_vec(),
                     is_dir: false, uid: 0, gid: 0, mode: 0o644,
                     mtime: 0, file_type: 1, read_only: false,
+                    sha256_digest: [0u8; 32],
                 });
             }
             restored += 1;
@@ -762,7 +812,47 @@ impl Vfs {
         if node.is_dir {
             return None;
         }
+        // Fail closed on an integrity refusal: this channel carries no error
+        // code, so an unauthenticated protected object is not served at all
+        // (the refusal itself is still counted and reported by the verified
+        // module). The authoritative gates are the descriptor read paths.
+        if protected_read_gate(node).is_err() {
+            return None;
+        }
         Some(node.data.clone())
+    }
+
+    /// Provisions the protected-storage trust anchor from this VFS's own
+    /// read-only system inventory, mirroring the x86 boot path.
+    ///
+    /// WHY this is an authorized source and not first-writer enrollment: the
+    /// entries are the read-only system inodes the kernel itself built from its
+    /// own embedded constants (`init_defaults`). The anchor is recomputed
+    /// deterministically from that inventory each boot, so an attacker who can
+    /// only write the data partition cannot change it. The trust anchor is the
+    /// kernel image (software-trusted), NOT a disk-supplied value and NOT
+    /// hardware secure boot.
+    ///
+    /// WHY only `ReadOnlySystem` objects: they are the protected system
+    /// objects the gate enforces; package files and user data are not part of
+    /// the system-image inventory. An empty inventory leaves the chain inert
+    /// (`Err`), and the boot path then reports NOT IMPLEMENTED rather than
+    /// fabricating a root.
+    ///
+    /// Returns the number of authenticated system objects armed.
+    pub fn provision_protected_root(
+        &self,
+    ) -> Result<usize, interos_kernel_core::storage::verified::StorageError> {
+        let mut entries: Vec<(String, [u8; 32])> = Vec::new();
+        for node in self.nodes.values() {
+            if node.file_type == 2 /* ReadOnlySystem */ {
+                entries.push((node.path.clone(), node.sha256_digest));
+            }
+        }
+        let refs: Vec<(&str, [u8; 32])> =
+            entries.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        interos_kernel_core::storage::verified::provision_from_inventory(&refs)?;
+        Ok(refs.len())
     }
 }
 

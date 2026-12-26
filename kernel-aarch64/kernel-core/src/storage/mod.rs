@@ -21,8 +21,18 @@
 //! `persistent::bind_block_device` instead and each architecture binds its own
 //! driver exactly once at boot.
 //!
+//! `verified.rs` (the Merkle verified-storage layer) has moved through this
+//! seam: it is here as [`verified`], a port of `kernel/src/storage/verified.rs`
+//! adapted to the core's `crypto::Sha256`, `storage::block::BlockDevice` and
+//! console seams. The x86 tree still builds its own copy until the x86 switch
+//! lands, and the two are kept diffable. The x86 boot integrity profile
+//! (`BootPolicy` and friends) is x86-kernel policy and was deliberately not
+//! ported; the core module owns the verification primitives and the
+//! provisioned-root/inventory binding, and the trust anchor stays the
+//! kernel-image software-trusted boundary.
+//!
 //! What still lives in the x86 tree and is not here, because it is not part of
-//! this subsystem: `vault.rs`, `encrypted.rs`, `verified.rs`,
+//! this subsystem: `vault.rs`, `encrypted.rs`,
 //! `crashdump.rs` and `filesystem.rs`. Those are the next candidates, and they
 //! will move through this same seam. `interfs.rs` (the on-disk filesystem) is
 //! also in the core as the shared implementation: it is pure `BlockDevice`
@@ -39,6 +49,7 @@ pub mod boot_guard;
 pub mod interfs;
 pub mod filesystem;
 pub mod persistent;
+pub mod verified;
 pub mod virtio_blk;
 
 pub use block::{BlockDevice, BlockDeviceError, BlockDeviceInfo, BlockDeviceKind, SECTOR_SIZE};
@@ -65,4 +76,9 @@ pub use persistent::{
     commit, commit_kind, load_latest, load_latest_kind, set_journal_auth_key, PersistentError,
     JOURNAL_MAGIC, JOURNAL_MAX_KIND, JOURNAL_MIN_KIND, JOURNAL_VERSION, SLOT_SECTORS,
     TOTAL_SLOT_COUNT,
+};
+pub use verified::{
+    provision_root_from_boot, provisioned_root, verify_protected_metadata, verify_protected_read,
+    AuthenticatedBlockReader, BootAttestation, MerkleVerifier, ProtectedSystemImage, StorageError,
+    SystemImageGeometry, VerifiedBlock, MAX_MERKLE_PROOF_DEPTH, VERIFIED_BLOCK_SIZE,
 };

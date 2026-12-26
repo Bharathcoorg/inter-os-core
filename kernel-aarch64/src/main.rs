@@ -501,6 +501,33 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     }
     crate::vfs::GLOBAL_VFS.lock().restore_persistent_snapshot();
 
+    // Provision the protected-storage trust anchor from the kernel's own
+    // read-only system inventory (the default tree the kernel itself built from
+    // its embedded constants). This arms mandatory protected-read enforcement
+    // in the VFS gate; an empty inventory leaves it inert (NOT IMPLEMENTED).
+    // The anchor is the kernel image (software-trusted), not a disk-supplied
+    // value. WHY no boot-activation step here: this boot flow has no analogue
+    // of the x86 kernel's boot integrity profile resolution, so the wiring is
+    // limited to provision + gate and the report below says exactly what was
+    // armed.
+    {
+        let vfs = crate::vfs::GLOBAL_VFS.lock();
+        match vfs.provision_protected_root() {
+            Ok(count) => kprintln!(
+                "[STORAGE] Protected-read enforcement ARMED: {} authenticated system objects.",
+                count
+            ),
+            Err(e) => kprintln!(
+                "[STORAGE] Protected-read enforcement inert ({:?}); reporting NOT IMPLEMENTED.",
+                e
+            ),
+        }
+        drop(vfs);
+        kprintln!(
+            "[STORAGE] Protected-integrity scope: software-trusted prototype boundary -- the trust anchor is the kernel image; this is NOT hardware secure boot (no secure element, no measured-boot register and no ROM trust anchor is bound to this device)."
+        );
+    }
+
     // Storage Persistence Verification across reboots
     if interos_kernel_core::storage::persistent::is_block_device_bound() {
         let test_path = "/data/storage_persistence_marker.bin";
