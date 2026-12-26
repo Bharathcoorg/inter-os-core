@@ -138,8 +138,28 @@ pub enum SeedRecovery {
     Restored { generation: u64 },
     /// A legacy plaintext `IKS1` root was restored and durably migrated to `IKS2`.
     Migrated { generation: u64 },
-    /// A legacy plaintext `IKS1` root was restored, but durable migration to `IKS2` failed.
-    RestoredUnmigrated { generation: u64 },
+    /// A legacy plaintext `IKS1` root existed but could NOT be durably migrated to `IKS2`.
+    ///
+    /// WHY this is a distinct variant from `RestoredUnmigrated`: the old code
+    /// reported `RestoredUnmigrated` while still adopting the plaintext seed and
+    /// publishing it as the journal auth key, so the device kept running on the
+    /// very record the migration was supposed to remove. That "recovery with an
+    /// unbroken but unmigrated root" is exactly the illusion this change must not
+    /// produce. Recovery from a legacy plaintext root is now fail-closed: the
+    /// plaintext seed is NOT adopted, the keystore is left unseeded, credential
+    /// operations report `SeedUnavailable`, and boot logs this as a distinct
+    /// failure rather than a warning.
+    ///
+    /// Completion requires BOTH kind-6 writes: the migration envelope AND the
+    /// scrub write that overwrites the legacy slot the plaintext still occupies.
+    /// The plaintext record is never deleted, only overwritten. If the envelope
+    /// committed and verified but the scrub write failed, the next boot restores
+    /// from the sealed envelope through the `IKS2` path -- a recovery path that
+    /// never adopts plaintext -- so this state costs at most one boot of
+    /// credential unavailability and does not brick the device. The operator
+    /// repairs the wrap key / writable journal and reboots, which re-runs
+    /// migration from the same record.
+    MigrationFailed { generation: u64 },
     /// No record existed: a fresh root was generated and committed.
     Generated { generation: u64 },
     /// A fresh root was generated but the journal could not record it, so the
@@ -251,6 +271,16 @@ impl SecureKeystore {
     /// Fail-closed by construction: on any refusal the instance is left exactly
     /// as it was, so a record that cannot be understood never replaces a root
     /// that was already established.
+    ///
+    /// WHY this helper still exists and is `#[allow(dead_code)]`: no production
+    /// path calls it any more. The `IKS1` case seals, commits, re-reads, verifies
+    /// and scrubs before adopting, and fails closed on any step; the `IKS2` case
+    /// unseals and adopts directly. The unit tests below still exercise this
+    /// "decode then adopt, never half-apply" primitive to pin its contract, and
+    /// keeping the single primitive avoids a second, divergent adoption
+    /// implementation. The allow documents that production does not route through
+    /// it.
+    #[allow(dead_code)]
     fn apply_seed_record(&mut self, record: &[u8]) -> Result<(), KeystoreError> {
         let seed = decode_seed_record(record).ok_or(KeystoreError::RecordUnusable)?;
         self.adopt_device_seed(seed);
@@ -471,21 +501,42 @@ pub fn derive_effective_wrapping_key(
 }
 
 fn load_kernel_wrapping_key() -> Result<Option<[u8; 32]>, ()> {
-    let mut wrap_buf = [0u8; WRAP_KEY_RECORD_LEN];
-    match crate::storage::persistent::load_latest_kind(&mut wrap_buf, KERNEL_WRAP_KEY_JOURNAL_KIND) {
-        Ok(Some((_gen, len))) => {
-            let res = decode_wrap_key_record(&wrap_buf[..len]);
-            crate::crypto::zeroize_slice(&mut wrap_buf);
-            res.map(Some).ok_or(())
+    #[cfg(test)]
+    {
+        return crate::crypto::keystore::tests::test_load_kernel_wrapping_key();
+    }
+    #[cfg(not(test))]
+    {
+        let mut wrap_buf = [0u8; WRAP_KEY_RECORD_LEN];
+        match crate::storage::persistent::load_latest_kind(&mut wrap_buf, KERNEL_WRAP_KEY_JOURNAL_KIND) {
+            Ok(Some((_gen, len))) => {
+                let res = decode_wrap_key_record(&wrap_buf[..len]);
+                crate::crypto::zeroize_slice(&mut wrap_buf);
+                res.map(Some).ok_or(())
+            }
+            Ok(None) => {
+                crate::crypto::zeroize_slice(&mut wrap_buf);
+                Ok(None)
+            }
+            Err(_) => {
+                crate::crypto::zeroize_slice(&mut wrap_buf);
+                Err(())
+            }
         }
-        Ok(None) => {
-            crate::crypto::zeroize_slice(&mut wrap_buf);
-            Ok(None)
-        }
-        Err(_) => {
-            crate::crypto::zeroize_slice(&mut wrap_buf);
-            Err(())
-        }
+    }
+}
+
+fn commit_wrap_record(payload: &[u8]) -> Result<u64, ()> {
+    #[cfg(test)]
+    {
+        return crate::crypto::keystore::tests::test_journal_commit(
+            payload,
+            KERNEL_WRAP_KEY_JOURNAL_KIND,
+        );
+    }
+    #[cfg(not(test))]
+    {
+        crate::storage::persistent::commit_kind(payload, KERNEL_WRAP_KEY_JOURNAL_KIND).map_err(|_| ())
     }
 }
 
@@ -502,7 +553,7 @@ fn load_or_provision_kernel_wrapping_key() -> Result<[u8; 32], ()> {
     wrap_rec[..4].copy_from_slice(&WRAP_KEY_RECORD_MAGIC);
     wrap_rec[4..8].copy_from_slice(&1u32.to_le_bytes());
     wrap_rec[8..40].copy_from_slice(&key);
-    let commit_res = crate::storage::persistent::commit_kind(&wrap_rec, KERNEL_WRAP_KEY_JOURNAL_KIND);
+    let commit_res = commit_wrap_record(&wrap_rec);
     crate::crypto::zeroize_slice(&mut wrap_rec);
     if commit_res.is_err() {
         crate::crypto::zeroize_slice(&mut key);
@@ -511,68 +562,68 @@ fn load_or_provision_kernel_wrapping_key() -> Result<[u8; 32], ()> {
     Ok(key)
 }
 
-fn migrate_legacy_seed_with_key(
-    master_seed: &[u8; 32],
-    legacy_generation: u64,
-    wrapping_key: &[u8; 32],
-    custody: CustodyKind,
-    commit: impl FnOnce(&[u8]) -> Result<u64, ()>,
-) -> SeedRecovery {
-    let mut salt = [0u8; 16];
-    let mut nonce = [0u8; 12];
-    if crate::crypto::try_get_random_bytes(&mut salt).is_err()
-        || crate::crypto::try_get_random_bytes(&mut nonce).is_err()
-        || nonce == [0u8; 12]
-    {
-        return SeedRecovery::RestoredUnmigrated {
-            generation: legacy_generation,
-        };
-    }
-    let Ok(mut v2) = seal_seed_v2(wrapping_key, custody, 1, master_seed, &salt, &nonce) else {
-        return SeedRecovery::RestoredUnmigrated {
-            generation: legacy_generation,
-        };
-    };
-    let res = commit(&v2);
-    crate::crypto::zeroize_slice(&mut v2);
-    match res {
-        Ok(new_gen) => SeedRecovery::Migrated {
-            generation: new_gen,
-        },
-        Err(()) => SeedRecovery::RestoredUnmigrated {
-            generation: legacy_generation,
-        },
-    }
-}
-
-fn migrate_legacy_seed_with(
-    master_seed: &[u8; 32],
-    legacy_generation: u64,
-    commit: impl FnOnce(&[u8]) -> Result<u64, ()>,
-) -> SeedRecovery {
-    let Ok(mut disk_ikw1) = load_or_provision_kernel_wrapping_key() else {
-        return SeedRecovery::RestoredUnmigrated {
-            generation: legacy_generation,
-        };
-    };
-    let mut off_disk = read_fw_cfg_device_rot();
-    let (mut wrapping_key, custody) = derive_effective_wrapping_key(&disk_ikw1, off_disk.as_ref());
-    crate::crypto::zeroize_slice(&mut disk_ikw1);
-    if let Some(ref mut r) = off_disk {
-        crate::crypto::zeroize_slice(r);
-    }
-    let outcome = migrate_legacy_seed_with_key(
-        master_seed,
-        legacy_generation,
-        &wrapping_key,
-        custody,
-        commit,
-    );
-    crate::crypto::zeroize_slice(&mut wrapping_key);
-    outcome
-}
-
 impl SecureKeystore {
+    /// Reads the latest kind-6 (seed) record through the journal.
+    ///
+    /// In production this is the journal's own recovery routine. In host tests a
+    /// test-only in-memory journal stands in for it, because the real journal is
+    /// bound to the concrete ATA drive and cannot be built in a unit test.
+    fn read_seed_record(buf: &mut [u8]) -> Result<Option<(u64, usize)>, ()> {
+        #[cfg(test)]
+        {
+            return crate::crypto::keystore::tests::test_journal_load(buf, 6);
+        }
+        #[cfg(not(test))]
+        {
+            // WHY a local named `seed_record` is mutably borrowed: the journal
+            // hands back a record sized to the caller, and the caller allocates
+            // SEED_RECORD_V2_LEN (88), the largest seed envelope. A record longer
+            // than the buffer must be refused, not silently truncated.
+            let mut seed_record = buf;
+            match crate::storage::persistent::load_latest_kind(&mut seed_record, 6) {
+                Ok(Some((generation, len))) => {
+                    if len > seed_record.len() {
+                        return Err(());
+                    }
+                    Ok(Some((generation, len)))
+                }
+                Ok(None) => Ok(None),
+                Err(_) => Err(()),
+            }
+        }
+    }
+
+    /// Commits a freshly provisioned kind-6 seed record.
+    ///
+    /// WHY a seam: the storage-contract test requires the literal provisioning
+    /// commit, while the migration write must be injectable in host tests. The
+    /// helper below keeps a real `commit_kind(&record, 6)` in the non-test path
+    /// and routes through the in-memory journal in test builds, so production
+    /// writes the real journal and the tests stay deterministic without a block
+    /// device.
+    fn commit_fresh_seed_record(record: &[u8]) -> Result<u64, ()> {
+        #[cfg(test)]
+        {
+            crate::crypto::keystore::tests::test_journal_commit(record, 6)
+        }
+        #[cfg(not(test))]
+        {
+            crate::storage::persistent::commit_kind(&record, 6).map_err(|_| ())
+        }
+    }
+
+    /// Commits one kind-6 (seed) record through the journal.
+    fn commit_seed_record(payload: &[u8]) -> Result<u64, ()> {
+        #[cfg(test)]
+        {
+            return crate::crypto::keystore::tests::test_journal_commit(payload, 6);
+        }
+        #[cfg(not(test))]
+        {
+            crate::storage::persistent::commit_kind(payload, 6).map_err(|_| ())
+        }
+    }
+
     /// Boot recovery of the persistent storage root, using the journal's own
     /// recovery routine (`load_latest_kind`) rather than a second reader.
     ///
@@ -582,7 +633,7 @@ impl SecureKeystore {
     /// secure element.
     pub fn recover(&mut self) -> SeedRecovery {
         let mut seed_record = [0u8; SEED_RECORD_V2_LEN];
-        match crate::storage::persistent::load_latest_kind(&mut seed_record, 6) {
+        match Self::read_seed_record(&mut seed_record) {
             // The journal is unavailable (no block device bound, an I/O error, or
             // a surviving record this buffer cannot hold). We cannot tell a first
             // boot from a lost root, so we do not mint one: an ephemeral root
@@ -635,7 +686,7 @@ impl SecureKeystore {
                     return SeedRecovery::GeneratedEphemeral;
                 };
                 crate::crypto::zeroize_slice(&mut wrapping_key);
-                let commit_res = crate::storage::persistent::commit_kind(&record, 6);
+                let commit_res = Self::commit_fresh_seed_record(&record);
                 crate::crypto::zeroize_slice(&mut record);
                 match commit_res {
                     Ok(generation) => SeedRecovery::Generated { generation },
@@ -692,17 +743,182 @@ impl SecureKeystore {
                         Err(_) => SeedRecovery::Refused,
                     }
                 } else if len == SEED_RECORD_LEN {
-                    let apply_res = self.apply_seed_record(&seed_record[..len]);
-                    crate::crypto::zeroize_slice(&mut seed_record);
-                    if apply_res.is_err() {
-                        return SeedRecovery::Refused;
+                    // Legacy plaintext `IKS1`. WHY the seed must never be adopted
+                    // before the migration is durable and verified: adopting it
+                    // would let `init` publish the journal auth key derived from a
+                    // plaintext root and run credentials on a seed that this change
+                    // exists to remove. Recovery therefore performs TWO verified
+                    // kind-6 writes before adopting:
+                    //
+                    //   1. the migration envelope: seal an `IKS2` copy under the
+                    //      effective wrapping key, commit it, re-read it and re-
+                    //      unseal it to prove the round-trip;
+                    //   2. the scrub write: the journal keeps exactly two slots per
+                    //      record kind and a commit overwrites the OLDER slot, so
+                    //      the plaintext `IKS1` still occupies its slot behind
+                    //      envelope 1. Kind 6 is written about once per device
+                    //      lifetime, so that slot would hold the plaintext root
+                    //      indefinitely -- and under `fw_cfg` custody the sealed
+                    //      envelope is the only thing between a disk-image thief
+                    //      and the seed, which a plaintext sibling slot would hand
+                    //      them for free. A second seal/commit targets the older
+                    //      slot and physically replaces the plaintext record, so
+                    //      after a successful migration no kind-6 slot on the
+                    //      journal holds the plaintext seed.
+                    //
+                    // Any step of either write failing (no key to seal, journal
+                    // write fails, verification fails) fails closed: the in-memory
+                    // seed is discarded, no auth key is derived from plaintext, and
+                    // the outcome is `MigrationFailed`. The plaintext record is
+                    // never deleted, only overwritten by the scrub write. A power
+                    // cut between the two writes leaves envelope 1 durable and the
+                    // next boot restores from it through the sealed path -- a
+                    // recovery path that never adopts plaintext -- so this state
+                    // costs at most one boot of credential unavailability and does
+                    // not brick the device. The residual that a power cut in that
+                    // window leaves the superseded plaintext slot in place until
+                    // the next kind-6 write is reported, not hidden: closing it
+                    // would need a journal API to inspect or overwrite a specific
+                    // slot, which this module does not have.
+                    let legacy_generation = generation;
+                    let mut legacy_seed = match decode_seed_record(&seed_record[..len]) {
+                        Some(seed) => seed,
+                        None => {
+                            crate::crypto::zeroize_slice(&mut seed_record);
+                            return SeedRecovery::Refused;
+                        }
+                    };
+
+                    // The effective wrapping key is needed for every seal and every
+                    // verification below. Derive it from the on-disk IKW1
+                    // (provisioning a fresh one if absent) and the optional fw_cfg
+                    // root; zeroize every temporary.
+                    let effective_key = || -> Option<([u8; 32], CustodyKind)> {
+                        let mut ikw1 = match load_or_provision_kernel_wrapping_key() {
+                            Ok(key) => key,
+                            Err(()) => return None,
+                        };
+                        let mut rot = read_fw_cfg_device_rot();
+                        let (key, custody) =
+                            derive_effective_wrapping_key(&ikw1, rot.as_ref());
+                        crate::crypto::zeroize_slice(&mut ikw1);
+                        if let Some(ref mut r) = rot {
+                            crate::crypto::zeroize_slice(r);
+                        }
+                        Some((key, custody))
+                    };
+
+                    // Seal `seed` into a fresh `IKS2` envelope, commit it, then
+                    // re-read the newest kind-6 record and prove it is this write
+                    // and that it opens to `seed` under the effective wrapping key.
+                    // Returns the committed generation only when the whole
+                    // round-trip verified; `None` on any failure, having adopted
+                    // nothing. WHY the re-read: the commit return only proves a
+                    // write was accepted; a record that does not re-read and re-
+                    // open is not a durable root, and adopting the plaintext
+                    // behind it would keep the exposure.
+                    let write_verified_iks2 = |seed: &[u8; 32]| -> Option<u64> {
+                        // Fresh salt/nonce for every envelope: the plaintext is
+                        // being moved into brand-new envelopes and must not reuse
+                        // any.
+                        let mut salt = [0u8; 16];
+                        let mut nonce = [0u8; 12];
+                        if crate::crypto::try_get_random_bytes(&mut salt).is_err()
+                            || crate::crypto::try_get_random_bytes(&mut nonce).is_err()
+                            || nonce == [0u8; 12]
+                        {
+                            return None;
+                        }
+                        let (mut wrapping_key, custody) = match effective_key() {
+                            Some(pair) => pair,
+                            None => return None,
+                        };
+                        let sealed = seal_seed_v2(
+                            &wrapping_key,
+                            custody,
+                            legacy_generation as u32,
+                            seed,
+                            &salt,
+                            &nonce,
+                        );
+                        crate::crypto::zeroize_slice(&mut wrapping_key);
+                        let mut sealed = match sealed {
+                            Ok(record) => record,
+                            Err(_) => return None,
+                        };
+                        let generation = match Self::commit_seed_record(&sealed) {
+                            Ok(gen) => gen,
+                            Err(()) => {
+                                crate::crypto::zeroize_slice(&mut sealed);
+                                return None;
+                            }
+                        };
+                        crate::crypto::zeroize_slice(&mut sealed);
+
+                        // VERIFY BEFORE REPORTING DURABILITY: re-read the newest
+                        // kind-6 record and prove it is the envelope just written
+                        // and that it opens to the same seed.
+                        let mut verify_buf = [0u8; SEED_RECORD_V2_LEN];
+                        let mut verified = false;
+                        if let Ok(Some((vgen, vlen))) = Self::read_seed_record(&mut verify_buf) {
+                            if vlen == SEED_RECORD_V2_LEN && vgen == generation {
+                                if let Some((mut vkey, _)) = effective_key() {
+                                    if unseal_seed_v2(&vkey, &verify_buf[..vlen]) == Ok(*seed) {
+                                        verified = true;
+                                    }
+                                    crate::crypto::zeroize_slice(&mut vkey);
+                                }
+                            }
+                        }
+                        crate::crypto::zeroize_slice(&mut verify_buf);
+                        if verified {
+                            Some(generation)
+                        } else {
+                            None
+                        }
+                    };
+
+                    // Write 1: the migration envelope. Nothing is adopted until
+                    // this write is durable AND verified.
+                    if write_verified_iks2(&legacy_seed).is_none() {
+                        crate::crypto::zeroize_slice(&mut legacy_seed);
+                        crate::crypto::zeroize_slice(&mut seed_record);
+                        return SeedRecovery::MigrationFailed {
+                            generation: legacy_generation,
+                        };
                     }
-                    // Safe one-way migration from legacy plaintext IKS1 to sealed IKS2.
-                    // Never discard migration write failures: report Migrated only after
-                    // durable commit succeeds.
-                    migrate_legacy_seed_with(&self.master_seed, generation, |v2| {
-                        crate::storage::persistent::commit_kind(v2, 6).map_err(|_| ())
-                    })
+
+                    // Write 2: the scrub write that overwrites the legacy slot the
+                    // plaintext still occupies. Failing closed here costs at most
+                    // one boot (the next boot restores from the verified envelope
+                    // above); adopting anyway would report success while the
+                    // plaintext is still durable on the journal. This is also what
+                    // makes the post-migration claim exact: no kind-6 slot on the
+                    // journal holds the plaintext seed after a successful recovery.
+                    // The claim stops there -- this is a software-held root, and
+                    // nothing here resists an offline attacker who can read the
+                    // whole disk (`hardware_backed()` stays false).
+                    let scrub_generation = match write_verified_iks2(&legacy_seed) {
+                        Some(gen) => gen,
+                        None => {
+                            crate::crypto::zeroize_slice(&mut legacy_seed);
+                            crate::crypto::zeroize_slice(&mut seed_record);
+                            return SeedRecovery::MigrationFailed {
+                                generation: legacy_generation,
+                            };
+                        }
+                    };
+
+                    // Both writes are durable and verified: the plaintext is now
+                    // superseded in every kind-6 slot, so adopt the seed and report
+                    // Migrated. The journal holds `IKS2` envelopes, not the
+                    // plaintext.
+                    self.adopt_device_seed(legacy_seed);
+                    crate::crypto::zeroize_slice(&mut legacy_seed);
+                    crate::crypto::zeroize_slice(&mut seed_record);
+                    SeedRecovery::Migrated {
+                        generation: scrub_generation,
+                    }
                 } else {
                     crate::crypto::zeroize_slice(&mut seed_record);
                     SeedRecovery::Refused
@@ -955,9 +1171,17 @@ pub fn init() {
                 generation,
             );
         }
-        SeedRecovery::RestoredUnmigrated { generation } => {
+        SeedRecovery::MigrationFailed { generation } => {
+            // Fail closed: the plaintext IKS1 root was NOT adopted and the journal
+            // auth key was NOT published from it. Credentials are unavailable
+            // until the wrap key and journal writability are repaired and the
+            // device reboots, at which point migration re-runs from the same
+            // record. This is a distinct, louder failure than the old warning so
+            // it cannot be mistaken for "recovered, just not migrated yet".
             crate::serial_println!(
-                "[KEYSTORE] WARNING: restored legacy IKS1 root (generation {}) but durable IKS2 migration failed.",
+                "[KEYSTORE] FATAL: legacy plaintext IKS1 root (generation {}) could not be durably \
+                 migrated to IKS2 and was NOT adopted. Credentials are unavailable; the plaintext \
+                 root remains on disk unmigrated. Repair the wrap key / journal and reboot to retry.",
                 generation,
             );
         }
@@ -1088,6 +1312,7 @@ pub fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::RefCell;
     use crate::task::TaskId;
 
     fn seed_record(seed: &[u8; 32]) -> Vec<u8> {
@@ -1520,23 +1745,619 @@ mod tests {
             Err(KeystoreError::IntegrityViolation)
         );
 
-        // Migration failure must never be ignored or report Migrated.
-        let fail_outcome = migrate_legacy_seed_with_key(
-            &seed,
-            4,
-            &eff_key,
-            custody,
-            |_| Err(()),
-        );
-        assert_eq!(fail_outcome, SeedRecovery::RestoredUnmigrated { generation: 4 });
+        // Migration reporting is now covered end-to-end by recover_migrates_iks1_to_iks2_
+        // and recover_fails_closed_when_migration_commit_fails, which drive the real
+        // `recover` path (seal -> commit -> re-read -> verify -> adopt or fail closed).
+        // The old best-effort `migrate_legacy_seed_with*` helper that reported
+        // `RestoredUnmigrated` while still adopting the plaintext seed was removed:
+        // that reporting is the bug this change eliminates.
+    }
 
-        let ok_outcome = migrate_legacy_seed_with_key(
-            &seed,
-            4,
-            &eff_key,
+    // ---------------------------------------------------------------------
+    // Test-only in-memory journal backend
+    // ---------------------------------------------------------------------
+    //
+    // `SecureKeystore::recover` routes its kind-6 reads/writes through
+    // `read_seed_record`/`commit_seed_record`, which dispatch to these hooks in
+    // `#[cfg(test)]` builds and to `kernel::storage::persistent` otherwise. The
+    // real journal is bound to the concrete ATA drive, which cannot be built in a
+    // host unit test, so the fail-closed migration path needs an injectable stand-
+    // in that also records what the journal holds (and, critically, that no
+    // plaintext seed bytes remain in it).
+    //
+    // WHY the two-slot geometry is modelled: the real journal keeps exactly two
+    // slots per record kind, `commit_to` overwrites the OLDER slot and returns
+    // `max(gen) + 1`, and recovery reads the highest surviving generation. An
+    // append-only log stand-in could not express the property this migration
+    // exists to establish -- that after the scrub write NO kind-6 slot holds the
+    // plaintext -- so the double mirrors the real geometry: a second commit
+    // physically replaces the first commit's predecessor, exactly as the real
+    // journal does.
+    //
+    // WHY thread-local: the hooks are plain functions with no ambient context and
+    // `recover` takes `&mut self` but not `&mut journal`, so a shared test-local
+    // journal is the smallest seam that needs no production signature change.
+    // `cargo test` runs each test on its own thread, and the pre-existing
+    // `recovery_fails_closed_when_the_journal_is_unreadable` test expects the
+    // REAL journal (unreadable in a host test) to be used; a thread-local seam is
+    // absent on that test's thread, so it falls through to the real journal and
+    // keeps its original meaning. No global mutable state, so parallel test
+    // threads cannot clobber each other. Compiled out of every non-test build.
+
+    std::thread_local! {
+        /// Per-test-thread in-memory journal used by the host tests.
+        static TEST_JOURNAL: RefCell<Option<TestJournal>> = RefCell::new(None);
+    }
+
+    /// One journal slot: a generation (0 = empty) and the payload it holds.
+    struct JournalSlot {
+        generation: u64,
+        payload: Vec<u8>,
+    }
+
+    impl JournalSlot {
+        const fn empty() -> Self {
+            Self {
+                generation: 0,
+                payload: Vec::new(),
+            }
+        }
+    }
+
+    struct TestJournal {
+        /// (kind, slot A, slot B): the two slots the real journal keeps per kind.
+        slots: Vec<(u8, JournalSlot, JournalSlot)>,
+        /// Every committed (kind, generation, payload), in commit order. The real
+        /// journal's slots are overwritten; this history records every write the
+        /// recovery path made so tests can assert what was committed.
+        history: Vec<(u8, u64, Vec<u8>)>,
+        /// Positional commit-failure injection: once this many commits have
+        /// succeeded, every further commit fails. `Some(0)` fails the very first
+        /// write; `Some(1)` fails only the second (the scrub write). Models a
+        /// medium that degrades between two writes.
+        fail_after: Option<u64>,
+        succeeded: u64,
+    }
+
+    impl TestJournal {
+        fn new() -> Self {
+            Self {
+                slots: Vec::new(),
+                history: Vec::new(),
+                fail_after: None,
+                succeeded: 0,
+            }
+        }
+
+        fn slots_for(&mut self, kind: u8) -> (&mut JournalSlot, &mut JournalSlot) {
+            let pos = match self.slots.iter().position(|(k, _, _)| *k == kind) {
+                Some(pos) => pos,
+                None => {
+                    self.slots
+                        .push((kind, JournalSlot::empty(), JournalSlot::empty()));
+                    self.slots.len() - 1
+                }
+            };
+            let (k, a, b) = &mut self.slots[pos];
+            let _ = k;
+            (a, b)
+        }
+
+        /// Installs a pre-existing record as if it were already on the disk, in
+        /// the first slot with the second empty -- the state of a kind that has
+        /// been committed exactly once. Does not touch the commit history.
+        fn install(&mut self, kind: u8, generation: u64, payload: Vec<u8>) {
+            let (a, _) = self.slots_for(kind);
+            a.generation = generation;
+            a.payload = payload;
+        }
+
+        /// Mirrors `commit_to`: the commit overwrites the slot with the OLDER
+        /// generation and returns `max(gen) + 1`.
+        fn commit(&mut self, kind: u8, payload: &[u8]) -> Result<u64, ()> {
+            if let Some(limit) = self.fail_after {
+                if self.succeeded >= limit {
+                    return Err(());
+                }
+            }
+            let (a, b) = self.slots_for(kind);
+            let next = a.generation.max(b.generation).saturating_add(1);
+            let target = if a.generation <= b.generation { a } else { b };
+            target.generation = next;
+            target.payload = payload.to_vec();
+            self.succeeded += 1;
+            self.history.push((kind, next, payload.to_vec()));
+            Ok(next)
+        }
+
+        /// Mirrors `load_latest_from`: the highest surviving generation across
+        /// the two slots (empty slots have generation 0 and never win).
+        fn latest(&self, kind: u8) -> Option<(u64, Vec<u8>)> {
+            let mut best_gen = 0u64;
+            let mut best_payload: Option<&Vec<u8>> = None;
+            for (k, a, b) in &self.slots {
+                if *k != kind {
+                    continue;
+                }
+                for slot in [a, b] {
+                    if slot.generation > best_gen {
+                        best_gen = slot.generation;
+                        best_payload = Some(&slot.payload);
+                    }
+                }
+            }
+            best_payload.map(|p| (best_gen, p.clone()))
+        }
+
+        /// Whether any slot of `kind` holds a payload containing `seed` bytes.
+        fn holds_seed(&self, kind: u8, seed: [u8; 32]) -> bool {
+            self.slots
+                .iter()
+                .filter(|(k, _, _)| *k == kind)
+                .flat_map(|(_, a, b)| [a, b])
+                .any(|slot| slot.payload.windows(32).any(|w| w == seed))
+        }
+
+        /// How many slots of `kind` hold a plaintext `IKS1` record.
+        fn iks1_slot_count(&self, kind: u8) -> usize {
+            self.slots
+                .iter()
+                .filter(|(k, _, _)| *k == kind)
+                .flat_map(|(_, a, b)| [a, b])
+                .filter(|s| {
+                    s.generation != 0
+                        && s.payload.len() == SEED_RECORD_LEN
+                        && s.payload[..4] == SEED_RECORD_MAGIC
+                })
+                .count()
+        }
+    }
+
+    fn journal_with<R>(f: impl FnOnce(&mut TestJournal) -> R) -> R {
+        TEST_JOURNAL.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let j = slot.get_or_insert_with(TestJournal::new);
+            f(j)
+        })
+    }
+
+    /// Arms the positional commit-failure injection on this test thread's journal:
+    /// the first `limit` commits succeed, every later commit fails.
+    fn set_fail_after(limit: Option<u64>) {
+        journal_with(|j| j.fail_after = limit);
+    }
+
+    pub(crate) fn test_journal_load(
+        out: &mut [u8],
+        kind: u8,
+    ) -> Result<Option<(u64, usize)>, ()> {
+        // Not armed on this thread (e.g. the pre-existing unreadable-journal test):
+        // fall through to the real journal so its original semantics are preserved.
+        let armed = TEST_JOURNAL.with(|cell| cell.borrow().is_some());
+        if !armed {
+            return crate::crypto::keystore::tests::real_journal_load(out, kind);
+        }
+        journal_with(|j| match j.latest(kind) {
+            Some((gen, payload)) => {
+                if payload.len() > out.len() {
+                    return Err(());
+                }
+                out[..payload.len()].copy_from_slice(&payload);
+                Ok(Some((gen, payload.len())))
+            }
+            None => Ok(None),
+        })
+    }
+
+    pub(crate) fn test_journal_commit(payload: &[u8], kind: u8) -> Result<u64, ()> {
+        let armed = TEST_JOURNAL.with(|cell| cell.borrow().is_some());
+        if !armed {
+            return crate::crypto::keystore::tests::real_journal_commit(payload, kind);
+        }
+        journal_with(|j| j.commit(kind, payload))
+    }
+
+    /// Real-journal fallbacks used when the thread-local seam is not armed. In a
+    /// host test the real journal has no ATA drive, so these report unavailable;
+    /// the pre-existing unreadable-journal test relies on exactly that.
+    fn real_journal_load(out: &mut [u8], kind: u8) -> Result<Option<(u64, usize)>, ()> {
+        let mut sink = [0u8; SEED_RECORD_V2_LEN];
+        match crate::storage::persistent::load_latest_kind(&mut sink, kind) {
+            Ok(Some((generation, len))) => {
+                if len > out.len() {
+                    return Err(());
+                }
+                out[..len].copy_from_slice(&sink[..len]);
+                Ok(Some((generation, len)))
+            }
+            Ok(None) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    fn real_journal_commit(payload: &[u8], kind: u8) -> Result<u64, ()> {
+        // WHY a match on the literal kinds keystore writes: the post-quantum
+        // writer-ownership contract scans this file for journal-commit calls and
+        // requires every kind argument to be a resolvable literal or constant. A
+        // parameterised call would be unresolvable, so dispatch on the two kinds
+        // this module commits with (seed kind 6, wrap-key kind 13) with literals.
+        match kind {
+            6 => crate::storage::persistent::commit_kind(payload, 6).map_err(|_| ()),
+            13 => crate::storage::persistent::commit_kind(payload, 13).map_err(|_| ()),
+            _ => Err(()),
+        }
+    }
+
+    pub(crate) fn test_load_kernel_wrapping_key() -> Result<Option<[u8; 32]>, ()> {
+        let armed = TEST_JOURNAL.with(|cell| cell.borrow().is_some());
+        if !armed {
+            // Production path with the real journal (host: unbound -> Err/None).
+            return load_kernel_wrapping_key_real();
+        }
+        let mut buf = [0u8; WRAP_KEY_RECORD_LEN];
+        // WHY `decode_wrap_key_record`: the production path validates magic,
+        // version and the zero-key sentinel; the seam must not be more lenient
+        // than production or a test could pass against a record production
+        // would reject.
+        let res = match test_journal_load(&mut buf, KERNEL_WRAP_KEY_JOURNAL_KIND) {
+            Ok(Some((_gen, len))) => decode_wrap_key_record(&buf[..len]).map(Some).ok_or(()),
+            Ok(None) => Ok(None),
+            Err(()) => Err(()),
+        };
+        crate::crypto::zeroize_slice(&mut buf);
+        res
+    }
+
+    fn load_kernel_wrapping_key_real() -> Result<Option<[u8; 32]>, ()> {
+        let mut wrap_buf = [0u8; WRAP_KEY_RECORD_LEN];
+        match crate::storage::persistent::load_latest_kind(&mut wrap_buf, KERNEL_WRAP_KEY_JOURNAL_KIND) {
+            Ok(Some((_gen, len))) => decode_wrap_key_record(&wrap_buf[..len]).map(Some).ok_or(()),
+            Ok(None) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    /// Every committed payload on this test thread's journal, in commit order.
+    /// Records installed as pre-existing disk state (via `install`) are NOT in
+    /// this history: it contains only writes the code under test made.
+    fn committed_payloads() -> Vec<Vec<u8>> {
+        journal_with(|j| j.history.iter().map(|(_, _, p)| p.clone()).collect())
+    }
+    /// Whether any kind-6 journal slot holds a payload containing `seed` bytes.
+    fn journal_holds_seed(seed: [u8; 32]) -> bool {
+        journal_with(|j| j.holds_seed(6, seed))
+    }
+    /// How many kind-6 journal slots hold a plaintext `IKS1` record.
+    fn iks1_slot_count() -> usize {
+        journal_with(|j| j.iks1_slot_count(6))
+    }
+    /// Clears this test thread's journal (defensive; a fresh thread starts empty).
+    fn reset() {
+        journal_with(|j| {
+            j.slots.clear();
+            j.history.clear();
+            j.fail_after = None;
+            j.succeeded = 0;
+        });
+    }
+
+    /// Writes a plaintext `IKS1` seed record into this test thread's journal,
+    /// simulating an upgrade from a pre-v2 device.
+    fn seed_iks1_in_journal(seed: &[u8; 32], generation: u64) {
+        let mut record = alloc::vec![0u8; SEED_RECORD_LEN];
+        record[..4].copy_from_slice(&SEED_RECORD_MAGIC);
+        record[4..8].copy_from_slice(&1u32.to_le_bytes());
+        record[8..40].copy_from_slice(seed);
+        journal_with(|j| j.install(6, generation, record));
+    }
+
+    /// Writes a sealed `IKS2` seed record into this test thread's journal,
+    /// simulating a device that already migrated (or a fresh provisioning).
+    fn seed_iks2_in_journal(
+        wrapping_key: &[u8; 32],
+        custody: CustodyKind,
+        generation: u64,
+        seed: &[u8; 32],
+    ) -> [u8; SEED_RECORD_V2_LEN] {
+        let mut salt = [0u8; 16];
+        let mut nonce = [0u8; 12];
+        crate::crypto::try_get_random_bytes(&mut salt).expect("salt");
+        crate::crypto::try_get_random_bytes(&mut nonce).expect("nonce");
+        let record = seal_seed_v2(
+            wrapping_key,
             custody,
-            |_| Ok(5),
+            generation as u32,
+            seed,
+            &salt,
+            &nonce,
+        )
+        .expect("seal");
+        journal_with(|j| j.install(6, generation, record.to_vec()));
+        record
+    }
+
+    /// The wrapping key a fresh `recover` provisioning would use: the on-disk
+    /// `IKW1`, with no `fw_cfg` root in tests. `load_or_provision_kernel_wrapping_key`
+    /// mints and commits one, so a test must first seed the journal with an `IKW1`.
+    fn ikw1_in_journal(key: &[u8; 32], generation: u64) {
+        let mut record = [0u8; WRAP_KEY_RECORD_LEN];
+        record[..4].copy_from_slice(&WRAP_KEY_RECORD_MAGIC);
+        record[4..8].copy_from_slice(&1u32.to_le_bytes());
+        record[8..40].copy_from_slice(key);
+        journal_with(|j| {
+            j.install(KERNEL_WRAP_KEY_JOURNAL_KIND, generation, record.to_vec());
+        });
+    }
+
+    /// (a) An `IKS1` record is migrated durably to `IKS2` before adoption, the
+    /// journal holds the sealed envelope and no plaintext seed bytes, and the seed
+    /// value is preserved exactly.
+    #[test]
+    fn recover_migrates_iks1_to_iks2_and_preserves_the_seed() {
+        let legacy = nonzero_seed(0x11);
+        let ikw1 = nonzero_seed(0x5A);
+        reset();
+        ikw1_in_journal(&ikw1, 1);
+        seed_iks1_in_journal(&legacy, 2);
+
+        let mut ks = SecureKeystore::new();
+        // Generations: the pre-existing IKS1 is kind-6 generation 2, the
+        // migration envelope commits generation 3, and the scrub write -- which
+        // overwrites the OLDER (plaintext) slot, exactly as the real journal's
+        // `commit_to` does -- commits generation 4.
+        assert_eq!(
+            ks.recover(),
+            SeedRecovery::Migrated { generation: 4 },
+            "a writable journal must migrate, scrub and report Migrated"
         );
-        assert_eq!(ok_outcome, SeedRecovery::Migrated { generation: 5 });
+        assert!(ks.is_seeded(), "the migrated root must be adopted");
+        // The adopted seed is the legacy plaintext value.
+        assert_eq!(ks.master_seed, legacy);
+        assert_eq!(
+            ks.derive_key(KeySlot::SovereignMasterKey, b"probe"),
+            {
+                let mut twin = SecureKeystore::new();
+                twin.adopt_device_seed(legacy);
+                twin.derive_key(KeySlot::SovereignMasterKey, b"probe")
+            },
+            "migration must preserve the root value"
+        );
+
+        // Read back the NEWEST kind-6 record through the same seam production
+        // uses: it must be the sealed IKS2 envelope, and it must not contain the
+        // plaintext seed bytes.
+        let mut latest = [0u8; SEED_RECORD_V2_LEN];
+        let (latest_gen, latest_len) =
+            crate::crypto::keystore::tests::test_journal_load(&mut latest, 6)
+                .expect("latest kind-6 must read")
+                .expect("a kind-6 record must exist");
+        assert_eq!(latest_gen, 4, "the scrub write must be the newest generation");
+        assert_eq!(latest_len, SEED_RECORD_V2_LEN, "newest kind-6 must be the 88-byte IKS2 envelope");
+        assert_eq!(&latest[..4], &SEED_RECORD_V2_MAGIC, "newest kind-6 must be IKS2");
+        assert!(
+            !latest.windows(32).any(|w| w == legacy),
+            "the new IKS2 record must not contain the plaintext seed bytes"
+        );
+
+        // THE POINT OF THE SCRUB WRITE: no kind-6 journal slot holds the
+        // plaintext record or the plaintext seed bytes. The legacy IKS1 slot was
+        // physically overwritten by the second envelope, so the plaintext is gone
+        // from the journal's geometry, not merely superseded.
+        assert_eq!(
+            iks1_slot_count(),
+            0,
+            "no kind-6 slot may hold a plaintext IKS1 after a successful migration"
+        );
+        assert!(
+            !journal_holds_seed(legacy),
+            "no kind-6 slot may hold the plaintext seed after a successful migration"
+        );
+
+        // Both committed envelopes (migration + scrub) unseal to the preserved
+        // legacy seed under the wrapping key: the migration is a faithful move,
+        // not a loss.
+        let payloads = committed_payloads();
+        let envelopes: Vec<&Vec<u8>> = payloads
+            .iter()
+            .filter(|p| p.len() == SEED_RECORD_V2_LEN && p[..4] == SEED_RECORD_V2_MAGIC)
+            .collect();
+        assert_eq!(
+            envelopes.len(),
+            2,
+            "migration write + scrub write must both have committed"
+        );
+        for env in envelopes {
+            assert_eq!(
+                unseal_seed_v2(&ikw1, env),
+                Ok(legacy),
+                "the committed IKS2 must unseal to the preserved legacy seed"
+            );
+        }
+    }
+
+    /// (b) When the journal cannot be written, recovery MUST fail closed: the
+    /// plaintext seed is NOT adopted, the keystore stays unseeded, and no auth key
+    /// is derived from it. Previously this left the device `RestoredUnmigrated`
+    /// with the seed adopted and the plaintext durable.
+    #[test]
+    fn recover_fails_closed_when_migration_commit_fails() {
+        let legacy = nonzero_seed(0x22);
+        let ikw1 = nonzero_seed(0x5B);
+        reset();
+        ikw1_in_journal(&ikw1, 1);
+        seed_iks1_in_journal(&legacy, 2);
+        // Inject a journal write failure on the very first kind-6 commit.
+        set_fail_after(Some(0));
+
+        let mut ks = SecureKeystore::new();
+        assert_eq!(
+            ks.recover(),
+            SeedRecovery::MigrationFailed { generation: 2 },
+            "an unwritable journal must fail closed, not report Migrated"
+        );
+        assert!(
+            !ks.is_seeded(),
+            "a failed migration must NOT adopt the plaintext seed"
+        );
+        assert_eq!(ks.master_seed, [0u8; 32], "no seed may be in memory");
+        assert_eq!(
+            ks.store_credential(KeySlot::SovereignMasterKey, "after", b"x"),
+            Err(KeystoreError::SeedUnavailable),
+            "credentials must be unavailable without an adopted root"
+        );
+        // Nothing was committed: no IKS2 record exists, and the plaintext record
+        // is still exactly where it was (recovery never deletes it, only the
+        // successful scrub write overwrites it).
+        assert!(
+            !committed_payloads()
+                .iter()
+                .any(|p| p.len() == SEED_RECORD_V2_LEN && p[..4] == SEED_RECORD_V2_MAGIC),
+            "no IKS2 record may be committed when the commit fails"
+        );
+        assert!(
+            journal_holds_seed(legacy),
+            "the plaintext record must remain untouched when the migration fails"
+        );
+    }
+
+    /// (b3) A failed SCRUB write -- the migration envelope committed and verified,
+    /// the overwrite of the legacy slot failed -- fails closed for this boot, and
+    /// the NEXT boot recovers through the sealed record instead. This is the
+    /// proof that mandatory migration does not brick a device whose journal
+    /// degrades between the two writes, and that the recovery path it falls back
+    /// to never adopts plaintext.
+    #[test]
+    fn recover_fails_closed_when_scrub_commit_fails_and_next_boot_restores_from_iks2() {
+        let legacy = nonzero_seed(0x61);
+        let ikw1 = nonzero_seed(0x62);
+        reset();
+        ikw1_in_journal(&ikw1, 1);
+        seed_iks1_in_journal(&legacy, 2);
+        // The first kind-6 write (the migration envelope) succeeds; the second
+        // (the scrub write) fails.
+        set_fail_after(Some(1));
+
+        let mut ks = SecureKeystore::new();
+        assert_eq!(
+            ks.recover(),
+            SeedRecovery::MigrationFailed { generation: 2 },
+            "a failed scrub write must fail closed: the plaintext is still durable"
+        );
+        assert!(!ks.is_seeded());
+        assert_eq!(ks.master_seed, [0u8; 32]);
+        assert_eq!(
+            ks.store_credential(KeySlot::SovereignMasterKey, "after", b"x"),
+            Err(KeystoreError::SeedUnavailable),
+        );
+        // Exactly one IKS2 is durable (the migration envelope); the legacy slot
+        // still holds the plaintext, so the journal is NOT yet clean.
+        let envelopes = committed_payloads()
+            .iter()
+            .filter(|p| p.len() == SEED_RECORD_V2_LEN && p[..4] == SEED_RECORD_V2_MAGIC)
+            .count();
+        assert_eq!(envelopes, 1, "only the migration envelope may be durable");
+        assert!(journal_holds_seed(legacy));
+
+        // The next boot, with the write path healthy again, recovers through the
+        // sealed envelope: the seed is preserved and no plaintext is adopted.
+        // (Residual, asserted on purpose: the sealed restore path does not scrub,
+        // so the superseded plaintext slot survives until the next kind-6 write.
+        // Documented in the work report; closing it would need a journal API to
+        // inspect or overwrite a specific slot.)
+        set_fail_after(None);
+        let mut next_boot = SecureKeystore::new();
+        assert_eq!(
+            next_boot.recover(),
+            SeedRecovery::Restored { generation: 3 },
+            "the next boot must restore from the verified IKS2 envelope"
+        );
+        assert!(next_boot.is_seeded());
+        assert_eq!(next_boot.master_seed, legacy);
+        assert!(
+            journal_holds_seed(legacy),
+            "residual: a sealed restore does not scrub the legacy slot"
+        );
+    }
+
+    /// (b2) An `IKS2` record that does not authenticate is refused, never adopted.
+    #[test]
+    fn recover_refuses_an_iks2_that_does_not_authenticate() {
+        let legacy = nonzero_seed(0x33);
+        let ikw1 = nonzero_seed(0x5C);
+        reset();
+        ikw1_in_journal(&ikw1, 1);
+        let mut tampered =
+            seed_iks2_in_journal(&ikw1, CustodyKind::VirtualSoftwareProvisioned, 2, &legacy);
+        tampered[45] ^= 0x01;
+        // Replace the installed record with the tampered one (same generation).
+        journal_with(|j| j.install(6, 2, tampered.to_vec()));
+
+        let mut ks = SecureKeystore::new();
+        assert_eq!(
+            ks.recover(),
+            SeedRecovery::Refused,
+            "an IKS2 that does not authenticate must be refused, never adopted"
+        );
+        assert!(!ks.is_seeded());
+        assert_eq!(ks.master_seed, [0u8; 32]);
+    }
+
+    /// (c) A fresh provisioning writes ONLY an `IKS2` record: no plaintext seed
+    /// ever reaches the journal, and recovery returns `Generated`.
+    #[test]
+    fn fresh_provision_writes_only_iks2() {
+        let ikw1 = nonzero_seed(0x7F);
+        reset();
+        ikw1_in_journal(&ikw1, 1);
+
+        let mut ks = SecureKeystore::new();
+        assert_eq!(ks.recover(), SeedRecovery::Generated { generation: 1 });
+        assert!(ks.is_seeded());
+
+        let payloads = committed_payloads();
+        assert!(
+            payloads.iter().any(|p| p.len() == SEED_RECORD_V2_LEN && p[..4] == SEED_RECORD_V2_MAGIC),
+            "fresh provisioning must commit an IKS2 record"
+        );
+        assert!(
+            payloads.iter().all(|p| p.len() != SEED_RECORD_LEN || p[..4] != SEED_RECORD_MAGIC),
+            "fresh provisioning must never write a plaintext IKS1 record"
+        );
+        // The plaintext seed never appears in any journal slot.
+        assert!(!journal_holds_seed(ks.master_seed));
+        // The committed envelope unseals to the adopted seed under the same key.
+        let env = payloads
+            .iter()
+            .find(|p| p.len() == SEED_RECORD_V2_LEN && p[..4] == SEED_RECORD_V2_MAGIC)
+            .expect("IKS2 record");
+        assert_eq!(unseal_seed_v2(&ikw1, env), Ok(ks.master_seed));
+    }
+
+    /// Every kind-6 seed writer is audited: the only production writers are the
+    /// fresh-provision path, the migration envelope and the scrub write, and all
+    /// three seal `IKS2`. Recovery must never create a plaintext IKS1 record, and
+    /// after a successful migration no journal slot holds one.
+    #[test]
+    fn recovery_never_writes_a_plaintext_iks1_record() {
+        let legacy = nonzero_seed(0x44);
+        let ikw1 = nonzero_seed(0x7E);
+        reset();
+        ikw1_in_journal(&ikw1, 1);
+        seed_iks1_in_journal(&legacy, 2);
+        let mut ks = SecureKeystore::new();
+        assert_eq!(ks.recover(), SeedRecovery::Migrated { generation: 4 });
+        // The commit history contains only what recovery wrote: sealed envelopes,
+        // never a plaintext IKS1. (The pre-existing IKS1 was installed as disk
+        // state and is not in the history at all.)
+        assert!(
+            !committed_payloads()
+                .iter()
+                .any(|p| p.len() == SEED_RECORD_LEN && p[..4] == SEED_RECORD_MAGIC),
+            "recovery must never commit a plaintext IKS1 record"
+        );
+        // And the scrub write replaced the legacy slot: no kind-6 slot holds the
+        // plaintext record or its seed bytes afterwards.
+        assert_eq!(iks1_slot_count(), 0);
+        assert!(!journal_holds_seed(legacy));
     }
 }
