@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
+
+# Release-image debug guard.
+#
+# WHY this workflow exists: the crash-window fault seam (`package::fault`) and the
+# debug package upload/install console verbs are compiled out of a production image
+# behind the `debug-control-plane` cargo feature (OFF by default). This job builds
+# the real production images and runs tools/check_release_image_debug_markers.py
+# over them, so the build FAILS if a production/release image carries any
+# debug-control-plane reply marker -- release CI cannot ship a debug-enabled image.
+#
+# WHY the negative control: a guard that never fires is worse than no guard. The
+# last step builds a debug-control-plane image (feature ON, the only way to get
+# one) and asserts the guard REJECTS it (exit 1). If the guard ever becomes vacuous
+# -- markers renamed, scan broken, feature accidentally enabled by default -- this
+# step turns the build red instead of silently accepting a debug image.
+#
+# The marker set is the COMMON set gated on every architecture, so the guard neither
+# false-positives on a legitimate production image nor misses a debug-cp build. The
+# comprehensive per-architecture binary regression (production absent AND debug-cp
+# present for x86_64 / aarch64 / riscv64) lives in
+# tests/test_arch_debug_production_exclusion.py and runs wherever the built
+# artifacts are present.
+
+name: Release Image Debug Guard
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  release-image-guard:
+    name: "Reject debug-enabled release images"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Nightly Toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-09-15
+          components: rust-src
+
+      - name: Install Bare-Metal Multi-Architecture Targets
+        run: |
+          rustup target add x86_64-unknown-none --toolchain nightly-2026-09-15
+          rustup target add aarch64-unknown-none --toolchain nightly-2026-09-15
+          rustup target add riscv64gc-unknown-none-elf --toolchain nightly-2026-09-15
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache Cargo Dependencies and Target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            kernel-aarch64/target/
+            kernel-riscv64/target/
+          key: ${{ runner.os }}-cargo-guard-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-guard-
+            ${{ runner.os }}-cargo-
+
+      - name: Configure Portable Bare-Metal Crypto Backend
+        run: echo 'RUSTFLAGS=--cfg curve25519_dalek_backend="serial"' >> "$GITHUB_ENV"
+
+      - name: Build Production Images (debug-control-plane OFF -- the default)
+        run: |
+          python tools/interos.py build demo
+          python tools/interos.py build --target aarch64
+          python tools/interos.py build --target riscv64
+
+      - name: Guard production images (must ACCEPT every one)
+        run: |
+          set -eu
+          # The riscv64 production kernel is a bare-metal ELF; resolve the path the
+          # build actually produced (the package is excluded from the root workspace,
+          # so cargo may place it under kernel-riscv64/target or under target/).
+          RISCV_ELF=""
+          for candidate in \
+            kernel-riscv64/target/riscv64gc-unknown-none-elf/debug/kernel-riscv64 \
+            target/riscv64gc-unknown-none-elf/debug/kernel-riscv64; do
+            if [ -s "$candidate" ]; then RISCV_ELF="$candidate"; break; fi
+          done
+          if [ -z "$RISCV_ELF" ]; then
+            echo "::error::riscv64 production kernel ELF not found after build"
+            exit 1
+          fi
+          python tools/check_release_image_debug_markers.py \
+            target/inter-os-bios.img \
+            target/kernel-aarch64.img \
+            "$RISCV_ELF"
+
+      - name: Negative control -- build a debug-cp image (feature ON)
+        run: |
+          INTEROS_DEBUG_CONTROL_PLANE=1 python tools/interos.py build --target aarch64
+          test -s target/verify/e2e_acceptance/kernel-aarch64-debugcp.img
+
+      - name: Guard the debug-cp image (must REJECT -- inverted, proves non-vacuity)
+        run: |
+          if python tools/check_release_image_debug_markers.py \
+               target/verify/e2e_acceptance/kernel-aarch64-debugcp.img; then
+            echo "::error::the debug guard ACCEPTED a debug-enabled image; the guard is vacuous"
+            exit 1
+          fi
+          echo "OK: the guard rejected the debug-control-plane image (exit 1 as required)."

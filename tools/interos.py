@@ -785,7 +785,7 @@ def _pack_aarch64_image(profile="debug"):
     return 0
 
 
-def _write_aarch64_image_provenance(elf_path, profile):
+def _write_aarch64_image_provenance(elf_path, profile, image_path=None, features=None):
     """Record the AArch64 flat Image's digest beside it.
 
     WHY a failure here is a warning and not a hard error: the image itself is
@@ -793,14 +793,19 @@ def _write_aarch64_image_provenance(elf_path, profile):
     over because its sidecar could not be written would trade a useful build
     for a missing JSON file; the warning says plainly that the image is
     unrecorded, so nobody mistakes it for a verified one.
+
+    The debug-control-plane build passes its own image path and feature list
+    so a debug image is distinguishable by its recorded provenance, not only
+    by its filename: a sidecar that silently claimed `features=[]` for a
+    debug image would be worse than no sidecar at all.
     """
     try:
         from tools.image_provenance import create_provenance_manifest
         manifest_path = create_provenance_manifest(
-            AARCH64_FLAT_IMAGE,
+            image_path or AARCH64_FLAT_IMAGE,
             Path(elf_path),
             profile=profile,
-            features=[],
+            features=list(features or []),
             target=AARCH64_TARGET_TRIPLE,
         )
         log_success(f"Build provenance manifest generated: {manifest_path.name}")
@@ -1126,6 +1131,9 @@ def cmd_build(args):
                     log_error("aarch64 debug-cp image packing failed")
                     return 1
                 log_success(f"AArch64 flat Image ready (debug control plane): {img.relative_to(WORKSPACE_ROOT)} ({img.stat().st_size} bytes)")
+                _write_aarch64_image_provenance(
+                    elf, "debug", image_path=img, features=["debug-control-plane"]
+                )
             else:
                 res = subprocess.run([
                     "cargo", "build", "--locked", "--manifest-path", "kernel-aarch64/Cargo.toml",
