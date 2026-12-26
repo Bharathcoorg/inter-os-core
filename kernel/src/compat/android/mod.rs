@@ -32,6 +32,10 @@
 //! executed DEX bytecode in Ring-0; that contradiction is resolved by the
 //! deletion -- the executor is gone, and the claim above now describes the
 //! code that remains.
-pub use interos_android_shared;
-
+//!
+//! The shared Android runtime crate's re-export and its x86 dependency edge
+//! were removed: no x86 kernel path consumed them (`signing` below carries
+//! its own `pk_verify`). The crate remains for its real consumer, the
+//! AArch64 kernel's sandbox; do not re-add the x86 edge "for parity".
+//!
 pub mod signing;

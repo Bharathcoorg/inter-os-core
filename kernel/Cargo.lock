@@ -175,10 +175,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "interos-android-shared"
-version = "0.1.0"
-
-[[package]]
 name = "interos-fdt"
 version = "0.1.0"
 
@@ -204,7 +200,6 @@ dependencies = [
  "bootloader_api",
  "conquer-once",
  "ed25519-dalek",
- "interos-android-shared",
  "interos-fdt",
  "interos-kernel-core",
  "interos-ota",
