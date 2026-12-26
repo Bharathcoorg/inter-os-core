@@ -542,6 +542,30 @@ impl ArmContext {
         }
     }
 
+    /// Volatile-zeroizes the entire saved context (x19-x28, fp, lr, sp, the
+    /// full q0-q31 vector bank, fpcr and fpsr) with volatile writes and a
+    /// compiler fence, so LLVM dead-store elimination cannot elide the scrub
+    /// of a terminated task's SIMD/FP/GPR residue. Mirrors the x86 kernel's
+    /// `zeroize_slice` idiom behind `TaskContext::zeroize_fpu`.
+    ///
+    /// WHY every byte of the struct: `ArmContext` is `repr(C)` with no implicit
+    /// padding (its 640 bytes are exactly its fields, `_pad` included), so a
+    /// whole-struct volatile sweep covers the layout `switch_context` saves and
+    /// restores without touching the compile-time layout assertions.
+    pub fn zeroize(&mut self) {
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                self as *mut Self as *mut u8,
+                core::mem::size_of::<Self>(),
+            )
+        };
+        for byte in bytes.iter_mut() {
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        core::hint::black_box(bytes.as_ptr());
+    }
+
     #[inline]
     pub fn lr(&self) -> u64 {
         self.lr
@@ -1233,6 +1257,16 @@ impl Scheduler {
         task.state = TaskState::Terminated;
         task.generation = task.generation.wrapping_add(1);
         task.exit_code = Some(-15); // SIGTERM
+        // Scrub the terminated task's saved context before the TCB can be
+        // released: the context carries this task's last-saved callee-saved
+        // GPRs, link/stack pointers and the full q0-q31 SIMD/FP bank, and a
+        // terminated task is never scheduled in again (`is_runnable_on`
+        // requires `Ready`), so nothing reads it before reap drops the TCB.
+        // Volatile writes keep the scrub from being eliminated as a dead
+        // store. Mirrors the x86 kernel zeroizing the exiting task's FPU save
+        // area at terminate; the aarch64 state flip alone left the residue in
+        // the reusable TCB memory.
+        task.context.zeroize();
         Ok(())
     }
 

@@ -279,7 +279,13 @@ class PlatformRealityTests(unittest.TestCase):
         main = self.read("kernel-riscv64/src/main.rs")
         self.assertIn("pub fn exit_current(&mut self) -> bool", task)
         self.assertIn("task.state = TaskState::Exited", task)
-        self.assertIn("SCHEDULER.lock().exit_current()", trap)
+        # terminate_and_park_user_task takes the scheduler lock once and drives
+        # exit_current/exit_current_with_code through that binding, then scrubs
+        # the exited task's saved context under the same lock (F3-1b).
+        self.assertIn("fn terminate_and_park_user_task", trap)
+        self.assertIn("sched.exit_current()", trap)
+        self.assertIn("sched.exit_current_with_code(exit_code)", trap)
+        self.assertIn(".context.zeroize()", trap)
         self.assertIn("SCHEDULER.lock().add_task", main)
 
     def test_aarch64_smp_requires_real_psci_gic_backend(self):

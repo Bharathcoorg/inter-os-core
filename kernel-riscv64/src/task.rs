@@ -529,6 +529,30 @@ impl RiscvContext {
         }
     }
 
+    /// Volatile-zeroizes the entire saved context (ra, sp, s0, s1, s2-s11, the
+    /// full f0-f31 floating-point register file and fcsr) with volatile writes
+    /// and a compiler fence, so LLVM dead-store elimination cannot elide the
+    /// scrub of a terminated task's FP/GPR residue. Mirrors the AArch64 and x86
+    /// kernels' terminate-time context scrub.
+    ///
+    /// WHY every byte of the struct: `RiscvContext` is `repr(C)` with no
+    /// implicit padding (its 376 bytes are exactly its fields), so a
+    /// whole-struct volatile sweep covers the layout `switch_context` saves and
+    /// restores without touching the compile-time layout assertions.
+    pub fn zeroize(&mut self) {
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                self as *mut Self as *mut u8,
+                core::mem::size_of::<Self>(),
+            )
+        };
+        for byte in bytes.iter_mut() {
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        core::hint::black_box(bytes.as_ptr());
+    }
+
     #[inline]
     pub fn ra(&self) -> u64 {
         self.ra
@@ -862,6 +886,15 @@ impl Scheduler {
         task.state = TaskState::Terminated;
         task.generation = task.generation.wrapping_add(1);
         task.exit_code = Some(-15); // SIGTERM
+        // Scrub the terminated task's saved context before the TCB can be
+        // released: the context carries this task's return/stack/frame
+        // pointers, callee-saved GPRs and the full f0-f31 FP register file,
+        // and a terminated task is never scheduled in again, so nothing reads
+        // it before reap drops the TCB. Volatile writes keep the scrub from
+        // being eliminated as a dead store. Mirrors the AArch64 kernel's
+        // terminate-time context scrub; the state flip alone left the residue
+        // in the reusable TCB memory.
+        task.context.zeroize();
         Ok(())
     }
 

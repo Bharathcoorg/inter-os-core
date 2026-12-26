@@ -312,10 +312,29 @@ pub unsafe extern "C" fn trap_entry() -> ! {
 /// this hart, and either returns to the lifecycle test harness or yields/parks
 /// until reaped.
 fn terminate_and_park_user_task(exit_code: i32, fault_code: Option<i32>, log_prefix: &str) -> ! {
-    let exited = if exit_code == 0 {
-        crate::task::SCHEDULER.lock().exit_current()
-    } else {
-        crate::task::SCHEDULER.lock().exit_current_with_code(exit_code)
+    let exited = {
+        let mut sched = crate::task::SCHEDULER.lock();
+        let exited = if exit_code == 0 {
+            sched.exit_current()
+        } else {
+            sched.exit_current_with_code(exit_code)
+        };
+        // exit_current* transitions the task to Exited without going through
+        // terminate_task, so scrub its saved context here under the same lock:
+        // the task's live registers are in this trap frame, the TCB context is
+        // only a stale cooperative-switch save area, and an Exited task is
+        // never scheduled back in (prepare_switch picks Ready tasks only), so
+        // nothing reads the context before reap drops the TCB. Without this,
+        // the f0-f31/GPR residue survived in the TCB. Known residual: the
+        // final switch-out re-saves live registers over the scrub (closing
+        // that needs a discard-style switch; out of scope here).
+        if exited {
+            let idx = sched.current_task_idx;
+            if idx < sched.tasks.len() {
+                sched.tasks[idx].context.zeroize();
+            }
+        }
+        exited
     };
     {
         let sched = crate::task::SCHEDULER.lock();

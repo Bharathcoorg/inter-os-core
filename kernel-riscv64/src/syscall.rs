@@ -424,6 +424,19 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
             if curr < sched.tasks.len() {
                 sched.tasks[curr].state = crate::task::TaskState::Terminated;
                 sched.tasks[curr].exit_code = Some(a0 as i32);
+                // Scrub the terminated task's saved context under this lock,
+                // mirroring terminate_task (task.rs) and
+                // terminate_and_park_user_task (trap.rs): this direct
+                // Terminated transition bypasses both scrubs, and the
+                // lifecycle-test flow reaches neither — it returns via
+                // return_to_kernel_mode, which restores the global
+                // KERNEL_SAVED_CTX, never this task's context. A Terminated
+                // task is never scheduled in again (prepare_switch picks Ready
+                // tasks only, and only Running tasks flip back to Ready), so
+                // nothing reads the context before reap drops the TCB.
+                // Known residual, identical to trap.rs's: a later production
+                // switch-out re-saves live registers over the scrub.
+                sched.tasks[curr].context.zeroize();
             }
             drop(sched);
             if unsafe { !crate::trap::IN_LIFECYCLE_TEST } {

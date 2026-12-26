@@ -338,6 +338,17 @@ pub extern "C" fn handle_sync_lower64(frame: &mut ExceptionFrame) {
                 if let Some(curr) = sched.current_task_pos() {
                     sched.tasks[curr].state = crate::task::TaskState::Terminated;
                     sched.tasks[curr].exit_code = Some(code);
+                    // This direct transition bypasses terminate_task, so scrub
+                    // the exiting task's saved context here: its live registers
+                    // are in the ExceptionFrame and CPU, not in the TCB context,
+                    // and a Terminated task is never scheduled back in
+                    // (is_runnable_on requires Ready), so nothing reads the
+                    // context before reap drops the TCB. Without this, the
+                    // q0-q31/GPR residue survived in the TCB. Known residual:
+                    // the final cooperative switch-out re-saves live registers
+                    // over the scrub (closing that needs a discard-style
+                    // switch; out of scope here).
+                    sched.tasks[curr].context.zeroize();
                 }
             }
             if unsafe { crate::user::IN_SECTION17_SMOKE || crate::user::IN_LIFECYCLE_TEST } {
@@ -429,6 +440,13 @@ pub extern "C" fn handle_sync_lower64(frame: &mut ExceptionFrame) {
             if let Some(curr) = sched.current_task_pos() {
                 sched.tasks[curr].state = crate::task::TaskState::Terminated;
                 sched.tasks[curr].exit_code = Some(-11); // SIGSEGV
+                // Fail-closed terminal transition for the offending task only;
+                // it bypasses terminate_task, so scrub its saved context here
+                // (the task's live state is in the ExceptionFrame, and a
+                // Terminated task is never restored -- is_runnable_on requires
+                // Ready). Same known residual as the SYS_EXIT path: the final
+                // switch-out re-saves live registers over the scrub.
+                sched.tasks[curr].context.zeroize();
             }
         }
         if unsafe { crate::user::IN_SECTION17_SMOKE || crate::user::IN_LIFECYCLE_TEST } {
