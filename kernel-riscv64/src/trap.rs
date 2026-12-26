@@ -51,9 +51,26 @@ const TRAP_KERNEL_STACK_SIZE: usize = 65536;
 struct TrapKernelStack([u8; TRAP_KERNEL_STACK_SIZE]);
 static mut TRAP_KERNEL_STACK: TrapKernelStack = TrapKernelStack([0; TRAP_KERNEL_STACK_SIZE]);
 
+/// The (base, top) address range of the shared trap kernel stack. Boot-spawned
+/// tasks (PID1 and the boot-time services) execute their U-mode traps on this
+/// one stack; `task::task_stack_bounds` attributes trap-entry guard checks to
+/// it for those tasks.
+pub fn trap_stack_bounds() -> (usize, usize) {
+    let base = (&raw const TRAP_KERNEL_STACK) as usize;
+    (base, base + TRAP_KERNEL_STACK_SIZE)
+}
+
 /// Initializes RISC-V trap vectors by setting `stvec` and clearing `sscratch`.
 /// `sscratch == 0` indicates S-mode execution; non-zero holds the active U-mode task kernel stack.
 pub unsafe fn init_traps() {
+    // Canary at the overflow end of the shared trap stack: SP grows down
+    // toward this word, so a trap-chain overflow writes through it before
+    // (or exactly when) it runs past the stack base into the .bss objects
+    // below (`KERNEL_SAVED_CTX`, the PLIC `IRQ_HANDLERS` table). Every
+    // trap-entry guard check (`task::stack_guard_on_trap_entry`) reads it.
+    let trap_base = (&raw const TRAP_KERNEL_STACK) as usize;
+    (trap_base as *mut u64).write_unaligned(crate::task::STACK_CANARY);
+
     let trap_handler_addr = trap_entry as *const () as usize;
     let initial_sscratch: usize = 0;
     asm!(
@@ -341,6 +358,17 @@ fn terminate_and_park_user_task(exit_code: i32, fault_code: Option<i32>, log_pre
 
 #[no_mangle]
 pub extern "C" fn trap_handler(tf: &mut TrapFrame) {
+    // Stack guard at trap entry: `tf`'s address IS the kernel SP right after
+    // the 288-byte trap-frame push -- the deepest point this checkpoint sees.
+    // Verifies the canary of the region the trap landed on (the current
+    // task's kernel stack or the shared trap stack) and enforces the
+    // exhaustion margin ONLY for U-mode ecall syscalls (scause == 8), the
+    // path the deep install chain runs under. Interrupts and faults get the
+    // canary check only, so a nested trap mid-chain is never refused.
+    // Unattributed regions (boot stack, foreign memory) skip by design.
+    let tf_sp = tf as *const TrapFrame as usize as u64;
+    crate::task::stack_guard_on_trap_entry(tf_sp, tf.scause as u64);
+
     let scause = tf.scause;
     let is_interrupt = (scause >> 63) != 0;
     let code = scause & 0x7FFF_FFFF_FFFF_FFFF;

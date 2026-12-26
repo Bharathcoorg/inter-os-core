@@ -21,3 +21,14 @@ pub fn init_heap() {
         ALLOCATOR.lock().init(heap_ptr, HEAP_SIZE);
     }
 }
+
+/// Best-effort free byte count of the kernel heap.
+///
+/// Returns `None` when the allocator lock is contended. This is an ADVISORY
+/// pre-check for heap-bounded task-stack allocation only: the fallible
+/// allocation itself (`task::alloc_task_stack`, which returns `None` instead
+/// of aborting) is the actual heap-bound guarantee. Callers must treat `None`
+/// as "unknown" and proceed to the fallible allocation rather than refusing.
+pub fn try_heap_free_bytes() -> Option<usize> {
+    ALLOCATOR.try_lock().map(|heap| heap.free())
+}

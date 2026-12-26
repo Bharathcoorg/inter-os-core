@@ -461,7 +461,13 @@ impl Scheduler {
         if !reserve_cleanup_slot() {
             return TaskId(0);
         }
-        let mut tcb = TaskControlBlock::new(name, entry_point, cap_table, priority);
+        // Heap-bounded fallible TCB creation: stack exhaustion refuses the
+        // spawn consistently (cleanup slot released, sentinel TaskId, no
+        // half-created task) instead of aborting through the OOM path.
+        let Some(mut tcb) = TaskControlBlock::new(name, entry_point, cap_table, priority) else {
+            release_cleanup_slot();
+            return TaskId(0);
+        };
         tcb.parent_id = parent_id;
         let id = tcb.id;
         let Some(process_id) = crate::task::process::register_leader(id, parent_id) else {
@@ -552,7 +558,13 @@ impl Scheduler {
         };
 
         cap_table.rekey_all();
-        let mut tcb = TaskControlBlock::new("user_thread", crate::task::user::user_thread_entry, cap_table, priority);
+        // Heap-bounded fallible TCB creation: roll back the thread reservation
+        // and cleanup slot so a refused spawn leaves no debt behind.
+        let Some(mut tcb) = TaskControlBlock::new("user_thread", crate::task::user::user_thread_entry, cap_table, priority) else {
+            crate::task::process::cancel_thread_reservation(process_id);
+            release_cleanup_slot();
+            return Err("kernel stack allocation failed");
+        };
         let id = tcb.id;
         let custom_stack = user_stack != 0;
 
@@ -890,10 +902,39 @@ impl Scheduler {
         reaped
     }
 
+    /// Dev-only: samples the live kernel RSP of the currently scheduled task
+    /// and keeps the minimum as its stack high-water mark.
+    ///
+    /// This is the SP at the scheduling boundary, NOT the deepest point
+    /// inside a timeslice (deep-path sampling lives in the syscall/interrupt
+    /// stubs outside this module); it is headroom evidence only. Overflow
+    /// detection remains the canary and the `prepare_switch` integrity check.
+    #[cfg(feature = "debug-control-plane")]
+    fn record_switch_time_high_water(&self) {
+        let sp: u64;
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        if let Some(t) = self.tasks.get(self.current_idx) {
+            let _ = t.stack_min_rsp.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                if cur == 0 || sp < cur {
+                    Some(sp)
+                } else {
+                    None
+                }
+            });
+        }
+    }
+
     /// Prepares context pointers for switching to the next ready task in round-robin order.
     pub fn prepare_switch(&mut self) -> (Option<*mut TaskContext>, Option<*const TaskContext>) {
         self.reap_terminated();
         self.reap_orphans();
+        // Dev-only high-water sample at the scheduling boundary (compiled out
+        // of production images). Sampling-point limitation is documented on
+        // `task::dump_stack_high_water`.
+        #[cfg(feature = "debug-control-plane")]
+        self.record_switch_time_high_water();
         if self.tasks.len() <= 1 {
             return (None, None);
         }
@@ -3058,7 +3099,8 @@ mod tests {
             dummy_test_entry,
             CapabilityTable::new_for_task(TaskId::new(), 16),
             1,
-        );
+        )
+        .expect("stack allocation must succeed on the host test heap");
         let spawned_task = sched.spawn_task(tcb);
         assert_eq!(spawned_task, TaskId(0));
         assert_eq!(

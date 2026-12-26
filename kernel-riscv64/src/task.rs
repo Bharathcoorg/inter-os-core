@@ -35,6 +35,446 @@ use spin::Mutex;
 /// 64 MiB heap, and the spawn/reap churn reuses the blocks.
 pub const STACK_SIZE: usize = 65536; // 64 KiB per kernel task stack
 
+// ---------------------------------------------------------------------------
+// Stack canary, exhaustion margin, and heap-bounded stack allocation
+// ---------------------------------------------------------------------------
+//
+// WHY this exists: the 64 KiB stack budget (commit 00abf2c2) fixed the observed
+// install-chain overflow EMPIRICALLY but was never formally proven, and
+// nothing detected a chain that exceeds the budget again -- the overflow
+// silently corrupted adjacent heap (live TCB slots and neighbouring task
+// stacks) and only surfaced at the next cooperative switch, which restored a
+// garbage `RiscvContext`. This module adds the missing evidence-based
+// detection and hardening WITHOUT raising the budget:
+//
+// 1. CANARY: an 8-byte magic word at offset 0 of every task stack block --
+//    the allocation base, i.e. the overflow end, because SP grows DOWN toward
+//    it. The shared trap stack (`trap::TRAP_KERNEL_STACK`, which carries the
+//    boot-spawned tasks' U-mode traps) gets the same canary at its base.
+// 2. EXHAUSTION MARGIN: a pure predicate that fires when the live SP is
+//    provably inside the current task's kernel-stack region with less than
+//    `STACK_EXHAUSTION_MARGIN` bytes left. Checked on the deep paths (U-mode
+//    ecall syscall entry, switch resume) so a chain about to exhaust fails
+//    closed with a diagnostic BEFORE it corrupts adjacent memory. SPs that
+//    cannot be attributed (boot stack, foreign region) skip the margin check,
+//    so a nested trap mid-chain can never false-positive the guard.
+// 3. HIGH-WATER: per-task minimum-SP tracking, compiled ONLY with the
+//    `debug-control-plane` feature so development instrumentation can never
+//    ship in a production image. Exposed via `dump_stack_high_water()` and
+//    the boot self-test.
+// 4. HEAP-BOUNDED ALLOCATION: `alloc_task_stack` is fallible (headroom
+//    pre-check + `alloc::alloc::alloc` returning null on OOM). A spawn whose
+//    stack allocation fails returns 0/false WITHOUT consuming pid-allocator
+//    state, registering an IPC mailbox, or pushing a half-built TCB -- the
+//    previous `Box::new` hit Rust's default OOM path (abort) before the IPC
+//    check.
+
+/// Canary word written at the overflow end (offset 0) of every task stack and
+/// of the shared trap stack. Same value as the x86 kernel's `task::STACK_CANARY`
+/// for cross-arch grep-ability.
+pub const STACK_CANARY: u64 = 0xDEAD_BEEF_C0DE_CAFE;
+
+/// Headroom (bytes) below which a deep path (U-mode syscall entry, switch
+/// resume) fails closed instead of continuing toward exhaustion.
+///
+/// WHY 4 KiB: the fail-closed diagnostic (one short `println!` plus the panic
+/// handler's banner) needs roughly 1-2 KiB of stack, and the trap frame push
+/// is 288 B. 4 KiB leaves the diagnostic room to run while being far below any
+/// legitimate syscall-entry headroom, so the guard cannot false-positive on a
+/// healthy path.
+pub const STACK_EXHAUSTION_MARGIN: usize = 4096;
+
+/// Per-spawn heap reserve (bytes) on top of `STACK_SIZE` used by the advisory
+/// headroom pre-check: the TCB, the IPC mailbox and neighbouring per-task
+/// allocations must also fit after the stack is handed out.
+pub const STACK_ALLOC_RESERVE: usize = 8 * 1024;
+
+// Aggregate stack accounting: MAX_TASKS (256) x STACK_SIZE (64 KiB) = 16 MiB
+// must fit in at most one quarter of the 64 MiB heap, leaving 48 MiB for every
+// other kernel allocation. The shared trap stack lives in .bss, not the heap,
+// and is accounted separately. The per-spawn STACK_ALLOC_RESERVE is advisory
+// headroom for ONE spawn, not an aggregate term. A future budget change that
+// breaks this accounting fails the build instead of exhausting the heap.
+const _: () = {
+    assert!(
+        MAX_TASKS * STACK_SIZE <= crate::allocator::HEAP_SIZE / 4,
+        "aggregate task-stack budget (MAX_TASKS * STACK_SIZE) must fit in HEAP_SIZE/4"
+    );
+    // Evidence floor: 16 KiB failed empirically (the install chain overflowed,
+    // commit 00abf2c2); 64 KiB is the proven budget. Do not let the budget be
+    // reduced below 32 KiB without new evidence -- the build refuses.
+    assert!(STACK_SIZE >= 32 * 1024, "task stack budget floor: 16 KiB is proven inadequate");
+};
+
+/// Outcome of the exhaustion-margin predicate for one (stack region, SP) pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackHeadroom {
+    /// SP cannot be attributed to this stack region (boot stack, a foreign
+    /// region, or an address outside it). The canary checkpoints cover true
+    /// overflow; the margin guard must not guess.
+    Unattributed,
+    /// SP is inside the region with at least `margin` bytes of headroom.
+    Ok { free: usize },
+    /// SP is inside the region with less than `margin` bytes of headroom:
+    /// impending exhaustion -- the caller must fail closed.
+    Exhausted { free: usize },
+}
+
+/// Pure exhaustion-margin predicate. `base` is the region base (overflow end),
+/// `top` the region top, `sp` the live stack pointer. Allocation-free and
+/// lock-free so it is testable from the boot self-test.
+pub fn stack_headroom(base: u64, top: u64, sp: u64, margin: usize) -> StackHeadroom {
+    if sp < base || sp >= top {
+        return StackHeadroom::Unattributed;
+    }
+    let free = (sp - base) as usize;
+    if free < margin {
+        StackHeadroom::Exhausted { free }
+    } else {
+        StackHeadroom::Ok { free }
+    }
+}
+
+/// Reads the canary word at the overflow end of a stack block.
+/// `read_unaligned`: the block layout is align-1 by type; the unaligned read
+/// is defined for any address and keeps the check total.
+pub fn canary_at(stack_base: u64) -> Result<(), u64> {
+    let found = unsafe { core::ptr::read_unaligned(stack_base as *const u64) };
+    if found == STACK_CANARY {
+        Ok(())
+    } else {
+        Err(found)
+    }
+}
+
+/// Reads the live stack pointer.
+#[inline]
+pub fn current_sp() -> u64 {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        let sp: u64;
+        core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        sp
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        0
+    }
+}
+
+/// Fallible per-task stack allocation (see module header, item 4). Returns
+/// `None` on heap exhaustion so callers refuse the spawn consistently.
+pub(crate) fn alloc_task_stack() -> Option<Box<[u8; STACK_SIZE]>> {
+    if let Some(free) = crate::allocator::try_heap_free_bytes() {
+        let required = STACK_SIZE + STACK_ALLOC_RESERVE;
+        if free < required {
+            crate::println!(
+                "[STACK] task stack alloc refused: heap free {} B < required {} B (stack {} + reserve {}); spawn fails closed",
+                free,
+                required,
+                STACK_SIZE,
+                STACK_ALLOC_RESERVE
+            );
+            return None;
+        }
+    }
+    let layout = match core::alloc::Layout::array::<u8>(STACK_SIZE) {
+        Ok(l) => l,
+        Err(_) => return None,
+    };
+    // `alloc::alloc::alloc` forwards to the global allocator and returns NULL
+    // on exhaustion -- it does NOT route through `handle_alloc_error`/abort
+    // (verified against library/alloc/src/alloc.rs in the pinned toolchain).
+    let ptr = unsafe { alloc::alloc::alloc(layout) };
+    if ptr.is_null() {
+        crate::println!(
+            "[STACK] task stack alloc returned null (heap exhausted); spawn fails closed"
+        );
+        return None;
+    }
+    unsafe {
+        core::ptr::write(ptr as *mut [u8; STACK_SIZE], [0u8; STACK_SIZE]);
+        let mut stack: Box<[u8; STACK_SIZE]> = Box::from_raw(ptr as *mut [u8; STACK_SIZE]);
+        // Canary at the overflow end (offset 0): SP grows down toward it.
+        (stack.as_mut_ptr() as *mut u64).write_unaligned(STACK_CANARY);
+        Some(stack)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stack guards: canary checkpoints, exhaustion margin, high-water recording
+// ---------------------------------------------------------------------------
+
+/// Dev-only one-shot markers proving the guard is armed on a real guarded
+/// region (compiled out of production images; the journey boot log carries
+/// them). Two flags so the self-test's switch-resume arming cannot consume
+/// the evidence that the TRAP-ENTRY guard attributes to the shared trap
+/// stack -- the region the boot-spawned tasks' U-mode syscalls (including
+/// the console install transaction) actually run on.
+#[cfg(feature = "debug-control-plane")]
+static STACK_GUARD_ARMED_LOGGED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "debug-control-plane")]
+static STACK_GUARD_ARMED_TRAP_LOGGED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Fail-closed diagnostic for a detected stack violation. Prints ONE short
+/// line (the margin exists so this fits in the remaining headroom) and then
+/// panics: a kernel whose task stack overflowed has already corrupted
+/// adjacent heap, so continuing is not an option.
+fn fail_closed_stack_violation(reason: &str, pid: u32, name: &str, sp: u64, base: u64, free: usize, extra: u64) -> ! {
+    crate::println!(
+        "[STACK] FATAL {}: pid={} name={} sp=0x{:X} base=0x{:X} free={}B margin={}B extra=0x{:X}",
+        reason, pid, name, sp, base, free, STACK_EXHAUSTION_MARGIN, extra
+    );
+    panic!("kernel stack guard fired: {} (pid {} '{}')", reason, pid, name);
+}
+
+/// The kernel-stack region a task actually executes on: its heap-allocated
+/// block, or -- for boot-spawned tasks whose `kstack_top` is the shared trap
+/// stack top -- the shared trap stack itself.
+pub fn task_stack_bounds(t: &TaskControlBlock) -> (usize, usize) {
+    if t.kstack_top != 0 && t.kstack_top == crate::trap::kernel_stack_top() {
+        return crate::trap::trap_stack_bounds();
+    }
+    let base = t.stack.as_ptr() as usize;
+    (base, (base + STACK_SIZE) & !0xF)
+}
+
+/// Verifies the canary at the overflow end of the region a task executes on.
+/// Pure read; no locks.
+pub fn task_canary_status(t: &TaskControlBlock) -> Result<(), u64> {
+    let (base, _) = task_stack_bounds(t);
+    canary_at(base as u64)
+}
+
+/// Records `sp` as the new minimum for task `t` (dev builds only). Only SPs
+/// that lie INSIDE the task's actual kernel-stack region (box stack or the
+/// shared trap stack) are recorded: a resumed execution carrying the boot
+/// context in a task TCB runs on the boot stack, and recording that SP would
+/// poison the task's high-water with a foreign address.
+#[cfg(feature = "debug-control-plane")]
+#[inline]
+fn record_min_sp_locked(t: &TaskControlBlock, sp: u64) {
+    if sp == 0 {
+        return;
+    }
+    let (base, top) = task_stack_bounds(t);
+    if sp < base as u64 || sp >= top as u64 {
+        return;
+    }
+    let _ = t.stack_min_sp.try_update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed, |cur| {
+        if cur == 0 || sp < cur {
+            Some(sp)
+        } else {
+            None
+        }
+    });
+}
+
+/// Best-effort high-water recording for the current task (dev builds only).
+/// Uses `try_lock`: instrumentation must never add a blocking point to a trap
+/// path, so a contended scheduler simply skips this sample.
+#[cfg(feature = "debug-control-plane")]
+pub fn record_stack_high_water(sp: u64) {
+    if sp == 0 {
+        return;
+    }
+    if let Some(sched) = SCHEDULER.try_lock() {
+        if let Some(t) = sched.tasks.get(sched.current_task_idx) {
+            record_min_sp_locked(t, sp);
+        }
+    }
+}
+
+/// Checks one task's stack at a checkpoint: canary always, exhaustion margin
+/// when `check_margin` is set and the SP is attributable to the task's own
+/// region. Fails closed (panic) on violation.
+fn guard_task_stack(t: &TaskControlBlock, sp: u64, check_margin: bool) {
+    let (base_usize, top_usize) = task_stack_bounds(t);
+    let base = base_usize as u64;
+    let top = top_usize as u64;
+    if let Err(found) = canary_at(base) {
+        fail_closed_stack_violation(
+            "canary corrupted (stack overflow already happened)",
+            t.id,
+            t.name,
+            sp,
+            base,
+            0,
+            found,
+        );
+    }
+    if check_margin {
+        if let StackHeadroom::Exhausted { free } = stack_headroom(base, top, sp, STACK_EXHAUSTION_MARGIN) {
+            fail_closed_stack_violation("impending stack exhaustion", t.id, t.name, sp, base, free, 0);
+        }
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        if !STACK_GUARD_ARMED_LOGGED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+            crate::println!(
+                "[STACK] guard armed: pid={} name={} base=0x{:X} top=0x{:X} margin={}B sp=0x{:X}",
+                t.id,
+                t.name,
+                base,
+                top,
+                STACK_EXHAUSTION_MARGIN,
+                sp
+            );
+        }
+    }
+}
+
+/// Trap-entry guard. `tf_sp` is the address of the `TrapFrame`, i.e. the
+/// kernel SP right after the 288-byte trap-frame push -- the deepest point
+/// this checkpoint sees. Resolves the region the trap actually landed on
+/// (the current task's kernel-stack region, with the shared trap stack as
+/// fallback -- the lifecycle harness arms `sscratch` with the trap-stack top
+/// for tasks whose TCB box stack is unused), verifies that region's canary,
+/// and enforces the exhaustion margin ONLY for U-mode ecall syscalls
+/// (`scause == 8`), the path the deep install chain runs under. Interrupts
+/// and faults get the canary check only, so a nested trap mid-chain can never
+/// be refused. Regions the SP cannot be attributed to (boot stack, foreign
+/// memory) skip by design.
+///
+/// WHY `try_lock`: a synchronous exception can re-enter `trap_handler` while
+/// this hart already holds `SCHEDULER` (e.g. a user-copy fault inside a
+/// locked section); the guard must never add a self-deadlock point. A
+/// contended lock means another hart is mid-switch -- skipping this sample is
+/// the safe best-effort behavior; the next trap checks again.
+pub fn stack_guard_on_trap_entry(tf_sp: u64, scause: u64) {
+    #[cfg(feature = "debug-control-plane")]
+    record_stack_high_water(tf_sp);
+    let sched = match SCHEDULER.try_lock() {
+        Some(s) => s,
+        None => return,
+    };
+    let (pid, name) = match sched.tasks.get(sched.current_task_idx) {
+        Some(t) => (t.id, t.name),
+        None => (0u32, "<boot>"),
+    };
+    // Resolve the guarded region the trap landed on.
+    let region: (u64, u64) = if let Some(t) = sched.tasks.get(sched.current_task_idx) {
+        let (b, tp) = task_stack_bounds(t);
+        if tf_sp >= b as u64 && tf_sp < tp as u64 {
+            (b as u64, tp as u64)
+        } else {
+            let (tb, tt) = crate::trap::trap_stack_bounds();
+            if tf_sp >= tb as u64 && tf_sp < tt as u64 {
+                (tb as u64, tt as u64)
+            } else {
+                return; // unattributed
+            }
+        }
+    } else {
+        let (tb, tt) = crate::trap::trap_stack_bounds();
+        if tf_sp >= tb as u64 && tf_sp < tt as u64 {
+            (tb as u64, tt as u64)
+        } else {
+            return; // unattributed
+        }
+    };
+    let (base, top) = region;
+    if let Err(found) = canary_at(base) {
+        fail_closed_stack_violation("canary corrupted (trap entry)", pid, name, tf_sp, base, 0, found);
+    }
+    if scause == 8 {
+        // Environment call from U-mode: the syscall deep path.
+        if let StackHeadroom::Exhausted { free } = stack_headroom(base, top, tf_sp, STACK_EXHAUSTION_MARGIN) {
+            fail_closed_stack_violation("impending stack exhaustion", pid, name, tf_sp, base, free, 0);
+        }
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        // Region-specific one-shot armed evidence: a trap that landed on the
+        // shared trap stack (the boot-spawned tasks' U-mode syscall region)
+        // arms its own marker so the boot log positively shows the trap-entry
+        // guard attributing to the real syscall path.
+        let on_trap_stack = base == crate::trap::trap_stack_bounds().0 as u64;
+        let flag = if on_trap_stack {
+            &STACK_GUARD_ARMED_TRAP_LOGGED
+        } else {
+            &STACK_GUARD_ARMED_LOGGED
+        };
+        if !flag.swap(true, core::sync::atomic::Ordering::AcqRel) {
+            crate::println!(
+                "[STACK] guard armed{}: pid={} name={} base=0x{:X} top=0x{:X} margin={}B trap_sp=0x{:X}",
+                if on_trap_stack { " (trap stack)" } else { "" },
+                pid,
+                name,
+                base,
+                top,
+                STACK_EXHAUSTION_MARGIN,
+                tf_sp
+            );
+        }
+    }
+}
+
+/// Switch-resume guard: runs on the resumed task's stack right after
+/// `switch_context` returned -- the exact checkpoint the observed failure
+/// needed (a corrupted neighbour `RiscvContext` restored by `switch_context`).
+/// Checks the canary and the exhaustion margin against the LIVE SP.
+pub fn stack_guard_on_switch_resume() {
+    let sched = SCHEDULER.lock();
+    let t = match sched.tasks.get(sched.current_task_idx) {
+        Some(t) => t,
+        None => return,
+    };
+    let sp = current_sp();
+    #[cfg(feature = "debug-control-plane")]
+    record_min_sp_locked(t, sp);
+    guard_task_stack(t, sp, true);
+}
+
+/// Dev-only diagnostic: per-task kernel-stack high-water table (minimum SP
+/// reached, bytes used, headroom to the overflow end). Compiled ONLY with the
+/// `debug-control-plane` feature -- production images carry no high-water
+/// instrumentation at all.
+#[cfg(feature = "debug-control-plane")]
+pub fn dump_stack_high_water() {
+    let sched = match SCHEDULER.try_lock() {
+        Some(s) => s,
+        None => {
+            crate::println!("[STACK-HW] high-water dump skipped: scheduler contended");
+            return;
+        }
+    };
+    crate::println!(
+        "[STACK-HW] per-task kernel-stack high-water (dev instrumentation; min SP reached):"
+    );
+    for t in sched.tasks.iter() {
+        let (base, top) = task_stack_bounds(t);
+        let base = base as u64;
+        let top = top as u64;
+        let min_sp = t.stack_min_sp.load(core::sync::atomic::Ordering::Relaxed);
+        if min_sp == 0 {
+            crate::println!("[STACK-HW] pid={} name={} min_sp=<never-ran>", t.id, t.name);
+        } else {
+            let used = top.saturating_sub(min_sp);
+            let headroom = min_sp.saturating_sub(base);
+            let verdict = if headroom < STACK_EXHAUSTION_MARGIN as u64 {
+                "WITHIN-MARGIN"
+            } else {
+                "ok"
+            };
+            crate::println!(
+                "[STACK-HW] pid={} name={} min_sp=0x{:X} base=0x{:X} top=0x{:X} used={}B headroom={}B margin={}B {}",
+                t.id,
+                t.name,
+                min_sp,
+                base,
+                top,
+                used,
+                headroom,
+                STACK_EXHAUSTION_MARGIN,
+                verdict
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskId(pub usize);
 
@@ -289,6 +729,11 @@ pub struct TaskControlBlock {
     pub is_service: bool,
     pub service_id: Option<u8>,
     pub service_generation: Option<u32>,
+    /// Dev-only kernel-stack high-water mark (minimum SP reached). Compiled
+    /// ONLY with the `debug-control-plane` feature; production TCBs carry no
+    /// instrumentation. 0 = never recorded.
+    #[cfg(feature = "debug-control-plane")]
+    pub stack_min_sp: core::sync::atomic::AtomicU64,
 }
 
 impl TaskControlBlock {
@@ -480,6 +925,21 @@ impl Scheduler {
         }).ok_or(-3i64)?;
 
         let removed = self.remove_task_at(pos);
+        // Reap checkpoint: verify the canary BEFORE the stack region is freed
+        // and potentially reused. A corrupted canary means this task's stack
+        // overflowed at some point and adjacent heap may already be damaged;
+        // fail closed loudly instead of recycling corrupted memory silently.
+        if let Err(found) = task_canary_status(&removed) {
+            fail_closed_stack_violation(
+                "canary corrupted (task reap)",
+                removed.id,
+                removed.name,
+                0,
+                task_stack_bounds(&removed).0 as u64,
+                0,
+                found,
+            );
+        }
         crate::println!("[REAP] Reclaimed user address space and frames for PID {}", removed.id);
         crate::ipc::IPC_ROUTER.lock().unregister_task(removed.id);
         crate::vfs::GLOBAL_VFS.lock().cleanup_task(removed.id);
@@ -531,13 +991,19 @@ impl Scheduler {
         if self.tasks.iter().any(|t| t.id == task_id) {
             return false; // Prevent duplicate task registration
         }
+        // Heap-bounded fallible stack allocation: heap exhaustion refuses the
+        // registration cleanly instead of aborting through the default OOM
+        // path. Done before any pid-allocator state moves so a refused spawn
+        // leaves the scheduler exactly as it found it.
+        let Some(stack) = alloc_task_stack() else {
+            return false;
+        };
         if self.next_pid <= task_id {
             self.next_pid = task_id.wrapping_add(1);
             if is_reserved_pid(self.next_pid) {
                 self.next_pid = 1;
             }
         }
-        let stack = Box::new([0u8; STACK_SIZE]);
         let mut context = RiscvContext::default();
         context.set_sp(kstack_top as u64);
         context.set_ra(user_process_entry as *const () as usize as u64);
@@ -568,6 +1034,8 @@ impl Scheduler {
             is_service: false,
             service_id: None,
             service_generation: None,
+            #[cfg(feature = "debug-control-plane")]
+            stack_min_sp: core::sync::atomic::AtomicU64::new(0),
         });
         true
     }
@@ -584,11 +1052,15 @@ impl Scheduler {
         if self.tasks.len() >= MAX_TASKS {
             return 0;
         }
+        // Heap-bounded fallible stack allocation first: consistent failure,
+        // no pid consumed and no half-created task on heap exhaustion.
+        let Some(stack) = alloc_task_stack() else {
+            return 0;
+        };
         let task_id = match self.allocate_pid() {
             Some(id) => id,
             None => return 0,
         };
-        let stack = Box::new([0u8; STACK_SIZE]);
 
         let kernel_sp = ((stack.as_ptr() as usize) + STACK_SIZE) & !0x0F;
 
@@ -625,6 +1097,8 @@ impl Scheduler {
             is_service: false,
             service_id: None,
             service_generation: None,
+            #[cfg(feature = "debug-control-plane")]
+            stack_min_sp: core::sync::atomic::AtomicU64::new(0),
         });
         task_id
     }
@@ -645,11 +1119,15 @@ impl Scheduler {
         if self.tasks.len() >= MAX_TASKS {
             return 0;
         }
+        // Heap-bounded fallible stack allocation first: consistent failure,
+        // no pid consumed and no half-created task on heap exhaustion.
+        let Some(stack) = alloc_task_stack() else {
+            return 0;
+        };
         let task_id = match self.allocate_pid() {
             Some(id) => id,
             None => return 0,
         };
-        let stack = Box::new([0u8; STACK_SIZE]);
 
         let kernel_sp = ((stack.as_ptr() as usize) + STACK_SIZE) & !0x0F;
 
@@ -686,6 +1164,8 @@ impl Scheduler {
             is_service: true,
             service_id: Some(service_id),
             service_generation: Some(generation),
+            #[cfg(feature = "debug-control-plane")]
+            stack_min_sp: core::sync::atomic::AtomicU64::new(0),
         });
         task_id
     }
@@ -980,6 +1460,9 @@ pub fn yield_now() {
         unsafe {
             switch_context(old_ctx, new_ctx);
         }
+        // Switch-resume checkpoint: this code now runs ON the resumed task's
+        // kernel stack; verify its canary and margin against the live SP.
+        stack_guard_on_switch_resume();
     }
     restore_irq(saved_sstatus);
 }
@@ -998,6 +1481,8 @@ pub fn try_yield_from_irq() {
         unsafe {
             switch_context(old_ctx, new_ctx);
         }
+        // Switch-resume checkpoint on the preempted-into task's stack.
+        stack_guard_on_switch_resume();
     }
     restore_irq(saved_sstatus);
 }
@@ -1871,4 +2356,382 @@ pub fn test_task_lifecycle() {
     assert_eq!(sched2.finish_reap(h_new), Ok(0));
 
     crate::println!("[TEST] RISC-V Task Removal Consistency, 5-Stage Reap & Transactional Switch VERIFIED.");
+    test_stack_hardening();
+}
+
+// ---------------------------------------------------------------------------
+// Stack hardening boot self-test (canary, exhaustion margin, bounded spawn,
+// deep-path headroom, spawn/reap stress). Chained from `test_task_lifecycle`,
+// which main.rs already invokes during the boot self-test sequence.
+// ---------------------------------------------------------------------------
+
+static STACK_PROBE_DONE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Depth of the deep-path probe recursion. Each `deep_consume` frame carries a
+/// 512-byte buffer that is volatile-written at entry and volatile-read AFTER
+/// the recursive call, so the optimizer cannot elide or sink the frame. The
+/// conservative per-frame bound is 704 B: 65 frames <= 44.1 KiB, which fits
+/// the 64 KiB budget with > 4 KiB guard margin plus 8 KiB slack.
+const STACK_PROBE_DEPTH: u32 = 64;
+
+#[inline(never)]
+fn deep_consume(depth: u32, sink: &mut u64) {
+    let mut buf = [0xA5u8; 512];
+    unsafe {
+        // Volatile-fill the ENTIRE buffer: touching every byte forces the
+        // frame's full 512 bytes to materialize. (Touching only byte 0 lets
+        // SROA collapse the untouched bytes -- the aarch64 sibling's first
+        // version measured 2960 B of "deep" usage instead of ~40 KiB; the
+        // high-water evidence caught it.)
+        for (i, b) in buf.iter_mut().enumerate() {
+            core::ptr::write_volatile(b, ((i as u8).wrapping_mul(31)) ^ 0x5A);
+        }
+    }
+    *sink = sink.wrapping_mul(31).wrapping_add(u64::from(depth) + 1);
+    if depth == 0 {
+        // Deepest point of the chain: record the high-water (dev builds).
+        // If the depth estimate were wrong and the chain entered within the
+        // margin, the next guard checkpoint (switch resume / trap entry)
+        // fails closed -- this self-test would panic loudly instead of
+        // silently overflowing.
+        #[cfg(feature = "debug-control-plane")]
+        record_stack_high_water(current_sp());
+    } else {
+        deep_consume(depth - 1, sink);
+    }
+    unsafe {
+        // Read scattered bytes after the recursion so the buffer stays live
+        // across the whole chain.
+        let mut acc = 0u8;
+        for &off in [0usize, 127, 255, 383, 511].iter() {
+            acc ^= core::ptr::read_volatile(buf.as_ptr().add(off));
+        }
+        core::hint::black_box(acc);
+    }
+}
+
+extern "C" fn stack_deep_probe_entry() -> ! {
+    let mut sink = 0u64;
+    deep_consume(STACK_PROBE_DEPTH, &mut sink);
+    core::hint::black_box(sink);
+    STACK_PROBE_DONE.store(true, core::sync::atomic::Ordering::Release);
+    loop {
+        yield_now();
+    }
+}
+
+pub fn test_stack_hardening() {
+    crate::println!("--- [Testing RISC-V Stack Canary, Exhaustion Guards & Bounded Stack Allocation] ---");
+
+    // The boot self-test runs on the BOOT stack, which is not a task. The
+    // scheduler's current-task index therefore has no meaning here: capture
+    // it (and the pid allocator) at entry and restore both at exit, and park
+    // the index at usize::MAX ("no current task") around the cleanup reaps so
+    // `begin_reap`'s self-check ("cannot reap the process currently on stack")
+    // -- which attributes "current" via the index -- cannot refuse a reap of
+    // a task that merely sits at the stale index.
+    let (pre_next_pid, pre_task_idx) = {
+        let sched = SCHEDULER.lock();
+        (sched.next_pid, sched.current_task_idx)
+    };
+
+    // 1. Aggregate accounting: the compile-time assert above pins
+    //    MAX_TASKS * STACK_SIZE <= HEAP_SIZE / 4; report the boot-time state.
+    let heap_free = crate::allocator::try_heap_free_bytes().unwrap_or(0);
+    crate::println!(
+        "[STACK] aggregate budget: MAX_TASKS({}) x STACK_SIZE({}) = {} B <= HEAP_SIZE({})/4 = {} B; heap free at self-test: {} B",
+        MAX_TASKS,
+        STACK_SIZE,
+        MAX_TASKS * STACK_SIZE,
+        crate::allocator::HEAP_SIZE,
+        crate::allocator::HEAP_SIZE / 4,
+        heap_free
+    );
+
+    // 2. Exhaustion-margin predicate (pure): fires strictly INSIDE the region,
+    //    never outside it, so boot/foreign stacks can never false-positive.
+    let fbase = 0x1000_0000u64;
+    let ftop = fbase + STACK_SIZE as u64;
+    assert_eq!(
+        stack_headroom(fbase, ftop, fbase + 16, STACK_EXHAUSTION_MARGIN),
+        StackHeadroom::Exhausted { free: 16 }
+    );
+    assert_eq!(
+        stack_headroom(fbase, ftop, fbase + (STACK_EXHAUSTION_MARGIN as u64 - 1), STACK_EXHAUSTION_MARGIN),
+        StackHeadroom::Exhausted { free: STACK_EXHAUSTION_MARGIN - 1 }
+    );
+    assert_eq!(
+        stack_headroom(fbase, ftop, fbase + STACK_EXHAUSTION_MARGIN as u64, STACK_EXHAUSTION_MARGIN),
+        StackHeadroom::Ok { free: STACK_EXHAUSTION_MARGIN }
+    );
+    assert_eq!(
+        stack_headroom(fbase, ftop, fbase - 8, STACK_EXHAUSTION_MARGIN),
+        StackHeadroom::Unattributed,
+        "SP below the base must NOT fire the margin guard (canary checkpoints own that case)"
+    );
+    assert_eq!(
+        stack_headroom(fbase, ftop, ftop, STACK_EXHAUSTION_MARGIN),
+        StackHeadroom::Unattributed
+    );
+    assert_eq!(
+        stack_headroom(fbase, ftop, fbase + 32 * 1024, STACK_EXHAUSTION_MARGIN),
+        StackHeadroom::Ok { free: 32 * 1024 }
+    );
+
+    // 3. Fallible allocation writes the canary at the overflow end and zeroes
+    //    the block.
+    let probe_stack = alloc_task_stack().expect("stack allocation on a healthy heap");
+    let pbase = probe_stack.as_ptr() as u64;
+    assert_eq!(canary_at(pbase), Ok(()), "canary must sit at the allocation base (overflow end)");
+    assert!(
+        probe_stack[8..64].iter().all(|&b| b == 0),
+        "stack block must be zeroed above the canary"
+    );
+    drop(probe_stack);
+
+    // 4. Detection demo: a deliberately overflowed stack MUST be detected.
+    // (a) Write a frame pattern through the canary slot of a real allocated
+    //     block -- exactly what a linear overflow does in its last instants
+    //     (writes stay INSIDE the block: no adjacent heap metadata is touched).
+    let victim = alloc_task_stack().expect("victim stack allocation");
+    let vbase = victim.as_ptr();
+    unsafe {
+        for i in 0..8u64 {
+            core::ptr::write_volatile(
+                vbase.offset((i * 8) as isize) as *mut u64,
+                0x5441_C0DE_0000_0000u64 | i,
+            );
+        }
+    }
+    assert!(
+        canary_at(vbase as u64).is_err(),
+        "canary check must DETECT a deliberately corrupted stack base"
+    );
+    unsafe {
+        (vbase as *mut u64).write_unaligned(STACK_CANARY);
+    }
+    drop(victim);
+
+    // (b) Live-task canary corruption: spawn a task, poison its canary, prove
+    //     the checkpoint predicate detects it, restore, and reap cleanly.
+    let demo_pid = {
+        let mut sched = SCHEDULER.lock();
+        let pid = sched.spawn_user_process(0, "stack_canary_demo", 0, 0, None, CapabilityTable::new());
+        assert!(pid > 0, "demo task spawn must succeed on a healthy heap");
+        pid
+    };
+    {
+        let sched = SCHEDULER.lock();
+        let t = sched.tasks.iter().find(|t| t.id == demo_pid).expect("demo task");
+        assert!(task_canary_status(t).is_ok(), "fresh task canary must be intact");
+    }
+    {
+        let sched = SCHEDULER.lock();
+        let t = sched.tasks.iter().find(|t| t.id == demo_pid).expect("demo task");
+        // The task never ran; the poison simulates the AFTERMATH of an
+        // overflow (the detection the 64 KiB fix lacked), not live corruption.
+        unsafe {
+            (t.stack.as_ptr() as *mut u64).write_unaligned(0xBAD1_BAD1_BAD1_BAD1);
+        }
+    }
+    {
+        let mut sched = SCHEDULER.lock();
+        let t = sched.tasks.iter_mut().find(|t| t.id == demo_pid).expect("demo task");
+        assert!(
+            task_canary_status(t).is_err(),
+            "canary checkpoint must DETECT deliberate corruption of a live task stack"
+        );
+        unsafe {
+            (t.stack.as_ptr() as *mut u64).write_unaligned(STACK_CANARY);
+        }
+        t.state = TaskState::Terminated;
+        // Park the index at "no current task" for the cleanup reap (see the
+        // capture note at the top of this test).
+        sched.current_task_idx = usize::MAX;
+        assert!(sched.reap_task(SUPERVISOR_PID, true, demo_pid).is_ok(), "demo task must reap cleanly after restore");
+    }
+
+    // 5. Deep-path probe: a deep recursion chain must fit the budget with
+    //    margin, execute for real on its own heap-allocated task stack, and
+    //    leave the canary intact. The partner task occupies the LOWER index
+    //    on purpose: the first cooperative switch hands the boot context to
+    //    tasks[current_task_idx], so the probe must not be index 0 or its
+    //    initial context (stack top + probe ra) would be clobbered before it
+    //    ever runs.
+    STACK_PROBE_DONE.store(false, core::sync::atomic::Ordering::Release);
+    let (probe_partner, probe_pid) = {
+        let mut sched = SCHEDULER.lock();
+        // The partner exists only to occupy the lower task index: the first
+        // cooperative switch hands the boot context to tasks[0], so the
+        // partner's own entry never runs (its context becomes the carrier).
+        let partner = sched.spawn_user_process(0, "stack_probe_partner", 0, 0, None, CapabilityTable::new());
+        assert!(partner > 0, "probe partner spawn must succeed");
+        let probe = sched.spawn_user_process(0, "stack_deep_probe", 0, 0, None, CapabilityTable::new());
+        assert!(probe > 0, "deep probe spawn must succeed");
+        assert!(partner < probe, "partner must occupy the lower task index");
+        // Route the probe's first schedule at the probe entry instead of
+        // `user_process_entry` (this is a kernel-side probe; S-mode ecall is
+        // not a valid syscall path on this architecture).
+        if let Some(t) = sched.tasks.iter_mut().find(|t| t.id == probe) {
+            t.context.set_ra(stack_deep_probe_entry as *const () as usize as u64);
+        }
+        // The first spawn into an empty table armed the usize::MAX sentinel;
+        // point the scheduler at the partner so prepare_switch is well-defined.
+        sched.current_task_idx = 0;
+        (partner, probe)
+    };
+
+    // Bounded spin: each yield round-robins the partner (carrying the boot
+    // context) and the probe until the probe finishes its deep chain.
+    let mut spins = 0u32;
+    while !STACK_PROBE_DONE.load(core::sync::atomic::Ordering::Acquire) && spins < 1_000_000 {
+        yield_now();
+        spins += 1;
+    }
+    assert!(
+        STACK_PROBE_DONE.load(core::sync::atomic::Ordering::Acquire),
+        "deep-path probe must complete within the bounded spin"
+    );
+
+    {
+        let sched = SCHEDULER.lock();
+        let t = sched.tasks.iter().find(|t| t.id == probe_pid).expect("probe task");
+        assert!(
+            task_canary_status(t).is_ok(),
+            "deep-path probe must not corrupt its canary"
+        );
+        #[cfg(feature = "debug-control-plane")]
+        {
+            let (base, top) = task_stack_bounds(t);
+            let base = base as u64;
+            let top = top as u64;
+            let min_sp = t.stack_min_sp.load(core::sync::atomic::Ordering::Relaxed);
+            assert!(min_sp != 0, "dev build must have recorded the probe's high-water");
+            let headroom = min_sp.saturating_sub(base);
+            assert!(
+                headroom > (STACK_EXHAUSTION_MARGIN + 8 * 1024) as u64,
+                "deep-path probe headroom {} B must exceed margin {} B + 8 KiB slack",
+                headroom,
+                STACK_EXHAUSTION_MARGIN
+            );
+            crate::println!(
+                "[STACK] deep-path probe: depth={} frames, min_sp=0x{:X} base=0x{:X} top=0x{:X} used={}B headroom={}B margin={}B -> FITS with slack",
+                STACK_PROBE_DEPTH,
+                min_sp,
+                base,
+                top,
+                top - min_sp,
+                headroom,
+                STACK_EXHAUSTION_MARGIN
+            );
+        }
+        #[cfg(not(feature = "debug-control-plane"))]
+        {
+            // Production build: no high-water instrumentation exists. The
+            // evidence is the completed deep chain plus the intact canary
+            // (the guard checkpoints fail closed otherwise).
+            crate::println!(
+                "[STACK] deep-path probe: depth={} frames completed on its own task stack; canary intact (production build: high-water instrumentation compiled out)",
+                STACK_PROBE_DEPTH
+            );
+        }
+    }
+
+    // Dev-only high-water table dump: called OUTSIDE the scheduler lock (the
+    // dump takes the lock itself via `try_lock`; calling it from inside a
+    // held-lock block would always skip).
+    #[cfg(feature = "debug-control-plane")]
+    dump_stack_high_water();
+
+    {
+        let mut sched = SCHEDULER.lock();
+        // Park the index at "no current task" for the cleanup reaps: the
+        // partner sits at index 0, which the self-check would otherwise
+        // attribute as "currently on stack" and refuse.
+        sched.current_task_idx = usize::MAX;
+        for pid in [probe_pid, probe_partner] {
+            if let Some(t) = sched.tasks.iter_mut().find(|t| t.id == pid) {
+                t.state = TaskState::Terminated;
+            }
+            assert!(sched.reap_task(SUPERVISOR_PID, true, pid).is_ok(), "probe tasks must reap cleanly");
+        }
+        assert!(sched.tasks.is_empty(), "stack-hardening self-test must leave the task table empty");
+    }
+
+    // 6. Repeated task spawn/reap stress: stack allocation/reclaim churn must
+    //    leave no task behind, no corruption (every reap runs the canary
+    //    checkpoint), and no heap leak.
+    let baseline_len = {
+        let sched = SCHEDULER.lock();
+        sched.tasks.len()
+    };
+    let baseline_free = crate::allocator::try_heap_free_bytes().unwrap_or(0);
+    const STRESS_ROUNDS: usize = 8;
+    const STRESS_BATCH: usize = 4;
+    for round in 0..STRESS_ROUNDS {
+        let mut pids = [0u32; STRESS_BATCH];
+        {
+            let mut sched = SCHEDULER.lock();
+            for (i, p) in pids.iter_mut().enumerate() {
+                *p = sched.spawn_user_process(0, "stack_stress", 0, 0, None, CapabilityTable::new());
+                assert!(*p > 0, "stress spawn round {} task {} must succeed on a healthy heap", round, i);
+            }
+        }
+        {
+            let mut sched = SCHEDULER.lock();
+            for &pid in pids.iter() {
+                if let Some(t) = sched.tasks.iter_mut().find(|t| t.id == pid) {
+                    t.state = TaskState::Terminated;
+                }
+            }
+        }
+        {
+            let mut sched = SCHEDULER.lock();
+            for &pid in pids.iter() {
+                assert!(
+                    sched.reap_task(SUPERVISOR_PID, true, pid).is_ok(),
+                    "stress reap round {} pid {} must succeed",
+                    round,
+                    pid
+                );
+            }
+            assert_eq!(
+                sched.tasks.len(),
+                baseline_len,
+                "stress round {} must leave no task behind",
+                round
+            );
+        }
+    }
+    let free_after = crate::allocator::try_heap_free_bytes().unwrap_or(0);
+    // The linked-list allocator coalesces freed blocks, so free space must
+    // return to baseline within a bounded tolerance (TCB/IPC vector residue).
+    assert!(
+        free_after >= baseline_free.saturating_sub(64 * 1024),
+        "stack spawn/reap stress leaked heap: baseline {} B, after {} B",
+        baseline_free,
+        free_after
+    );
+    crate::println!(
+        "[STACK] spawn/reap stress: {} rounds x {} tasks = {} spawn/reap cycles; task table back to baseline ({}), heap free {} B (baseline {} B, tolerance 64 KiB)",
+        STRESS_ROUNDS,
+        STRESS_BATCH,
+        STRESS_ROUNDS * STRESS_BATCH,
+        baseline_len,
+        free_after,
+        baseline_free
+    );
+
+    // Restore the pid allocator and current-task index exactly as this test
+    // found them, so the boot flow that follows (PID1, the services, the
+    // journey's console verbs) observes the pristine scheduler state.
+    {
+        let mut sched = SCHEDULER.lock();
+        assert!(sched.tasks.is_empty(), "stack-hardening self-test must leave the task table empty");
+        sched.next_pid = pre_next_pid;
+        sched.current_task_idx = pre_task_idx;
+    }
+
+    crate::println!("[TEST] RISC-V Stack Hardening: canary detection, exhaustion margin, bounded spawn, deep-path headroom, and spawn/reap stress VERIFIED.");
 }

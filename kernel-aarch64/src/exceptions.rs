@@ -312,6 +312,14 @@ pub extern "C" fn handle_sync_lower64(frame: &mut ExceptionFrame) {
     let ec = (frame.esr >> 26) & 0x3F;
     if ec == 0x15 {
         // EC 0x15: SVC instruction execution in AArch64 state
+        // Stack guard on the syscall deep path: the frame pointer IS the SP
+        // right after the 800-byte `save_all_regs` push -- the deepest point
+        // this checkpoint sees. Verifies the task canary and enforces the
+        // exhaustion margin BEFORE `sys_dispatch` runs any chain on this
+        // stack. SPs not attributable to the current task's own stack region
+        // (boot stack, foreign stack) skip the margin check by design.
+        crate::task::stack_guard_on_syscall_entry(frame as *const ExceptionFrame as u64);
+
         let syscall_nr = frame.regs[8];
         let a0 = frame.regs[0];
         let a1 = frame.regs[1];
@@ -360,6 +368,12 @@ pub extern "C" fn handle_sync_lower64(frame: &mut ExceptionFrame) {
             core::arch::asm!("msr daifset, #2", options(nomem, nostack));
         }
         frame.regs[0] = ret as u64;
+
+        // Exception-exit checkpoint: a chain that overflowed mid-dispatch
+        // corrupted the canary at the stack base; catch it here, before
+        // `restore_all_regs` + `eret` hand the (possibly corrupted) context
+        // back to hardware or to the next task.
+        crate::task::stack_guard_on_exception_exit();
 
         if syscall_nr == crate::syscall::SYS_GET_TICKS {
             unsafe {
@@ -481,6 +495,9 @@ fn handle_sync(frame: &mut ExceptionFrame, context_name: &str) {
 
     if ec == 0x15 && IN_VBAR_SVC_TEST.load(core::sync::atomic::Ordering::Acquire) {
         // EC 0x15: SVC instruction permitted only during the guarded boot self-test in EL1h
+        // Same stack guard as the EL0 syscall path: canary + exhaustion margin
+        // at the frame SP before dispatch.
+        crate::task::stack_guard_on_syscall_entry(frame as *const ExceptionFrame as u64);
         let syscall_nr = frame.regs[8];
         let a0 = frame.regs[0];
         let a1 = frame.regs[1];
@@ -553,6 +570,13 @@ pub extern "C" fn handle_irq_lower32(_frame: &mut ExceptionFrame) {
 }
 
 fn dispatch_irq() {
+    // IRQ-entry checkpoint: canary only (no margin guard -- an IRQ nested
+    // into a deep but healthy chain must never be refused; the margin guard
+    // belongs to the syscall-entry path). Catches a task that arrives at an
+    // interrupt already overflowed, before the interrupt work runs on its
+    // stack. Unattributed contexts (boot, idle) skip.
+    crate::task::stack_guard_on_irq_entry();
+
     let irq = crate::gic::acknowledge_irq();
     if irq >= 1020 {
         return;

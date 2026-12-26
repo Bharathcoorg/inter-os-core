@@ -49,6 +49,41 @@ pub const TASK_STACK_SIZE: usize = 128 * 1024;
 /// Stack guard canary word placed at the bottom of the stack to detect overflows.
 pub const STACK_CANARY: u64 = 0xDEAD_BEEF_C0DE_CAFE;
 
+/// Per-spawn heap reserve (bytes) on top of `TASK_STACK_SIZE` used by the
+/// advisory headroom pre-check: the TCB, the IPC mailbox and neighbouring
+/// per-task allocations must also fit after the stack is handed out.
+pub const STACK_ALLOC_RESERVE: usize = 8 * 1024;
+
+// Aggregate stack accounting. The process table bounds task creation at
+// MAX_PROCESSES (128) slots, so the process-bounded stack budget is
+// 128 x 128 KiB = 16 MiB, which must fit in at most one quarter of the
+// 64 MiB heap (leaving 48 MiB for every other kernel allocation).
+//
+// WHY the thread table is NOT in this assertion: MAX_THREADS (1024) counts
+// thread RECORDS, and 1024 x 128 KiB = 128 MiB does not fit the heap. Thread
+// stacks beyond the heap-backed budget are therefore refused at RUNTIME by
+// the fallible allocation (`KernelStack::allocate` -> `None` -> spawn fails
+// closed with the caller's existing error paths), which is the guarantee that
+// matters; this compile-time assertion pins the process-table budget only.
+const _: () = {
+    assert!(
+        process::MAX_PROCESSES * TASK_STACK_SIZE <= crate::allocator::HEAP_SIZE / 4,
+        "aggregate process-bounded task-stack budget must fit in HEAP_SIZE/4"
+    );
+    // Evidence floor: the 128 KiB budget is proven by the running kernel; do
+    // not let it be reduced below 64 KiB without new evidence -- the build
+    // refuses.
+    assert!(TASK_STACK_SIZE >= 64 * 1024, "task stack budget floor");
+};
+
+/// Pure heap-affordability predicate for one task-stack allocation. Returns
+/// false when the heap's free bytes cannot back a `TASK_STACK_SIZE` stack plus
+/// the per-spawn reserve. Kept pure so the boot self-test and host unit tests
+/// can exercise the refusal logic without exhausting a real heap.
+pub fn stack_alloc_affordable(heap_free_bytes: usize) -> bool {
+    heap_free_bytes >= TASK_STACK_SIZE.saturating_add(STACK_ALLOC_RESERVE)
+}
+
 /// Maximum number of detached kernel stacks to hold in the recycling pool.
 /// Bounded to avoid unbounded cache expansion while eliminating stack-driven
 /// allocator fragmentation across repeated process spawn and exit cycles.
@@ -79,7 +114,17 @@ impl KernelStack {
     }
 
     /// Allocates a dedicated kernel stack, popping from `STACK_POOL` if available.
-    pub fn allocate() -> Self {
+    ///
+    /// WHY fallible: the fresh-allocation path used to go through
+    /// `Box::new_uninit_slice`, which aborts the kernel through the `oom` lang
+    /// item when the 64 MiB heap is exhausted, BEFORE the spawn's IPC
+    /// registration and cleanup-slot bookkeeping ran. This returns `None` on
+    /// exhaustion (advisory headroom pre-check plus a raw global-allocator
+    /// allocation that yields null on OOM -- `alloc::alloc::alloc` does NOT
+    /// route through `handle_alloc_error`, verified against
+    /// library/alloc/src/alloc.rs in the pinned toolchain), so callers refuse
+    /// the spawn consistently through their existing error paths.
+    pub fn allocate() -> Option<Self> {
         let recycled = {
             if let Some(mut pool) = STACK_POOL.try_lock() {
                 let mut found = None;
@@ -101,22 +146,46 @@ impl KernelStack {
                 crate::crypto::zeroize_slice(&mut s);
                 s
             } else {
-                Self::create_fresh_stack()
+                Self::create_fresh_stack()?
             }
         } else {
-            Self::create_fresh_stack()
+            Self::create_fresh_stack()?
         };
 
-        Self { inner: Some(stack) }
+        Some(Self { inner: Some(stack) })
     }
 
-    fn create_fresh_stack() -> Box<[u8]> {
-        let mut stack = Box::new_uninit_slice(TASK_STACK_SIZE);
-        unsafe {
-            for byte in stack.iter_mut() {
-                byte.write(0);
+    fn create_fresh_stack() -> Option<Box<[u8]>> {
+        // Heap-bounded advisory pre-check: the stack plus the per-spawn
+        // reserve must fit. `None` from `try_heap_stats` (host test builds,
+        // contended lock) means "unknown" -- proceed to the fallible
+        // allocation, which is the actual guarantee.
+        if let Some((_, free)) = crate::allocator::try_heap_stats() {
+            if !stack_alloc_affordable(free) {
+                crate::serial_println!(
+                    "[STACK] task stack alloc refused: heap free {} B < required {} B (stack {} + reserve {}); spawn fails closed",
+                    free,
+                    TASK_STACK_SIZE + STACK_ALLOC_RESERVE,
+                    TASK_STACK_SIZE,
+                    STACK_ALLOC_RESERVE
+                );
+                return None;
             }
-            stack.assume_init()
+        }
+        let layout = core::alloc::Layout::array::<u8>(TASK_STACK_SIZE).ok()?;
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
+        if ptr.is_null() {
+            crate::serial_println!(
+                "[STACK] task stack alloc returned null (heap exhausted); spawn fails closed"
+            );
+            return None;
+        }
+        unsafe {
+            core::ptr::write_bytes(ptr, 0, TASK_STACK_SIZE);
+            Some(Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+                ptr,
+                TASK_STACK_SIZE,
+            )))
         }
     }
 }
@@ -364,17 +433,27 @@ pub struct TaskControlBlock {
     pub exit_code: i32,
     /// Whether termination has been requested cooperatively on syscall exit.
     pub pending_kill: bool,
+    /// Dev-only kernel-stack high-water mark (minimum RSP sampled at
+    /// scheduling time). Compiled ONLY with the `debug-control-plane`
+    /// feature; production TCBs carry no instrumentation. 0 = never recorded.
+    #[cfg(feature = "debug-control-plane")]
+    pub stack_min_rsp: AtomicU64,
 }
 
 impl TaskControlBlock {
     /// Creates a new Task Control Block with an allocated stack and initial context.
+    ///
+    /// WHY fallible: the per-task kernel stack allocation is heap-bounded
+    /// (see [`KernelStack::allocate`]). On heap exhaustion this returns
+    /// `None` and the caller refuses the spawn through its existing error
+    /// path -- no half-created task, no abort-on-OOM.
     pub fn new(
         name: &'static str,
         entry_point: extern "C" fn() -> !,
         cap_table: CapabilityTable,
         priority: u8,
-    ) -> Self {
-        let mut stack = KernelStack::allocate();
+    ) -> Option<Self> {
+        let mut stack = KernelStack::allocate()?;
 
         // Write canary at the bottom of the stack
         unsafe {
@@ -389,7 +468,7 @@ impl TaskControlBlock {
         let mut cap_table = cap_table;
         cap_table.set_owner_task(id);
 
-        Self {
+        Some(Self {
             id,
             name,
             security_identity: None,
@@ -414,7 +493,9 @@ impl TaskControlBlock {
             parent_id: TaskId(0),
             exit_code: 0,
             pending_kill: false,
-        }
+            #[cfg(feature = "debug-control-plane")]
+            stack_min_rsp: AtomicU64::new(0),
+        })
     }
 
     /// Attaches an isolated hardware page table to this task.
@@ -454,6 +535,8 @@ impl TaskControlBlock {
             parent_id: TaskId(0),
             exit_code: 0,
             pending_kill: false,
+            #[cfg(feature = "debug-control-plane")]
+            stack_min_rsp: AtomicU64::new(0),
         }
     }
 
@@ -483,5 +566,168 @@ impl Drop for TaskControlBlock {
         // Volatile-zeroize saved FPU/SSE/XMM0..XMM15 state before TCB memory
         // is released or reused in the scheduler task vector.
         self.context.zeroize_fpu();
+        // Reap checkpoint: REPORT (the fail-closed panic lives in
+        // `prepare_switch`, which checks the departing task's canary before
+        // any switch) if the stack canary was corrupted. By drop time the
+        // system has already decided to reclaim this TCB, so this is the
+        // detection report at reap time: the stack memory is about to be
+        // freed and possibly reused while the corruption it witnessed may
+        // have damaged adjacent heap.
+        if !self.check_stack_integrity() {
+            crate::serial_println!(
+                "[STACK] WARNING: task {:?} ('{}') breached its stack canary; stack memory released to the allocator",
+                self.id,
+                self.name
+            );
+        }
+    }
+}
+
+/// Dev-only diagnostic: per-task kernel-stack high-water table (minimum RSP
+/// sampled at scheduling time, bytes used, headroom to the overflow end).
+/// Compiled ONLY with the `debug-control-plane` feature -- production images
+/// carry no high-water instrumentation at all.
+///
+/// LIMITATION (documented per the per-arch stack models): this architecture's
+/// sampling point is the scheduling boundary (`prepare_switch`), not the
+/// deepest point inside a timeslice -- deep-path sampling lives in the
+/// syscall/interrupt stubs outside the task module. The canary plus the
+/// `prepare_switch` integrity check remain the overflow detection; this
+/// sample is headroom evidence only.
+#[cfg(feature = "debug-control-plane")]
+pub fn dump_stack_high_water() {
+    if let Some(sched) = SCHEDULER.try_lock() {
+        crate::serial_println!(
+            "[STACK-HW] per-task kernel-stack high-water (dev instrumentation; switch-time min RSP):"
+        );
+        for tcb in sched.tasks_iter() {
+            let top = tcb.kernel_stack_top();
+            let min_rsp = tcb.stack_min_rsp.load(Ordering::Relaxed);
+            if min_rsp == 0 || top == 0 {
+                crate::serial_println!("[STACK-HW] task {:?} ('{}') min_rsp=<never-ran-or-no-stack>", tcb.id, tcb.name);
+            } else {
+                let base = (top + 16).saturating_sub(TASK_STACK_SIZE as u64);
+                let used = top.saturating_sub(min_rsp);
+                let headroom = min_rsp.saturating_sub(base);
+                crate::serial_println!(
+                    "[STACK-HW] task {:?} ('{}') min_rsp=0x{:X} base=0x{:X} top=0x{:X} used={}B headroom={}B",
+                    tcb.id,
+                    tcb.name,
+                    min_rsp,
+                    base,
+                    top,
+                    used,
+                    headroom
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stack_guard_tests {
+    //! Host unit tests for the x86 stack-hardening mechanisms: canary
+    //! placement and DETECTION on a deliberately corrupted stack, the
+    //! heap-affordability predicate, and the aggregate stack accounting.
+    //! These run under `cargo test --manifest-path kernel/Cargo.toml`
+    //! (host test builds delegate allocation to the host allocator, so the
+    //! fallible paths are exercised without a kernel heap).
+
+    use super::*;
+    use crate::capability::CapabilityTable;
+
+    extern "C" fn dummy_entry() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    fn test_tcb(name: &'static str) -> TaskControlBlock {
+        TaskControlBlock::new(
+            name,
+            dummy_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            1,
+        )
+        .expect("stack allocation must succeed on the host test heap")
+    }
+
+    #[test]
+    fn canary_is_written_at_the_stack_base_on_spawn() {
+        let tcb = test_tcb("canary_spawn");
+        assert!(tcb.check_stack_integrity(), "fresh TCB canary must verify");
+        let base = tcb.stack.as_ptr() as u64;
+        let found = unsafe { core::ptr::read_unaligned(base as *const u64) };
+        assert_eq!(found, STACK_CANARY, "canary word must sit at the allocation base (overflow end)");
+        // The initial context frame lives at the TOP of the stack, far from
+        // the canary: spawning must not touch the canary slot.
+        let top = tcb.kernel_stack_top();
+        assert_eq!(top, base + TASK_STACK_SIZE as u64 - 16);
+    }
+
+    #[test]
+    fn canary_check_detects_a_deliberately_corrupted_stack() {
+        // The detection proof: poison the canary slot exactly as a stack
+        // overflow would, then verify the checkpoint predicate FIRES.
+        let mut tcb = test_tcb("canary_detect");
+        assert!(tcb.check_stack_integrity());
+        unsafe {
+            (tcb.stack.as_mut_ptr() as *mut u64).write_unaligned(0xBAD1_BAD1_BAD1_BAD1);
+        }
+        assert!(
+            !tcb.check_stack_integrity(),
+            "canary check MUST detect deliberate corruption (detection, not just compilation)"
+        );
+        // Drop runs the reap-checkpoint report path (captured, not serial,
+        // under cfg(test)); the zeroizing pool drop keeps this hermetic.
+        drop(tcb);
+    }
+
+    #[test]
+    fn kernel_stack_allocation_is_zeroed_and_sized() {
+        let stack = KernelStack::allocate().expect("allocation on host test heap");
+        assert_eq!(stack.len(), TASK_STACK_SIZE);
+        assert!(stack.iter().all(|&b| b == 0), "fresh/pooled stack must be zeroed before use");
+    }
+
+    #[test]
+    fn heap_affordability_predicate_refuses_insufficient_headroom() {
+        // Pure predicate: the exact refusal boundary the spawn pre-check uses.
+        assert!(!stack_alloc_affordable(0));
+        assert!(!stack_alloc_affordable(TASK_STACK_SIZE));
+        assert!(!stack_alloc_affordable(TASK_STACK_SIZE + STACK_ALLOC_RESERVE - 1));
+        assert!(stack_alloc_affordable(TASK_STACK_SIZE + STACK_ALLOC_RESERVE));
+        assert!(stack_alloc_affordable(TASK_STACK_SIZE * 2));
+    }
+
+    #[test]
+    fn aggregate_stack_budget_fits_heap_with_headroom() {
+        // Runtime mirror of the compile-time assertion: the process-bounded
+        // stack budget (MAX_PROCESSES x TASK_STACK_SIZE) must fit in at most
+        // one quarter of the heap. Thread overcommit beyond the heap-backed
+        // budget is refused at runtime by the fallible allocation, which is
+        // documented on the const assert.
+        let budget = process::MAX_PROCESSES * TASK_STACK_SIZE;
+        assert!(
+            budget <= crate::allocator::HEAP_SIZE / 4,
+            "process-bounded stack budget {} B must fit HEAP_SIZE/4 = {} B",
+            budget,
+            crate::allocator::HEAP_SIZE / 4
+        );
+        // Sanity: the budget is a real quarter-of-heap figure, not a typo.
+        assert_eq!(budget, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tcb_new_is_fallible_in_signature_and_consistent_on_success() {
+        // A successful TCB::new must leave a verifiable canary and a Ready
+        // state -- the consistent-failure contract's success half. The
+        // failure half (None on exhaustion) is covered by the affordability
+        // predicate test above: the pre-check and the raw null check share
+        // that boundary, and the spawn call sites map None onto their
+        // existing error paths (cleanup-slot release, Err/TaskId(0)).
+        let tcb = test_tcb("fallible_ok");
+        assert_eq!(tcb.state, TaskState::Ready);
+        assert!(tcb.check_stack_integrity());
     }
 }

@@ -724,7 +724,11 @@ fn spawn_user_process_inner(
         return Err("userspace address-space budget exceeded");
     }
 
-    let mut tcb = crate::task::TaskControlBlock::new(name, user_process_entry, caps, priority);
+    // Heap-bounded fallible TCB creation: stack exhaustion refuses the spawn
+    // through the existing error path (the page table drops with this frame)
+    // instead of aborting through the OOM path.
+    let mut tcb = crate::task::TaskControlBlock::new(name, user_process_entry, caps, priority)
+        .ok_or("kernel stack allocation failed")?;
     tcb.cr3_frame = Some(pt.frame());
     tcb.page_table = Some(alloc::sync::Arc::new(spin::Mutex::new(pt)));
     tcb.user_entry = user_entry;
@@ -1250,7 +1254,10 @@ pub fn spawn_android_app_process(
     }
 
     let cr3_val = pt.frame().start_address().as_u64();
-    let mut tcb = crate::task::TaskControlBlock::new(process_name, user_process_entry, caps, 6);
+    // Heap-bounded fallible TCB creation: stack exhaustion refuses the spawn
+    // through the existing error path instead of aborting through the OOM path.
+    let mut tcb = crate::task::TaskControlBlock::new(process_name, user_process_entry, caps, 6)
+        .ok_or("kernel stack allocation failed")?;
     tcb.cr3_frame = Some(pt.frame());
     tcb.page_table = Some(alloc::sync::Arc::new(spin::Mutex::new(pt)));
     tcb.user_entry = user_entry;
