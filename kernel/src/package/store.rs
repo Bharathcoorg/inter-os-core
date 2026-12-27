@@ -37,6 +37,26 @@ pub const MAX_TOTAL_CANDIDATE_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(test)]
 static TEST_BACKING_FILES: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
+/// Test-only seam for the cross-boot orphan sweep's I/O: bounded enumeration
+/// of the backing-file namespace, and the delete call the sweep's reference
+/// gate authorises.
+///
+/// WHY the seam exists: on the host the production enumeration has no device
+/// to scan (the primary ATA slot is unbound), and the shared mock backing map
+/// must never be swept by a test that did not create it -- the sweep deletes
+/// whatever the enumeration surfaces. The seam lets a sweep test point
+/// enumeration and deletion at a map the test owns, while the reference
+/// gating, the tag parsing and the fail-open behaviour under test remain the
+/// production code paths (`sweep_visit`). The production build has no seam:
+/// it enumerates through `storage::filesystem::list_pkg_backing_files` and
+/// deletes through `remove_backing_file`.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct SweepSeam {
+    enumerate: fn(&mut dyn FnMut(&str) -> bool),
+    remove: fn(&str) -> Result<(), ()>,
+}
+
 /// Payload representation for a persisted package blob.
 ///
 /// Small payloads (`<= MAX_BLOB_SIZE`) are held inline in the `PKG1`/`PKG2`
@@ -177,6 +197,11 @@ pub struct PackageBlobStore {
     persist_mode: core::cell::Cell<u8>,
     #[cfg(test)]
     mock_journal: core::cell::RefCell<Option<Vec<u8>>>,
+    /// Test-only orphan-sweep I/O seam, per-instance for the same reason: the
+    /// sweep deletes whatever the enumeration surfaces, so a sweep test must
+    /// not point a parallel test's restore at a map it does not own.
+    #[cfg(test)]
+    sweep_io_override: Option<SweepSeam>,
 }
 
 impl PackageBlobStore {
@@ -188,6 +213,8 @@ impl PackageBlobStore {
             persist_mode: core::cell::Cell::new(0),
             #[cfg(test)]
             mock_journal: core::cell::RefCell::new(None),
+            #[cfg(test)]
+            sweep_io_override: None,
         }
     }
 
@@ -196,16 +223,68 @@ impl PackageBlobStore {
     }
 
     pub(crate) fn pkg_data_file_name_for_digest(code_digest: &[u8; 32]) -> String {
-        let tag = u64::from_be_bytes([
+        let tag = Self::backing_tag(code_digest);
+        format!("/data/.pkg.{:016x}", tag)
+    }
+
+    /// The tag a content digest encodes into its backing-file name: the first
+    /// eight bytes, big-endian -- exactly the value `pkg_data_file_name_for_digest`
+    /// writes into the name. One definition, so the writer and the sweep's
+    /// parser cannot drift apart. Twin of the shared core's definition.
+    fn backing_tag(code_digest: &[u8; 32]) -> u64 {
+        u64::from_be_bytes([
             code_digest[0], code_digest[1], code_digest[2], code_digest[3],
             code_digest[4], code_digest[5], code_digest[6], code_digest[7],
-        ]);
-        format!("/data/.pkg.{:016x}", tag)
+        ])
+    }
+
+    /// Parses a backing-file name into its tag, or `None` unless the name is
+    /// exactly what the store's naming rule writes: the reserved prefix
+    /// (`storage::filesystem::PKG_BACKING_FILE_PREFIX`), then exactly 16
+    /// lowercase hex digits.
+    ///
+    /// WHY the parse is strict: the writer emits `{:016x}`, so a name with
+    /// uppercase hex, a short or long tail, or any other foreign shape was not
+    /// written by this store's naming rule. The sweep's first rule is that it
+    /// never deletes a name it cannot fully account for -- an unparseable name
+    /// is someone else's file, or garbage, and neither is the store's to remove.
+    fn pkg_backing_tag_from_name(name: &str) -> Option<u64> {
+        let rest = name.strip_prefix(crate::storage::filesystem::PKG_BACKING_FILE_PREFIX)?;
+        if rest.len() != 16 {
+            return None;
+        }
+        let mut tag = 0u64;
+        for byte in rest.bytes() {
+            let digit = match byte {
+                b'0'..=b'9' => (byte - b'0') as u64,
+                b'a'..=b'f' => (byte - b'a') as u64 + 10,
+                _ => return None,
+            };
+            tag = (tag << 4) | digit;
+        }
+        Some(tag)
     }
 
     fn is_digest_block_referenced(&self, digest: &[u8; 32]) -> bool {
         self.blobs.iter().any(|b| match &b.payload {
             PackagePayload::BlockBacked { digest: d, .. } => d == digest,
+            PackagePayload::Inline(_) => false,
+        })
+    }
+
+    /// Whether any restored blob's block-backed digest carries `tag`.
+    ///
+    /// WHY a tag check gates the sweep where [`Self::is_digest_block_referenced`]
+    /// needs the whole digest: a file name only carries the tag (the first
+    /// eight digest bytes), and a backing file is only ever written or read
+    /// through the name its digest's tag produces. So a file with tag `T` can
+    /// only be referenced by a blob whose digest also has tag `T` -- the tag
+    /// test is a conservative superset of the digest test (equal digests always
+    /// have equal tags), and a 2-in-2^64 tag collision between two digests can
+    /// only ever retain a file longer, never delete a referenced one.
+    fn is_tag_block_referenced(&self, tag: u64) -> bool {
+        self.blobs.iter().any(|b| match &b.payload {
+            PackagePayload::BlockBacked { digest, .. } => Self::backing_tag(digest) == tag,
             PackagePayload::Inline(_) => false,
         })
     }
@@ -265,6 +344,143 @@ impl PackageBlobStore {
                 let _ = self.remove_backing_file(&fname);
             }
         }
+    }
+
+    /// Phase 2 of the orphan sweep for one collected candidate: gate it, and
+    /// delete it only when the gate says it is an orphan. Twin of the shared
+    /// core's `sweep_visit`, with the delete call threaded in so the test
+    /// seam and the production path share this one gate.
+    ///
+    /// The two rules, in order, and why the order is the whole safety story:
+    ///
+    /// 1. A name the store's naming rule cannot parse is never touched. It is
+    ///    a foreign file, a garbage name, or a corruption artifact -- none of
+    ///    them are the store's to delete.
+    /// 2. A name whose tag any restored blob carries is referenced, and the
+    ///    delete call is unreachable for it: the reference check *gates* the
+    ///    delete, so a referenced file cannot be deleted by construction, not
+    ///    merely by a test passing. (A file name only carries the tag, so the
+    ///    check is the tag-level superset of `is_digest_block_referenced`;
+    ///    see [`Self::is_tag_block_referenced`] for why that cannot delete a
+    ///    referenced file.)
+    ///
+    /// A deletion failure is logged and counted, never fatal: orphans are
+    /// inert (launch consults the registry and the journal, never the bare
+    /// medium), so a failed cleanup costs bounded space until the next boot,
+    /// while bricking the boot over a janitor would cost the device.
+    fn sweep_visit(
+        &self,
+        name: &str,
+        remove: &dyn Fn(&str) -> Result<(), ()>,
+        removed: &mut usize,
+        failed: &mut usize,
+    ) {
+        let Some(tag) = Self::pkg_backing_tag_from_name(name) else {
+            return;
+        };
+        if self.is_tag_block_referenced(tag) {
+            return;
+        }
+        match remove(name) {
+            Ok(()) => *removed += 1,
+            Err(()) => {
+                *failed += 1;
+                crate::serial_println!(
+                    "[PACKAGE] orphan sweep: deletion of '{}' failed; the orphan is inert and the next boot retries.",
+                    name
+                );
+            }
+        }
+    }
+
+    /// Phase 2 of the sweep, shared by both builds: gate every collected
+    /// candidate and delete the unreferenced ones. The deletions run *after*
+    /// the enumeration has returned -- see the phase-1 comments for why the
+    /// two phases cannot be one.
+    fn sweep_candidates(&self, candidates: &[String], remove: &dyn Fn(&str) -> Result<(), ()>) {
+        let mut removed = 0usize;
+        let mut failed = 0usize;
+        for name in candidates {
+            self.sweep_visit(name, remove, &mut removed, &mut failed);
+        }
+        if removed != 0 || failed != 0 {
+            crate::serial_println!(
+                "[PACKAGE] orphan backing-file sweep: removed {} unreferenced file(s), {} deletion failure(s).",
+                removed,
+                failed
+            );
+        }
+    }
+
+    /// The cross-boot orphan sweep, production path: enumerate the medium's
+    /// backing-file namespace through the filesystem facade and delete every
+    /// file whose tag no restored blob references.
+    ///
+    /// WHY this exists and the RAM reclaim does not cover it: `put_verified`
+    /// writes the block-backed payload file *before* the journal commit. A
+    /// power loss in that window leaves the file on the medium with no blob
+    /// referencing it, and `pending_reclaim_digests` -- the RAM queue the
+    /// reclaim above drains -- was never populated for it. Repeated crashes
+    /// during oversized installs would otherwise accumulate orphans until the
+    /// disk fills (after which installs fail closed at the reserve, so the
+    /// leak is bounded by the medium, not by correctness). This sweep runs
+    /// once per boot, after the restored blob set is final, and reclaims what
+    /// no boot will ever reference again.
+    ///
+    /// WHY it is idempotent and crash-safe: each deletion goes through
+    /// `remove_data_file` -- the existing transactional InterFS delete path,
+    /// with its own recovery -- so a power loss mid-sweep leaves either the
+    /// file (the next boot's sweep retries) or a cleanly deleted file.
+    #[cfg(not(test))]
+    fn sweep_orphan_backing_files(&self) {
+        // WHY two phases -- collect every candidate name first, delete only
+        // after the enumeration has returned: `list_pkg_backing_files` scans
+        // behind the ATA device lock, and every delete re-enters that lock
+        // through `remove_data_file`. Deleting from inside the enumeration
+        // would re-enter a non-reentrant lock and hang the boot.
+        //
+        // WHY a refused enumeration is fail-open: the sweep is a janitor. A
+        // boot must not brick because the scan could not read the table; the
+        // orphans it would have swept are inert, and the next boot retries.
+        let candidates = match crate::storage::filesystem::list_pkg_backing_files() {
+            Ok(names) => names,
+            Err(err) => {
+                crate::serial_println!(
+                    "[PACKAGE] orphan backing-file sweep skipped: enumeration refused ({:?}); orphans are inert and the next boot retries.",
+                    err
+                );
+                return;
+            }
+        };
+        self.sweep_candidates(&candidates, &|path| self.remove_backing_file(path));
+    }
+
+    /// The cross-boot orphan sweep, host-test path: the seam when a sweep
+    /// test installed one, and a no-op otherwise.
+    ///
+    /// WHY a no-op without the seam: the shared mock backing map belongs to
+    /// every mock-mode test, and the sweep deletes whatever the enumeration
+    /// surfaces -- a mock restore in a test that never asked for a sweep must
+    /// sweep nothing.
+    #[cfg(test)]
+    fn sweep_orphan_backing_files(&self) {
+        let Some(seam) = self.sweep_io_override else {
+            return;
+        };
+        // WHY two phases, exactly as the production build: the seam's
+        // enumeration and its delete path touch the same test map, so the
+        // collect-then-delete order is what keeps the sweep from re-entering
+        // the map's lock mid-visit.
+        let cap = crate::storage::interfs::MAX_INODES as usize;
+        let mut candidates: Vec<String> = Vec::new();
+        (seam.enumerate)(&mut |name| {
+            if candidates.len() >= cap {
+                return false;
+            }
+            candidates.push(name.to_string());
+            true
+        });
+        self.sweep_candidates(&candidates, &|path| (seam.remove)(path));
     }
 
     pub fn put(&mut self, package_id: &str, version: (u16, u16, u16), bytes: &[u8]) -> Result<(), ()> {
@@ -674,6 +890,15 @@ impl PackageBlobStore {
         self.persist_mode.set(mode);
     }
 
+    /// Test seam: point this instance's orphan sweep at a backing-file map
+    /// the test owns. The enumerate fn must honour the production lister
+    /// contract: bounded visits (the inode table is the bound), read-only,
+    /// best-effort.
+    #[cfg(test)]
+    fn set_sweep_io_for_test(&mut self, seam: SweepSeam) {
+        self.sweep_io_override = Some(seam);
+    }
+
     #[cfg(test)]
     pub fn insert_for_test(&mut self, package_id: &str, version: (u16, u16, u16), bytes: &[u8]) {
         let code_digest = crate::crypto::Sha256::digest(bytes);
@@ -857,6 +1082,23 @@ impl PackageBlobStore {
             }
         }
         self.reclaim_unreferenced_backing_files();
+        // WHY the cross-boot sweep runs here and only here: after the restored
+        // blob set is final and the RAM-queued reclaim has run, but before
+        // `restore` returns -- the boot pass runs the registry reconcile
+        // (`reconcile_installed_records_with_store`,
+        // `reconcile_staged_native_rapp_records`) after this restore, so both
+        // observe a store whose backing files are settled, and the sweep can
+        // never delete a file a later phase of the same boot still needs to
+        // read. The journal read (kind 5) completed above; the sweep touches
+        // no journal record, only the InterFS files the record does not
+        // reference.
+        //
+        // WHY only on this success path: every early return above means the
+        // journal was absent, unreadable or structurally unsound, so what is
+        // referenced was NOT established. Sweeping against an unknown set
+        // could delete a payload the next boot's readable journal still
+        // references; orphans are inert and the next boot retries.
+        self.sweep_orphan_backing_files();
     }
 }
 pub static PACKAGE_BLOB_STORE:Mutex<PackageBlobStore>=Mutex::new(PackageBlobStore::new());
@@ -1874,5 +2116,373 @@ mod tests {
         assert_eq!(store.get("pkg.quota.a").unwrap().len(), 1);
 
         assert!(store.remove("pkg.quota.b").unwrap());
+    }
+
+    // ---- Cross-boot orphan sweep ----
+    //
+    // WHY dedicated statics: the sweep deletes whatever the enumeration
+    // surfaces, and SWEEP_TEST_LOCK serializes the sweep tests against each
+    // other. The shared TEST_BACKING_FILES map belongs to every mock-mode
+    // test, so a sweep test must never point the enumeration at it -- and a
+    // mock restore that never asked for a sweep sweeps nothing (no seam, no
+    // sweep). Twin of the shared core's sweep tests.
+
+    static SWEEP_TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// The sweep tests' "medium": a map dedicated to them, stood in for the
+    /// block filesystem the production sweep enumerates and deletes through.
+    static TEST_SWEEP_FILES: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
+
+    /// A lister faithful to the production contract: it surfaces only the
+    /// reserved namespace (the real one is the InterFS inode scan, filtered
+    /// by the same prefix) and reads the map before visiting, so a deletion
+    /// during a visit cannot race the enumeration.
+    fn sweep_list_pkg_prefixed(visit: &mut dyn FnMut(&str) -> bool) {
+        let names: Vec<String> = TEST_SWEEP_FILES
+            .lock()
+            .keys()
+            .filter(|k| k.starts_with(crate::storage::filesystem::PKG_BACKING_FILE_PREFIX))
+            .cloned()
+            .collect();
+        for name in names {
+            if !visit(&name) {
+                break;
+            }
+        }
+    }
+
+    /// An adversarial lister: it surfaces every name it holds, including
+    /// foreign ones. The store's own naming rule must gate every deletion
+    /// regardless of what enumeration returns.
+    fn sweep_list_all_names(visit: &mut dyn FnMut(&str) -> bool) {
+        let names: Vec<String> = TEST_SWEEP_FILES.lock().keys().cloned().collect();
+        for name in names {
+            if !visit(&name) {
+                break;
+            }
+        }
+    }
+
+    fn sweep_remove_from_map(name: &str) -> Result<(), ()> {
+        TEST_SWEEP_FILES.lock().remove(name);
+        Ok(())
+    }
+
+    fn sweep_remove_refused(_name: &str) -> Result<(), ()> {
+        Err(())
+    }
+
+    /// (a)+(b): a crash-orphaned backing file is deleted by the boot sweep,
+    /// and every referenced file survives byte-identical.
+    ///
+    /// The orphan here is the exact shape the mechanism produces: a
+    /// `put_verified` for an oversized payload wrote the backing file, then
+    /// power was lost before the journal commit -- the file is on the medium,
+    /// no record references it, and the RAM reclaim queue never knew about it.
+    #[test]
+    fn the_boot_sweep_deletes_a_crash_orphan_and_keeps_every_referenced_file() {
+        let _guard = SWEEP_TEST_LOCK.lock();
+        TEST_SWEEP_FILES.lock().clear();
+
+        // Generation A: committed and block-backed. The journal references it.
+        let payload_a = alloc::vec![0xA1u8; MAX_BLOB_SIZE + 512];
+        let digest_a = crate::crypto::Sha256::digest(&payload_a);
+        let name_a = PackageBlobStore::pkg_data_file_name_for_digest(&digest_a);
+
+        let mut store1 = PackageBlobStore::new();
+        store1.set_persist_for_test(1);
+        store1
+            .put_verified("pkg.sweep.a", (1, 0, 0), digest_a, &payload_a)
+            .unwrap();
+        let journal = store1.mock_journal.borrow().clone().expect("PKG2 journal must be written");
+        assert_eq!(&journal[..4], b"PKG2");
+        // WHY both maps: the referenced file lives in the mock map restore's
+        // length check reads, and on the sweep "medium" so the enumeration
+        // surfaces it -- the reference gate, not the enumeration, is what
+        // must keep it.
+        assert!(TEST_BACKING_FILES.lock().contains_key(&name_a));
+        TEST_SWEEP_FILES.lock().insert(name_a.clone(), payload_a.clone());
+
+        // Simulated power loss: a later put_verified for payload B stranded
+        // B's backing file on the medium. No committed record references it.
+        let payload_b = alloc::vec![0xB2u8; MAX_BLOB_SIZE + 1024];
+        let digest_b = crate::crypto::Sha256::digest(&payload_b);
+        let name_b = PackageBlobStore::pkg_data_file_name_for_digest(&digest_b);
+        TEST_SWEEP_FILES.lock().insert(name_b.clone(), payload_b.clone());
+
+        // The next boot: restore from the committed journal, sweep included.
+        let mut store2 = PackageBlobStore::new();
+        store2.set_persist_for_test(1);
+        *store2.mock_journal.borrow_mut() = Some(journal);
+        store2.set_sweep_io_for_test(SweepSeam {
+            enumerate: sweep_list_pkg_prefixed,
+            remove: sweep_remove_from_map,
+        });
+        store2.restore();
+
+        // (a) The orphan is gone.
+        assert!(
+            !TEST_SWEEP_FILES.lock().contains_key(&name_b),
+            "a backing file no restored blob references must be swept"
+        );
+        // (b) The referenced file survives byte-identical on the medium, in
+        // the map the read path uses, and its blob is still readable.
+        let files = TEST_SWEEP_FILES.lock();
+        assert_eq!(
+            files.get(&name_a).map(|v| v.as_slice()),
+            Some(payload_a.as_slice()),
+            "a referenced backing file must survive the sweep byte-identical"
+        );
+        drop(files);
+        assert_eq!(
+            TEST_BACKING_FILES.lock().get(&name_a).map(|v| v.as_slice()),
+            Some(payload_a.as_slice())
+        );
+        let restored = store2.get("pkg.sweep.a").expect("blob A must restore").clone();
+        assert!(restored.is_block_backed());
+        assert_eq!(restored.code_digest, digest_a);
+        assert_eq!(restored.read_all_verified().unwrap(), payload_a);
+
+        // Idempotence: a second sweep of the same medium finds nothing more
+        // to delete and still does not touch the referenced file.
+        store2.sweep_orphan_backing_files();
+        let files = TEST_SWEEP_FILES.lock();
+        assert_eq!(
+            files.get(&name_a).map(|v| v.as_slice()),
+            Some(payload_a.as_slice()),
+            "a repeated sweep must never touch a referenced file"
+        );
+        assert!(!files.contains_key(&name_b));
+    }
+
+    /// (c): a sweep deletion failure must not brick the restore: the boot
+    /// continues, the blob is readable, and the orphan stays for the next
+    /// boot. The sweep is fail-open by design -- orphans are inert, a bricked
+    /// boot is not.
+    #[test]
+    fn a_failing_sweep_deletion_does_not_brick_the_restore() {
+        let _guard = SWEEP_TEST_LOCK.lock();
+        TEST_SWEEP_FILES.lock().clear();
+
+        let payload_a = alloc::vec![0xC3u8; MAX_BLOB_SIZE + 256];
+        let digest_a = crate::crypto::Sha256::digest(&payload_a);
+        let name_a = PackageBlobStore::pkg_data_file_name_for_digest(&digest_a);
+        let mut store1 = PackageBlobStore::new();
+        store1.set_persist_for_test(1);
+        store1
+            .put_verified("pkg.sweep.rollback", (1, 0, 0), digest_a, &payload_a)
+            .unwrap();
+        let journal = store1.mock_journal.borrow().clone().expect("PKG2 journal must be written");
+        TEST_SWEEP_FILES.lock().insert(name_a.clone(), payload_a.clone());
+
+        let payload_b = alloc::vec![0xD4u8; MAX_BLOB_SIZE + 768];
+        let digest_b = crate::crypto::Sha256::digest(&payload_b);
+        let name_b = PackageBlobStore::pkg_data_file_name_for_digest(&digest_b);
+        TEST_SWEEP_FILES.lock().insert(name_b.clone(), payload_b);
+
+        let mut store2 = PackageBlobStore::new();
+        store2.set_persist_for_test(1);
+        *store2.mock_journal.borrow_mut() = Some(journal);
+        // WHY this seam: every fs operation works except the delete, which is
+        // the one the sweep depends on -- the failure must land there and
+        // nowhere else.
+        store2.set_sweep_io_for_test(SweepSeam {
+            enumerate: sweep_list_pkg_prefixed,
+            remove: sweep_remove_refused,
+        });
+        // The restore must complete, not panic and not return early.
+        store2.restore();
+
+        let kept = store2
+            .get("pkg.sweep.rollback")
+            .expect("the restore must complete despite the sweep deletion failure")
+            .clone();
+        assert_eq!(kept.code_digest, digest_a);
+        assert_eq!(
+            kept.read_all_verified().unwrap(),
+            payload_a,
+            "the referenced payload must stay readable after a failed sweep"
+        );
+        assert!(
+            TEST_SWEEP_FILES.lock().contains_key(&name_b),
+            "a failed deletion leaves the orphan in place; the next boot retries"
+        );
+        assert!(TEST_SWEEP_FILES.lock().contains_key(&name_a));
+    }
+
+    /// (d): an inline-only store sweeps nothing -- the lister is consulted
+    /// once and zero files are deleted when the medium holds no backing
+    /// files.
+    #[test]
+    fn an_inline_only_store_sweeps_nothing_when_no_backing_files_exist() {
+        let _guard = SWEEP_TEST_LOCK.lock();
+        TEST_SWEEP_FILES.lock().clear();
+        static SWEEP_LIST_CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        fn sweep_list_counting(visit: &mut dyn FnMut(&str) -> bool) {
+            SWEEP_LIST_CALLS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            sweep_list_pkg_prefixed(visit);
+        }
+        SWEEP_LIST_CALLS.store(0, core::sync::atomic::Ordering::SeqCst);
+
+        let mut store1 = PackageBlobStore::new();
+        store1.set_persist_for_test(1);
+        // `put` is the inline-only path: a PKG1 record, no backing files.
+        store1.put("pkg.inline.only", (1, 0, 0), b"small inline payload").unwrap();
+        let journal = store1.mock_journal.borrow().clone().expect("PKG1 journal must be written");
+        assert_eq!(&journal[..4], b"PKG1");
+
+        let mut store2 = PackageBlobStore::new();
+        store2.set_persist_for_test(1);
+        *store2.mock_journal.borrow_mut() = Some(journal);
+        store2.set_sweep_io_for_test(SweepSeam {
+            enumerate: sweep_list_counting,
+            remove: sweep_remove_from_map,
+        });
+        store2.restore();
+
+        assert_eq!(
+            SWEEP_LIST_CALLS.load(core::sync::atomic::Ordering::SeqCst),
+            1,
+            "the sweep must consult the lister exactly once per successful restore"
+        );
+        assert!(
+            TEST_SWEEP_FILES.lock().is_empty(),
+            "an inline-only store with no backing files on the medium sweeps nothing"
+        );
+        assert!(store2.get("pkg.inline.only").is_some());
+    }
+
+    /// The most common orphan shape: the first oversized install crashed
+    /// before its PKG2 commit, so the journal still holds the previous PKG1
+    /// record. The stranded backing file is referenced by nothing -- an
+    /// inline-only journal does not exempt the medium from the sweep.
+    #[test]
+    fn an_inline_only_journal_still_sweeps_a_stranded_backing_file() {
+        let _guard = SWEEP_TEST_LOCK.lock();
+        TEST_SWEEP_FILES.lock().clear();
+
+        let mut store1 = PackageBlobStore::new();
+        store1.set_persist_for_test(1);
+        store1.put("pkg.inline.gate", (1, 0, 0), b"previous inline record").unwrap();
+        let journal = store1.mock_journal.borrow().clone().expect("PKG1 journal must be written");
+
+        let payload_b = alloc::vec![0xE5u8; MAX_BLOB_SIZE + 1];
+        let digest_b = crate::crypto::Sha256::digest(&payload_b);
+        let name_b = PackageBlobStore::pkg_data_file_name_for_digest(&digest_b);
+        TEST_SWEEP_FILES.lock().insert(name_b.clone(), payload_b);
+
+        let mut store2 = PackageBlobStore::new();
+        store2.set_persist_for_test(1);
+        *store2.mock_journal.borrow_mut() = Some(journal);
+        store2.set_sweep_io_for_test(SweepSeam {
+            enumerate: sweep_list_pkg_prefixed,
+            remove: sweep_remove_from_map,
+        });
+        store2.restore();
+
+        assert!(
+            !TEST_SWEEP_FILES.lock().contains_key(&name_b),
+            "a stranded backing file is an orphan even when the journal is inline-only"
+        );
+        assert!(store2.get("pkg.inline.gate").is_some());
+    }
+
+    /// The bound the leak hits: an oversized install whose backing storage
+    /// cannot be reserved fails closed -- no blob, no journal record, and no
+    /// orphan left behind. On the host no device is bound, so the reserve
+    /// fails exactly as a full medium's does: through the same
+    /// `write_backing_file` error path, before any journal commit. Repeated
+    /// crash-orphans can therefore fill the medium, but a full medium refuses
+    /// installs instead of corrupting them.
+    #[test]
+    fn a_block_backed_install_fails_closed_when_the_backing_storage_cannot_be_reserved() {
+        let _guard = SWEEP_TEST_LOCK.lock();
+        let mut store = PackageBlobStore::new();
+        store.set_persist_for_test(0); // the real path: no device bound on the host
+        let big = alloc::vec![0xC1u8; MAX_BLOB_SIZE + 1];
+        let digest = crate::crypto::Sha256::digest(&big);
+        assert!(
+            store.put_verified("pkg.full", (1, 0, 0), digest, &big).is_err(),
+            "an install that cannot reserve its backing storage must fail closed"
+        );
+        assert!(store.get("pkg.full").is_none());
+        assert!(
+            store.mock_journal.borrow().is_none(),
+            "a refused install must not commit a journal record"
+        );
+    }
+
+    /// The sweep's deletion gate, unit-proved: only names the store's own
+    /// naming rule wrote are ever deletable, and every name the writer emits
+    /// parses back to the digest's tag.
+    #[test]
+    fn the_sweep_only_ever_deletes_names_the_store_naming_rule_wrote() {
+        // Round trip: the writer's name parses back to its digest's tag, and
+        // the writer's prefix is the filesystem layer's reserved namespace.
+        let digest = crate::crypto::Sha256::digest(b"naming-rule");
+        let name = PackageBlobStore::pkg_data_file_name_for_digest(&digest);
+        let prefix = crate::storage::filesystem::PKG_BACKING_FILE_PREFIX;
+        assert!(name.starts_with(prefix));
+        assert_eq!(
+            PackageBlobStore::pkg_backing_tag_from_name(&name),
+            Some(PackageBlobStore::backing_tag(&digest))
+        );
+
+        // Rejections: uppercase hex, 15 digits, 17 digits, a foreign prefix,
+        // an empty tail, and a non-hex character.
+        assert_eq!(PackageBlobStore::pkg_backing_tag_from_name("/data/.pkg.0123456789ABCDEF"), None);
+        assert_eq!(PackageBlobStore::pkg_backing_tag_from_name("/data/.pkg.0123456789abc"), None);
+        assert_eq!(PackageBlobStore::pkg_backing_tag_from_name("/data/.pkg.0123456789abcde"), None);
+        assert_eq!(PackageBlobStore::pkg_backing_tag_from_name("/data/other.0123456789abcdef"), None);
+        assert_eq!(PackageBlobStore::pkg_backing_tag_from_name("/data/.pkg."), None);
+        assert_eq!(PackageBlobStore::pkg_backing_tag_from_name("/data/.pkg.g123456789abcde"), None);
+        assert_eq!(PackageBlobStore::pkg_backing_tag_from_name("/data/.pkg.0123456789abcdeg"), None);
+    }
+
+    /// A misbehaving lister that surfaces foreign names must not get the
+    /// sweep to delete them: the store's naming rule and the reference check
+    /// gate every delete call, independently of what enumeration returns.
+    #[test]
+    fn the_sweep_never_touches_a_foreign_name_even_if_a_lister_surfaces_it() {
+        let _guard = SWEEP_TEST_LOCK.lock();
+        TEST_SWEEP_FILES.lock().clear();
+
+        let mut store1 = PackageBlobStore::new();
+        store1.set_persist_for_test(1);
+        store1.put("pkg.gate", (1, 0, 0), b"gate").unwrap();
+        let journal = store1.mock_journal.borrow().clone().expect("PKG1 journal must be written");
+
+        // Foreign shapes: the artifact namespace, a plain data file, a
+        // near-miss prefix, an uppercase tag and a 17-char tail.
+        let foreign = [
+            "/data/.vfs.a.snapshot",
+            "/data/notes.txt",
+            "/data/.pkg",
+            "/data/.pkg.0123456789ABCDEF",
+            "/data/.pkg.0123456789abcdefg",
+        ];
+        for name in foreign {
+            TEST_SWEEP_FILES.lock().insert(name.to_string(), alloc::vec![1, 2, 3]);
+        }
+        // Plus one true orphan, which must be the only deletion.
+        let payload_b = alloc::vec![0xF7u8; MAX_BLOB_SIZE + 64];
+        let digest_b = crate::crypto::Sha256::digest(&payload_b);
+        let name_b = PackageBlobStore::pkg_data_file_name_for_digest(&digest_b);
+        TEST_SWEEP_FILES.lock().insert(name_b.clone(), payload_b);
+
+        let mut store2 = PackageBlobStore::new();
+        store2.set_persist_for_test(1);
+        *store2.mock_journal.borrow_mut() = Some(journal);
+        store2.set_sweep_io_for_test(SweepSeam {
+            enumerate: sweep_list_all_names,
+            remove: sweep_remove_from_map,
+        });
+        store2.restore();
+
+        assert!(!TEST_SWEEP_FILES.lock().contains_key(&name_b));
+        let files = TEST_SWEEP_FILES.lock();
+        for name in foreign {
+            assert!(files.contains_key(name), "the sweep must never delete '{}'", name);
+        }
+        assert!(store2.get("pkg.gate").is_some());
     }
 }

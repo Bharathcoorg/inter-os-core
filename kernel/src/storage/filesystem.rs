@@ -5,6 +5,8 @@
 //!
 //! Owns the physical placement policy for the InterFS region so the filesystem
 //! cannot overlap the boot area or the persistent metadata journal.
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::storage::block::{BlockDevice, BlockDeviceError};
 use interos_kernel_core::console::ConsoleSink;
@@ -29,6 +31,10 @@ const _: () = {
         && core_magic[1] == x86_magic[1]
         && core_magic[2] == x86_magic[2]
         && core_magic[3] == x86_magic[3]);
+    // WHY the reserved "/data/.pkg." prefix is NOT pinned here: a `str`
+    // comparison is not const-stable on this toolchain. It is pinned by
+    // `the_reserved_pkg_backing_prefix_is_identical_in_both_layers` below,
+    // which fails the test run on any drift between the two copies.
 };
 
 /// Forwards core console lines to the x86 serial port.
@@ -153,6 +159,22 @@ pub const MIN_INTERFS_REGION_SECTORS: u32 = super::interfs::MIN_REGION_SECTORS;
 /// Generic data-file mutation APIs refuse this namespace. The crate-visible
 /// artifact APIs are the only supported path allowed to mutate it.
 pub(crate) const ARTIFACT_PAYLOAD_PREFIX: &str = "/data/.vfs.a.";
+
+/// Exact prefix reserved for content-addressed package backing payloads.
+///
+/// WHY this namespace is declared here: the x86 blob store (`package::store`)
+/// names its block-backed payload files `/data/.pkg.<16 lowercase hex>` and
+/// its boot-time orphan sweep must enumerate every file the store could have
+/// written -- including the ones a power loss stranded with no journal record
+/// referencing them. A name lookup cannot find a file whose digest nobody
+/// remembers, so the sweep enumerates the inode table through
+/// [`list_pkg_backing_files`], and this constant is the prefix half of that
+/// scan -- pinned against the core copy by a test in this file's test module
+/// so the two declarations cannot drift (a `str` comparison is not
+/// const-stable, so the format pins at the top of the file cannot carry it).
+/// The store's naming function and this prefix are kept in agreement by a
+/// test in `package::store`.
+pub const PKG_BACKING_FILE_PREFIX: &str = "/data/.pkg.";
 
 fn is_artifact_payload_path(path: &str) -> bool {
     path.starts_with(ARTIFACT_PAYLOAD_PREFIX)
@@ -742,6 +764,57 @@ pub(crate) fn remove_artifact_file(path: &str) -> Result<(), FsBackendError> {
     let mut guard = ATA_PRIMARY.lock();
     let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
     remove_artifact_file_with_device(device, path)
+}
+
+/// Lists every content-addressed package backing file path on `device`.
+///
+/// WHY this exists: the blob store's boot-time orphan sweep has to discover
+/// payload files that no journal record references -- files a power loss
+/// stranded between the backing-file write and the journal commit. Their
+/// digests are unknown, so no name lookup can find them; the inode table can,
+/// and this is the bounded, guarded way to read it.
+///
+/// WHY a list and not a visitor callback: the caller's next step is deleting
+/// the unreferenced names, and a delete re-enters this module through
+/// `remove_data_file` -- which locks the same device the enumeration runs
+/// behind. A visitor invoked *during* the scan would re-enter a non-reentrant
+/// lock and hang the boot; handing back the names instead makes the
+/// enumerate-then-delete order structural. (The core primitive underneath is
+/// callback-based; the collection here is what the sweep needs.)
+///
+/// WHY the enumeration is read-only: it must not republish the superblock or
+/// recover a transaction, the same rule every read path here follows. The
+/// deletions the sweep performs afterwards go through `remove_data_file`,
+/// whose mount guards writes and recovers interrupted transactions like every
+/// other mutation.
+///
+/// WHY the list is bounded: the core primitive reads the inode table in one
+/// device command and visits at most `MAX_INODES` paths. A disk full of
+/// orphans costs one table read plus at most one `String` per inode -- boot
+/// work is bounded by the format, not by the damage.
+///
+/// A device failure propagates: a scan that could not read the table has
+/// listed nothing, and the caller has to tell that apart from "the table
+/// holds no matches".
+pub fn list_pkg_backing_files_with_device(device: &mut dyn BlockDevice) -> Result<Vec<String>, FsBackendError> {
+    ensure_core_boot_source();
+    let vault_base = crate::storage::vault::vault_base_lba(device.sector_count());
+    let mut adapter = CoreDeviceAdapter::new(device);
+    let mut names: Vec<String> = Vec::new();
+    core_fs::for_each_pkg_backing_file_with_device(&mut adapter, vault_base, &mut |path| {
+        names.push(path.to_string());
+        true
+    })
+    .map_err(map_fs_error)?;
+    Ok(names)
+}
+
+/// Lists every content-addressed package backing file path on the primary
+/// data device. The boot orphan sweep's enumeration entry point.
+pub fn list_pkg_backing_files() -> Result<Vec<String>, FsBackendError> {
+    let mut guard = ATA_PRIMARY.lock();
+    let device = guard.as_mut().ok_or(FsBackendError::NoSpace)?;
+    list_pkg_backing_files_with_device(device)
 }
 
 /// The device-side file a provisioning tool leaves the list of model payloads at.
@@ -1833,5 +1906,61 @@ mod tests {
             );
             offset = end;
         }
+    }
+
+    /// WHY the two prefix copies are pinned against each other: the blob
+    /// store's boot orphan sweep enumerates "/data/.pkg." names through the
+    /// core scan and gates every delete on the x86 half's copy of the prefix.
+    /// A drift between the two declarations would make the sweep enumerate
+    /// one namespace and classify under another -- silent, and exactly the
+    /// kind of bug the format pins at the top of this file exist to prevent.
+    #[test]
+    fn the_reserved_pkg_backing_prefix_is_identical_in_both_layers() {
+        assert_eq!(
+            interos_kernel_core::storage::filesystem::PKG_BACKING_FILE_PREFIX,
+            PKG_BACKING_FILE_PREFIX
+        );
+    }
+
+    /// The enumeration the blob store's boot orphan sweep rides on, proven at
+    /// the facade layer: the scan must show the sweep *only* the reserved
+    /// namespace, because the sweep's reference gate acts on what it lists.
+    /// Foreign names, the artifact namespace and a near-miss one byte short
+    /// of the prefix must all stay invisible.
+    #[test]
+    fn the_pkg_backing_scan_facade_lists_only_the_reserved_namespace() {
+        let mut dev = MockDevice::blank(65_536);
+        init_block_filesystem_with_device(&mut dev).expect("format a data device");
+        store_data_file_with_device(&mut dev, "/data/.pkg.0000000000000001", b"a").expect("create backing 1");
+        store_data_file_with_device(&mut dev, "/data/.pkg.0000000000000002", b"b").expect("create backing 2");
+        // Near miss: one byte short of the prefix (no trailing dot).
+        store_data_file_with_device(&mut dev, "/data/.pkg", b"near-miss").expect("create near-miss");
+        // Foreign namespaces the sweep must never be shown.
+        store_artifact_file_with_device(&mut dev, "/data/.vfs.a.snapshot", b"artifact").expect("create artifact");
+        store_data_file_with_device(&mut dev, "/data/notes.txt", b"other").expect("create other");
+
+        let mut seen = list_pkg_backing_files_with_device(&mut dev).expect("scan");
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                "/data/.pkg.0000000000000001".to_string(),
+                "/data/.pkg.0000000000000002".to_string(),
+            ],
+            "the facade must list exactly the reserved namespace"
+        );
+    }
+
+    /// Enumeration is a read: the facade must not write a single sector.
+    /// The sweep's deletions go through the mutating remove path, not this one.
+    #[test]
+    fn the_pkg_backing_scan_facade_writes_nothing() {
+        let mut dev = MockDevice::blank(65_536);
+        init_block_filesystem_with_device(&mut dev).expect("format a data device");
+        store_data_file_with_device(&mut dev, "/data/.pkg.0000000000000003", b"c").expect("create");
+        let writes_before = dev.writes;
+        let seen = list_pkg_backing_files_with_device(&mut dev).expect("scan");
+        assert_eq!(seen, vec!["/data/.pkg.0000000000000003".to_string()]);
+        assert_eq!(dev.writes, writes_before, "a scan must not write a single sector");
     }
 }

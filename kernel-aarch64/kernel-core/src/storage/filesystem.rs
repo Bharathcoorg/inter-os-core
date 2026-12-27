@@ -38,6 +38,20 @@ pub const MIN_INTERFS_REGION_SECTORS: u32 = super::interfs::MIN_REGION_SECTORS;
 /// artifact APIs are the only supported path allowed to mutate it.
 pub(crate) const ARTIFACT_PAYLOAD_PREFIX: &str = "/data/.vfs.a.";
 
+/// Exact prefix reserved for content-addressed package backing payloads.
+///
+/// WHY this namespace is declared here: the blob store (`package::store`) names
+/// its block-backed payload files `/data/.pkg.<16 lowercase hex>` and its
+/// boot-time orphan sweep must enumerate every file the store could have
+/// written -- including the ones a power loss stranded with no journal record
+/// referencing them. A name lookup cannot find a file whose digest nobody
+/// remembers, so the sweep enumerates the inode table through
+/// [`for_each_pkg_backing_file_with_device`], and this constant is the prefix
+/// half of that scan -- pinned next to the artifact namespace it parallels so
+/// the two `/data/` reservations are declared in one place. The store's naming
+/// function and this prefix are kept in agreement by a test in `package::store`.
+pub const PKG_BACKING_FILE_PREFIX: &str = "/data/.pkg.";
+
 fn is_artifact_payload_path(path: &str) -> bool {
     path.starts_with(ARTIFACT_PAYLOAD_PREFIX)
 }
@@ -1077,5 +1091,145 @@ pub fn load_provision_manifest_with_device(
     let region = filesystem_region_sectors(device.sector_count(), vault_base)?;
     let mut fs = InterFs::mount_readonly_region(device, BLOCK_FS_BASE_LBA, region)?;
     fs.read_at(PROVISION_MANIFEST_PATH, 0, out)
+}
+
+/// Visits every content-addressed package backing file path on `device`.
+///
+/// WHY this exists: the blob store's boot-time orphan sweep has to discover
+/// payload files that no journal record references -- files a power loss
+/// stranded between the backing-file write and the journal commit. Their
+/// digests are unknown, so no name lookup can find them; the inode table can,
+/// and this is the bounded, guarded way to read it.
+///
+/// WHY the mount is read-only: enumeration is a read. It must not republish
+/// the superblock or recover a transaction, the same rule every read path in
+/// this module follows. The deletions the sweep performs afterwards go through
+/// [`remove_data_file_with_device`], whose mount guards writes and recovers
+/// interrupted transactions like every other mutation.
+///
+/// WHY the scan is bounded: [`InterFs::for_each_path_with_prefix`] reads the
+/// inode table in one device command and visits at most `interfs::MAX_INODES`
+/// paths, allocating nothing. A disk full of orphans costs one table read plus
+/// one visit per entry -- boot work is bounded by the format, not by the
+/// damage.
+///
+/// `visit` returns `false` to stop the enumeration early. Device failures
+/// propagate: a scan that could not read the table has visited nothing, and
+/// the caller has to tell that apart from "the table holds no matches".
+///
+/// WHY a visitor must not mutate the medium: the visitor runs while the scan
+/// holds this filesystem open, and a platform glue layer that binds the
+/// device behind it (a driver lock, a mount table) would have the visitor's
+/// delete path re-enter that lock -- a non-reentrant lock, so the boot hangs.
+/// The blob store's sweep therefore collects the names during enumeration and
+/// deletes only after it returns; a caller of this helper must do the same.
+pub fn for_each_pkg_backing_file_with_device(
+    device: &mut dyn BlockDevice,
+    vault_base: Option<u32>,
+    visit: &mut dyn FnMut(&str) -> bool,
+) -> Result<(), FsBackendError> {
+    let region = filesystem_region_sectors(device.sector_count(), vault_base)?;
+    let mut fs = InterFs::mount_readonly_region(device, BLOCK_FS_BASE_LBA, region)?;
+    fs.for_each_path_with_prefix(PKG_BACKING_FILE_PREFIX, visit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::block::BlockDeviceError;
+    use alloc::string::ToString;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    /// An in-memory device big enough for the canonical layout: the region
+    /// policy leaves the boot area at the front and the journal tail at the
+    /// back, and 32 MiB clears both with room for a data extent.
+    struct VecDevice {
+        sectors: Vec<u8>,
+        total: u32,
+        writes: usize,
+    }
+
+    impl VecDevice {
+        fn blank(total: u32) -> Self {
+            Self { sectors: vec![0u8; total as usize * SECTOR_SIZE], total, writes: 0 }
+        }
+    }
+
+    impl BlockDevice for VecDevice {
+        fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+            if lba >= self.total { return Err(BlockDeviceError::LbaOutOfRange); }
+            let start = lba as usize * SECTOR_SIZE;
+            buf.copy_from_slice(&self.sectors[start..start + SECTOR_SIZE]);
+            Ok(())
+        }
+        fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+            if lba >= self.total { return Err(BlockDeviceError::LbaOutOfRange); }
+            let start = lba as usize * SECTOR_SIZE;
+            self.sectors[start..start + SECTOR_SIZE].copy_from_slice(buf);
+            self.writes += 1;
+            Ok(())
+        }
+        fn sector_count(&self) -> u32 { self.total }
+        fn model(&self) -> &str { "vec-mock" }
+    }
+
+    /// WHY the helper is proven at this layer and not only through the store:
+    /// the sweep's safety rests on the enumeration showing it *only* the
+    /// reserved namespace, and the namespace filter lives here. A foreign
+    /// `/data/` file, a near-miss name one byte short of the prefix, and the
+    /// artifact namespace must all stay invisible to the visitor.
+    #[test]
+    fn the_pkg_backing_scan_helper_visits_only_the_reserved_namespace() {
+        let mut dev = VecDevice::blank(65_536);
+        init_block_filesystem_with_device(&mut dev, None).expect("format a data device");
+        {
+            let mut fs = InterFs::mount_at(&mut dev, BLOCK_FS_BASE_LBA).expect("mount");
+            fs.create_file("/data/.pkg.0000000000000001", b"a").expect("create backing 1");
+            fs.create_file("/data/.pkg.0000000000000002", b"b").expect("create backing 2");
+            // Near miss: one byte short of the prefix (no trailing dot).
+            fs.create_file("/data/.pkg", b"near-miss").expect("create near-miss");
+            // Foreign namespaces the sweep must never be shown.
+            fs.create_file("/data/.vfs.a.snapshot", b"artifact").expect("create artifact");
+            fs.create_file("/data/notes.txt", b"other").expect("create other");
+        }
+
+        let mut seen = Vec::new();
+        for_each_pkg_backing_file_with_device(&mut dev, None, &mut |path| {
+            seen.push(path.to_string());
+            true
+        })
+        .expect("scan");
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                "/data/.pkg.0000000000000001".to_string(),
+                "/data/.pkg.0000000000000002".to_string(),
+            ],
+            "the helper must visit exactly the reserved namespace"
+        );
+    }
+
+    /// Enumeration is a read: the helper must not write a single sector.
+    /// The sweep's deletions go through the mutating remove path, not this one.
+    #[test]
+    fn the_pkg_backing_scan_helper_writes_nothing() {
+        let mut dev = VecDevice::blank(65_536);
+        init_block_filesystem_with_device(&mut dev, None).expect("format a data device");
+        {
+            let mut fs = InterFs::mount_at(&mut dev, BLOCK_FS_BASE_LBA).expect("mount");
+            fs.create_file("/data/.pkg.0000000000000003", b"c").expect("create");
+        }
+        let writes_before = dev.writes;
+        let mut visits = 0usize;
+        for_each_pkg_backing_file_with_device(&mut dev, None, &mut |_| {
+            visits += 1;
+            true
+        })
+        .expect("scan");
+        assert_eq!(visits, 1);
+        assert_eq!(dev.writes, writes_before, "a scan must not write a single sector");
+    }
 }
 

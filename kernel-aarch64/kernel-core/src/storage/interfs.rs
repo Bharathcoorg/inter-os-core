@@ -947,6 +947,66 @@ impl<'a, D: BlockDevice + ?Sized> InterFs<'a, D> {
         Ok(None)
     }
 
+    /// Visits the path of every used inode whose path starts with `prefix`.
+    ///
+    /// WHY a scan primitive exists: a lookup by name cannot find a file whose
+    /// name nobody remembers, and the blob store's boot-time orphan sweep is
+    /// exactly that case -- a content-addressed payload file a power loss
+    /// stranded on the medium with no journal record referencing it. The inode
+    /// table is the only place that enumerates everything the filesystem
+    /// holds, so the sweep enumerates it here, once, bounded.
+    ///
+    /// WHY the bound is structural and not a parameter: the table holds exactly
+    /// `MAX_INODES` records and the scan reads the whole table in one device
+    /// command (the `find_inode` idiom), so this visits at most `MAX_INODES`
+    /// paths, allocates nothing, and cannot run longer than the table itself.
+    /// A boot-time janitor must be bounded by construction, not by caller
+    /// discipline: a disk full of orphans costs one table read plus one visit
+    /// per entry, never more.
+    ///
+    /// WHY an undecodable inode is skipped rather than fatal: this primitive
+    /// serves a best-effort sweep in which one unreadable record must not stop
+    /// the rest of the scan or brick the boot. `check_integrity` remains the
+    /// tool that reports corruption, and a caller that needs an all-or-nothing
+    /// view uses that instead.
+    ///
+    /// `visit` returns `false` to stop the enumeration early; the scan then
+    /// ends and `Ok(())` is returned. Device read failures propagate, because
+    /// a scan that could not read the table has visited nothing and the caller
+    /// has to be able to tell that apart from "the table holds no matches".
+    pub fn for_each_path_with_prefix(
+        &mut self,
+        prefix: &str,
+        visit: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), FsBackendError> {
+        Self::validate_path(prefix)?;
+        let start = self.superblock.layout.inode_lba;
+        let mut table = [0u8; (INODE_SECTORS as usize) * SECTOR_SIZE];
+        self.device.read(self.base_lba + start, &mut table)?;
+        for index in 0..MAX_INODES {
+            let offset = index as usize * INODE_SIZE;
+            let mut raw = [0u8; INODE_SIZE];
+            raw.copy_from_slice(&table[offset..offset + INODE_SIZE]);
+            let inode = match DiskInode::decode(&raw) {
+                Ok(inode) => inode,
+                // A record this build cannot decode says nothing trustworthy
+                // about its path: skip it and keep the scan bounded and alive.
+                Err(_) => continue,
+            };
+            if !inode.used {
+                continue;
+            }
+            let path = match inode.path() {
+                Ok(path) if path.starts_with(prefix) => path,
+                _ => continue,
+            };
+            if !visit(path) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// The first free inode index, or `TooManyFiles` when the table is full.
     fn alloc_inode_index(&mut self) -> Result<u32, FsBackendError> {
         let start = self.superblock.layout.inode_lba;
@@ -1566,6 +1626,8 @@ mod tests {
     use super::*;
     use crate::storage::filesystem::{init_block_filesystem_with_layout, FilesystemLayout};
     use alloc::collections::BTreeMap;
+    use alloc::string::ToString;
+    use alloc::vec;
     use alloc::vec::Vec;
 
     /// A device that only stores the sectors that were written.
@@ -2026,5 +2088,130 @@ mod tests {
             let _fs = InterFs::mount_readonly_region(&mut dev, 0, HALF_GB_SECTORS).expect("second mount");
         }
         assert_eq!(dev.writes, writes_after_recovery, "a settled region needs no recovery write");
+    }
+
+    /// The enumeration primitive the blob store's boot orphan sweep rides on.
+    ///
+    /// WHAT IT PROVES: a prefixed scan visits exactly the used inodes whose
+    /// path carries the prefix, and nothing else -- not a foreign namespace,
+    /// not a near-miss name that stops one byte short of the prefix, and not
+    /// a free inode. WHAT IT MUST NEVER DO: visit a path outside the prefix,
+    /// because the sweep deletes on the strength of what this reports.
+    #[test]
+    fn a_prefixed_scan_visits_exactly_the_matching_used_inodes() {
+        let mut dev = SparseDevice::new(HALF_GB_SECTORS);
+        InterFs::format_at(&mut dev, 0).expect("format");
+        {
+            let mut fs = InterFs::mount_at(&mut dev, 0).expect("mount");
+            fs.create_file("/data/.pkg.0000000000000001", b"a").expect("create backing 1");
+            fs.create_file("/data/.pkg.0000000000000002", b"b").expect("create backing 2");
+            // A near miss: one byte short of the prefix. The real prefix is
+            // "/data/.pkg." (with the trailing dot); this name must not match.
+            fs.create_file("/data/.pkg", b"near-miss").expect("create near-miss");
+            // Foreign namespaces the sweep must never be shown, let alone delete.
+            fs.create_file("/data/.vfs.a.snapshot", b"artifact").expect("create artifact");
+            fs.create_file("/data/notes.txt", b"other").expect("create other");
+            fs.create_file("/models/x", b"model").expect("create model");
+        }
+
+        let mut seen = Vec::new();
+        {
+            // WHY a read-only mount: enumeration is a read, and the sweep's
+            // deletions go through the mutating mount path, not this one.
+            let mut fs = InterFs::mount_readonly_region(&mut dev, 0, HALF_GB_SECTORS).expect("read-only mount");
+            fs.for_each_path_with_prefix("/data/.pkg.", &mut |path| {
+                seen.push(path.to_string());
+                true
+            })
+            .expect("scan");
+        }
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec!["/data/.pkg.0000000000000001".to_string(), "/data/.pkg.0000000000000002".to_string()],
+            "the scan must visit exactly the prefixed used inodes"
+        );
+    }
+
+    /// The scan is bounded by the table and stops when the visitor stops: a
+    /// boot-time janitor cannot be made to run longer than the inode table,
+    /// and an early stop must end the enumeration rather than being ignored.
+    #[test]
+    fn a_prefixed_scan_stops_when_the_visitor_stops() {
+        let mut dev = SparseDevice::new(HALF_GB_SECTORS);
+        InterFs::format_at(&mut dev, 0).expect("format");
+        {
+            let mut fs = InterFs::mount_at(&mut dev, 0).expect("mount");
+            for i in 0..5u64 {
+                let name = alloc::format!("/data/.pkg.{:016x}", i);
+                fs.create_file(&name, b"x").expect("create");
+            }
+        }
+        let mut visits = 0usize;
+        {
+            let mut fs = InterFs::mount_readonly_region(&mut dev, 0, HALF_GB_SECTORS).expect("read-only mount");
+            fs.for_each_path_with_prefix("/data/.pkg.", &mut |_| {
+                visits += 1;
+                visits < 2
+            })
+            .expect("scan");
+        }
+        assert_eq!(visits, 2, "a false from the visitor must end the enumeration");
+    }
+
+    /// The fail-open half of the janitor's contract: one undecodable inode
+    /// record must not stop the scan, because the sweep runs at boot and a
+    /// single corrupt table slot cannot be allowed to strand every later
+    /// orphan forever. `check_integrity` stays the corruption reporter.
+    #[test]
+    fn a_prefixed_scan_skips_an_undecodable_inode_and_keeps_going() {
+        let mut dev = SparseDevice::new(HALF_GB_SECTORS);
+        InterFs::format_at(&mut dev, 0).expect("format");
+        let layout = FsLayout::for_region(HALF_GB_SECTORS).expect("layout");
+        {
+            let mut fs = InterFs::mount_at(&mut dev, 0).expect("mount");
+            // First create lands in inode 0, the second in inode 1.
+            fs.create_file("/data/.pkg.0000000000000001", b"a").expect("create first");
+            fs.create_file("/data/.pkg.0000000000000002", b"b").expect("create second");
+        }
+        // Corrupt inode 0's path-length byte past the decodable bound: the
+        // record now fails `DiskInode::decode`, exactly like a torn write.
+        let mut sector = [0u8; SECTOR_SIZE];
+        dev.read_sector(layout.inode_lba, &mut sector).expect("read inode table");
+        sector[17] = 200; // > MAX_PATH (46): decode must refuse this record.
+        dev.write_sector(layout.inode_lba, &sector).expect("corrupt inode 0");
+
+        let mut seen = Vec::new();
+        {
+            let mut fs = InterFs::mount_readonly_region(&mut dev, 0, HALF_GB_SECTORS).expect("read-only mount");
+            fs.for_each_path_with_prefix("/data/.pkg.", &mut |path| {
+                seen.push(path.to_string());
+                true
+            })
+            .expect("the scan must survive the corrupt record");
+        }
+        assert_eq!(
+            seen,
+            vec!["/data/.pkg.0000000000000002".to_string()],
+            "the undecodable inode is skipped and the scan still reaches the rest of the table"
+        );
+    }
+
+    /// A freshly formatted table holds no matches: the scan is a bounded
+    /// no-op, which is the shape every first boot sees.
+    #[test]
+    fn a_prefixed_scan_of_an_empty_table_visits_nothing() {
+        let mut dev = SparseDevice::new(HALF_GB_SECTORS);
+        InterFs::format_at(&mut dev, 0).expect("format");
+        let mut visits = 0usize;
+        {
+            let mut fs = InterFs::mount_readonly_region(&mut dev, 0, HALF_GB_SECTORS).expect("read-only mount");
+            fs.for_each_path_with_prefix("/data/.pkg.", &mut |_| {
+                visits += 1;
+                true
+            })
+            .expect("scan");
+        }
+        assert_eq!(visits, 0);
     }
 }
