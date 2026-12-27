@@ -92,6 +92,29 @@ impl ServiceState {
 pub const HEARTBEAT_TIMEOUT_TICKS: u64 = 2_000_000_000;
 pub const MAX_RESTART_ATTEMPTS: u32 = 5;
 
+/// How long after spawn an exit still counts as "rapid".
+///
+/// WHY a window and not "any exit": a service that runs healthily for a long
+/// time and then crashes once must be recovered immediately, exactly as
+/// before. Only an exit that lands within this short window of its own spawn
+/// is evidence of a spawn-then-die loop (the arch `netd` shape: the socket
+/// ABI answers -ENOSYS with no NIC attached and the service exits at once).
+/// Derived from the heartbeat timeout so both arches keep the same wall-clock
+/// meaning (~2s) without restating their timer frequency here.
+pub const RAPID_EXIT_WINDOW_TICKS: u64 = HEARTBEAT_TIMEOUT_TICKS / 16;
+
+/// The restart throttle for the `consecutive`-th consecutive rapid
+/// post-spawn exit: the same exponential formula the spawn-failure branch of
+/// `recover_failed` already uses (`1 << n`, capped at 2^6, scaled by one
+/// tenth of the heartbeat timeout), so a crash loop backs off on one curve
+/// instead of two.
+pub const fn rapid_exit_backoff_ticks(consecutive: u32) -> u64 {
+    // WHY an if and not `min`: `Ord::min` is not const-callable on this
+    // toolchain, and the cap must hold in const context for the gates below.
+    let n = if consecutive > 6 { 6 } else { consecutive };
+    (1u64 << n) * (HEARTBEAT_TIMEOUT_TICKS / 10)
+}
+
 struct ServiceEntry {
     id: ServiceId,
     name: &'static str,
@@ -100,6 +123,29 @@ struct ServiceEntry {
     critical: u8,
     generation: AtomicU32,
     last_heartbeat: AtomicU64,
+    /// Hardware ticks at which the CURRENT incarnation was spawned. Unlike
+    /// `last_heartbeat` this is never refreshed by liveness, so `recover_failed`
+    /// can tell an exit that happened moments after spawn (a crash loop) from
+    /// one that happened after a healthy run.
+    last_start_ticks: AtomicU64,
+    /// Consecutive exits observed within [`RAPID_EXIT_WINDOW_TICKS`] of their
+    /// own spawn. Drives the restart throttle in `recover_failed`; cleared
+    /// when the incarnation proves healthy (a heartbeat after the rapid
+    /// window) or when a new manual start resets the accounting. Deliberately
+    /// NOT reset by `start_internal`: a crash loop keeps spawning
+    /// successfully, and resetting there would defeat the throttle.
+    rapid_exits: AtomicU32,
+    /// The incarnation generation whose death `recover_failed` has already
+    /// classified. Every death is evaluated exactly once, at its true age:
+    /// without this guard a death blocked by the backoff window would be
+    /// re-observed after the window with an age inflated by the whole wait,
+    /// misread as "died after a healthy run", and reset the loop count.
+    rapid_counted_gen: AtomicU32,
+    /// The backoff deadline whose "in backoff window" refusal was last
+    /// printed. PID 1 polls recovery ten times a second, so an unthrottled
+    /// log line per refusal would put ten lines a second on the console for
+    /// the whole window; one line per deadline keeps the record readable.
+    backoff_noticed: AtomicU64,
     failures: AtomicU32,
     pid: AtomicU32,
     restart_count: AtomicU32,
@@ -116,6 +162,10 @@ static SERVICES: [ServiceEntry; 12] = [
         critical: 1,
         generation: AtomicU32::new(0),
         last_heartbeat: AtomicU64::new(0),
+        last_start_ticks: AtomicU64::new(0),
+        rapid_exits: AtomicU32::new(0),
+        rapid_counted_gen: AtomicU32::new(0),
+        backoff_noticed: AtomicU64::new(0),
         failures: AtomicU32::new(0),
         pid: AtomicU32::new(0),
         restart_count: AtomicU32::new(0),
@@ -129,6 +179,10 @@ static SERVICES: [ServiceEntry; 12] = [
         critical: 1,
         generation: AtomicU32::new(0),
         last_heartbeat: AtomicU64::new(0),
+        last_start_ticks: AtomicU64::new(0),
+        rapid_exits: AtomicU32::new(0),
+        rapid_counted_gen: AtomicU32::new(0),
+        backoff_noticed: AtomicU64::new(0),
         failures: AtomicU32::new(0),
         pid: AtomicU32::new(0),
         restart_count: AtomicU32::new(0),
@@ -142,6 +196,10 @@ static SERVICES: [ServiceEntry; 12] = [
         critical: 1,
         generation: AtomicU32::new(0),
         last_heartbeat: AtomicU64::new(0),
+        last_start_ticks: AtomicU64::new(0),
+        rapid_exits: AtomicU32::new(0),
+        rapid_counted_gen: AtomicU32::new(0),
+        backoff_noticed: AtomicU64::new(0),
         failures: AtomicU32::new(0),
         pid: AtomicU32::new(0),
         restart_count: AtomicU32::new(0),
@@ -155,6 +213,10 @@ static SERVICES: [ServiceEntry; 12] = [
         critical: 0,
         generation: AtomicU32::new(0),
         last_heartbeat: AtomicU64::new(0),
+        last_start_ticks: AtomicU64::new(0),
+        rapid_exits: AtomicU32::new(0),
+        rapid_counted_gen: AtomicU32::new(0),
+        backoff_noticed: AtomicU64::new(0),
         failures: AtomicU32::new(0),
         pid: AtomicU32::new(0),
         restart_count: AtomicU32::new(0),
@@ -168,6 +230,10 @@ static SERVICES: [ServiceEntry; 12] = [
         critical: 1,
         generation: AtomicU32::new(0),
         last_heartbeat: AtomicU64::new(0),
+        last_start_ticks: AtomicU64::new(0),
+        rapid_exits: AtomicU32::new(0),
+        rapid_counted_gen: AtomicU32::new(0),
+        backoff_noticed: AtomicU64::new(0),
         failures: AtomicU32::new(0),
         pid: AtomicU32::new(0),
         restart_count: AtomicU32::new(0),
@@ -181,6 +247,10 @@ static SERVICES: [ServiceEntry; 12] = [
         critical: 0,
         generation: AtomicU32::new(0),
         last_heartbeat: AtomicU64::new(0),
+        last_start_ticks: AtomicU64::new(0),
+        rapid_exits: AtomicU32::new(0),
+        rapid_counted_gen: AtomicU32::new(0),
+        backoff_noticed: AtomicU64::new(0),
         failures: AtomicU32::new(0),
         pid: AtomicU32::new(0),
         restart_count: AtomicU32::new(0),
@@ -194,6 +264,10 @@ static SERVICES: [ServiceEntry; 12] = [
         critical: 0,
         generation: AtomicU32::new(0),
         last_heartbeat: AtomicU64::new(0),
+        last_start_ticks: AtomicU64::new(0),
+        rapid_exits: AtomicU32::new(0),
+        rapid_counted_gen: AtomicU32::new(0),
+        backoff_noticed: AtomicU64::new(0),
         failures: AtomicU32::new(0),
         pid: AtomicU32::new(0),
         restart_count: AtomicU32::new(0),
@@ -207,6 +281,10 @@ static SERVICES: [ServiceEntry; 12] = [
         critical: 0,
         generation: AtomicU32::new(0),
         last_heartbeat: AtomicU64::new(0),
+        last_start_ticks: AtomicU64::new(0),
+        rapid_exits: AtomicU32::new(0),
+        rapid_counted_gen: AtomicU32::new(0),
+        backoff_noticed: AtomicU64::new(0),
         failures: AtomicU32::new(0),
         pid: AtomicU32::new(0),
         restart_count: AtomicU32::new(0),
@@ -220,6 +298,10 @@ static SERVICES: [ServiceEntry; 12] = [
         critical: 1,
         generation: AtomicU32::new(0),
         last_heartbeat: AtomicU64::new(0),
+        last_start_ticks: AtomicU64::new(0),
+        rapid_exits: AtomicU32::new(0),
+        rapid_counted_gen: AtomicU32::new(0),
+        backoff_noticed: AtomicU64::new(0),
         failures: AtomicU32::new(0),
         pid: AtomicU32::new(0),
         restart_count: AtomicU32::new(0),
@@ -233,6 +315,10 @@ static SERVICES: [ServiceEntry; 12] = [
         critical: 1,
         generation: AtomicU32::new(0),
         last_heartbeat: AtomicU64::new(0),
+        last_start_ticks: AtomicU64::new(0),
+        rapid_exits: AtomicU32::new(0),
+        rapid_counted_gen: AtomicU32::new(0),
+        backoff_noticed: AtomicU64::new(0),
         failures: AtomicU32::new(0),
         pid: AtomicU32::new(0),
         restart_count: AtomicU32::new(0),
@@ -246,6 +332,10 @@ static SERVICES: [ServiceEntry; 12] = [
         critical: 0,
         generation: AtomicU32::new(0),
         last_heartbeat: AtomicU64::new(0),
+        last_start_ticks: AtomicU64::new(0),
+        rapid_exits: AtomicU32::new(0),
+        rapid_counted_gen: AtomicU32::new(0),
+        backoff_noticed: AtomicU64::new(0),
         failures: AtomicU32::new(0),
         pid: AtomicU32::new(0),
         restart_count: AtomicU32::new(0),
@@ -259,6 +349,10 @@ static SERVICES: [ServiceEntry; 12] = [
         critical: 0,
         generation: AtomicU32::new(0),
         last_heartbeat: AtomicU64::new(0),
+        last_start_ticks: AtomicU64::new(0),
+        rapid_exits: AtomicU32::new(0),
+        rapid_counted_gen: AtomicU32::new(0),
+        backoff_noticed: AtomicU64::new(0),
         failures: AtomicU32::new(0),
         pid: AtomicU32::new(0),
         restart_count: AtomicU32::new(0),
@@ -388,7 +482,23 @@ pub static SERVICE_LIFECYCLE_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 pub fn start(id: u8) -> Result<u32, ()> {
     let _lock = SERVICE_LIFECYCLE_LOCK.lock();
-    start_internal(id)
+    let result = start_internal(id);
+    // WHY a manual start resets the throttle state: an explicit start is a
+    // fresh operator/supervisor intent, not another iteration of an automatic
+    // recovery loop. Clearing `rapid_exits` and any pending backoff deadline
+    // here means a manually restarted service is judged on its own record;
+    // the automatic path (`recover_failed` -> `start_internal`) never passes
+    // through this reset, so the crash-loop throttle keeps its count.
+    if result.is_ok() {
+        for svc in &SERVICES {
+            if svc.id as u8 == id {
+                svc.rapid_exits.store(0, Ordering::Relaxed);
+                svc.backoff_ticks.store(0, Ordering::Release);
+                break;
+            }
+        }
+    }
+    result
 }
 
 /// Builds the fixed capability table for a service start.
@@ -703,6 +813,14 @@ fn start_internal(id: u8) -> Result<u32, ()> {
             svc.pid.store(tid, Ordering::Release);
             svc.generation.store(next_gen, Ordering::Release);
             svc.last_heartbeat.store(ticks, Ordering::Release);
+            // WHY the spawn instant is recorded separately: `last_heartbeat`
+            // moves with liveness, so it cannot answer "how long did this
+            // incarnation live". `recover_failed` needs exactly that to tell
+            // a crash loop from a healthy run that ended badly. `rapid_exits`
+            // is NOT cleared here on purpose — a spawn-then-die loop keeps
+            // passing through this line, and clearing it would reset the
+            // throttle every iteration.
+            svc.last_start_ticks.store(ticks, Ordering::Release);
             svc.state
                 .store(ServiceState::Running as u8, Ordering::Release);
             svc.failures.store(0, Ordering::Relaxed);
@@ -792,6 +910,19 @@ fn record_heartbeat_on_entry(svc: &ServiceEntry, ticks: u64) -> Result<(), ()> {
         return Err(());
     }
     svc.last_heartbeat.store(ticks, Ordering::Release);
+    // WHY the healthy-run reset lives here: a heartbeat arriving more than
+    // RAPID_EXIT_WINDOW_TICKS after this incarnation's spawn is proof the
+    // service is no longer in a spawn-then-die loop, so the consecutive
+    // rapid-exit count is cleared and the next crash is judged on its own
+    // record instead of inheriting an old loop's throttle. This is the
+    // existing "healthy run" moment in the code — the only liveness signal
+    // the supervisor receives.
+    if svc.rapid_exits.load(Ordering::Relaxed) != 0
+        && ticks.saturating_sub(svc.last_start_ticks.load(Ordering::Acquire))
+            > RAPID_EXIT_WINDOW_TICKS
+    {
+        svc.rapid_exits.store(0, Ordering::Relaxed);
+    }
     if cur_state == ServiceState::Degraded as u8 {
         svc.state
             .store(ServiceState::Running as u8, Ordering::Release);
@@ -854,9 +985,83 @@ pub fn recover_failed(id: u8) -> Result<(), ()> {
             unsafe {
                 core::arch::asm!("mrs {0}, cntpct_el0", out(reg) ticks);
             }
+
+            // WHY this accounting exists and WHY it runs before the backoff
+            // window check: the spawn-failure branch below only arms
+            // `backoff_ticks` when `start_internal` itself fails. A service
+            // that spawns fine and then exits at once (the arch `netd`
+            // shape: no NetSocket exists on arch by design, so the socket
+            // call is refused and the service exits immediately) re-entered
+            // recovery with `backoff_ticks` still 0 and respawned as fast as
+            // PID 1 could poll — a spin, not a recovery. Here an exit within
+            // RAPID_EXIT_WINDOW_TICKS of its own spawn counts as one rapid
+            // exit; from the second consecutive rapid exit onward the
+            // restart is throttled on the same exponential curve the
+            // spawn-failure branch uses. The FIRST rapid exit is never
+            // delayed (a one-off transient keeps today's behaviour), and the
+            // throttle is a deadline, not a budget: recovery always resumes
+            // when the window passes, so no service — critical or not — is
+            // ever permanently stopped by it.
+            //
+            // WHY before the window check and guarded by the generation: a
+            // death blocked by an active window must still be classified at
+            // its true age, exactly once. Re-observing it after the window
+            // would read an age inflated by the whole wait as "died after a
+            // healthy run" and reset the loop count every cycle, pinning the
+            // throttle at its first step instead of escalating.
+            let gen = svc.generation.load(Ordering::Acquire);
+            if svc.rapid_counted_gen.load(Ordering::Relaxed) != gen {
+                svc.rapid_counted_gen.store(gen, Ordering::Relaxed);
+                let started = svc.last_start_ticks.load(Ordering::Acquire);
+                if started != 0 && ticks.saturating_sub(started) <= RAPID_EXIT_WINDOW_TICKS {
+                    let rapid = svc.rapid_exits.fetch_add(1, Ordering::Relaxed) + 1;
+                    if rapid >= 2 {
+                        let mut interval = rapid_exit_backoff_ticks(rapid);
+                        if svc.critical != 0 {
+                            // WHY criticals are floored: the existing policy
+                            // applies backoff to every service, but a
+                            // critical service's recovery must not stretch
+                            // onto the full exponential curve a non-critical
+                            // loop earns — the device needs it back sooner.
+                            // Flooring at the first step still stops the
+                            // 30-100/s spin (a retry every 2 x
+                            // HEARTBEAT_TIMEOUT_TICKS/10 ticks) while
+                            // bounding the delay.
+                            interval = interval.min(rapid_exit_backoff_ticks(1));
+                        }
+                        svc.backoff_ticks
+                            .store(ticks.saturating_add(interval), Ordering::Release);
+                        crate::kprintln!(
+                            "[SERVICE] Service '{}' exited {} ticks after spawn; consecutive rapid exits: {}; restart throttled for {} ticks",
+                            svc.name,
+                            ticks.saturating_sub(started),
+                            rapid,
+                            interval
+                        );
+                    }
+                } else if svc.rapid_exits.load(Ordering::Relaxed) != 0 {
+                    // A death after a healthy run is legitimate crash
+                    // recovery: clear the loop count so the restart below is
+                    // immediate and the next unrelated crash starts counting
+                    // from one again.
+                    svc.rapid_exits.store(0, Ordering::Relaxed);
+                }
+            }
+
             let bo = svc.backoff_ticks.load(Ordering::Acquire);
             if ticks < bo {
-                crate::kprintln!("[SERVICE] Service '{}' in backoff window", svc.name);
+                // WHY rate-limited: PID 1 retries recovery ten times a second,
+                // so one line per refusal is ten lines a second for the whole
+                // window. One line per distinct deadline states the throttle
+                // without drowning the boot record.
+                if svc.backoff_noticed.load(Ordering::Relaxed) != bo {
+                    svc.backoff_noticed.store(bo, Ordering::Relaxed);
+                    crate::kprintln!(
+                        "[SERVICE] Service '{}' in backoff window until tick {}",
+                        svc.name,
+                        bo
+                    );
+                }
                 return Err(());
             }
 
@@ -1335,6 +1540,41 @@ pub fn test_service_supervisor_lifecycle_hardening() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rapid_exit_backoff_matches_spawn_failure_formula_and_caps() {
+        // The throttle must ride the SAME curve the spawn-failure branch of
+        // `recover_failed` uses: (1 << n.min(6)) * (HEARTBEAT_TIMEOUT_TICKS / 10).
+        assert_eq!(
+            rapid_exit_backoff_ticks(1),
+            2 * (HEARTBEAT_TIMEOUT_TICKS / 10)
+        );
+        assert_eq!(
+            rapid_exit_backoff_ticks(2),
+            4 * (HEARTBEAT_TIMEOUT_TICKS / 10)
+        );
+        assert_eq!(
+            rapid_exit_backoff_ticks(6),
+            64 * (HEARTBEAT_TIMEOUT_TICKS / 10)
+        );
+        // The cap holds far beyond the ladder so a long-lived loop can never
+        // overflow the shift or outrun the deadline arithmetic.
+        assert_eq!(rapid_exit_backoff_ticks(64), rapid_exit_backoff_ticks(6));
+        assert_eq!(
+            rapid_exit_backoff_ticks(u32::MAX),
+            rapid_exit_backoff_ticks(6)
+        );
+    }
+
+    #[test]
+    fn rapid_exit_window_sits_below_one_backoff_step() {
+        // WHY gated: if the rapid window ever grew to at least one backoff
+        // step, an incarnation could survive the whole throttle and still be
+        // counted "rapid" on its first death, conflating a healthy run's
+        // crash with a spawn-then-die loop.
+        assert!(RAPID_EXIT_WINDOW_TICKS > 0);
+        assert!(RAPID_EXIT_WINDOW_TICKS < HEARTBEAT_TIMEOUT_TICKS / 10);
+    }
 
     #[test]
     fn test_lifecycle_token_private_invariants() {
