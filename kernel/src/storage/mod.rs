@@ -24,8 +24,7 @@ pub use encrypted::{seal, open, EncryptionError, ENCRYPTED_MAGIC, ENCRYPTED_VERS
 
 pub use persistent::{MAX_PERSISTENT_STORAGE_BYTES, MAX_PERSISTENT_STORAGE_SECTORS};
 pub use verified::{
-    AuthenticatedBlockReader, MerkleVerifier, ProtectedSystemImage, StorageError,
-    SystemImageGeometry, VerifiedBlock, MAX_MERKLE_PROOF_DEPTH, VERIFIED_BLOCK_SIZE,
+    MerkleVerifier, StorageError,
     provision_root_from_boot, provisioned_root, verify_protected_metadata,
     verify_protected_read, BootAttestation,
 };

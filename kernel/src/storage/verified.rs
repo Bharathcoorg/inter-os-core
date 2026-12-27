@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-//! Cryptographic Merkle Tree & Verified Storage Layer
+//! Verified Storage Layer & Boot Integrity Profile
 //!
-//! Enforces dm-verity inspired integrity verification on system partitions.
-//! Any block read from disk or rootfs must have its cryptographic SHA-256
-//! digest attested against expected Merkle root digests before it is trusted.
+//! WHAT this module enforces in production: every protected read of a
+//! read-only system object is checked against the provisioned system-
+//! inventory digest and its authenticated metadata manifest
+//! ([`verify_protected_read`]), and the object's bytes must re-hash to the
+//! digest the manifest attests -- a per-object SHA-256 digest comparison
+//! ([`MerkleVerifier::verify_block`]). There is NO system partition and NO
+//! block-level dm-verity: no partition is walked, no Merkle tree is stored
+//! or traversed at read time, and the VFS refuses block-backed read-only
+//! system inodes outright. The Merkle branch-proof block-reader types this
+//! module used to carry (an authenticated block reader, a system-image
+//! geometry and a protected system image reader) had no production consumer
+//! -- the provisioned-inventory gate superseded them, and their root
+//! encoding was never compared against the production digest -- and were
+//! removed; the SHA-256 comparator primitive is what production calls.
 //!
 //! WHY this module also owns the boot integrity profile: the kernel-created
 //! system inventory is a SOFTWARE-TRUSTED prototype boundary -- the anchor is
@@ -16,17 +27,10 @@
 //! policy, the activation and the refusal live together here.
 
 use crate::crypto::{Sha256, SHA256_DIGEST_LENGTH};
-use crate::drivers::SECTOR_SIZE;
 use crate::storage::block::BlockDevice;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use spin::Mutex;
-
-/// Verified block size in bytes (matches standard hardware sector size).
-pub const VERIFIED_BLOCK_SIZE: usize = SECTOR_SIZE;
-
-/// Maximum Merkle branch proof depth (supports partitions up to 2^16 = 65,536 blocks = 32 MiB).
-pub const MAX_MERKLE_PROOF_DEPTH: usize = 16;
 
 /// Verification and storage error states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,20 +43,27 @@ pub enum StorageError {
     UnauthenticatedRoot,
 }
 
-/// Cryptographically attested block descriptor.
-#[derive(Debug, Clone)]
-pub struct VerifiedBlock {
-    pub lba: u32,
-    pub expected_hash: [u8; SHA256_DIGEST_LENGTH],
-}
-
-/// In-kernel Merkle rootfs verifier.
+/// SHA-256 digest comparator anchored to a trusted root digest.
+///
+/// WHAT the production use is: [`MerkleVerifier::verify_block`] is the
+/// comparator the provisioned-inventory gate calls --
+/// [`verify_protected_read`] re-hashes every protected object's bytes and
+/// compares them to the manifest-attested digest -- and the kernel's boot
+/// self-test exercises the same comparator on a synthetic block. No fixed
+/// Merkle root is provisioned and no Merkle tree is walked at read time.
+///
+/// WHY the name still says "Merkle": the type predates the
+/// provisioned-inventory gate and keeps its historical name. The Merkle
+/// branch-proof machinery it used to carry (`combine_hashes`,
+/// `verify_branch_proof`, `verify_authenticated_read`) had no production
+/// consumer -- the block readers that called it were dead code superseded by
+/// the inventory gate -- and was removed.
 pub struct MerkleVerifier {
     root_digest: [u8; SHA256_DIGEST_LENGTH],
 }
 
 impl MerkleVerifier {
-    /// Creates a new verifier anchored by an authorized Merkle root hash.
+    /// Creates a new comparator anchored by a trusted root digest.
     pub const fn new(root_digest: [u8; SHA256_DIGEST_LENGTH]) -> Self {
         Self { root_digest }
     }
@@ -67,74 +78,9 @@ impl MerkleVerifier {
         }
     }
 
-    /// Returns the active Merkle root digest.
+    /// Returns the active anchor digest.
     pub fn root_digest(&self) -> &[u8; SHA256_DIGEST_LENGTH] {
         &self.root_digest
-    }
-
-    /// Computes parent hash of two child Merkle nodes: SHA256(left || right).
-    pub fn combine_hashes(
-        left: &[u8; SHA256_DIGEST_LENGTH],
-        right: &[u8; SHA256_DIGEST_LENGTH],
-    ) -> [u8; SHA256_DIGEST_LENGTH] {
-        let mut hasher = Sha256::new();
-        hasher.update(left);
-        hasher.update(right);
-        hasher.finalize()
-    }
-
-    /// Verifies a cryptographic Merkle branch proof from a leaf block to the anchor root digest.
-    pub fn verify_branch_proof(
-        &self,
-        leaf_data: &[u8],
-        leaf_index: usize,
-        audit_path: &[[u8; SHA256_DIGEST_LENGTH]],
-    ) -> Result<(), StorageError> {
-        if audit_path.len() > MAX_MERKLE_PROOF_DEPTH {
-            return Err(StorageError::BlockOutOfRange);
-        }
-        if leaf_index >> audit_path.len() != 0 {
-            return Err(StorageError::GeometryMismatch);
-        }
-        let mut current_hash = Sha256::digest(leaf_data);
-        let mut idx = leaf_index;
-        for sibling in audit_path {
-            if idx % 2 == 0 {
-                current_hash = Self::combine_hashes(&current_hash, sibling);
-            } else {
-                current_hash = Self::combine_hashes(sibling, &current_hash);
-            }
-            idx /= 2;
-        }
-        if current_hash == self.root_digest {
-            Ok(())
-        } else {
-            Err(StorageError::IntegrityViolation)
-        }
-    }
-
-    /// Validates an in-memory block read with bounds and proof verification.
-    pub fn verify_authenticated_read(
-        &self,
-        block_index: usize,
-        total_blocks: usize,
-        block_data: &[u8],
-        proof: &[[u8; SHA256_DIGEST_LENGTH]],
-    ) -> Result<(), StorageError> {
-        if block_index >= total_blocks {
-            return Err(StorageError::BlockOutOfRange);
-        }
-        let depth = SystemImageGeometry::compute_depth(total_blocks);
-        if depth > MAX_MERKLE_PROOF_DEPTH || proof.len() > MAX_MERKLE_PROOF_DEPTH {
-            return Err(StorageError::BlockOutOfRange);
-        }
-        if proof.len() != depth {
-            return Err(StorageError::GeometryMismatch);
-        }
-        if block_data.len() != VERIFIED_BLOCK_SIZE {
-            return Err(StorageError::IntegrityViolation);
-        }
-        self.verify_branch_proof(block_data, block_index, proof)
     }
 }
 
@@ -466,27 +412,34 @@ fn resolve_boot_policy_with_nomination(signed_nomination: Option<BootPolicy>) ->
 // the build-default downgrade rule in [`select_boot_policy`]) and attests
 // the system inventory digest the device arms.
 //
-// WHAT is deliberately NOT here: a cross-boot generation floor. Refusing a
-// replayed record requires the highest generation ever accepted to survive
-// somewhere a metadata rollback cannot reach, and on x86 every journal
-// record kind is claimed -- kinds 1..=8 and 13 by production subsystems,
-// kind 9 by the update publisher trust store, kind 10 by settings, kind 11
-// by the post-quantum trust roots, and kind 12 by the verified-boot VERSION
-// floor (a different fact: docs/CRYPTOGRAPHY_ARCHITECTURE.md 5.4 keeps one
-// kind per fact because two records that share a kind hide one another) --
-// while `JOURNAL_MAX_KIND = 13` and `EXTENSION_SLOT_COUNT = 10` are pinned
-// by tests/test_storage_contract.py, so no collision-free kind can be added
-// without a journal-geometry change. The generation is therefore parsed,
-// validated and reported, but NO cross-boot generation check is performed
-// and no replay protection is claimed anywhere in this build. The intended
-// floor semantics are pinned in the shared core
-// (`compare_boot_generation` / `ratcheted_boot_generation`) for the follow-up
-// that lands the anchor.
+// THE cross-boot generation floor IS anchored here, on journal kind 12.
+// Refusing a replayed record requires the highest generation ever accepted
+// to survive somewhere a metadata rollback cannot reach; the journal is that
+// place, and kind 12 is its home. WHY kind 12 and not a new kind: every
+// journal kind is already claimed in the geometry (kinds 1..=13 own all 26
+// slots), `JOURNAL_MAX_KIND = 13` and `EXTENSION_SLOT_COUNT = 10` are pinned
+// by tests/test_storage_contract.py, and growing the geometry would move the
+// storage vault (its base is derived from `TOTAL_SLOT_COUNT`), orphaning
+// every sealed envelope -- a data-loss migration, not a fix. Kind 12's only
+// other claimant is the `kernel/src/update.rs` `VerifiedBootPolicy` reference
+// seam, which is entirely `#[cfg(test)]`-gated and has NO production
+// enforcement (docs/CRYPTOGRAPHY_ARCHITECTURE.md 5.4 and the update-record
+// row of its section 6 table both say so), so kind 12 carries no production
+// record today and this floor is its only production writer. The two facts
+// cannot clobber each other in a production build, and the IOBG record format
+// (shared core) plus the fail-closed decoder below are the head-on guard
+// against the kind-9 disaster: a future second writer on the kind produces a
+// LOUD refusal here, never a silently lost floor. The floor is anchored and
+// enforced by [`check_boot_generation_floor`] / [`ratchet_boot_generation_floor`]
+// on the boot path; the semantics are the shared core's
+// `compare_boot_generation` / `ratcheted_boot_generation`.
 //
 // WHAT is deliberately NOT claimed: hardware trust of any kind. The anchor
 // is the kernel image plus the owner-installed update trust roots -- the
 // same software-trusted prototype boundary every other line in this module
-// states. Nothing here is hardware secure boot or measured boot.
+// states. The generation floor is a keyed-MAC journal record, so it is
+// software-trusted replay refusal against rollback and tampering of the
+// metadata pair; nothing here is hardware secure boot or measured boot.
 
 use interos_kernel_core::storage::verified::{BootMetadata, BootMetadataPolicyToken};
 use interos_pqc::{ProtectionLevel, SignatureEnvelope};
@@ -846,6 +799,275 @@ pub fn verify_signed_boot_metadata_bytes(record: &[u8], envelope: &[u8]) -> Boot
     }
 }
 
+// ---------------------------------------------------------------------------
+// The cross-boot generation floor (anchored on journal kind 12)
+// ---------------------------------------------------------------------------
+//
+// WHY this section exists: the signed metadata pair carries a generation, but
+// verifying the signatures says nothing about whether the record is CURRENT. A
+// replayed older record -- one the device already accepted and moved past --
+// verifies exactly as well as a fresh one. The floor is the highest generation
+// ever accepted, anchored as a journal record so a metadata rollback cannot
+// reach it, and the boot path refuses any record below it. The semantics are
+// the shared core's: refuse iff `generation < floor`, accept equal (the floor
+// only advances when the owner re-signs, so refusing an equal generation would
+// refuse the second boot of identical legitimate metadata), accept greater, and
+// ratchet upward only.
+//
+// WHY the floor is software-trusted: it is a keyed-MAC journal record, the same
+// integrity mechanism every other journalled fact rides. It resists rollback
+// and tampering of the metadata pair and corruption of the journal; it is not
+// hardware-backed state and cannot protect against an attacker who can rewrite
+// the entire disk (which includes the journal). Nothing here is hardware secure
+// boot. See the section comment above for the kind-12 choice and the kind-9
+// guard.
+
+use interos_kernel_core::storage::verified::{
+    compare_boot_generation, decode_boot_generation_floor, encode_boot_generation_floor,
+    ratcheted_boot_generation, BootGenerationVerdict,
+};
+
+/// The journal kind owning the anchored cross-boot generation floor.
+///
+/// WHY kind 12: see the section comment above. The only other claimant is the
+/// `#[cfg(test)]`-gated `VerifiedBootPolicy` reference seam in
+/// `kernel/src/update.rs`, which has no production enforcement, so this floor
+/// is kind 12's only production writer.
+pub const BOOT_GENERATION_FLOOR_JOURNAL_KIND: u8 = 12;
+
+/// The read window for a floor record.
+///
+/// WHY 64 bytes: the IOBG floor record is a fixed 14 bytes, and the bare `u64`
+/// the update.rs reference seam writes is 8. A window of 64 holds every record
+/// this kind can legitimately carry with room, and a record past it is not a
+/// floor record -- reported as unreadable rather than truncated.
+const BOOT_FLOOR_READ_WINDOW: usize = 64;
+
+/// Why the anchored floor could not be read into a verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootFloorReadFailure {
+    /// The journal holds a record on the floor's kind that is not a floor
+    /// record: wrong magic, wrong version, wrong length, or trailing bytes.
+    /// This is the kind-9 guard -- a different fact's bytes are refused, never
+    /// misread as the floor.
+    NotAFloorRecord,
+    /// The journal reported a published-but-unreadable record on the floor's
+    /// kind (a torn header or an unusable length). This is committed state that
+    /// failed to read; it is NEVER folded into "no floor", which would reset
+    /// the floor and reopen exactly the replay this exists to prevent.
+    Corrupt,
+    /// The device reported an I/O fault on the floor read.
+    Io,
+    /// No journal device is bound. Unreachable on a real boot -- the metadata
+    /// load already read through the same device -- so this fails closed.
+    Unavailable,
+}
+
+impl BootFloorReadFailure {
+    /// A stable description for the console.
+    pub fn describe(self) -> &'static str {
+        match self {
+            BootFloorReadFailure::NotAFloorRecord => {
+                "the record on the floor's journal kind is not a boot-generation floor record"
+            }
+            BootFloorReadFailure::Corrupt => {
+                "the anchored boot-generation floor record is present but could not be read"
+            }
+            BootFloorReadFailure::Io => "the device reported an I/O fault reading the floor",
+            BootFloorReadFailure::Unavailable => {
+                "no journal device is bound to read the floor (unreachable on a real boot)"
+            }
+        }
+    }
+}
+
+/// The cross-boot generation-floor verdict for one verified signed record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootGenerationFloorCheck {
+    /// The generation is accepted. `floor` is `None` when no floor is anchored
+    /// yet (this generation becomes the floor) and `Some(f)` when the generation
+    /// is at or above the anchored floor `f`.
+    Accepted { floor: Option<u64> },
+    /// The generation is below the anchored floor: a replay of metadata the
+    /// device has already moved past. The boot refuses it.
+    RefusedReplay { floor: u64 },
+    /// The anchored floor could not be read or is not a floor record. Fail
+    /// closed: the boot cannot verify this is not a replay, so it refuses
+    /// rather than accepting on an unverifiable floor.
+    FloorUnreadable(BootFloorReadFailure),
+}
+
+/// Why the floor ratchet could not commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootFloorRatchetFailure {
+    /// The floor could not be read into the value to ratchet from.
+    Read(BootFloorReadFailure),
+    /// The floor could not be committed to the journal.
+    Write,
+}
+
+impl BootFloorRatchetFailure {
+    /// A stable description for the console.
+    pub fn describe(self) -> &'static str {
+        match self {
+            BootFloorRatchetFailure::Read(f) => f.describe(),
+            BootFloorRatchetFailure::Write => {
+                "the advanced floor could not be committed to the journal"
+            }
+        }
+    }
+}
+
+/// What the upward-only floor ratchet did after a generation was accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootGenerationFloorRatchet {
+    /// The floor advanced and the new floor was committed.
+    Advanced { from: Option<u64>, to: u64 },
+    /// The generation is at or below the anchored floor; nothing advanced and
+    /// nothing was written (the floor only moves upward).
+    Unchanged { floor: u64 },
+    /// The floor could not be read or committed. The boot has already verified
+    /// and bound this generation, so it continues, but the floor did not
+    /// advance: a replayed older generation would be re-accepted until a later
+    /// ratchet succeeds. Reported, never silent, and never a refusal -- a
+    /// persistence hiccup must not brick a verified boot.
+    Degraded(BootFloorRatchetFailure),
+}
+
+/// The cross-boot generation-floor verdict for a verified signed record, read
+/// from the anchored journal floor on the boot device.
+///
+/// WHY this is separate from [`verify_signed_boot_metadata_bytes`]: that
+/// function is a pure byte verifier with no journal, and it verifies the
+/// signatures. Freshness is a separate, boot-path concern that needs the
+/// durable floor. Keeping them apart means the pure verifier stays testable
+/// over arbitrary bytes and the floor check stays testable over a mock journal.
+pub fn check_boot_generation_floor(generation: u64) -> BootGenerationFloorCheck {
+    let mut guard = crate::drivers::ATA_PRIMARY.lock();
+    match guard.as_mut() {
+        None => BootGenerationFloorCheck::FloorUnreadable(BootFloorReadFailure::Unavailable),
+        Some(device) => check_boot_generation_floor_on(device, generation),
+    }
+}
+
+/// The floor-check body over an explicit device.
+///
+/// WHY this exists beside the production entry point: the production entry
+/// point is bound to `ATA_PRIMARY`, which a host test cannot provide. This runs
+/// the SAME read-and-compare over a caller-supplied device, so the accept /
+/// refuse / fail-closed decisions are exercised over a mock journal exactly as
+/// production exercises them over the boot device.
+pub(crate) fn check_boot_generation_floor_on(
+    device: &mut impl BlockDevice,
+    generation: u64,
+) -> BootGenerationFloorCheck {
+    let mut buf = [0u8; BOOT_FLOOR_READ_WINDOW];
+    let stored = match crate::storage::persistent::load_latest_kind_with_device(
+        device,
+        &mut buf,
+        BOOT_GENERATION_FLOOR_JOURNAL_KIND,
+    ) {
+        Ok(None) => Ok(None),
+        Ok(Some((_, len))) => decode_boot_generation_floor(&buf[..len])
+            .map(Some)
+            .map_err(|_| BootFloorReadFailure::NotAFloorRecord),
+        Err(crate::storage::persistent::PersistentError::Corrupt) => {
+            Err(BootFloorReadFailure::Corrupt)
+        }
+        Err(crate::storage::persistent::PersistentError::Io) => Err(BootFloorReadFailure::Io),
+        // A record past the read window is not a 14-byte floor record.
+        Err(crate::storage::persistent::PersistentError::TooLarge) => {
+            Err(BootFloorReadFailure::NotAFloorRecord)
+        }
+        // Unreachable on a real boot (the device is bound); fail closed.
+        Err(_) => Err(BootFloorReadFailure::Unavailable),
+    };
+    match stored {
+        Ok(floor) => floor_verdict(floor, generation),
+        Err(failure) => BootGenerationFloorCheck::FloorUnreadable(failure),
+    }
+}
+
+/// Applies the shared-core comparison to a stored floor and an incoming
+/// generation.
+fn floor_verdict(floor: Option<u64>, generation: u64) -> BootGenerationFloorCheck {
+    match compare_boot_generation(floor, generation) {
+        BootGenerationVerdict::AcceptInitial => BootGenerationFloorCheck::Accepted { floor: None },
+        BootGenerationVerdict::Accept => BootGenerationFloorCheck::Accepted { floor },
+        BootGenerationVerdict::RefuseReplay => BootGenerationFloorCheck::RefusedReplay {
+            // `RefuseReplay` is only returned when a floor is stored, so this
+            // is `Some`; the fallback keeps the match total without a panic in
+            // the boot path.
+            floor: floor.unwrap_or(0),
+        },
+    }
+}
+
+/// Ratchets the anchored floor upward after a generation was verified AND its
+/// inventory digest bound, on the boot device. Writes only when the floor
+/// advances.
+pub fn ratchet_boot_generation_floor(generation: u64) -> BootGenerationFloorRatchet {
+    let mut guard = crate::drivers::ATA_PRIMARY.lock();
+    match guard.as_mut() {
+        None => BootGenerationFloorRatchet::Degraded(BootFloorRatchetFailure::Read(
+            BootFloorReadFailure::Unavailable,
+        )),
+        Some(device) => ratchet_boot_generation_floor_on(device, generation),
+    }
+}
+
+/// The ratchet body over an explicit device.
+///
+/// WHY the floor is re-read here rather than reused from the check: the ratchet
+/// runs after the bind, at a different point in the boot, and computing the
+/// new floor from the journal's actual current state is what makes the ratchet
+/// monotonic even if the check and ratchet ever strided a state change. The
+/// floor is stable across a single-threaded boot, so the re-read agrees with
+/// the check.
+pub(crate) fn ratchet_boot_generation_floor_on(
+    device: &mut impl BlockDevice,
+    generation: u64,
+) -> BootGenerationFloorRatchet {
+    let mut buf = [0u8; BOOT_FLOOR_READ_WINDOW];
+    let current = match crate::storage::persistent::load_latest_kind_with_device(
+        device,
+        &mut buf,
+        BOOT_GENERATION_FLOOR_JOURNAL_KIND,
+    ) {
+        Ok(None) => Ok(None),
+        Ok(Some((_, len))) => decode_boot_generation_floor(&buf[..len])
+            .map(Some)
+            .map_err(|_| BootFloorReadFailure::NotAFloorRecord),
+        Err(crate::storage::persistent::PersistentError::Corrupt) => {
+            Err(BootFloorReadFailure::Corrupt)
+        }
+        Err(crate::storage::persistent::PersistentError::Io) => Err(BootFloorReadFailure::Io),
+        Err(_) => Err(BootFloorReadFailure::NotAFloorRecord),
+    };
+    let current = match current {
+        Ok(floor) => floor,
+        Err(failure) => {
+            return BootGenerationFloorRatchet::Degraded(BootFloorRatchetFailure::Read(failure));
+        }
+    };
+
+    let next = ratcheted_boot_generation(current, generation);
+    if current == Some(next) {
+        // The generation is at or below the anchored floor: nothing advanced.
+        return BootGenerationFloorRatchet::Unchanged { floor: next };
+    }
+
+    let record = encode_boot_generation_floor(next);
+    match crate::storage::persistent::commit_kind_with_device(
+        device,
+        &record,
+        BOOT_GENERATION_FLOOR_JOURNAL_KIND,
+    ) {
+        Ok(_) => BootGenerationFloorRatchet::Advanced { from: current, to: next },
+        Err(_) => BootGenerationFloorRatchet::Degraded(BootFloorRatchetFailure::Write),
+    }
+}
+
 /// Why the signed inventory digest could not be bound to the armed inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootInventoryBindRefusal {
@@ -1013,10 +1235,10 @@ fn authenticate_protected_objects(objects: &[ProtectedObject<'_>]) -> Result<usi
     Ok(objects.len())
 }
 
-/// The provisioned system-image Merkle root, or `None` until the boot path
+/// The provisioned system-inventory digest, or `None` until the boot path
 /// installs it from authorized boot metadata. Protected reads fail closed while
 /// it is `None`; the platform reports integrity as NOT IMPLEMENTED rather than
-/// fabricating a root.
+/// fabricating an anchor.
 ///
 /// WHY the name says "inventory": the value is the digest of the RUNTIME
 /// read-only system inventory (the VFS's `ReadOnlySystem` objects). It is not
@@ -1255,497 +1477,11 @@ pub(crate) fn reset_root_for_test() {
     PROTECTED_READ_REFUSAL_REPORTED.store(0, Ordering::Relaxed);
 }
 
-/// An authenticated block reader connecting physical or virtual block storage
-/// to cryptographic Merkle proof verification, ensuring block authentication before use.
-pub struct AuthenticatedBlockReader<D> {
-    device: D,
-    verifier: MerkleVerifier,
-    total_blocks: usize,
-}
-
-impl<D> AuthenticatedBlockReader<D> {
-    /// Creates a new authenticated block reader anchored by a trusted Merkle root.
-    pub const fn new(device: D, verifier: MerkleVerifier, total_blocks: usize) -> Self {
-        Self {
-            device,
-            verifier,
-            total_blocks,
-        }
-    }
-
-    /// Access the underlying block device.
-    pub fn device(&self) -> &D {
-        &self.device
-    }
-
-    /// Access the underlying block device mutably.
-    pub fn device_mut(&mut self) -> &mut D {
-        &mut self.device
-    }
-
-    /// Access the verifier.
-    pub fn verifier(&self) -> &MerkleVerifier {
-        &self.verifier
-    }
-
-    /// Total verified block count.
-    pub fn total_blocks(&self) -> usize {
-        self.total_blocks
-    }
-}
-
-impl<D: BlockDevice> AuthenticatedBlockReader<D> {
-    /// Reads a block from the underlying block device and cryptographically authenticates it
-    /// against the anchored Merkle root before returning the verified data to callers.
-    pub fn read_authenticated_block(
-        &mut self,
-        block_index: usize,
-        proof: &[[u8; SHA256_DIGEST_LENGTH]],
-        out: &mut [u8; VERIFIED_BLOCK_SIZE],
-    ) -> Result<(), StorageError> {
-        out.fill(0);
-        if block_index >= self.total_blocks {
-            return Err(StorageError::BlockOutOfRange);
-        }
-        let depth = SystemImageGeometry::compute_depth(self.total_blocks);
-        if depth > MAX_MERKLE_PROOF_DEPTH || proof.len() > MAX_MERKLE_PROOF_DEPTH {
-            return Err(StorageError::BlockOutOfRange);
-        }
-        if proof.len() != depth {
-            return Err(StorageError::GeometryMismatch);
-        }
-
-        let mut candidate = [0u8; VERIFIED_BLOCK_SIZE];
-        self.device
-            .read_sector(block_index as u32, &mut candidate)
-            .map_err(|_| StorageError::DeviceError)?;
-
-        self.verifier.verify_authenticated_read(
-            block_index, self.total_blocks, &candidate, proof,
-        )?;
-        out.copy_from_slice(&candidate);
-        Ok(())
-    }
-}
-
-/// Layout and cryptographic proof geometry for a protected system image partition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SystemImageGeometry {
-    pub start_lba: u32,
-    pub block_count: usize,
-    pub block_size: usize,
-    pub tree_depth: usize,
-}
-
-impl SystemImageGeometry {
-    /// Computes the exact tree depth required for `block_count` leaves.
-    pub const fn compute_depth(block_count: usize) -> usize {
-        if block_count <= 1 {
-            return 0;
-        }
-        let mut depth = 0;
-        let mut count = block_count - 1;
-        while count > 0 {
-            count >>= 1;
-            depth += 1;
-        }
-        depth
-    }
-
-    /// Creates and validates system image partition geometry.
-    pub fn new(start_lba: u32, block_count: usize) -> Result<Self, StorageError> {
-        if block_count == 0 {
-            return Err(StorageError::BlockOutOfRange);
-        }
-        let depth = Self::compute_depth(block_count);
-        if depth > MAX_MERKLE_PROOF_DEPTH
-            || start_lba.checked_add((block_count - 1) as u32).is_none()
-        {
-            return Err(StorageError::BlockOutOfRange);
-        }
-        Ok(Self {
-            start_lba,
-            block_count,
-            block_size: VERIFIED_BLOCK_SIZE,
-            tree_depth: depth,
-        })
-    }
-}
-
-/// A protected system image reader that enforces fail-closed cryptographic Merkle verification
-/// on every block read from the system partition.
-///
-/// Protected reads cannot bypass verification: any attempt to read from this partition
-/// requires a cryptographically valid branch proof leading to the authenticated Merkle root.
-pub struct ProtectedSystemImage<D> {
-    device: D,
-    geometry: SystemImageGeometry,
-    verifier: MerkleVerifier,
-}
-
-impl<D> ProtectedSystemImage<D> {
-    /// Anchors the protected system image with an authenticated root and partition geometry.
-    pub fn new(
-        device: D,
-        geometry: SystemImageGeometry,
-        root_digest: [u8; SHA256_DIGEST_LENGTH],
-    ) -> Result<Self, StorageError> {
-        if root_digest == [0u8; SHA256_DIGEST_LENGTH] {
-            return Err(StorageError::UnauthenticatedRoot);
-        }
-        let canonical = SystemImageGeometry::new(geometry.start_lba, geometry.block_count)?;
-        if geometry != canonical {
-            return Err(StorageError::GeometryMismatch);
-        }
-        Ok(Self {
-            device,
-            geometry: canonical,
-            verifier: MerkleVerifier::new(root_digest),
-        })
-    }
-
-    pub fn geometry(&self) -> &SystemImageGeometry {
-        &self.geometry
-    }
-
-    pub fn root_digest(&self) -> &[u8; SHA256_DIGEST_LENGTH] {
-        self.verifier.root_digest()
-    }
-
-    pub fn device(&self) -> &D {
-        &self.device
-    }
-
-    pub fn device_mut(&mut self) -> &mut D {
-        &mut self.device
-    }
-}
-
-impl<D: BlockDevice> ProtectedSystemImage<D> {
-    /// Reads and cryptographically authenticates a block from the protected system partition.
-    ///
-    /// Fails closed: if boundary check, proof geometry, device I/O, or SHA-256 branch proof fails,
-    /// `out` is zeroized and the error is returned immediately. Unauthenticated data is never leaked.
-    pub fn read_protected_block(
-        &mut self,
-        relative_lba: usize,
-        proof: &[[u8; SHA256_DIGEST_LENGTH]],
-        out: &mut [u8; VERIFIED_BLOCK_SIZE],
-    ) -> Result<(), StorageError> {
-        // 1. Boundary check: ensure read is strictly within partition geometry
-        if relative_lba >= self.geometry.block_count {
-            out.fill(0);
-            return Err(StorageError::BlockOutOfRange);
-        }
-
-        // 2. Exact proof geometry check
-        if proof.len() != self.geometry.tree_depth {
-            out.fill(0);
-            return Err(StorageError::GeometryMismatch);
-        }
-
-        // 3. Compute absolute LBA on hardware storage device
-        let physical_lba = self.geometry.start_lba
-            .checked_add(relative_lba as u32)
-            .ok_or_else(|| {
-                out.fill(0);
-                StorageError::BlockOutOfRange
-            })?;
-
-        // 4. Read raw sector from hardware storage device into private buffer
-        let mut temp_buf = [0u8; VERIFIED_BLOCK_SIZE];
-        if self.device.read_sector(physical_lba, &mut temp_buf).is_err() {
-            out.fill(0);
-            return Err(StorageError::DeviceError);
-        }
-
-        // 5. Cryptographic Merkle branch verification against authenticated root
-        match self.verifier.verify_authenticated_read(
-            relative_lba, self.geometry.block_count, &temp_buf, proof,
-        ) {
-            Ok(()) => {
-                out.copy_from_slice(&temp_buf);
-                Ok(())
-            }
-            Err(e) => {
-                out.fill(0);
-                Err(e)
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drivers::SECTOR_SIZE;
     use crate::storage::block::BlockDeviceError;
-
-    struct MockBlockDevice {
-        start_lba: u32,
-        blocks: [[u8; VERIFIED_BLOCK_SIZE]; 4],
-        fail_reads: bool,
-    }
-
-    impl BlockDevice for MockBlockDevice {
-        fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
-            if self.fail_reads {
-                return Err(BlockDeviceError::ReadError);
-            }
-            if lba >= self.start_lba {
-                let idx = (lba - self.start_lba) as usize;
-                if idx < self.blocks.len() {
-                    buf.copy_from_slice(&self.blocks[idx]);
-                    return Ok(());
-                }
-            }
-            Err(BlockDeviceError::LbaOutOfRange)
-        }
-
-        fn write_sector(&mut self, _lba: u32, _buf: &[u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
-            Ok(())
-        }
-
-        fn sector_count(&self) -> u32 {
-            self.start_lba + self.blocks.len() as u32
-        }
-
-        fn model(&self) -> &str {
-            "MockVerifiedStorage"
-        }
-    }
-
-    #[test]
-    fn merkle_branch_proof_valid_and_tampered() {
-        let leaf0 = b"Partition block 0 content";
-        let leaf1 = b"Partition block 1 content";
-        let leaf2 = b"Partition block 2 content";
-        let leaf3 = b"Partition block 3 content";
-
-        let h0 = Sha256::digest(leaf0);
-        let h1 = Sha256::digest(leaf1);
-        let h2 = Sha256::digest(leaf2);
-        let h3 = Sha256::digest(leaf3);
-
-        let parent0 = MerkleVerifier::combine_hashes(&h0, &h1);
-        let parent1 = MerkleVerifier::combine_hashes(&h2, &h3);
-        let root = MerkleVerifier::combine_hashes(&parent0, &parent1);
-
-        let verifier = MerkleVerifier::new(root);
-
-        // Valid proof for leaf 0: audit path = [h1, parent1]
-        assert_eq!(verifier.verify_branch_proof(leaf0, 0, &[h1, parent1]), Ok(()));
-
-        // Valid proof for leaf 2: audit path = [h3, parent0]
-        assert_eq!(verifier.verify_branch_proof(leaf2, 2, &[h3, parent0]), Ok(()));
-
-        // A proof cannot be reused at a position outside its tree.
-        assert_eq!(
-            verifier.verify_branch_proof(leaf0, 4, &[h1, parent1]),
-            Err(StorageError::GeometryMismatch)
-        );
-
-        // Tampered leaf data must be rejected
-        let tampered_leaf = b"Partition block 0 TAMPERED";
-        assert_eq!(
-            verifier.verify_branch_proof(tampered_leaf, 0, &[h1, parent1]),
-            Err(StorageError::IntegrityViolation)
-        );
-
-        // Tampered sibling in audit path must be rejected
-        let mut tampered_h1 = h1;
-        tampered_h1[0] ^= 0xFF;
-        assert_eq!(
-            verifier.verify_branch_proof(leaf0, 0, &[tampered_h1, parent1]),
-            Err(StorageError::IntegrityViolation)
-        );
-    }
-
-    #[test]
-    fn authenticated_block_reader_full_lifecycle() {
-        let mut b0 = [0u8; VERIFIED_BLOCK_SIZE];
-        let mut b1 = [0u8; VERIFIED_BLOCK_SIZE];
-        let mut b2 = [0u8; VERIFIED_BLOCK_SIZE];
-        let mut b3 = [0u8; VERIFIED_BLOCK_SIZE];
-
-        b0[0..12].copy_from_slice(b"RootFsBlock0");
-        b1[0..12].copy_from_slice(b"RootFsBlock1");
-        b2[0..12].copy_from_slice(b"RootFsBlock2");
-        b3[0..12].copy_from_slice(b"RootFsBlock3");
-
-        let h0 = Sha256::digest(&b0);
-        let h1 = Sha256::digest(&b1);
-        let h2 = Sha256::digest(&b2);
-        let h3 = Sha256::digest(&b3);
-
-        let parent0 = MerkleVerifier::combine_hashes(&h0, &h1);
-        let parent1 = MerkleVerifier::combine_hashes(&h2, &h3);
-        let root = MerkleVerifier::combine_hashes(&parent0, &parent1);
-
-        let verifier = MerkleVerifier::new(root);
-        let dev = MockBlockDevice {
-            start_lba: 0,
-            blocks: [b0, b1, b2, b3],
-            fail_reads: false,
-        };
-
-        let mut reader = AuthenticatedBlockReader::new(dev, verifier, 4);
-
-        // 1. Valid read of block 0
-        let mut out = [0u8; VERIFIED_BLOCK_SIZE];
-        assert_eq!(reader.read_authenticated_block(0, &[h1, parent1], &mut out), Ok(()));
-        assert_eq!(&out[0..12], b"RootFsBlock0");
-
-        // 2. Valid read of block 2
-        assert_eq!(reader.read_authenticated_block(2, &[h3, parent0], &mut out), Ok(()));
-        assert_eq!(&out[0..12], b"RootFsBlock2");
-
-        // 3. Out of bounds block index
-        assert_eq!(
-            reader.read_authenticated_block(4, &[h1, parent1], &mut out),
-            Err(StorageError::BlockOutOfRange)
-        );
-
-        // 4. Proof depth overflow
-        let deep_proof = [[0u8; SHA256_DIGEST_LENGTH]; MAX_MERKLE_PROOF_DEPTH + 1];
-        assert_eq!(
-            reader.read_authenticated_block(0, &deep_proof, &mut out),
-            Err(StorageError::BlockOutOfRange)
-        );
-
-        assert_eq!(out, [0u8; VERIFIED_BLOCK_SIZE]);
-
-        // A short proof must not authenticate a block in a larger tree.
-        out.fill(0xAA);
-        assert_eq!(
-            reader.read_authenticated_block(0, &[], &mut out),
-            Err(StorageError::GeometryMismatch)
-        );
-        assert_eq!(out, [0u8; VERIFIED_BLOCK_SIZE]);
-
-        // 5. Tampered block on storage device
-        out.fill(0xAA);
-        reader.device_mut().blocks[0][0] ^= 0x55;
-        assert_eq!(
-            reader.read_authenticated_block(0, &[h1, parent1], &mut out),
-            Err(StorageError::IntegrityViolation)
-        );
-
-        assert_eq!(out, [0u8; VERIFIED_BLOCK_SIZE]);
-
-        // 6. Device I/O failure
-        out.fill(0xAA);
-        reader.device_mut().fail_reads = true;
-        assert_eq!(
-            reader.read_authenticated_block(2, &[h3, parent0], &mut out),
-            Err(StorageError::DeviceError)
-        );
-        assert_eq!(out, [0u8; VERIFIED_BLOCK_SIZE]);
-    }
-
-    #[test]
-    fn authenticated_read_rejects_inconsistent_tree_geometry() {
-        let block = [7u8; VERIFIED_BLOCK_SIZE];
-        let root = Sha256::digest(&block);
-        let verifier = MerkleVerifier::new(root);
-        assert_eq!(verifier.verify_authenticated_read(0, 1, &block, &[]), Ok(()));
-        assert_eq!(
-            verifier.verify_authenticated_read(0, 2, &block, &[]),
-            Err(StorageError::GeometryMismatch)
-        );
-        assert_eq!(
-            SystemImageGeometry::new(u32::MAX, 2),
-            Err(StorageError::BlockOutOfRange)
-        );
-        let mut geometry = SystemImageGeometry::new(0, 4).unwrap();
-        geometry.tree_depth = 0;
-        let dev = MockBlockDevice { start_lba: 0, blocks: [block; 4], fail_reads: false };
-        assert_eq!(
-            ProtectedSystemImage::new(dev, geometry, root).map(|_| ()),
-            Err(StorageError::GeometryMismatch)
-        );
-    }
-
-    #[test]
-    fn protected_system_image_fail_closed_and_geometry() {
-        let mut b0 = [0u8; VERIFIED_BLOCK_SIZE];
-        let mut b1 = [0u8; VERIFIED_BLOCK_SIZE];
-        let mut b2 = [0u8; VERIFIED_BLOCK_SIZE];
-        let mut b3 = [0u8; VERIFIED_BLOCK_SIZE];
-
-        b0[0..16].copy_from_slice(b"SystemPartition0");
-        b1[0..16].copy_from_slice(b"SystemPartition1");
-        b2[0..16].copy_from_slice(b"SystemPartition2");
-        b3[0..16].copy_from_slice(b"SystemPartition3");
-
-        let h0 = Sha256::digest(&b0);
-        let h1 = Sha256::digest(&b1);
-        let h2 = Sha256::digest(&b2);
-        let h3 = Sha256::digest(&b3);
-
-        let parent0 = MerkleVerifier::combine_hashes(&h0, &h1);
-        let parent1 = MerkleVerifier::combine_hashes(&h2, &h3);
-        let root = MerkleVerifier::combine_hashes(&parent0, &parent1);
-
-        // Partition offset LBA 2048, 4 blocks
-        let geometry = SystemImageGeometry::new(2048, 4).expect("valid geometry");
-        assert_eq!(geometry.tree_depth, 2);
-        assert_eq!(geometry.start_lba, 2048);
-        assert_eq!(geometry.block_count, 4);
-
-        // Reject all-zero unauthenticated root
-        let zero_root = [0u8; SHA256_DIGEST_LENGTH];
-        let dev0 = MockBlockDevice { start_lba: 2048, blocks: [b0, b1, b2, b3], fail_reads: false };
-        assert_eq!(
-            ProtectedSystemImage::new(dev0, geometry, zero_root).map(|_| ()),
-            Err(StorageError::UnauthenticatedRoot)
-        );
-
-        let dev = MockBlockDevice { start_lba: 2048, blocks: [b0, b1, b2, b3], fail_reads: false };
-        let mut sys_img = ProtectedSystemImage::new(dev, geometry, root).expect("valid image");
-
-        // 1. Valid read of block 0 with exact proof geometry (depth = 2)
-        let mut out = [0u8; VERIFIED_BLOCK_SIZE];
-        assert_eq!(sys_img.read_protected_block(0, &[h1, parent1], &mut out), Ok(()));
-        assert_eq!(&out[0..16], b"SystemPartition0");
-
-        // 2. Valid read of block 3
-        assert_eq!(sys_img.read_protected_block(3, &[h2, parent0], &mut out), Ok(()));
-        assert_eq!(&out[0..16], b"SystemPartition3");
-
-        // 3. Proof geometry mismatch (depth 1 instead of 2) -> fail-closed, output zeroed
-        out.fill(0xAA);
-        assert_eq!(
-            sys_img.read_protected_block(0, &[h1], &mut out),
-            Err(StorageError::GeometryMismatch)
-        );
-        assert_eq!(out, [0u8; VERIFIED_BLOCK_SIZE]);
-
-        // 4. Boundary violation (relative_lba >= block_count) -> fail-closed, output zeroed
-        out.fill(0xAA);
-        assert_eq!(
-            sys_img.read_protected_block(4, &[h1, parent1], &mut out),
-            Err(StorageError::BlockOutOfRange)
-        );
-        assert_eq!(out, [0u8; VERIFIED_BLOCK_SIZE]);
-
-        // 5. Tampered media block on disk -> fail-closed, output zeroed
-        out.fill(0xAA);
-        sys_img.device_mut().blocks[0][0] ^= 0x55;
-        assert_eq!(
-            sys_img.read_protected_block(0, &[h1, parent1], &mut out),
-            Err(StorageError::IntegrityViolation)
-        );
-        assert_eq!(out, [0u8; VERIFIED_BLOCK_SIZE]);
-
-        // 6. Device I/O failure -> fail-closed, output zeroed
-        out.fill(0xAA);
-        sys_img.device_mut().fail_reads = true;
-        assert_eq!(
-            sys_img.read_protected_block(3, &[h2, parent0], &mut out),
-            Err(StorageError::DeviceError)
-        );
-        assert_eq!(out, [0u8; VERIFIED_BLOCK_SIZE]);
-    }
 
     #[test]
     fn protected_read_requires_authenticated_metadata() {
@@ -2498,21 +2234,22 @@ mod tests {
         REVOCATION_REGISTRY.lock().trusted_update_keys.remove(&ed_pub);
     }
 
-    /// Equal-generation metadata is accepted repeatedly, and -- because this
-    /// build has NO durable generation floor -- an older generation is also
-    /// accepted.
+    /// The pure record verifier is generation-agnostic by design: it verifies
+    /// SIGNATURES, not freshness, so an equal OR older generation verifies
+    /// identically. The cross-boot replay refusal lives in the anchored floor
+    /// (`check_boot_generation_floor`, journal kind 12), a separate layer.
     ///
-    /// WHY this is a canary and not a claim: the design's floor semantics
-    /// (refuse iff generation < the highest generation ever accepted; accept
-    /// equal; ratchet upward only) are pinned in the shared core by
-    /// `compare_boot_generation` / `ratcheted_boot_generation` and their
-    /// tests. No collision-free journal kind exists to anchor the floor on
-    /// x86 today (see the section comment above), so this build enforces
-    /// nothing across boots and claims no replay protection. WHEN THE ANCHOR
-    /// LANDS, THIS TEST MUST BE UPDATED: the older-generation case must flip
-    /// to a refusal, and the equal-generation case must stay accepted.
+    /// WHY this test keeps asserting that the pure verifier accepts an older
+    /// generation: that is its contract, and pinning it here is what stops a
+    /// future change from smuggling a floor check into the byte verifier (which
+    /// has no journal and could not perform one anyway). The F4-1 interim this
+    /// test used to document -- "an older generation is accepted because no
+    /// floor is anchored" -- is superseded: the floor IS now anchored, and the
+    /// refusal of the older generation is proven in
+    /// `the_anchored_generation_floor_refuses_replay_and_ratchets_upward_only`
+    /// below and end to end in tests/verify_boot_metadata_generation_x86_64.py.
     #[test]
-    fn equal_and_older_generations_are_accepted_until_an_anchor_is_anchored() {
+    fn the_pure_record_verifier_is_generation_agnostic_so_equal_and_older_records_verify() {
         let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
         let (ed_key, ed_pub, ed_key_id) = bm_test_signing_key(0xFA);
         let (pq_secret, pq_key_id) = bm_test_pq_key(0xFB);
@@ -2527,9 +2264,8 @@ mod tests {
                 .to_bytes()
                 .expect("the envelope writes bytes");
 
-        // The same record twice: the second boot of identical legitimate
-        // metadata is accepted (the floor only advances when the owner
-        // re-signs).
+        // The same record twice: the signature verifies identically on every
+        // boot (freshness is the floor's job, not this verifier's).
         for attempt in 0..2 {
             match verify_signed_boot_metadata_bytes(&newer, &newer_envelope) {
                 BootMetadataOutcome::Verified(signed) => {
@@ -2539,8 +2275,9 @@ mod tests {
             }
         }
 
-        // An older generation: accepted by THIS build, because no floor is
-        // anchored. This is the documented interim, not the end state.
+        // An older generation: the PURE verifier accepts it, because it checks
+        // signatures and carries no journal. The anchored floor refuses it --
+        // proven in the dedicated floor test below.
         let older = bm_record(BootMetadataPolicyToken::Verified, 1, inventory_digest);
         let older_digest = Sha256::digest(&older);
         let older_envelope =
@@ -2552,12 +2289,188 @@ mod tests {
                 assert_eq!(signed.record.generation, 1);
             }
             other => panic!(
-                "without an anchored floor the older generation must still verify (update this \
-                 test when the floor lands), got {other:?}"
+                "the pure byte verifier is generation-agnostic and must verify the older \
+                 record (the floor refusal is a separate layer), got {other:?}"
             ),
         }
 
         bm_remove_update_roots(&ed_pub, pq_key_id);
+    }
+
+    /// A mock journal device for the anchored-floor cases: large enough for the
+    /// journal tail, blank (no boot sector) so commits are permitted, and
+    /// sector-granular so the journal's two-phase commit is exercised for real.
+    struct FloorMockDevice {
+        sectors: Vec<u8>,
+        total: u32,
+    }
+
+    impl FloorMockDevice {
+        fn blank(total: u32) -> Self {
+            Self { sectors: vec![0u8; total as usize * SECTOR_SIZE], total }
+        }
+    }
+
+    impl BlockDevice for FloorMockDevice {
+        fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+            if lba >= self.total {
+                return Err(BlockDeviceError::LbaOutOfRange);
+            }
+            let start = lba as usize * SECTOR_SIZE;
+            buf.copy_from_slice(&self.sectors[start..start + SECTOR_SIZE]);
+            Ok(())
+        }
+        fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), BlockDeviceError> {
+            if lba >= self.total {
+                return Err(BlockDeviceError::LbaOutOfRange);
+            }
+            let start = lba as usize * SECTOR_SIZE;
+            self.sectors[start..start + SECTOR_SIZE].copy_from_slice(buf);
+            Ok(())
+        }
+        fn sector_count(&self) -> u32 {
+            self.total
+        }
+        fn model(&self) -> &str {
+            "FLOOR_MOCK"
+        }
+    }
+
+    /// One journal slot past the whole reserved journal region, so the mock has
+    /// room for every kind's pair including kind 12.
+    const FLOOR_MOCK_SECTORS: u32 = crate::storage::persistent::SLOT_SECTORS
+        * crate::storage::persistent::TOTAL_SLOT_COUNT
+        + 1;
+
+    /// Commits a raw record of `kind` to the mock journal, for the foreign and
+    /// corrupt-record cases.
+    fn floor_commit(dev: &mut FloorMockDevice, kind: u8, payload: &[u8]) -> u64 {
+        crate::storage::persistent::commit_kind_with_device(dev, payload, kind)
+            .expect("the mock journal accepts the record")
+    }
+
+    /// The anchored generation floor: absent accepts any generation, equal is
+    /// accepted, older is refused, the ratchet is monotonic and writes only when
+    /// it advances, and a torn or foreign floor record fails closed instead of
+    /// resetting to zero.
+    ///
+    /// WHY these run over a mock journal and not the pure verifier: the floor
+    /// IS durable state, so the accept/refuse/ratchet decisions are only real
+    /// when they read and write the journal. These cases drive the same
+    /// `check_boot_generation_floor_on` / `ratchet_boot_generation_floor_on` the
+    /// boot path uses, over a device, so the persistence seam is exercised too.
+    #[test]
+    fn the_anchored_generation_floor_refuses_replay_and_ratchets_upward_only() {
+        // -- absent floor: any generation is accepted and becomes the floor.
+        let mut dev = FloorMockDevice::blank(FLOOR_MOCK_SECTORS);
+        assert_eq!(
+            check_boot_generation_floor_on(&mut dev, 3),
+            BootGenerationFloorCheck::Accepted { floor: None },
+            "with no floor anchored, any generation is accepted"
+        );
+        // The ratchet commits it.
+        assert_eq!(
+            ratchet_boot_generation_floor_on(&mut dev, 3),
+            BootGenerationFloorRatchet::Advanced { from: None, to: 3 }
+        );
+        // The floor now reads back as 3.
+        assert_eq!(
+            check_boot_generation_floor_on(&mut dev, 3),
+            BootGenerationFloorCheck::Accepted { floor: Some(3) },
+            "the ratcheted floor is read back"
+        );
+
+        // -- equal generation: accepted, and the ratchet writes nothing.
+        assert_eq!(
+            check_boot_generation_floor_on(&mut dev, 3),
+            BootGenerationFloorCheck::Accepted { floor: Some(3) },
+            "an equal generation is accepted (the second boot of identical metadata)"
+        );
+        assert_eq!(
+            ratchet_boot_generation_floor_on(&mut dev, 3),
+            BootGenerationFloorRatchet::Unchanged { floor: 3 },
+            "an equal generation does not advance the floor, so nothing is written"
+        );
+
+        // -- greater generation: accepted, and the ratchet advances.
+        assert_eq!(
+            check_boot_generation_floor_on(&mut dev, 5),
+            BootGenerationFloorCheck::Accepted { floor: Some(3) }
+        );
+        assert_eq!(
+            ratchet_boot_generation_floor_on(&mut dev, 5),
+            BootGenerationFloorRatchet::Advanced { from: Some(3), to: 5 }
+        );
+
+        // -- older generation: REFUSED as a replay, and the ratchet never
+        //    lowers the floor (the refusal is the check's; the ratchet would
+        //    leave it unchanged even if reached).
+        assert_eq!(
+            check_boot_generation_floor_on(&mut dev, 4),
+            BootGenerationFloorCheck::RefusedReplay { floor: 5 },
+            "a generation below the anchored floor is refused as a replay"
+        );
+        assert_eq!(
+            check_boot_generation_floor_on(&mut dev, 1),
+            BootGenerationFloorCheck::RefusedReplay { floor: 5 }
+        );
+        assert_eq!(
+            ratchet_boot_generation_floor_on(&mut dev, 1),
+            BootGenerationFloorRatchet::Unchanged { floor: 5 },
+            "an older generation never lowers the floor"
+        );
+        // The floor is still 5 after all of that.
+        assert_eq!(
+            check_boot_generation_floor_on(&mut dev, 5),
+            BootGenerationFloorCheck::Accepted { floor: Some(5) }
+        );
+
+        // -- a torn floor record (published header, unusable length) fails
+        //    closed: it is NEVER read as "no floor", which would reset the
+        //    floor and reopen replay.
+        let mut torn = FloorMockDevice::blank(FLOOR_MOCK_SECTORS);
+        // Commit a valid floor first, then tear the record the journal published
+        // by giving its header an unusable length.
+        floor_commit(&mut torn, BOOT_GENERATION_FLOOR_JOURNAL_KIND, &encode_boot_generation_floor(7));
+        crate::storage::persistent::publish_unreadable_header_on(
+            &mut torn,
+            BOOT_GENERATION_FLOOR_JOURNAL_KIND,
+            0,
+        )
+        .expect("the mock journal accepts the corrupt header");
+        assert!(
+            matches!(
+                check_boot_generation_floor_on(&mut torn, 9),
+                BootGenerationFloorCheck::FloorUnreadable(BootFloorReadFailure::Corrupt)
+            ),
+            "a torn floor record fails closed, never resets to 'no floor'"
+        );
+        // The ratchet degrades on the torn floor rather than fabricating one.
+        assert!(matches!(
+            ratchet_boot_generation_floor_on(&mut torn, 9),
+            BootGenerationFloorRatchet::Degraded(BootFloorRatchetFailure::Read(
+                BootFloorReadFailure::Corrupt
+            ))
+        ));
+
+        // -- a FOREIGN record on the floor's kind (the update.rs reference
+        //    seam's bare u64) is refused, not misread as a floor. This is the
+        //    kind-9 guard.
+        let mut foreign = FloorMockDevice::blank(FLOOR_MOCK_SECTORS);
+        floor_commit(&mut foreign, BOOT_GENERATION_FLOOR_JOURNAL_KIND, &9u64.to_le_bytes());
+        assert!(
+            matches!(
+                check_boot_generation_floor_on(&mut foreign, 1),
+                BootGenerationFloorCheck::FloorUnreadable(BootFloorReadFailure::NotAFloorRecord)
+            ),
+            "a bare u64 on the floor's kind is a different fact, refused not misread"
+        );
+        // And the ratchet degrades rather than writing over the foreign record
+        // with a fabricated floor.
+        assert!(matches!(
+            ratchet_boot_generation_floor_on(&mut foreign, 1),
+            BootGenerationFloorRatchet::Degraded(_)
+        ));
     }
 
     /// The file layer: both files absent is absence (self-provisioning

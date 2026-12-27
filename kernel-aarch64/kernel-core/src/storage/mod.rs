@@ -21,11 +21,11 @@
 //! `persistent::bind_block_device` instead and each architecture binds its own
 //! driver exactly once at boot.
 //!
-//! `verified.rs` (the Merkle verified-storage layer) has moved through this
+//! `verified.rs` (the verified-storage layer) has moved through this
 //! seam: it is here as [`verified`], a port of `kernel/src/storage/verified.rs`
-//! adapted to the core's `crypto::Sha256`, `storage::block::BlockDevice` and
-//! console seams. The x86 tree still builds its own copy until the x86 switch
-//! lands, and the two are kept diffable. The x86 boot integrity profile
+//! adapted to the core's `crypto::Sha256` and console seams. The x86 tree
+//! still builds its own copy until the x86 switch lands, and the two are
+//! kept diffable. The x86 boot integrity profile
 //! (`BootPolicy` and friends) is x86-kernel policy and was deliberately not
 //! ported; the core module owns the verification primitives and the
 //! provisioned-root/inventory binding, and the trust anchor stays the
@@ -79,10 +79,11 @@ pub use persistent::{
 };
 pub use verified::{
     provision_root_from_boot, provisioned_root, verify_protected_metadata, verify_protected_read,
-    AuthenticatedBlockReader, BootAttestation, BootGenerationVerdict, BootMetadata,
-    BootMetadataPolicyToken, BootMetadataRefusal, MerkleVerifier, ProtectedSystemImage,
-    StorageError, SystemImageGeometry, VerifiedBlock, compare_boot_generation,
-    ratcheted_boot_generation, BOOT_METADATA_FLAGS, BOOT_METADATA_FORMAT_VERSION,
-    BOOT_METADATA_MAX_TOKEN_LEN, BOOT_METADATA_RECORD_OVERHEAD, MAX_MERKLE_PROOF_DEPTH,
-    VERIFIED_BLOCK_SIZE,
+    decode_boot_generation_floor, encode_boot_generation_floor,
+    BootAttestation, BootGenerationFloorRefusal, BootGenerationVerdict, BootMetadata,
+    BootMetadataPolicyToken, BootMetadataRefusal, MerkleVerifier,
+    StorageError, compare_boot_generation,
+    ratcheted_boot_generation, BOOT_GENERATION_FLOOR_MAGIC, BOOT_GENERATION_FLOOR_RECORD_LEN,
+    BOOT_GENERATION_FLOOR_VERSION, BOOT_METADATA_FLAGS, BOOT_METADATA_FORMAT_VERSION,
+    BOOT_METADATA_MAX_TOKEN_LEN, BOOT_METADATA_RECORD_OVERHEAD,
 };

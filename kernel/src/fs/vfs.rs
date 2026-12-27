@@ -1163,11 +1163,12 @@ fn mode_allows(inode: &Inode, caller: &CallerIdentity, write: bool) -> bool {
     bits & want != 0
 }
 
-/// Mandatory Merkle protected-read gate for read-only system files. When a
-/// system-image Merkle root has been provisioned, every read of a
-/// `ReadOnlySystem` file must re-hash to its attested digest under that root; a
-/// mismatch fails closed. While no root is provisioned the platform reports
-/// integrity as NOT IMPLEMENTED, so this gate is inert and never fabricates.
+/// Mandatory inventory-digest protected-read gate for read-only system
+/// files. When a provisioned inventory digest exists, every read of a
+/// `ReadOnlySystem` file must re-hash to its attested digest under that
+/// inventory; a mismatch fails closed. While no inventory is provisioned the
+/// platform reports integrity as NOT IMPLEMENTED, so this gate is inert and
+/// never fabricates.
 fn protected_read_check(inode: &Inode, data: &[u8]) -> Result<(), FsError> {
     if inode.file_type == FileType::ReadOnlySystem
         && crate::storage::verified::provisioned_root().is_some()

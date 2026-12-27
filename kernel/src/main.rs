@@ -383,6 +383,19 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // for it exactly as it always did.
     let policy_selection = kernel::storage::verified::resolve_boot_policy();
 
+    // 10c-2. Cross-boot generation floor gate.
+    //
+    // WHY this exists beside the signature check: the load above verified the
+    // record's SIGNATURES, but signature validity says nothing about whether
+    // the record is CURRENT. A replayed older record -- one the device already
+    // accepted and moved past -- verifies exactly as well as a fresh one. The
+    // floor is the highest generation ever accepted, anchored as a journal
+    // record (kind 12) that a metadata rollback cannot reach; a record below it
+    // is a replay and is refused. `floor_accepted` records whether this boot's
+    // verified record cleared the floor, so the inventory bind and the upward
+    // ratchet below run only for a generation the device has accepted.
+    let mut floor_accepted = false;
+
     match boot_metadata {
         kernel::storage::verified::BootMetadataOutcome::Absent(reason) => {
             serial_println!(
@@ -393,14 +406,85 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             );
         }
         kernel::storage::verified::BootMetadataOutcome::Verified(signed) => {
+            use kernel::storage::verified::{
+                check_boot_generation_floor, BootGenerationFloorCheck,
+                BOOT_GENERATION_FLOOR_JOURNAL_KIND,
+            };
+            // The signatures verified. That is a fact about the record
+            // independent of the generation floor, so it is reported first; the
+            // floor verdict for this generation follows from the check below. A
+            // replayed record still presents valid signatures -- what refuses it
+            // is the anchored floor, and that verdict is a separate line.
             serial_println!(
-                "[BOOT] Signed boot-integrity metadata VERIFIED: nomination='{}' generation={} protection={} -- Ed25519 + ML-DSA-65 over SHA-256 of the record, against the device's update trust roots (boot-image class). Files: {} + {}. Software-trusted verification: the anchor is the kernel image and the owner-installed roots; this is NOT hardware secure boot. Cross-boot generation floor: NOT anchored in this build; older-generation replay is NOT refused.",
+                "[BOOT] Signed boot-integrity metadata VERIFIED: nomination='{}' generation={} protection={} -- Ed25519 + ML-DSA-65 over SHA-256 of the record, against the device's update trust roots (boot-image class). Files: {} + {}. Software-trusted verification: the anchor is the kernel image and the owner-installed roots; this is NOT hardware secure boot. Cross-boot generation floor: anchored in the persistent journal (kind {}, software-trusted); the floor verdict for this generation follows.",
                 signed.policy.token(),
                 signed.record.generation,
                 signed.protection.name(),
                 kernel::storage::verified::BOOT_METADATA_RECORD_PATH,
-                kernel::storage::verified::BOOT_METADATA_ENVELOPE_PATH
+                kernel::storage::verified::BOOT_METADATA_ENVELOPE_PATH,
+                BOOT_GENERATION_FLOOR_JOURNAL_KIND
             );
+            match check_boot_generation_floor(signed.record.generation) {
+                BootGenerationFloorCheck::Accepted { floor } => {
+                    floor_accepted = true;
+                    match floor {
+                        None => serial_println!(
+                            "[BOOT] Boot-integrity generation floor: no floor was anchored yet; generation {} is accepted against an empty floor (journal kind {}, software-trusted). It becomes the floor when the ratchet below commits it after the inventory binds.",
+                            signed.record.generation,
+                            BOOT_GENERATION_FLOOR_JOURNAL_KIND
+                        ),
+                        Some(stored) => serial_println!(
+                            "[BOOT] Boot-integrity generation floor: generation {} accepted against the anchored floor {} (journal kind {}, software-trusted); equal or greater generations are accepted, older ones are refused.",
+                            signed.record.generation,
+                            stored,
+                            BOOT_GENERATION_FLOOR_JOURNAL_KIND
+                        ),
+                    }
+                }
+                BootGenerationFloorCheck::RefusedReplay { floor } => {
+                    let refusal = interos_kernel_core::storage::verified::BootMetadataRefusal::GenerationRollback.name();
+                    if policy_selection.policy.is_verified_profile() {
+                        serial_println!(
+                            "[BOOT] REFUSED: the signed boot-integrity metadata generation {} is below the anchored boot-integrity generation floor {} -- {}. The verified profile will not boot on replayed metadata. This boot stops here; the device is NOT verified. Software-trusted check: the anchor is the kernel image and the owner-installed roots; this is NOT hardware secure boot.",
+                            signed.record.generation,
+                            floor,
+                            refusal
+                        );
+                        panic!(
+                            "boot integrity profile '{}' refused replayed signed boot metadata: generation {} is below the anchored boot-generation floor {} ({})",
+                            policy_selection.policy.token(),
+                            signed.record.generation,
+                            floor,
+                            refusal
+                        );
+                    }
+                    serial_println!(
+                        "[BOOT] Boot integrity metadata REFUSED under profile '{}': generation {} is below the anchored boot-integrity generation floor {} -- {}. This boot is NOT verified; the replayed metadata is ignored and the kernel's own self-provisioning stands.",
+                        policy_selection.policy.token(),
+                        signed.record.generation,
+                        floor,
+                        refusal
+                    );
+                }
+                BootGenerationFloorCheck::FloorUnreadable(failure) => {
+                    if policy_selection.policy.is_verified_profile() {
+                        serial_println!(
+                            "[BOOT] REFUSED: the anchored boot-integrity generation floor could not be read ({}); the verified profile will not boot on an unverifiable floor. This boot stops here; the device is NOT verified. Software-trusted check: the anchor is the kernel image and the owner-installed roots; this is NOT hardware secure boot.",
+                            failure.describe()
+                        );
+                        panic!(
+                            "boot integrity profile '{}' refused: the anchored boot-integrity generation floor could not be read ({})",
+                            policy_selection.policy.token(),
+                            failure.describe()
+                        );
+                    }
+                    serial_println!(
+                        "[BOOT] Boot-integrity generation floor UNREADABLE under profile '{}': {}; this boot is NOT verified and the anchored floor is not enforced for it. The kernel's own self-provisioning stands.",
+                        policy_selection.policy.token(),
+                        failure.describe()
+                    );
+                }
+            }
         }
         kernel::storage::verified::BootMetadataOutcome::Refused(refusal) => {
             if policy_selection.policy.is_verified_profile() {
@@ -434,7 +518,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     kernel::fs::init();
 
     // 10d-2. Bind the signed record's inventory digest to the inventory the
-    // VFS just armed.
+    // VFS just armed, then ratchet the anchored generation floor.
     //
     // WHY this runs here and not with the metadata read: the armed inventory
     // only exists once the VFS has seeded the read-only system objects. The
@@ -443,37 +527,76 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // to the digest the owner signed -- a device running software the owner
     // did not attest is refused under the verified profile, exactly like an
     // unauthenticated protected object.
-    if let kernel::storage::verified::BootMetadataOutcome::Verified(signed) = boot_metadata {
-        match kernel::storage::verified::bind_signed_inventory_digest(&signed.record) {
-            Ok(objects) => serial_println!(
-                "[BOOT] Signed boot-integrity inventory digest matches the device's armed system inventory ({} object(s) authenticated).",
-                objects
-            ),
-            Err(bind) => {
-                let armed = match bind.armed_digest {
-                    Some(digest) => kernel::storage::verified::digest_hex(&digest),
-                    None => alloc::string::String::from("none"),
-                };
-                if policy_selection.policy.is_verified_profile() {
+    //
+    // WHY the bind and the ratchet are gated on `floor_accepted`: a generation
+    // the floor refused (a replay) or could not be checked against is not
+    // trusted enough to bind or to ratchet. Only a generation this boot
+    // accepted -- signatures verified AND at or above the anchored floor --
+    // reaches here, and the floor ratchets upward (never down) after the bind
+    // confirms the record attests this device's inventory.
+    if floor_accepted {
+        if let kernel::storage::verified::BootMetadataOutcome::Verified(signed) = boot_metadata {
+            match kernel::storage::verified::bind_signed_inventory_digest(&signed.record) {
+                Ok(objects) => {
                     serial_println!(
-                        "[BOOT] REFUSED: the signed boot-integrity inventory digest does not match the device's armed system inventory: signed={} armed={} ({} object(s) armed, refusal {:?}). The verified profile will not boot on metadata that does not attest this device's inventory. This boot stops here; the device is NOT verified. Software-trusted check -- NOT hardware secure boot.",
+                        "[BOOT] Signed boot-integrity inventory digest matches the device's armed system inventory ({} object(s) authenticated).",
+                        objects
+                    );
+                    // 10d-3. Ratchet the anchored cross-boot generation floor
+                    // upward after this generation verified AND bound. Writes
+                    // only when the floor advances; a persistence hiccup here
+                    // degrades (reported, boot continues) rather than bricking
+                    // a verified, bound boot.
+                    use kernel::storage::verified::{
+                        ratchet_boot_generation_floor, BootGenerationFloorRatchet,
+                        BOOT_GENERATION_FLOOR_JOURNAL_KIND,
+                    };
+                    match ratchet_boot_generation_floor(signed.record.generation) {
+                        BootGenerationFloorRatchet::Advanced { from, to } => serial_println!(
+                            "[BOOT] Boot-integrity generation floor: ratcheted {:?} -> {} and committed to journal kind {} (software-trusted).",
+                            from,
+                            to,
+                            BOOT_GENERATION_FLOOR_JOURNAL_KIND
+                        ),
+                        BootGenerationFloorRatchet::Unchanged { floor } => serial_println!(
+                            "[BOOT] Boot-integrity generation floor: generation {} is at or below the anchored floor {}; nothing advanced and nothing was written (journal kind {}, software-trusted).",
+                            signed.record.generation,
+                            floor,
+                            BOOT_GENERATION_FLOOR_JOURNAL_KIND
+                        ),
+                        BootGenerationFloorRatchet::Degraded(failure) => serial_println!(
+                            "[BOOT] Boot-integrity generation floor: DEGRADED -- {}; this boot is verified and its inventory bound, but the floor did not advance, so a replayed older generation would be re-accepted until a later ratchet succeeds (journal kind {}, software-trusted).",
+                            failure.describe(),
+                            BOOT_GENERATION_FLOOR_JOURNAL_KIND
+                        ),
+                    }
+                }
+                Err(bind) => {
+                    let armed = match bind.armed_digest {
+                        Some(digest) => kernel::storage::verified::digest_hex(&digest),
+                        None => alloc::string::String::from("none"),
+                    };
+                    if policy_selection.policy.is_verified_profile() {
+                        serial_println!(
+                            "[BOOT] REFUSED: the signed boot-integrity inventory digest does not match the device's armed system inventory: signed={} armed={} ({} object(s) armed, refusal {:?}). The verified profile will not boot on metadata that does not attest this device's inventory. This boot stops here; the device is NOT verified. Software-trusted check -- NOT hardware secure boot.",
+                            kernel::storage::verified::digest_hex(&bind.signed_digest),
+                            armed,
+                            bind.objects,
+                            bind.refusal
+                        );
+                        panic!(
+                            "boot integrity profile '{}' refused signed boot metadata: the inventory digest does not match the armed system inventory",
+                            policy_selection.policy.token()
+                        );
+                    }
+                    serial_println!(
+                        "[BOOT] Signed boot-integrity inventory digest does NOT match the device's armed system inventory under profile '{}': signed={} armed={} ({} object(s) armed). This boot is NOT verified; the signed metadata is ignored.",
+                        policy_selection.policy.token(),
                         kernel::storage::verified::digest_hex(&bind.signed_digest),
                         armed,
-                        bind.objects,
-                        bind.refusal
-                    );
-                    panic!(
-                        "boot integrity profile '{}' refused signed boot metadata: the inventory digest does not match the armed system inventory",
-                        policy_selection.policy.token()
+                        bind.objects
                     );
                 }
-                serial_println!(
-                    "[BOOT] Signed boot-integrity inventory digest does NOT match the device's armed system inventory under profile '{}': signed={} armed={} ({} object(s) armed). This boot is NOT verified; the signed metadata is ignored.",
-                    policy_selection.policy.token(),
-                    kernel::storage::verified::digest_hex(&bind.signed_digest),
-                    armed,
-                    bind.objects
-                );
             }
         }
     }

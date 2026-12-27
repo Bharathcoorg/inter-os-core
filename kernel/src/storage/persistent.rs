@@ -419,6 +419,78 @@ pub fn commit_kind(payload: &[u8], kind: u8) -> Result<u64, PersistentError> {
     commit_to(drive, payload, kind)
 }
 
+/// Commits one record to an explicit device, bypassing the `ATA_PRIMARY`
+/// binding.
+///
+/// WHY this exists beside [`commit_kind`]: the production entry point is bound
+/// to the ATA primary master, which a host test cannot provide. This seam runs
+/// the SAME [`commit_to`] -- same guard, same alternating pair, same
+/// payload-before-header ordering -- over a caller-supplied device, so the
+/// record kinds that ride the journal (the verified-boot generation floor,
+/// `kernel/src/storage/verified.rs`) can be exercised end to end over a mock
+/// device exactly as production exercises them over the boot device. The
+/// kind-range and size checks are the same ones [`commit_kind`] applies, so a
+/// record this seam accepts is a record production would accept.
+pub(crate) fn commit_kind_with_device(
+    device: &mut impl BlockDevice,
+    payload: &[u8],
+    kind: u8,
+) -> Result<u64, PersistentError> {
+    if payload.is_empty() || payload.len() > PAYLOAD_CAPACITY {
+        return Err(PersistentError::TooLarge);
+    }
+    if !(JOURNAL_MIN_KIND..=JOURNAL_MAX_KIND).contains(&kind) {
+        return Err(PersistentError::Unavailable);
+    }
+    commit_to(device, payload, kind)
+}
+
+/// Reads the newest record of one kind from an explicit device, bypassing the
+/// `ATA_PRIMARY` binding.
+///
+/// WHY this exists beside [`load_latest_kind`]: the same test seam rationale as
+/// [`commit_kind_with_device`]. This runs the SAME [`load_latest_from`] recovery
+/// walk over a caller-supplied device, so a host test reads back exactly the
+/// bytes production would read.
+pub(crate) fn load_latest_kind_with_device(
+    device: &mut impl BlockDevice,
+    out: &mut [u8],
+    kind: u8,
+) -> Result<Option<(u64, usize)>, PersistentError> {
+    if !(JOURNAL_MIN_KIND..=JOURNAL_MAX_KIND).contains(&kind) {
+        return Err(PersistentError::Unavailable);
+    }
+    load_latest_from(device, out, kind)
+}
+
+/// Test seam: publishes a header on `kind`'s first slot that names the kind but
+/// whose length is unusable, leaving the payload whatever it was.
+///
+/// WHY this exists: it is the exact on-disk state a torn or corrupt record
+/// leaves -- magic, version and kind all valid, length impossible -- and
+/// [`load_latest_from`] reports it as `Err(Corrupt)` rather than "no record".
+/// The verified-boot generation floor's fail-closed-on-corruption cases drive
+/// it over a mock device (`kernel/src/storage/verified.rs`), the same way this
+/// module's own tests use the private `publish_unreadable_header` mock method.
+/// `commit_to` can never produce this record, so it is purely a test fixture.
+#[cfg(test)]
+pub(crate) fn publish_unreadable_header_on(
+    device: &mut impl BlockDevice,
+    kind: u8,
+    length: u32,
+) -> Result<(), PersistentError> {
+    let total = device.sector_count();
+    let pair = pair_start_for_kind(kind).ok_or(PersistentError::Unavailable)?;
+    let base = slot_base(total, pair as u32).ok_or(PersistentError::Unavailable)?;
+    let mut header = [0u8; SECTOR_SIZE];
+    header[0..4].copy_from_slice(&JOURNAL_MAGIC);
+    header[4..8].copy_from_slice(&JOURNAL_VERSION.to_le_bytes());
+    header[8..16].copy_from_slice(&7u64.to_le_bytes());
+    header[16..20].copy_from_slice(&length.to_le_bytes());
+    header[20] = kind;
+    device.write_sector(base, &header).map_err(|_| PersistentError::Io)
+}
+
 /// Commits one record to an explicit device.
 fn commit_to(
     drive: &mut impl BlockDevice,
