@@ -720,6 +720,147 @@ pub unsafe extern "C" fn switch_context(old_ctx: *mut RiscvContext, new_ctx: *co
     );
 }
 
+/// Switches from a TERMINAL outgoing task to `new_ctx` WITHOUT saving the
+/// departing task's CPU or floating-point state.
+///
+/// WHY this exists instead of calling `switch_context(old, new)` for a
+/// terminating task: every terminal transition (`Scheduler::terminate_task`,
+/// `exit_current*` via `terminate_and_park_user_task` in `trap.rs`, the
+/// `SYS_EXIT` arm in `syscall.rs`) volatile-zeroizes the task's
+/// `RiscvContext` under the scheduler lock before releasing it. A terminating
+/// task that is the CURRENT task still performs one final cooperative
+/// switch-out (`yield_now` / `try_yield_from_irq`); calling `switch_context`
+/// there would execute the `sd ra..s11 / fsd f0-f31 / frcsr` save block and
+/// write the dying task's live registers right back into its scrubbed TCB --
+/// the switch-out re-save residue. This variant skips the save entirely and
+/// restores only the incoming task, leaving the outgoing TCB's scrubbed
+/// context untouched until reap drops the TCB.
+///
+/// Mirrors the x86 kernel's `switch_context_discard_prev` contract
+/// (kernel/src/task/context.rs): (1) never write to the previous task's
+/// context -- the x86 version likewise omits every `push`/`fxsave64 [prev]`
+/// store; (2) never zeroize the outgoing context HERE -- the scrub belongs
+/// to the terminal transition that holds the scheduler lock, exactly as x86
+/// `prepare_terminate()` zeroizes the fxsave area before
+/// `switch_context_discard_prev` runs; (3) restore the incoming task's full
+/// context (ra, sp, s0-s11, f0-f31, fcsr) from `new_ctx`; (4) sanitize
+/// caller-saved scratch registers (x86 zeroes all nine caller-saved GPRs
+/// before `ret`; here a0-a7 and t0-t6, which include the context pointer in
+/// a0) so the resumed task cannot read kernel context addresses out of
+/// volatile registers; (5) `ret` into the restored ra. The incoming task
+/// resumes exactly where its own previous `switch_context` left off (its
+/// `ra` was saved by a NORMAL switch at its switch-out), so the resume point
+/// is unchanged from the normal path.
+///
+/// SAFETY: `new_ctx` must point to a fully initialized incoming
+/// `RiscvContext` whose `ra` is the resume address and whose `sp` is a valid
+/// stack. The caller MUST have established under `SCHEDULER.lock()` -- the
+/// same lock discipline as `prepare_switch` -- that the outgoing task is in
+/// a terminal state (`Terminated`/`Exited`) and will never be resumed:
+/// scheduling only ever selects `Ready` tasks, and no code path transitions
+/// a terminal state back to `Ready`. The outgoing task's stack frame,
+/// registers and context are abandoned here; discarding a `Ready`/`Running`
+/// outgoing task would corrupt it, which is why the decision is taken from
+/// the committed scheduler state at switch time, never from a stale flag.
+#[unsafe(naked)]
+pub unsafe extern "C" fn switch_context_discard_prev(new_ctx: *const RiscvContext) -> ! {
+    core::arch::naked_asm!(
+        // a0 = new_ctx. NO save block: the outgoing task's state is
+        // deliberately not written anywhere -- its scrubbed RiscvContext
+        // must stay scrubbed until reap drops the TCB.
+        // Ensure sstatus.FS is non-zero before executing FP restore
+        // instructions so context switching from a trap path never raises an
+        // S-mode illegal instruction (identical preamble to switch_context).
+        "csrr t0, sstatus",
+        "srli t1, t0, 13",
+        "andi t1, t1, 3",
+        "bnez t1, 1f",
+        "li t1, (1 << 13)",
+        "or t0, t0, t1",
+        "csrw sstatus, t0",
+        "1:",
+        // 1. Restore callee-saved GPRs (offset 0..112)
+        "ld ra, 0(a0)",
+        "ld sp, 8(a0)",
+        "ld s0, 16(a0)",
+        "ld s1, 24(a0)",
+        "ld s2, 32(a0)",
+        "ld s3, 40(a0)",
+        "ld s4, 48(a0)",
+        "ld s5, 56(a0)",
+        "ld s6, 64(a0)",
+        "ld s7, 72(a0)",
+        "ld s8, 80(a0)",
+        "ld s9, 88(a0)",
+        "ld s10, 96(a0)",
+        "ld s11, 104(a0)",
+
+        // 2. Restore full floating point register file f0-f31 (offset 112..368)
+        "fld f0, 112(a0)",
+        "fld f1, 120(a0)",
+        "fld f2, 128(a0)",
+        "fld f3, 136(a0)",
+        "fld f4, 144(a0)",
+        "fld f5, 152(a0)",
+        "fld f6, 160(a0)",
+        "fld f7, 168(a0)",
+        "fld f8, 176(a0)",
+        "fld f9, 184(a0)",
+        "fld f10, 192(a0)",
+        "fld f11, 200(a0)",
+        "fld f12, 208(a0)",
+        "fld f13, 216(a0)",
+        "fld f14, 224(a0)",
+        "fld f15, 232(a0)",
+        "fld f16, 240(a0)",
+        "fld f17, 248(a0)",
+        "fld f18, 256(a0)",
+        "fld f19, 264(a0)",
+        "fld f20, 272(a0)",
+        "fld f21, 280(a0)",
+        "fld f22, 288(a0)",
+        "fld f23, 296(a0)",
+        "fld f24, 304(a0)",
+        "fld f25, 312(a0)",
+        "fld f26, 320(a0)",
+        "fld f27, 328(a0)",
+        "fld f28, 336(a0)",
+        "fld f29, 344(a0)",
+        "fld f30, 352(a0)",
+        "fld f31, 360(a0)",
+
+        // 3. Restore FCSR (offset 368)
+        "ld t0, 368(a0)",
+        "fscsr t0",
+
+        // 4. Sanitize caller-saved scratch registers (x86 zeroes all
+        // caller-saved GPRs before ret): a0 holds the context pointer,
+        // a0-a7/t0-t6 are volatile across the switch by the RISC-V ABI. The
+        // resumed task continues at its own saved ra -- a call boundary --
+        // so every one of these is dead by definition; only ra/sp/s0-s11/
+        // f0-f31/fcsr carry meaning across a cooperative switch and all were
+        // restored above.
+        "li a0, 0",
+        "li a1, 0",
+        "li a2, 0",
+        "li a3, 0",
+        "li a4, 0",
+        "li a5, 0",
+        "li a6, 0",
+        "li a7, 0",
+        "li t0, 0",
+        "li t1, 0",
+        "li t2, 0",
+        "li t3, 0",
+        "li t4, 0",
+        "li t5, 0",
+        "li t6, 0",
+
+        // 5. Return to restored return address (ra)
+        "ret",
+    );
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskState {
     Ready,
@@ -1203,9 +1344,22 @@ impl Scheduler {
         task_id
     }
 
-    pub fn prepare_switch(&mut self) -> (Option<*mut RiscvContext>, Option<*const RiscvContext>) {
+    /// Returns `(Some(old_ctx), Some(new_ctx), discard_prev)` for the
+    /// committed cooperative switch, or `(None, None, false)` when no switch
+    /// is due. `discard_prev` is true when the OUTGOING task is terminal
+    /// (`Terminated`/`Exited`): it will never be resumed (scheduling only
+    /// selects `Ready` tasks and no path returns a terminal state to
+    /// `Ready`), its `RiscvContext` was scrubbed at the terminal transition,
+    /// and the caller must therefore use `switch_context_discard_prev` so
+    /// the switch-out cannot re-save live registers over the scrub. The
+    /// flag is read from the committed scheduler state under this same
+    /// lock -- never from a stale caller-side flag. Mirrors the x86
+    /// `prepare_terminate` + `switch_context_discard_prev` split.
+    pub fn prepare_switch(
+        &mut self,
+    ) -> (Option<*mut RiscvContext>, Option<*const RiscvContext>, bool) {
         if self.tasks.len() <= 1 {
-            return (None, None);
+            return (None, None, false);
         }
 
         let curr_idx = self.current_task_idx;
@@ -1217,7 +1371,7 @@ impl Scheduler {
         }
 
         if curr_idx == next_idx || self.tasks[next_idx].state != TaskState::Ready {
-            return (None, None);
+            return (None, None, false);
         }
 
         // Transactional: Validate and activate incoming address space BEFORE committing any state transitions!
@@ -1225,7 +1379,7 @@ impl Scheduler {
             if let Some(ref aspace) = self.tasks[next_idx].address_space {
                 if let Err(e) = aspace.try_activate() {
                     crate::println!("[SCHED] Activation failed for PID {}: {:?}. Aborting switch transaction without state changes.", self.tasks[next_idx].id, e);
-                    return (None, None);
+                    return (None, None, false);
                 }
                 // Incoming address space is now active in SATP; deactivate outgoing tracking without overwriting SATP:
                 if let Some(ref out_aspace) = self.tasks[curr_idx].address_space {
@@ -1251,10 +1405,19 @@ impl Scheduler {
         self.tasks[next_idx].cpu_ticks += 1;
         self.current_task_idx = next_idx;
 
+        // Terminal outgoing task (Terminated/Exited): it stays terminal across
+        // the commit above (only Running flips to Ready), it will never be
+        // resumed, and its context was scrubbed at the terminal transition --
+        // the switch must DISCARD the outgoing context, not save over it.
+        let discard_prev = matches!(
+            self.tasks[curr_idx].state,
+            TaskState::Terminated | TaskState::Exited
+        );
+
         let old_ctx = &mut self.tasks[curr_idx].context as *mut RiscvContext;
         let new_ctx = &self.tasks[next_idx].context as *const RiscvContext;
 
-        (Some(old_ctx), Some(new_ctx))
+        (Some(old_ctx), Some(new_ctx), discard_prev)
     }
 }
 
@@ -1485,13 +1648,24 @@ pub static SCHEDULER: IrqSpinLock<Scheduler> = IrqSpinLock::new(Scheduler::new()
 
 pub fn yield_now() {
     let saved_sstatus = save_and_disable_irq();
-    let (old_opt, new_opt) = {
+    let (old_opt, new_opt, discard_prev) = {
         let mut sched = SCHEDULER.lock();
         sched.prepare_switch()
     };
     if let (Some(old_ctx), Some(new_ctx)) = (old_opt, new_opt) {
         unsafe {
-            switch_context(old_ctx, new_ctx);
+            if discard_prev {
+                // Outgoing task is terminal (Terminated/Exited) -- e.g. the
+                // SYS_EXIT arm in syscall.rs or the terminate_and_park loop
+                // in trap.rs, or a task killed via terminate_task -- and will
+                // never be resumed: do NOT save its live registers over the
+                // context scrubbed at its terminal transition (switch-out
+                // re-save residue). Mirrors x86 terminate_current's discard
+                // contract.
+                switch_context_discard_prev(new_ctx);
+            } else {
+                switch_context(old_ctx, new_ctx);
+            }
         }
         // Switch-resume checkpoint: this code now runs ON the resumed task's
         // kernel stack; verify its canary and margin against the live SP.
@@ -1504,15 +1678,26 @@ pub fn yield_now() {
 /// Skips this tick cleanly if `SCHEDULER` is contended on another hart.
 pub fn try_yield_from_irq() {
     let saved_sstatus = save_and_disable_irq();
-    let (old_opt, new_opt) = {
+    let (old_opt, new_opt, discard_prev) = {
         match SCHEDULER.try_lock() {
             Some(mut sched) => sched.prepare_switch(),
-            None => (None, None),
+            None => (None, None, false),
         }
     };
     if let (Some(old_ctx), Some(new_ctx)) = (old_opt, new_opt) {
         unsafe {
-            switch_context(old_ctx, new_ctx);
+            if discard_prev {
+                // Outgoing task is terminal (Terminated/Exited, e.g. killed
+                // via terminate_task while it was the current task) and will
+                // never be resumed: do NOT save its live registers over the
+                // context scrubbed at its terminal transition. The state was
+                // read from the committed scheduler state under this same
+                // try_lock, never from a stale flag. Mirrors x86
+                // terminate_current's discard contract.
+                switch_context_discard_prev(new_ctx);
+            } else {
+                switch_context(old_ctx, new_ctx);
+            }
         }
         // Switch-resume checkpoint on the preempted-into task's stack.
         stack_guard_on_switch_resume();
@@ -2155,7 +2340,7 @@ pub fn test_task_lifecycle() {
     let c3 = sched2.spawn_user_process(p1, "closing_candidate", 0, 0, Some(aspace_closing), caps.clone());
     sched2.current_task_idx = 0;
     sched2.tasks[0].state = TaskState::Running;
-    let (old_opt, new_opt) = sched2.prepare_switch();
+    let (old_opt, new_opt, _discard) = sched2.prepare_switch();
     // Activation should fail and switch must be transactionally aborted without state mutation
     assert!(old_opt.is_none() && new_opt.is_none());
     assert_eq!(sched2.current_task_idx, 0, "current_task_idx must remain unchanged on activation failure");
@@ -2197,7 +2382,7 @@ pub fn test_task_lifecycle() {
     // 8a: Reaping task is unschedulable (prepare_switch will not select it)
     sched3.tasks[0].state = TaskState::Running;
     sched3.current_task_idx = 0;
-    let (unsel_old, unsel_new) = sched3.prepare_switch();
+    let (unsel_old, unsel_new, _discard) = sched3.prepare_switch();
     assert!(unsel_old.is_none() && unsel_new.is_none(), "Reaping task must not be scheduled");
     sched3.tasks[0].state = TaskState::Ready;
     sched3.current_task_idx = 1;
@@ -2217,7 +2402,7 @@ pub fn test_task_lifecycle() {
     let h2 = sched3.begin_reap(p_idle, false, c_evac).expect("retry begin_reap on ReapFailed");
     assert_eq!(h2.generation, h1.generation.wrapping_add(2));
     sched3.current_task_idx = 1;
-    let (evac_old, evac_new) = sched3.prepare_switch();
+    let (evac_old, evac_new, _discard) = sched3.prepare_switch();
     let current_sscratch: usize;
     unsafe {
         core::arch::asm!("csrr {0}, sscratch", out(reg) current_sscratch);
