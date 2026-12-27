@@ -198,6 +198,7 @@ PINNED_FRAMEWORK_COLLECTED_CASES = {
     "tests/test_contrast_contract.py": 5,
     "tests/test_design_system_contract.py": 7,
     "tests/test_device_attestation_contract.py": 8,    "tests/test_dialer_handset_glyph_contract.py": 8,
+    "tests/test_device_studio_security.py": 24,
     "tests/test_dialer_truth_contract.py": 8,
     "tests/test_display_contract.py": 1,
     "tests/test_dynamic_appmcp_lifecycle.py": 3,

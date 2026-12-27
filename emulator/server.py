@@ -42,6 +42,35 @@ MONITOR_PORT = int(os.environ.get("MONITOR_PORT", 44445))
 WS_PORT = int(os.environ.get("WS_PORT", 6081))
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 
+# SECURITY POSTURE — the Device Studio HTTP listener is loopback-only BY
+# DESIGN, enforced in two independent layers:
+#
+#   1. This bind. The server in __main__ listens on STUDIO_BIND_HOST, and
+#      there is deliberately no environment variable or flag that moves it
+#      to a non-loopback address. LAN/remote exposure of the privileged QEMU
+#      control surface (spawn/stop, guest console injection, guest file
+#      operations, the HMP monitor sandbox) is NOT SUPPORTED today: the
+#      shipped frontend is same-origin and carries no credentials at all, so
+#      a network-reachable bind would be an unauthenticated privileged API.
+#      If a remote mode is ever required it must add a per-launch token on
+#      every privileged route AND TLS (or a reverse proxy that terminates
+#      it) — a token over cleartext HTTP on a LAN still leaks to any on-path
+#      observer — and update tests/test_device_studio_security.py, which
+#      pins this posture from code and from a live loopback server.
+#   2. StudioAPIHandler._origin_allowed(). Every request is refused unless
+#      its client address is a loopback address, its Host header names a
+#      loopback host on the server's own port, and any Origin/Referer/
+#      Sec-Fetch-Site it carries names that same local origin. So even an
+#      accidental wildcard bind could not be driven by a remote client.
+#
+# Residual risk accepted with the loopback-only posture (documented, not
+# fixed here): any process on the local machine may call the privileged
+# endpoints — loopback cannot distinguish "the developer's browser" from
+# "another local process", and no per-process authentication exists. The
+# compensating controls are the loopback bind, the origin enforcement above,
+# the HMP command allowlist, and the guest-side control-plane gates.
+STUDIO_BIND_HOST = "127.0.0.1"
+
 # QEMU's VNC display index. Display N listens on 127.0.0.1:(5900 + N), so the
 # historical display 1 is the endpoint 127.0.0.1:5901.
 #
@@ -7690,7 +7719,9 @@ if __name__ == '__main__':
     serial_thread.start()
 
     try:
-        with ThreadedTCPServer(("127.0.0.1", PORT), StudioAPIHandler) as httpd:
+        # Loopback-only bind, pinned by STUDIO_BIND_HOST and the security
+        # posture note above it. Do not parameterise this address.
+        with ThreadedTCPServer((STUDIO_BIND_HOST, PORT), StudioAPIHandler) as httpd:
             url = f"http://localhost:{PORT}"
             print("============================================================")
             print("  INTER OS — Device Studio Server Online")
