@@ -1933,6 +1933,22 @@ impl PackageRegistry {
                 self.entries.remove(idx);
             }
         }
+        // The rollback fault seam (debug-control-plane only), pinned exactly in
+        // the interrupted-rollback window: the in-RAM record restore is applied
+        // and the rollback's journal commit has NOT started. (The arch twins
+        // pin the same window after `apply_rollback`, which also prunes the
+        // orphaned snapshot; on x86 the snapshot prune and the generation
+        // recompute happen after the commit below, so the seam sits at the
+        // earliest point where the durable state still disagrees with the
+        // rolled-back in-RAM state.) Armed, this never returns -- the guest
+        // freezes with the registry mutex held by the caller chain
+        // (`PACKAGE_REGISTRY.lock().rollback_install(..)` at every call site),
+        // and the journey's hard kill is the only exit. Disarmed -- the normal
+        // case, and always after a reboot -- this is one relaxed load, and in
+        // a production build the whole call is compiled out. The rollback
+        // semantics above and below are untouched by it.
+        #[cfg(feature = "debug-control-plane")]
+        crate::package::fault::maybe_halt_at_rollback(package_id);
         if self.persist().is_err() {
             self.entries = old;
             self.generation = old_generation;

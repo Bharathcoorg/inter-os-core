@@ -255,6 +255,8 @@ fn process_line(line: &[u8]) {
         handle_rapp_commit(parts);
     } else if verb.eq_ignore_ascii_case("RAPP_FAULT_SEAM") {
         handle_rapp_fault_seam(parts);
+    } else if verb.eq_ignore_ascii_case("RAPP_FAULT_ROLLBACK") {
+        handle_rapp_fault_rollback_seam(parts);
     } else if verb.eq_ignore_ascii_case("RAPP_FAULT_INSTALL") {
         handle_rapp_fault_install();
     } else if verb.eq_ignore_ascii_case("RAPP_LAUNCH") {
@@ -519,6 +521,55 @@ fn handle_rapp_fault_seam<'a>(mut parts: impl Iterator<Item = &'a str>) {
             crate::println!(
                 "[RAPP_FAULT] SEAM {}",
                 if crate::package::fault::install_stage_fault_seam_armed() {
+                    "ARMED"
+                } else {
+                    "DISARMED"
+                }
+            );
+        } else {
+            crate::println!("[RAPP_FAULT] REJECT unknown mode '{}'", mode);
+        }
+    }
+}
+
+/// The debug-control-plane rollback fault-seam verb: arm, disarm or report
+/// the rollback halt point.
+///
+/// WHY it exists: the second seam of the install transaction's test surface.
+/// `RAPP_FAULT_SEAM` pins the stage -> put window; this pins the OTHER
+/// documented failure window -- the interrupted rollback (`rollback_install`
+/// with the in-RAM restore applied and the registry journal commit not yet
+/// done, storage-attack Vector 6) -- so the journey can land a simulated
+/// power loss there deterministically. It mirrors `RAPP_FAULT_SEAM` exactly:
+/// a second RAM-only flag, independent of the stage flag, and production
+/// images refuse the verb by name and do not carry the seam at all.
+#[cfg_attr(not(feature = "debug-control-plane"), allow(unused_mut))]
+fn handle_rapp_fault_rollback_seam<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        let _ = parts;
+        crate::println!(
+            "[RAPP_FAULT] REJECT production rollback fault seam requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        let Some(mode) = parts.next() else {
+            crate::println!("[RAPP_FAULT] REJECT missing mode (arm|disarm|status)");
+            return;
+        };
+        if mode.eq_ignore_ascii_case("arm") {
+            crate::package::fault::set_install_rollback_fault_seam(true);
+            crate::println!(
+                "[RAPP_FAULT] ROLLBACK SEAM ARMED: the next install rollback halts after the in-RAM restore, before the registry journal commit"
+            );
+        } else if mode.eq_ignore_ascii_case("disarm") {
+            crate::package::fault::set_install_rollback_fault_seam(false);
+            crate::println!("[RAPP_FAULT] ROLLBACK SEAM DISARMED");
+        } else if mode.eq_ignore_ascii_case("status") {
+            crate::println!(
+                "[RAPP_FAULT] ROLLBACK SEAM {}",
+                if crate::package::fault::install_rollback_fault_seam_armed() {
                     "ARMED"
                 } else {
                     "DISARMED"
