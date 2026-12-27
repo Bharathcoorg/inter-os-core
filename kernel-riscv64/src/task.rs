@@ -248,6 +248,37 @@ pub fn task_canary_status(t: &TaskControlBlock) -> Result<(), u64> {
     canary_at(base as u64)
 }
 
+/// Volatile-zeroes a task's entire kernel stack block before the block is
+/// freed back to the allocator. WHY a full-block sweep: a task abandoned
+/// mid-trap leaves its `TrapFrame` (the 288 B `trap_entry` push) plus handler
+/// frames and the deepest cooperative-switch SP residue on this stack, and
+/// the descended region is unbounded below the trap-entry frame (deep
+/// syscall/dispatch chains run tens of KiB down), so a full sweep is the
+/// only bound that needs no handler-depth estimate. Cost is one 64 KiB
+/// volatile sweep per reap -- the same order the allocator already pays
+/// zeroing the block in `alloc_task_stack`. Byte-wise volatile writes plus a
+/// compiler fence mirror the context `zeroize` idiom: the sweep must not be
+/// eliminated as a dead store to soon-freed memory, and the block is align-1
+/// by type, so a byte sweep stays total regardless of allocator alignment.
+///
+/// NOTE: this scrubs the task's OWN heap stack block. Boot-registered tasks
+/// whose `kstack_top` is the shared `.bss` trap stack (`task_stack_bounds`
+/// attributes them there) keep their trap residue on that statically
+/// allocated, never-freed, multi-task-shared region -- a per-task free-time
+/// scrub cannot and must not touch it.
+///
+/// SAFETY (caller): must run only while NO hart can execute on `stack`. At
+/// the `finish_reap` call site that is proven by the single-hart execution
+/// model of the shipped image plus the reaping state machine -- see the
+/// comment at the call site for the full ordering argument.
+fn scrub_task_stack_for_reap(stack: &mut [u8; STACK_SIZE]) {
+    for byte in stack.iter_mut() {
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    core::hint::black_box(stack.as_ptr());
+}
+
 /// Records `sp` as the new minimum for task `t` (dev builds only). Only SPs
 /// that lie INSIDE the task's actual kernel-stack region (box stack or the
 /// shared trap stack) are recorded: a resumed execution carrying the boot
@@ -756,12 +787,31 @@ pub unsafe extern "C" fn switch_context(old_ctx: *mut RiscvContext, new_ctx: *co
 /// `RiscvContext` whose `ra` is the resume address and whose `sp` is a valid
 /// stack. The caller MUST have established under `SCHEDULER.lock()` -- the
 /// same lock discipline as `prepare_switch` -- that the outgoing task is in
-/// a terminal state (`Terminated`/`Exited`) and will never be resumed:
-/// scheduling only ever selects `Ready` tasks, and no code path transitions
-/// a terminal state back to `Ready`. The outgoing task's stack frame,
-/// registers and context are abandoned here; discarding a `Ready`/`Running`
-/// outgoing task would corrupt it, which is why the decision is taken from
-/// the committed scheduler state at switch time, never from a stale flag.
+/// a terminal-or-reaping state (`Terminated`/`Exited`/`Reaping`/
+/// `ReapFailed`) and will never be resumed.
+///
+/// WHY the reaping states qualify (the dead-context invariant): every
+/// transition INTO `Terminated`/`Exited` volatile-scrubs the context
+/// (`Scheduler::terminate_task`, `exit_current*` via
+/// `terminate_and_park_user_task` in `trap.rs`), and `begin_reap` only
+/// targets tasks already in `Terminated`/`Exited`/`ReapFailed`. From
+/// `Reaping` the only exits are `finish_reap` (TCB removed) or
+/// `abort_reap` -> `ReapFailed` (retryable reap); from `ReapFailed` the only
+/// exit is a `begin_reap` retry. No path transitions `Reaping`/`ReapFailed`
+/// back to `Ready`/`Running`: incoming selection requires `Ready`, the only
+/// `-> Ready` transition is `Running -> Ready` in the switch commit, and the
+/// only READ of any task `context` in the kernel is the incoming restore
+/// inside `switch_context`. A reaping task can therefore only ever be the
+/// OUTGOING side of a switch -- on a multi-hart future, the remote-kill
+/// window where `begin_reap` moves a just-terminated task before its own
+/// hart switches away -- and the outgoing side never resumes. Discarding its
+/// switch-out save cannot corrupt anything and keeps the terminal scrub
+/// intact.
+///
+/// The outgoing task's stack frame, registers and context are abandoned
+/// here; discarding a `Ready`/`Running` outgoing task would corrupt it,
+/// which is why the decision is taken from the committed scheduler state at
+/// switch time, never from a stale flag.
 #[unsafe(naked)]
 pub unsafe extern "C" fn switch_context_discard_prev(new_ctx: *const RiscvContext) -> ! {
     core::arch::naked_asm!(
@@ -1098,7 +1148,7 @@ impl Scheduler {
             t.id == handle.pid && t.generation == handle.generation && t.state == TaskState::Reaping
         }).ok_or(-3i64)?;
 
-        let removed = self.remove_task_at(pos);
+        let mut removed = self.remove_task_at(pos);
         // Reap checkpoint: verify the canary BEFORE the stack region is freed
         // and potentially reused. A corrupted canary means this task's stack
         // overflowed at some point and adjacent heap may already be damaged;
@@ -1114,6 +1164,30 @@ impl Scheduler {
                 found,
             );
         }
+        // Residue scrub: the canary above only DETECTS overflow; it never
+        // removes the live-register copies (TrapFrame + handler frames +
+        // deepest switch SP) a task abandoned mid-trap left on this stack.
+        // Zero the full block BEFORE the TCB is dropped at scope end and the
+        // memory is recycled. SAFETY -- no hart can be on this stack here:
+        // (1) state == Reaping was just re-validated by the position search
+        // above; `begin_reap` refuses the current task and a Reaping task is
+        // never schedulable (prepare_switch selects `Ready` only, and no path
+        // returns a reaping state to `Ready`), so the task was never current
+        // since `begin_reap` and its stack is touched only while current;
+        // (2) the shipped image executes tasks on a SINGLE hart (no secondary
+        // hart bring-up exists; the boot harness runs `-smp 1`), and this
+        // runs under `SCHEDULER` (`IrqSpinLock`, SIE masked), so no trap or
+        // switch can interleave with the sweep -- the reaper is the current
+        // task on its own stack; (3) timer traps attribute to the CURRENT
+        // task's `kstack_top` via `sscratch`, never to a non-current task's
+        // block. FUTURE SMP PRECONDITION: a multi-hart bring-up must add
+        // per-task departure tracking (an aarch64-style `switching_out`/
+        // `running_cpu` pair gated here) BEFORE this scrub is safe again --
+        // the aspace evacuation ack is set inside `prepare_switch` under the
+        // lock, i.e. BEFORE the departing hart has physically left the
+        // outgoing task's stack, so aspace evacuation alone does not prove
+        // the stack idle on a second hart.
+        scrub_task_stack_for_reap(&mut removed.stack);
         crate::println!("[REAP] Reclaimed user address space and frames for PID {}", removed.id);
         crate::ipc::IPC_ROUTER.lock().unregister_task(removed.id);
         crate::vfs::GLOBAL_VFS.lock().cleanup_task(removed.id);
@@ -1346,15 +1420,19 @@ impl Scheduler {
 
     /// Returns `(Some(old_ctx), Some(new_ctx), discard_prev)` for the
     /// committed cooperative switch, or `(None, None, false)` when no switch
-    /// is due. `discard_prev` is true when the OUTGOING task is terminal
-    /// (`Terminated`/`Exited`): it will never be resumed (scheduling only
-    /// selects `Ready` tasks and no path returns a terminal state to
-    /// `Ready`), its `RiscvContext` was scrubbed at the terminal transition,
-    /// and the caller must therefore use `switch_context_discard_prev` so
-    /// the switch-out cannot re-save live registers over the scrub. The
-    /// flag is read from the committed scheduler state under this same
-    /// lock -- never from a stale caller-side flag. Mirrors the x86
-    /// `prepare_terminate` + `switch_context_discard_prev` split.
+    /// is due. `discard_prev` is true when the OUTGOING task is terminal or
+    /// reaping (`Terminated`/`Exited`/`Reaping`/`ReapFailed`): it will never
+    /// be resumed (scheduling only selects `Ready` tasks and no path returns
+    /// a terminal or reaping state to `Ready` -- see the dead-context
+    /// invariant on `switch_context_discard_prev`), its `RiscvContext` was
+    /// scrubbed at the terminal transition, and the caller must therefore
+    /// use `switch_context_discard_prev` so the switch-out cannot re-save
+    /// live registers over the scrub. `Reaping`/`ReapFailed` close the
+    /// multi-hart window where `begin_reap` moves a just-terminated task
+    /// before its own hart switches away from it. The flag is read from the
+    /// committed scheduler state under this same lock -- never from a stale
+    /// caller-side flag. Mirrors the x86 `prepare_terminate` +
+    /// `switch_context_discard_prev` split.
     pub fn prepare_switch(
         &mut self,
     ) -> (Option<*mut RiscvContext>, Option<*const RiscvContext>, bool) {
@@ -1405,13 +1483,14 @@ impl Scheduler {
         self.tasks[next_idx].cpu_ticks += 1;
         self.current_task_idx = next_idx;
 
-        // Terminal outgoing task (Terminated/Exited): it stays terminal across
+        // Terminal-or-reaping outgoing task: it stays terminal/reaping across
         // the commit above (only Running flips to Ready), it will never be
-        // resumed, and its context was scrubbed at the terminal transition --
-        // the switch must DISCARD the outgoing context, not save over it.
+        // resumed (dead-context invariant on `switch_context_discard_prev`),
+        // and its context was scrubbed at the terminal transition -- the
+        // switch must DISCARD the outgoing context, not save over it.
         let discard_prev = matches!(
             self.tasks[curr_idx].state,
-            TaskState::Terminated | TaskState::Exited
+            TaskState::Terminated | TaskState::Exited | TaskState::Reaping | TaskState::ReapFailed
         );
 
         let old_ctx = &mut self.tasks[curr_idx].context as *mut RiscvContext;
@@ -1655,13 +1734,14 @@ pub fn yield_now() {
     if let (Some(old_ctx), Some(new_ctx)) = (old_opt, new_opt) {
         unsafe {
             if discard_prev {
-                // Outgoing task is terminal (Terminated/Exited) -- e.g. the
-                // SYS_EXIT arm in syscall.rs or the terminate_and_park loop
-                // in trap.rs, or a task killed via terminate_task -- and will
-                // never be resumed: do NOT save its live registers over the
-                // context scrubbed at its terminal transition (switch-out
-                // re-save residue). Mirrors x86 terminate_current's discard
-                // contract.
+                // Outgoing task is terminal or reaping (Terminated/Exited/
+                // Reaping/ReapFailed) -- e.g. the SYS_EXIT arm in syscall.rs
+                // or the terminate_and_park loop in trap.rs, a task killed
+                // via terminate_task, or a task already moved to Reaping by
+                // its parent -- and will never be resumed: do NOT save its
+                // live registers over the context scrubbed at its terminal
+                // transition (switch-out re-save residue). Mirrors x86
+                // terminate_current's discard contract.
                 switch_context_discard_prev(new_ctx);
             } else {
                 switch_context(old_ctx, new_ctx);
@@ -1687,13 +1767,15 @@ pub fn try_yield_from_irq() {
     if let (Some(old_ctx), Some(new_ctx)) = (old_opt, new_opt) {
         unsafe {
             if discard_prev {
-                // Outgoing task is terminal (Terminated/Exited, e.g. killed
-                // via terminate_task while it was the current task) and will
-                // never be resumed: do NOT save its live registers over the
-                // context scrubbed at its terminal transition. The state was
-                // read from the committed scheduler state under this same
-                // try_lock, never from a stale flag. Mirrors x86
-                // terminate_current's discard contract.
+                // Outgoing task is terminal or reaping (Terminated/Exited/
+                // Reaping/ReapFailed -- e.g. killed via terminate_task, or
+                // killed AND moved to Reaping by its parent, while it was
+                // the current task) and will never be resumed: do NOT save
+                // its live registers over the context scrubbed at its
+                // terminal transition. The state was read from the committed
+                // scheduler state under this same try_lock, never from a
+                // stale flag. Mirrors x86 terminate_current's discard
+                // contract.
                 switch_context_discard_prev(new_ctx);
             } else {
                 switch_context(old_ctx, new_ctx);
