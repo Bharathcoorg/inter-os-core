@@ -62,8 +62,8 @@ Services do not receive unrestricted hardware authority by default:
 
 - **Enforced Budgets**:
   - Maximum thread counts and maximum open file descriptors are enforced at the process and VFS boundaries before service registration completes.
-- **Reserved Contract Fields**:
-  - IPC endpoint counts and address-space byte limit fields are declared in the process resource descriptor as architectural invariants; they are reserved for future quota accounting and are **not** currently enforced as active hardware counters.
+  - IPC endpoint counts are enforced per process (`ipc_endpoint_count` against `max_ipc_endpoints` in `kernel/src/task/process.rs`; reservation beyond the limit is refused).
+  - Address-space bytes are enforced per process (`reserve_address_space` refuses usage beyond `max_address_space_bytes` in `kernel/src/task/process.rs`).
 
 ### AI model deployment
 
