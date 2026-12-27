@@ -1746,6 +1746,55 @@ impl DrmKmsController {
             .and_then(|id| self.surfaces.iter().find(|s| s.id == id && s.visible && s.opacity > 0 && s.frame_ready && s.frame_complete && s.has_frame))
             .map(|s| (s.owner_task, s.z_order));
 
+        // WHY focus is re-anchored here: `sys_surface_flip` claims focus for
+        // the shell's own surface on every shell flip, and the shell's
+        // per-minute status-band repaint flips while an application holds the
+        // foreground. With the shell focused at z=0 the focus filter below
+        // skips no surface, so the shell's surface composites under whatever
+        // is up. For a fully opaque application the tile-occlusion pass culls
+        // the shell again, but an application whose pixels carry alpha < 255
+        // anywhere (rounded corners, translucent cards) commits no tiles, the
+        // shell is not culled, and the application's translucent pixels blend
+        // against the launcher instead of the platform background: the surface
+        // underneath stays readable through the foreground app. That is the
+        // occlusion/information leak the focus filter exists to prevent, so a
+        // focused surface below the application band never demotes a whole
+        // visible application surface above it — the application is the
+        // foreground, whoever flipped last.
+        let focused = match focused {
+            // WHY focus is re-anchored here: `sys_surface_flip` claims focus for
+            // the shell's own surface on every shell flip, and the shell's
+            // per-minute status-band repaint flips while an application holds the
+            // foreground. With the shell focused at z=0 the focus filter below
+            // skips no surface, so the shell's surface composites under whatever
+            // is up. For a fully opaque application the tile-occlusion pass culls
+            // the shell again, but an application whose pixels carry alpha < 255
+            // anywhere (rounded corners, translucent cards) commits no tiles, the
+            // shell is not culled, and the application's translucent pixels blend
+            // against the launcher instead of the platform background: the surface
+            // underneath stays readable through the foreground app. That is the
+            // occlusion/information leak the focus filter exists to prevent, so a
+            // focused surface below the application band never demotes a whole
+            // visible application surface above it — the application is the
+            // foreground, whoever flipped last.
+            Some((owner, z)) if z < 200 => Some(
+                self.surfaces
+                    .iter()
+                    .filter(|s| {
+                        s.z_order >= 200
+                            && s.visible
+                            && s.opacity > 0
+                            && s.frame_ready
+                            && s.frame_complete
+                            && s.has_frame
+                    })
+                    .max_by_key(|s| s.z_order)
+                    .map(|s| (s.owner_task, s.z_order))
+                    .unwrap_or((owner, z)),
+            ),
+            other => other,
+        };
+
         // Front-to-back tile occlusion analysis:
         // Walk surfaces from highest z-order to lowest z-order. Opaque surfaces commit
         // their covered 64x64 tiles into the occlusion grid. Lower surfaces whose bounding
@@ -4435,6 +4484,187 @@ mod tests {
         drop(buf);
         assert!(tracker.is_surface_dropped());
         assert!(tracker.is_recycled());
+    }
+
+    // ---------------------------------------------------------------------
+    // Occlusion regression: an opaque foreground app owns the scanout even
+    // when the shell repaints in the background.
+    //
+    // WHY these simulations exist: the interactive journey found the physical
+    // scanout keeping stale launcher-surface pixels in the upper panel band
+    // after an app launched over the launcher. The shell keeps running while
+    // an app holds the foreground and repaints its status band once a minute;
+    // `sys_surface_flip` moves `focused_surface` to the shell's own surface on
+    // every shell flip, so the shell's background flip composites with the
+    // shell focused. These tests walk that exact sequence through the
+    // compositor and assert the foreground app's pixels survive everywhere.
+    // ---------------------------------------------------------------------
+
+    const SHELL_OWNER: u64 = 0; // trusted shell task
+    const APP_OWNER: u64 = 500; // unprivileged application task
+
+    fn flip(kms: &mut DrmKmsController) {
+        kms.composite();
+        kms.page_flip();
+        kms.take_present_dirty_rows();
+    }
+
+    #[test]
+    fn opaque_app_owns_scanout_after_shell_background_band_flip() {
+        let mut kms = DrmKmsController::new(720, 1440);
+
+        // Shell surface: trusted owner, z=0, full scanout, opaque.
+        let shell = kms.create_surface(720, 1440, 0, SHELL_OWNER);
+        assert_ne!(shell, 0);
+        let si = kms.surfaces.iter().position(|s| s.id == shell).unwrap();
+        kms.surfaces[si].pixels.fill(0xFF112233);
+        kms.surfaces[si].mark_frame_drawn();
+        flip(&mut kms);
+
+        // App launches over the shell with a fully opaque frame.
+        let app = kms.create_surface(720, 1440, 200, APP_OWNER);
+        assert_ne!(app, 0);
+        let ai = kms.surfaces.iter().position(|s| s.id == app).unwrap();
+        kms.surfaces[ai].pixels.fill(0xFFEEFFCC);
+        kms.surfaces[ai].mark_frame_drawn();
+        flip(&mut kms);
+        assert!(
+            kms.back_buffer.iter().all(|&p| p == 0xFFEEFFCC),
+            "the app's first flip must replace the whole scanout"
+        );
+
+        // The shell's per-minute status-band repaint while the app is up.
+        let band = alloc::vec![0xFF993311u32; 720 * 48];
+        kms.write_surface_pixels(shell, SHELL_OWNER, 0, &band).expect("shell band write");
+        // `sys_surface_flip` steals focus to the shell's top surface on every
+        // shell flip; reproduce that steal exactly.
+        kms.focused_surface = Some(shell);
+        flip(&mut kms);
+
+        // The front buffer is the presented scanout after `page_flip`.
+        let leaked = kms
+            .front_buffer
+            .iter()
+            .filter(|&&p| p == 0xFF112233 || p == 0xFF993311)
+            .count();
+        assert_eq!(
+            leaked, 0,
+            "{} launcher pixels survived the shell's background flip under an opaque app",
+            leaked
+        );
+    }
+
+    #[test]
+    fn translucent_app_does_not_bleed_the_shell_under_a_focus_stealing_flip() {
+        // WHY this test exists: `sys_surface_flip` moves `focused_surface` to
+        // the shell's top surface on every shell flip. With the shell focused,
+        // the compositor's focus filter skips no surface (nothing sits below
+        // z=0), so the shell's own surface composites under whatever else is
+        // up. For a fully opaque foreground app the tile-occlusion pass culls
+        // the shell again and the scanout is correct; for an app whose pixels
+        // carry alpha < 255 anywhere (rounded corners, translucent cards) the
+        // shell is NOT culled, and the app's transparent pixels blend against
+        // the launcher instead of the platform background — the surface
+        // underneath stays readable through the foreground app. That is an
+        // occlusion/information-leak defect, not a compositing preference:
+        // the focus filter's own contract is that a background task's surface
+        // never blends under a foreground app's translucent pixels.
+        let mut kms = DrmKmsController::new(720, 1440);
+
+        let shell = kms.create_surface(720, 1440, 0, SHELL_OWNER);
+        assert_ne!(shell, 0);
+        let si = kms.surfaces.iter().position(|s| s.id == shell).unwrap();
+        for (i, p) in kms.surfaces[si].pixels.iter_mut().enumerate() {
+            *p = if i / 720 < 48 { 0xFF101010 } else { 0xFF202020 };
+        }
+        kms.surfaces[si].mark_frame_drawn();
+        flip(&mut kms);
+
+        // Foreground app: opaque everywhere except a transparent cutout in
+        // the upper panel band (rows 90..216) — the region the journey's
+        // glyph analysis measured.
+        let app = kms.create_surface(720, 1440, 200, APP_OWNER);
+        assert_ne!(app, 0);
+        let ai = kms.surfaces.iter().position(|s| s.id == app).unwrap();
+        kms.surfaces[ai].pixels.fill(0xFFEEFFCC);
+        for y in 90..216 {
+            for x in 0..720 {
+                kms.surfaces[ai].pixels[y * 720 + x] = 0x00000000;
+            }
+        }
+        kms.surfaces[ai].mark_frame_drawn();
+        flip(&mut kms);
+
+        // WHY the front buffer: after `page_flip` the front buffer is the
+        // presented scanout and the back buffer holds the previous front, so
+        // checking the back buffer after a flip checks stale image. The front
+        // buffer is what the panel shows and what the next present pushes.
+        let shell_pixels = |kms: &DrmKmsController| {
+            kms.front_buffer
+                .iter()
+                .filter(|&&p| p == 0xFF101010 || p == 0xFF202020 || p == 0xFF993311)
+                .count()
+        };
+        assert_eq!(
+            shell_pixels(&kms), 0,
+            "the shell must not composite under the focused app on the app's own flip"
+        );
+
+        // The shell's per-minute band repaint, with the focus steal `sys_surface_flip`
+        // performs. The app still owns the scanout: no shell pixel may appear
+        // in the presented image, and the app's transparent cutout must keep
+        // showing the app's own pixels rather than the surface underneath.
+        let band = alloc::vec![0xFF993311u32; 720 * 48];
+        kms.write_surface_pixels(shell, SHELL_OWNER, 0, &band).expect("shell band write");
+        kms.focused_surface = Some(shell);
+        flip(&mut kms);
+
+        let leaked = shell_pixels(&kms);
+        assert_eq!(
+            leaked, 0,
+            "{} shell pixels bled through the focused app's transparent cutout under a focus-stealing shell flip",
+            leaked
+        );
+    }
+
+    #[test]
+    fn opaque_app_owns_scanout_after_shell_flip_between_create_and_first_flip() {
+        let mut kms = DrmKmsController::new(720, 1440);
+
+        let shell = kms.create_surface(720, 1440, 0, SHELL_OWNER);
+        assert_ne!(shell, 0);
+        let si = kms.surfaces.iter().position(|s| s.id == shell).unwrap();
+        kms.surfaces[si].pixels.fill(0xFF112233);
+        kms.surfaces[si].mark_frame_drawn();
+        flip(&mut kms);
+
+        // App surface is created but has not drawn its first frame yet.
+        let app = kms.create_surface(720, 1440, 200, APP_OWNER);
+        assert_ne!(app, 0);
+
+        // The shell flips in that window (its clock band moved).
+        let band = alloc::vec![0xFF993311u32; 720 * 48];
+        kms.write_surface_pixels(shell, SHELL_OWNER, 0, &band).expect("shell band write");
+        kms.focused_surface = Some(shell);
+        flip(&mut kms);
+
+        // Now the app completes its first frame and flips.
+        let ai = kms.surfaces.iter().position(|s| s.id == app).unwrap();
+        kms.surfaces[ai].pixels.fill(0xFFEEFFCC);
+        kms.surfaces[ai].mark_frame_drawn();
+        flip(&mut kms);
+
+        // The front buffer is the presented scanout after `page_flip`.
+        let leaked = kms
+            .front_buffer
+            .iter()
+            .filter(|&&p| p == 0xFF112233 || p == 0xFF993311)
+            .count();
+        assert_eq!(
+            leaked, 0,
+            "{} launcher pixels survived the app's first flip over a shell repaint",
+            leaked
+        );
     }
 }
 
