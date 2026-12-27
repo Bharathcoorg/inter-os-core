@@ -614,6 +614,289 @@ impl<D: BlockDevice> ProtectedSystemImage<D> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Signed boot-integrity metadata: the canonical record (shared primitives)
+// ---------------------------------------------------------------------------
+//
+// WHY these primitives live in the shared core: the record format is
+// architecture-neutral bytes -- a fixed layout, an exact parse and a refusal
+// enum -- with no console, no driver and no signature-scheme dependency. The
+// x86 kernel builds its boot integration on these primitives
+// (`kernel/src/storage/verified.rs`); an AArch64 boot integration is a
+// follow-up that is pending that architecture's post-quantum and trust-store
+// prerequisites, and this module deliberately carries no policy for it yet.
+//
+// WHAT is deliberately NOT here: envelope verification. The record is the
+// signed *payload*; the signature envelope, the trust domains and the
+// device-owned policy are the consuming architecture's verification seam
+// (on x86, `kernel/src/crypto/signature_envelope.rs` under
+// `ArtifactClass::BootImage`). Keeping the crypto out of this module is what
+// lets the core stay free of a post-quantum dependency.
+//
+// THE RECORD FORMAT (all integers little-endian):
+//
+// ```text
+// offset  size  field
+//      0     2  format version (u16) = 1
+//      2     1  flags (u8) = 0
+//      3     1  policy token length (u8)
+//      4    32  inventory digest (SHA-256 of the system inventory manifest)
+//     36     N  policy token bytes, exactly one of the two canonical tokens
+//    36+N    8  generation (u64)
+// ```
+//
+// WHY a length-prefixed token and not a fixed slot: the two canonical tokens
+// have different lengths, and a length prefix makes the encoding unambiguous
+// -- the parse refuses any record whose length is not exactly the overhead
+// plus the declared token length, so a record can never carry trailing bytes
+// or a truncated token. The token is matched EXACTLY (no case folding, no
+// trimming): a signed record is canonical bytes, and a reader that rounded a
+// near-miss token to a profile would be reading a record the owner did not
+// sign.
+
+/// The record format version this implementation reads.
+pub const BOOT_METADATA_FORMAT_VERSION: u16 = 1;
+
+/// The flags value this record format defines. Any other value is refused.
+pub const BOOT_METADATA_FLAGS: u8 = 0;
+
+/// The longest policy-token byte count the record format allows.
+pub const BOOT_METADATA_MAX_TOKEN_LEN: usize = 32;
+
+/// The fixed part of the record: version (2) + flags (1) + token length (1)
+/// + inventory digest (32) + generation (8). The token bytes follow.
+pub const BOOT_METADATA_RECORD_OVERHEAD: usize = 44;
+
+/// The policy token a signed boot-integrity record nominates.
+///
+/// WHY this is an enum and not the consuming architecture's policy type: the
+/// token names a profile, but the profile machinery (`BootPolicy` and
+/// friends) is x86-kernel policy this module deliberately does not own. The
+/// record carries the token; the consumer maps it to its own policy type and
+/// applies its own downgrade rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootMetadataPolicyToken {
+    /// The record nominates the verified profile.
+    Verified,
+    /// The record nominates the unverified-development profile.
+    UnverifiedDevelopment,
+}
+
+impl BootMetadataPolicyToken {
+    /// The canonical token bytes this variant encodes as.
+    pub const fn token(self) -> &'static str {
+        match self {
+            BootMetadataPolicyToken::Verified => "verified",
+            BootMetadataPolicyToken::UnverifiedDevelopment => "unverified-development",
+        }
+    }
+
+    /// Parses a token EXACTLY: the bytes must be one of the two canonical
+    /// tokens, byte for byte.
+    ///
+    /// WHY exact and not lenient: this token travelled inside a signed
+    /// record. The signed bytes are the owner's statement; a reader that
+    /// case-folded or trimmed them would accept a record whose token bytes
+    /// are not the ones that were signed, and the record would no longer be
+    /// the canonical bytes the digest covers.
+    pub fn parse_exact(bytes: &[u8]) -> Option<Self> {
+        if bytes == BootMetadataPolicyToken::Verified.token().as_bytes() {
+            Some(BootMetadataPolicyToken::Verified)
+        } else if bytes == BootMetadataPolicyToken::UnverifiedDevelopment.token().as_bytes() {
+            Some(BootMetadataPolicyToken::UnverifiedDevelopment)
+        } else {
+            None
+        }
+    }
+}
+
+/// Why a boot-integrity record was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootMetadataRefusal {
+    /// The bytes are shorter than the fixed record overhead.
+    TooShort,
+    /// The record names a format version this implementation does not read.
+    UnsupportedVersion,
+    /// The flags field carries bits this record format does not define.
+    BadFlags,
+    /// The policy-token length is zero or past the bound the format allows.
+    BadTokenLength,
+    /// The record's length is not the fixed overhead plus the declared token
+    /// length: bytes are missing, or bytes trail the record.
+    BadLength,
+    /// The token bytes are not one of the two canonical policy tokens.
+    UnknownPolicyToken,
+}
+
+impl BootMetadataRefusal {
+    /// A short, stable name for the refusal, for the device's own reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            BootMetadataRefusal::TooShort => "the record is shorter than its fixed overhead",
+            BootMetadataRefusal::UnsupportedVersion => "the record names an unknown format version",
+            BootMetadataRefusal::BadFlags => "the record sets a flag this format does not define",
+            BootMetadataRefusal::BadTokenLength => "the record's policy-token length is out of bounds",
+            BootMetadataRefusal::BadLength => "the record's length does not match its declared token",
+            BootMetadataRefusal::UnknownPolicyToken => "the record's policy token is not one of the two canonical tokens",
+        }
+    }
+}
+
+/// The canonical signed boot-integrity record.
+///
+/// WHY a fixed format and not a flexible one: this record is the payload a
+/// signature envelope covers. Its digest is part of what the signatures bind,
+/// so the encoding has to be canonical -- one record, one byte string, one
+/// digest -- and the parser has to be total and exact over attacker-
+/// controlled bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootMetadata {
+    /// The digest of the system inventory this record attests.
+    ///
+    /// WHY the field says "inventory": it carries the digest of the RUNTIME
+    /// read-only system inventory with the length-prefixed encoding
+    /// (`u64 name_len || name || digest` per entry) that
+    /// [`system_inventory_manifest_digest`] computes -- the same encoding the
+    /// provisioned-root binding uses. It is not the build-time embedded-image
+    /// manifest digest, and the two are never compared.
+    pub inventory_digest: [u8; SHA256_DIGEST_LENGTH],
+    /// The profile token the record nominates.
+    pub policy_token: BootMetadataPolicyToken,
+    /// The record's generation: a monotonic counter the owner advances when
+    /// the record is re-signed.
+    ///
+    /// WHY the generation is parsed here but not enforced here: refusing a
+    /// replayed record requires a durable floor -- the highest generation
+    /// ever accepted, stored where a rollback cannot reach it. This module
+    /// carries no journal and owns no anchor; see
+    /// [`compare_boot_generation`] for the comparison semantics and their
+    /// current (unanchored) status.
+    pub generation: u64,
+}
+
+impl BootMetadata {
+    /// Parses a canonical record from bytes. Total and exact: every field is
+    /// bounds-checked, the length must match the declared token exactly, and
+    /// trailing bytes are a refusal rather than something to ignore.
+    pub fn parse(bytes: &[u8]) -> Result<Self, BootMetadataRefusal> {
+        if bytes.len() < BOOT_METADATA_RECORD_OVERHEAD {
+            return Err(BootMetadataRefusal::TooShort);
+        }
+        let format_version =
+            u16::from_le_bytes([bytes[0], bytes[1]]);
+        if format_version != BOOT_METADATA_FORMAT_VERSION {
+            return Err(BootMetadataRefusal::UnsupportedVersion);
+        }
+        if bytes[2] != BOOT_METADATA_FLAGS {
+            return Err(BootMetadataRefusal::BadFlags);
+        }
+        let token_len = bytes[3] as usize;
+        if token_len == 0 || token_len > BOOT_METADATA_MAX_TOKEN_LEN {
+            return Err(BootMetadataRefusal::BadTokenLength);
+        }
+        if bytes.len() != BOOT_METADATA_RECORD_OVERHEAD + token_len {
+            return Err(BootMetadataRefusal::BadLength);
+        }
+        let mut inventory_digest = [0u8; SHA256_DIGEST_LENGTH];
+        inventory_digest.copy_from_slice(&bytes[4..36]);
+        let token = &bytes[36..36 + token_len];
+        let policy_token = BootMetadataPolicyToken::parse_exact(token)
+            .ok_or(BootMetadataRefusal::UnknownPolicyToken)?;
+        let generation = u64::from_le_bytes([
+            bytes[36 + token_len],
+            bytes[37 + token_len],
+            bytes[38 + token_len],
+            bytes[39 + token_len],
+            bytes[40 + token_len],
+            bytes[41 + token_len],
+            bytes[42 + token_len],
+            bytes[43 + token_len],
+        ]);
+        Ok(Self {
+            inventory_digest,
+            policy_token,
+            generation,
+        })
+    }
+
+    /// The canonical encoding of this record.
+    ///
+    /// WHY a `Vec` and not a fixed array: the two canonical tokens have
+    /// different lengths, so the record is 52 or 66 bytes. The encoding is
+    /// still canonical -- for a given record there is exactly one byte
+    /// string, and [`BootMetadata::parse`] reads it back byte for byte.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let token = self.policy_token.token().as_bytes();
+        let mut out = Vec::with_capacity(BOOT_METADATA_RECORD_OVERHEAD + token.len());
+        out.extend_from_slice(&BOOT_METADATA_FORMAT_VERSION.to_le_bytes());
+        out.push(BOOT_METADATA_FLAGS);
+        out.push(token.len() as u8);
+        out.extend_from_slice(&self.inventory_digest);
+        out.extend_from_slice(token);
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out
+    }
+}
+
+/// The verdict on presenting one record generation against a stored floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootGenerationVerdict {
+    /// No floor is stored yet: this generation is accepted and becomes the
+    /// floor.
+    AcceptInitial,
+    /// The generation is at or above the floor: accepted. An equal
+    /// generation is accepted explicitly -- the floor only advances when the
+    /// owner re-signs, so refusing an equal generation would refuse the
+    /// second boot of identical legitimate metadata.
+    Accept,
+    /// The generation is below the floor: refused as a replay of metadata
+    /// the device has already moved past.
+    RefuseReplay,
+}
+
+/// Compares an incoming record generation against the stored floor.
+///
+/// WHY this exists and WHY IT IS NOT WIRED TO DURABLE STORAGE: the floor is
+/// the highest generation ever accepted, and it has to survive in a place a
+/// metadata rollback cannot reach. On x86 every journal record kind is
+/// claimed -- kinds 1..=10 and 13 by production subsystems, kind 11 by the
+/// post-quantum trust roots, and kind 12 by the verified-boot VERSION floor,
+/// a different fact (docs/CRYPTOGRAPHY_ARCHITECTURE.md 5.4: one kind per
+/// fact, because two records that share a kind hide one another) -- and
+/// `JOURNAL_MAX_KIND = 13` / `EXTENSION_SLOT_COUNT = 10` are pinned by
+/// `tests/test_storage_contract.py`, so no collision-free kind can be added
+/// without a journal-geometry change. Until an anchor lands, the boot path
+/// parses and reports the generation but performs NO cross-boot generation
+/// check, and no replay protection is claimed anywhere. This function pins
+/// the intended semantics -- accept initial, accept equal, accept greater,
+/// refuse older -- so the follow-up that lands the anchor implements them
+/// instead of reinventing them.
+pub const fn compare_boot_generation(
+    stored_floor: Option<u64>,
+    incoming: u64,
+) -> BootGenerationVerdict {
+    match stored_floor {
+        None => BootGenerationVerdict::AcceptInitial,
+        Some(floor) if incoming >= floor => BootGenerationVerdict::Accept,
+        Some(_) => BootGenerationVerdict::RefuseReplay,
+    }
+}
+
+/// The floor after accepting `incoming`: the maximum of the stored floor and
+/// the incoming generation, committed upward only.
+///
+/// WHY upward only: a floor that could move down would let a later, older
+/// record widen what the device accepts. A crash before the floor commit
+/// leaves the old floor in place, and the next boot re-accepts the same
+/// generation -- which [`compare_boot_generation`] accepts, so the retry is
+/// correct rather than a refusal loop.
+pub const fn ratcheted_boot_generation(stored_floor: Option<u64>, incoming: u64) -> u64 {
+    match stored_floor {
+        Some(floor) if floor > incoming => floor,
+        _ => incoming,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1018,5 +1301,216 @@ mod tests {
             Err(StorageError::UnauthenticatedRoot)
         );
         reset_root_for_test();
+    }
+
+    // -----------------------------------------------------------------------
+    // Signed boot-integrity metadata: the canonical record primitives.
+    //
+    // WHY these are unit tests over bytes: the record is the payload a
+    // signature envelope covers, so its encoding has to be canonical and its
+    // parser total and exact over attacker-controlled input. The envelope
+    // verification that consumes the record lives in the consuming
+    // architecture's kernel, not here.
+    // -----------------------------------------------------------------------
+
+    fn sample_record(token: BootMetadataPolicyToken, generation: u64) -> BootMetadata {
+        BootMetadata {
+            inventory_digest: Sha256::digest(b"system inventory manifest"),
+            policy_token: token,
+            generation,
+        }
+    }
+
+    #[test]
+    fn a_record_round_trips_through_its_canonical_encoding() {
+        for token in [
+            BootMetadataPolicyToken::Verified,
+            BootMetadataPolicyToken::UnverifiedDevelopment,
+        ] {
+            for generation in [0u64, 1, u64::from(u32::MAX), u64::MAX] {
+                let record = sample_record(token, generation);
+                let bytes = record.canonical_bytes();
+                // The two canonical tokens have different lengths, so the
+                // record is 52 or 66 bytes -- and nothing else.
+                assert_eq!(
+                    bytes.len(),
+                    BOOT_METADATA_RECORD_OVERHEAD + token.token().len()
+                );
+                assert_eq!(BootMetadata::parse(&bytes), Ok(record));
+                // The encoding is canonical: parsing the bytes and re-encoding
+                // produces the identical byte string.
+                let reparsed = BootMetadata::parse(&bytes).expect("the record parses");
+                assert_eq!(reparsed.canonical_bytes(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn the_canonical_record_layout_is_the_documented_one() {
+        // WHY this pins the bytes and not just the round trip: the envelope
+        // digest covers the record's bytes, so a layout change is a format
+        // change. This test is the layout's contract.
+        let record = BootMetadata {
+            inventory_digest: [0xABu8; SHA256_DIGEST_LENGTH],
+            policy_token: BootMetadataPolicyToken::Verified,
+            generation: 7,
+        };
+        let bytes = record.canonical_bytes();
+        assert_eq!(&bytes[0..2], &1u16.to_le_bytes());
+        assert_eq!(bytes[2], BOOT_METADATA_FLAGS);
+        assert_eq!(bytes[3], 8); // "verified"
+        assert_eq!(&bytes[4..36], &[0xABu8; SHA256_DIGEST_LENGTH]);
+        assert_eq!(&bytes[36..44], b"verified");
+        assert_eq!(&bytes[44..52], &7u64.to_le_bytes());
+        assert_eq!(bytes.len(), 52);
+    }
+
+    #[test]
+    fn a_malformed_record_is_refused_with_its_own_reason() {
+        let good = sample_record(BootMetadataPolicyToken::Verified, 1).canonical_bytes();
+
+        // Too short: fewer bytes than the fixed overhead.
+        assert_eq!(
+            BootMetadata::parse(&good[..BOOT_METADATA_RECORD_OVERHEAD - 1]),
+            Err(BootMetadataRefusal::TooShort)
+        );
+
+        // Unknown format version.
+        let mut bytes = good.clone();
+        bytes[0] = 2;
+        assert_eq!(
+            BootMetadata::parse(&bytes),
+            Err(BootMetadataRefusal::UnsupportedVersion)
+        );
+
+        // A flag bit this format does not define.
+        let mut bytes = good.clone();
+        bytes[2] = 1;
+        assert_eq!(BootMetadata::parse(&bytes), Err(BootMetadataRefusal::BadFlags));
+
+        // Token length zero and past the bound.
+        let mut bytes = good.clone();
+        bytes[3] = 0;
+        assert_eq!(BootMetadata::parse(&bytes), Err(BootMetadataRefusal::BadTokenLength));
+        let mut bytes = good.clone();
+        bytes[3] = (BOOT_METADATA_MAX_TOKEN_LEN + 1) as u8;
+        assert_eq!(BootMetadata::parse(&bytes), Err(BootMetadataRefusal::BadTokenLength));
+
+        // Trailing bytes: the declared token does not reach the end.
+        let mut bytes = good.clone();
+        bytes.push(0x00);
+        assert_eq!(BootMetadata::parse(&bytes), Err(BootMetadataRefusal::BadLength));
+        // Truncated bytes: the declared token runs past the end.
+        assert_eq!(
+            BootMetadata::parse(&good[..good.len() - 1]),
+            Err(BootMetadataRefusal::BadLength)
+        );
+
+        // A token that is not one of the two canonical tokens: a nine-byte
+        // token that is "verified" with an extra byte on it.
+        let forged = {
+            let mut out = Vec::new();
+            out.extend_from_slice(&BOOT_METADATA_FORMAT_VERSION.to_le_bytes());
+            out.push(BOOT_METADATA_FLAGS);
+            out.push(9);
+            out.extend_from_slice(&[0xCDu8; SHA256_DIGEST_LENGTH]);
+            out.extend_from_slice(b"verified!");
+            out.extend_from_slice(&1u64.to_le_bytes());
+            out
+        };
+        assert_eq!(forged.len(), BOOT_METADATA_RECORD_OVERHEAD + 9);
+        assert_eq!(
+            BootMetadata::parse(&forged),
+            Err(BootMetadataRefusal::UnknownPolicyToken)
+        );
+    }
+
+    #[test]
+    fn the_token_is_matched_exactly_and_not_leniently() {
+        // WHY: the token travelled inside a signed record. A reader that
+        // case-folded or trimmed it would accept bytes the owner did not
+        // sign. The lenient profile parser (x86 `BootPolicy::parse`) exists
+        // for the unsigned device-request file; the signed record does not
+        // use it.
+        assert_eq!(
+            BootMetadataPolicyToken::parse_exact(b"verified"),
+            Some(BootMetadataPolicyToken::Verified)
+        );
+        assert_eq!(
+            BootMetadataPolicyToken::parse_exact(b"unverified-development"),
+            Some(BootMetadataPolicyToken::UnverifiedDevelopment)
+        );
+        assert_eq!(BootMetadataPolicyToken::parse_exact(b"Verified"), None);
+        assert_eq!(BootMetadataPolicyToken::parse_exact(b"VERIFIED"), None);
+        assert_eq!(BootMetadataPolicyToken::parse_exact(b" verified"), None);
+        assert_eq!(BootMetadataPolicyToken::parse_exact(b"verified\n"), None);
+        assert_eq!(BootMetadataPolicyToken::parse_exact(b"unverified"), None);
+        assert_eq!(BootMetadataPolicyToken::parse_exact(b""), None);
+    }
+
+    #[test]
+    fn the_generation_floor_semantics_accept_equal_and_refuse_older() {
+        // WHY these pins exist: the floor is the highest generation ever
+        // accepted. The design's original "require generation > last stored"
+        // would refuse the SECOND boot presenting identical legitimate
+        // metadata, because the generation only advances when the owner
+        // re-signs. Equal-generation acceptance is therefore explicit here,
+        // in code and in tests, before any anchor is wired.
+        //
+        // WHY this is not wired to durable storage: no collision-free journal
+        // kind exists for the floor (see `compare_boot_generation`), so the
+        // boot path performs no cross-boot generation check and claims no
+        // replay protection. These tests pin the semantics the follow-up
+        // that lands the anchor must implement.
+
+        // No floor yet: the first generation is accepted and becomes the floor.
+        assert_eq!(
+            compare_boot_generation(None, 1),
+            BootGenerationVerdict::AcceptInitial
+        );
+        assert_eq!(ratcheted_boot_generation(None, 1), 1);
+
+        // Equal generation: accepted explicitly, and the floor does not move.
+        assert_eq!(
+            compare_boot_generation(Some(5), 5),
+            BootGenerationVerdict::Accept
+        );
+        assert_eq!(ratcheted_boot_generation(Some(5), 5), 5);
+
+        // Greater generation: accepted, and the floor ratchets up.
+        assert_eq!(
+            compare_boot_generation(Some(5), 6),
+            BootGenerationVerdict::Accept
+        );
+        assert_eq!(ratcheted_boot_generation(Some(5), 6), 6);
+
+        // Older generation: refused as a replay.
+        assert_eq!(
+            compare_boot_generation(Some(5), 4),
+            BootGenerationVerdict::RefuseReplay
+        );
+        // A refusal never moves the floor.
+        assert_eq!(ratcheted_boot_generation(Some(5), 4), 5);
+
+        // The ratchet commits upward only, across any sequence: an older
+        // generation presented after the floor advanced is refused and never
+        // moves the floor, and the floor ends at the highest generation ever
+        // accepted.
+        let mut floor: Option<u64> = None;
+        for (incoming, expected) in [
+            (3u64, BootGenerationVerdict::AcceptInitial),
+            (3, BootGenerationVerdict::Accept),
+            (9, BootGenerationVerdict::Accept),
+            (2, BootGenerationVerdict::RefuseReplay),
+            (9, BootGenerationVerdict::Accept),
+            (10, BootGenerationVerdict::Accept),
+            (1, BootGenerationVerdict::RefuseReplay),
+        ] {
+            assert_eq!(compare_boot_generation(floor, incoming), expected);
+            if expected != BootGenerationVerdict::RefuseReplay {
+                floor = Some(ratcheted_boot_generation(floor, incoming));
+            }
+        }
+        assert_eq!(floor, Some(10));
     }
 }

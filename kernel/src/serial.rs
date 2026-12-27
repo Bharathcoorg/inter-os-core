@@ -184,6 +184,70 @@ struct PqTrustTransfer {
 #[cfg(feature = "debug-control-plane")]
 static PQ_TRUST_TRANSFER: Mutex<Option<PqTrustTransfer>> = Mutex::new(None);
 
+/// Which boot-integrity provisioning file a transfer carries.
+///
+/// WHY a fixed set of slots and not a path from the console line: the boot
+/// path reads these files from fixed `/provision/` names, and a console-
+/// chosen path would let a transfer write any data file on the device. A
+/// slot lets it write exactly the files the boot reads, nowhere else. The
+/// `policy` slot exists because the unsigned boot-policy request is part of
+/// the same boot-integrity fact pattern: a provisioning journey has to be
+/// able to place both the signed metadata AND an unsigned request that the
+/// signed metadata must outrank, or the precedence rule cannot be observed
+/// on a real device.
+#[cfg(feature = "debug-control-plane")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BootMetaSlot {
+    /// The canonical record: `/provision/boot.metadata`.
+    Record,
+    /// The signature envelope: `/provision/boot.metadata.env`.
+    Envelope,
+    /// The unsigned boot-policy request: `/provision/boot.policy`.
+    Policy,
+}
+
+#[cfg(feature = "debug-control-plane")]
+impl BootMetaSlot {
+    /// The slot's name on the console.
+    const fn name(self) -> &'static str {
+        match self {
+            BootMetaSlot::Record => "record",
+            BootMetaSlot::Envelope => "envelope",
+            BootMetaSlot::Policy => "policy",
+        }
+    }
+
+    /// The device-side path the slot commits to.
+    const fn path(self) -> &'static str {
+        match self {
+            BootMetaSlot::Record => crate::storage::verified::BOOT_METADATA_RECORD_PATH,
+            BootMetaSlot::Envelope => crate::storage::verified::BOOT_METADATA_ENVELOPE_PATH,
+            BootMetaSlot::Policy => crate::storage::verified::BOOT_POLICY_REQUEST_PATH,
+        }
+    }
+}
+
+/// A boot-integrity metadata file arriving over more console lines than one
+/// line can hold.
+///
+/// WHY a transfer at all: the hybrid envelope that covers the record is
+/// thousands of bytes and the console line buffer holds 512, so the file
+/// arrives in chunks exactly as a post-quantum trust root does.
+///
+/// WHY a bitmap rather than a running offset: the console is a queue, so the
+/// same chunk can arrive twice. Rewriting the same bytes at the same position
+/// is harmless, while an offset that trusted line order would store a file
+/// that is neither the original nor anything recognisable.
+#[cfg(feature = "debug-control-plane")]
+struct BootMetaTransfer {
+    slot: BootMetaSlot,
+    bytes: Vec<u8>,
+    received: Vec<bool>,
+}
+
+#[cfg(feature = "debug-control-plane")]
+static BOOT_META_TRANSFER: Mutex<Option<BootMetaTransfer>> = Mutex::new(None);
+
 /// The most hex one `TLS_TRUST_CHUNK` line may carry.
 ///
 /// WHY 240 hex characters, or 120 bytes: a console line accumulates up to 511
@@ -2317,6 +2381,166 @@ fn handle_rapp_command(s: &str) -> bool {
     false
 }
 
+/// Uploads the boot-integrity provisioning files over the debug console.
+///
+/// WHY these verbs exist: the boot path verifies `/provision/boot.metadata` +
+/// `/provision/boot.metadata.env` against the device's update trust roots,
+/// and on a provisioning build the owner's host has to be able to put that
+/// pair -- and an unsigned boot-policy request to exercise the precedence
+/// rule -- on the device. This is the same channel family as `PQ_TRUST_*` and
+/// `RAPP_STAGE*`: the owner's host hands the bytes over the console the owner
+/// holds, in bounded chunks, and nothing is written until commit.
+///
+/// WHY the production owner provisioning channel does not exist yet: this is
+/// the debug-control-plane path. A production image carries these handlers
+/// out entirely (each verb is refused by name, naming the feature it needs),
+/// and the authenticated provisioning channel for boot metadata is documented
+/// future work -- it is NOT claimed to exist here.
+///
+/// WHY the write goes through the block filesystem's data-file API and not
+/// the VFS: the boot path reads the pair with `load_data_file` -- the block
+/// filesystem's data-file layer -- and `/provision/` is the namespace the VFS
+/// never creates. Writing through the same layer the boot reads is what makes
+/// an upload the same fact the next boot will see.
+fn handle_boot_meta_command(s: &str) -> bool {
+    let mut parts = s.split_ascii_whitespace();
+    let Some(verb) = parts.next() else { return false; };
+
+    // DEBUG-ONLY: begins a boot-integrity metadata upload.
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("BOOT_META_BEGIN") {
+        let Some(slot) = parts.next() else {
+            serial_println!("[BOOT_META] REJECT slot missing");
+            return true;
+        };
+        let Some(len) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {
+            serial_println!("[BOOT_META] REJECT length missing");
+            return true;
+        };
+        let (slot, max) = if slot.eq_ignore_ascii_case("record") {
+            (BootMetaSlot::Record, crate::storage::verified::BOOT_METADATA_RECORD_WINDOW)
+        } else if slot.eq_ignore_ascii_case("envelope") {
+            (BootMetaSlot::Envelope, crate::storage::verified::BOOT_METADATA_ENVELOPE_WINDOW)
+        } else if slot.eq_ignore_ascii_case("policy") {
+            (BootMetaSlot::Policy, crate::storage::verified::BOOT_POLICY_REQUEST_WINDOW)
+        } else {
+            serial_println!("[BOOT_META] REJECT slot");
+            return true;
+        };
+        // WHY the bound is the boot's read window: a file larger than the
+        // window is refused by the boot's read path, so accepting the
+        // upload would promise a fact the next boot cannot read.
+        if len == 0 || len > max {
+            serial_println!("[BOOT_META] REJECT length dimensions");
+            return true;
+        }
+        *BOOT_META_TRANSFER.lock() = Some(BootMetaTransfer {
+            slot,
+            bytes: alloc::vec![0u8; len],
+            received: alloc::vec![false; len],
+        });
+        serial_println!("[BOOT_META] READY slot={} bytes={} path={}", slot.name(), len, slot.path());
+        return true;
+    }
+
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("BOOT_META_BEGIN") {
+        serial_println!("[BOOT_META] REJECT production boot metadata upload requires the debug-control-plane feature");
+        return true;
+    }
+
+    // DEBUG-ONLY: one chunk of the upload.
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("BOOT_META_CHUNK") {
+        let Some(offset) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {
+            serial_println!("[BOOT_META] REJECT chunk offset");
+            return true;
+        };
+        let Some(hex) = parts.next() else {
+            serial_println!("[BOOT_META] REJECT chunk");
+            return true;
+        };
+        // The same 48-hex-character bound the sibling chunk verbs use: the
+        // console line buffer holds 512 characters and the verb, the offset
+        // and the space take a share of them.
+        if hex.is_empty() || hex.len() > 48 || hex.len() % 2 != 0 {
+            serial_println!("[BOOT_META] REJECT chunk");
+            return true;
+        }
+        let mut transfer = BOOT_META_TRANSFER.lock();
+        let Some(ref mut state) = *transfer else {
+            serial_println!("[BOOT_META] REJECT no transfer");
+            return true;
+        };
+        let chunk_len = hex.len() / 2;
+        if offset.checked_add(chunk_len).map(|end| end <= state.bytes.len()) != Some(true) {
+            serial_println!("[BOOT_META] REJECT chunk bounds");
+            return true;
+        }
+        let raw = hex.as_bytes();
+        for i in 0..chunk_len {
+            let Some(hi) = hex_nibble(raw[i * 2]) else {
+                serial_println!("[BOOT_META] REJECT hex");
+                return true;
+            };
+            let Some(lo) = hex_nibble(raw[i * 2 + 1]) else {
+                serial_println!("[BOOT_META] REJECT hex");
+                return true;
+            };
+            state.bytes[offset + i] = (hi << 4) | lo;
+            state.received[offset + i] = true;
+        }
+        serial_println!("[BOOT_META] CHUNK offset={} len={}", offset, chunk_len);
+        return true;
+    }
+
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("BOOT_META_CHUNK") {
+        serial_println!("[BOOT_META] REJECT production chunk upload requires the debug-control-plane feature");
+        return true;
+    }
+
+    // DEBUG-ONLY: writes the completed transfer to the device-side path.
+    #[cfg(feature = "debug-control-plane")]
+    if verb.eq_ignore_ascii_case("BOOT_META_COMMIT") {
+        // WHY the transfer lock is scoped to the take: the write below takes
+        // the block-device lock, and a commit should hold no lock it does
+        // not need across it.
+        let state = {
+            let mut transfer = BOOT_META_TRANSFER.lock();
+            transfer.take()
+        };
+        let Some(state) = state else {
+            serial_println!("[BOOT_META] REJECT no transfer");
+            return true;
+        };
+        if state.received.iter().any(|v| !*v) {
+            serial_println!("[BOOT_META] REJECT incomplete transfer");
+            return true;
+        }
+        let path = state.slot.path();
+        let digest = crate::crypto::Sha256::digest(&state.bytes);
+        match crate::storage::filesystem::store_data_file(path, &state.bytes) {
+            Ok(()) => serial_println!(
+                "[BOOT_META] WRITTEN path={} bytes={} sha256={}",
+                path,
+                state.bytes.len(),
+                crate::storage::verified::digest_hex(&digest)
+            ),
+            Err(err) => serial_println!("[BOOT_META] WRITE_FAILED path={} error={:?}", path, err),
+        }
+        return true;
+    }
+
+    #[cfg(not(feature = "debug-control-plane"))]
+    if verb.eq_ignore_ascii_case("BOOT_META_COMMIT") {
+        serial_println!("[BOOT_META] REJECT production boot metadata commit requires the debug-control-plane feature");
+        return true;
+    }
+
+    false
+}
+
 /// Installs, lists and withdraws the device's TLS trust anchors.
 ///
 /// WHY this is a console verb and not a syscall: an anchor is device-wide trust,
@@ -2685,11 +2909,15 @@ fn handle_serial_command(cmd: &[u8]) {
     #[cfg(feature = "debug-control-plane")]
     {
         bulk |= first_verb.is_some_and(|verb| verb.eq_ignore_ascii_case("TLS_TRUST_CHUNK"));
+        bulk |= first_verb.is_some_and(|verb| verb.eq_ignore_ascii_case("BOOT_META_CHUNK"));
     }
     if !bulk {
         crate::serial_println!("[CMD] {}", s);
     }
     if handle_rapp_command(s) {
+        return;
+    }
+    if handle_boot_meta_command(s) {
         return;
     }
     if handle_tls_trust_command(s) {

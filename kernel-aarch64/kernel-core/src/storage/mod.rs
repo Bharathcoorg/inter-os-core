@@ -79,6 +79,10 @@ pub use persistent::{
 };
 pub use verified::{
     provision_root_from_boot, provisioned_root, verify_protected_metadata, verify_protected_read,
-    AuthenticatedBlockReader, BootAttestation, MerkleVerifier, ProtectedSystemImage, StorageError,
-    SystemImageGeometry, VerifiedBlock, MAX_MERKLE_PROOF_DEPTH, VERIFIED_BLOCK_SIZE,
+    AuthenticatedBlockReader, BootAttestation, BootGenerationVerdict, BootMetadata,
+    BootMetadataPolicyToken, BootMetadataRefusal, MerkleVerifier, ProtectedSystemImage,
+    StorageError, SystemImageGeometry, VerifiedBlock, compare_boot_generation,
+    ratcheted_boot_generation, BOOT_METADATA_FLAGS, BOOT_METADATA_FORMAT_VERSION,
+    BOOT_METADATA_MAX_TOKEN_LEN, BOOT_METADATA_RECORD_OVERHEAD, MAX_MERKLE_PROOF_DEPTH,
+    VERIFIED_BLOCK_SIZE,
 };

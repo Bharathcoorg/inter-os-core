@@ -352,12 +352,77 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // QEMU started, and the console line says so.
     kernel::ota::report_durable_ota_state();
 
-    // 10c. Resolve the boot integrity profile before the VFS seeds the policy
-    // file: the profile decides what the device says about itself, and the
-    // device-side request lives on the disk that was just mounted. A verified
-    // build refuses a request for the development profile here, so nothing
-    // downstream can talk it out of the profile it shipped with.
+    // 10c. Verify the signed boot-integrity metadata pair, then resolve the
+    // boot integrity profile.
+    //
+    // WHY the metadata is read here: the trust roots were restored above
+    // (10a), the data disk is mounted (10), and the profile has not been
+    // resolved yet -- so the signed token can be the authoritative request
+    // for the profile, subject to the build-default downgrade rule, instead
+    // of being checked after the fact.
+    //
+    // WHY a verified build stops on invalid metadata: the profile promises
+    // that protected objects authenticate or the boot is refused. Metadata
+    // that is present but does not verify is an unauthenticated statement
+    // about this device's boot integrity, and booting under it would break
+    // the promise. A development build keeps the same checks, comes up
+    // anyway, and reports that it did not verify.
+    //
+    // WHY missing metadata never bricks: both files absent (or the storage
+    // layer unable to answer at all) stands down to the kernel's own
+    // self-provisioning, exactly as every boot before signed metadata
+    // existed did.
+    let boot_metadata = kernel::storage::verified::load_signed_boot_metadata();
+
+    // WHY the nomination is not passed as an argument: the resolver's contract
+    // is "build default, plus one request", resolved in one place before the
+    // VFS seeds the policy file. The metadata load above published this
+    // boot's signed nomination (or its absence) for the resolver to consume:
+    // a verified signed record supplies the request; an absent or refused
+    // record supplies none, and the unsigned device request file stands in
+    // for it exactly as it always did.
     let policy_selection = kernel::storage::verified::resolve_boot_policy();
+
+    match boot_metadata {
+        kernel::storage::verified::BootMetadataOutcome::Absent(reason) => {
+            serial_println!(
+                "[BOOT] No signed boot-integrity metadata ({} at {} + {}); the kernel's own self-provisioning stands. This boot is NOT attested by owner-signed metadata; NOT hardware secure boot.",
+                reason.describe(),
+                kernel::storage::verified::BOOT_METADATA_RECORD_PATH,
+                kernel::storage::verified::BOOT_METADATA_ENVELOPE_PATH
+            );
+        }
+        kernel::storage::verified::BootMetadataOutcome::Verified(signed) => {
+            serial_println!(
+                "[BOOT] Signed boot-integrity metadata VERIFIED: nomination='{}' generation={} protection={} -- Ed25519 + ML-DSA-65 over SHA-256 of the record, against the device's update trust roots (boot-image class). Files: {} + {}. Software-trusted verification: the anchor is the kernel image and the owner-installed roots; this is NOT hardware secure boot. Cross-boot generation floor: NOT anchored in this build; older-generation replay is NOT refused.",
+                signed.policy.token(),
+                signed.record.generation,
+                signed.protection.name(),
+                kernel::storage::verified::BOOT_METADATA_RECORD_PATH,
+                kernel::storage::verified::BOOT_METADATA_ENVELOPE_PATH
+            );
+        }
+        kernel::storage::verified::BootMetadataOutcome::Refused(refusal) => {
+            if policy_selection.policy.is_verified_profile() {
+                serial_println!(
+                    "[BOOT] REFUSED: the signed boot-integrity metadata at {} + {} is present but invalid: {}. The verified profile will not boot on unverified metadata. This boot stops here; the device is NOT verified. Software-trusted check: the anchor is the kernel image and the owner-installed roots; this is NOT hardware secure boot.",
+                    kernel::storage::verified::BOOT_METADATA_RECORD_PATH,
+                    kernel::storage::verified::BOOT_METADATA_ENVELOPE_PATH,
+                    refusal.describe_with_detail()
+                );
+                panic!(
+                    "boot integrity profile '{}' refused invalid signed boot metadata: {}",
+                    policy_selection.policy.token(),
+                    refusal.describe_with_detail()
+                );
+            }
+            serial_println!(
+                "[BOOT] Boot integrity metadata REFUSED under profile '{}': {}. This boot is NOT verified; the metadata is ignored and the kernel's own self-provisioning stands.",
+                policy_selection.policy.token(),
+                refusal.describe_with_detail()
+            );
+        }
+    }
 
     // 10d. Virtual Filesystem (VFS) Initialization & Package Runtime
     serial_println!("\n--- [Initializing Virtual Filesystem & Package Runtime] ---");
@@ -367,6 +432,51 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     kernel::recovery::init();
 
     kernel::fs::init();
+
+    // 10d-2. Bind the signed record's inventory digest to the inventory the
+    // VFS just armed.
+    //
+    // WHY this runs here and not with the metadata read: the armed inventory
+    // only exists once the VFS has seeded the read-only system objects. The
+    // signed digest is fed to provision_root_from_boot as the attestation,
+    // and the bind succeeds only when the device's own inventory recomputes
+    // to the digest the owner signed -- a device running software the owner
+    // did not attest is refused under the verified profile, exactly like an
+    // unauthenticated protected object.
+    if let kernel::storage::verified::BootMetadataOutcome::Verified(signed) = boot_metadata {
+        match kernel::storage::verified::bind_signed_inventory_digest(&signed.record) {
+            Ok(objects) => serial_println!(
+                "[BOOT] Signed boot-integrity inventory digest matches the device's armed system inventory ({} object(s) authenticated).",
+                objects
+            ),
+            Err(bind) => {
+                let armed = match bind.armed_digest {
+                    Some(digest) => kernel::storage::verified::digest_hex(&digest),
+                    None => alloc::string::String::from("none"),
+                };
+                if policy_selection.policy.is_verified_profile() {
+                    serial_println!(
+                        "[BOOT] REFUSED: the signed boot-integrity inventory digest does not match the device's armed system inventory: signed={} armed={} ({} object(s) armed, refusal {:?}). The verified profile will not boot on metadata that does not attest this device's inventory. This boot stops here; the device is NOT verified. Software-trusted check -- NOT hardware secure boot.",
+                        kernel::storage::verified::digest_hex(&bind.signed_digest),
+                        armed,
+                        bind.objects,
+                        bind.refusal
+                    );
+                    panic!(
+                        "boot integrity profile '{}' refused signed boot metadata: the inventory digest does not match the armed system inventory",
+                        policy_selection.policy.token()
+                    );
+                }
+                serial_println!(
+                    "[BOOT] Signed boot-integrity inventory digest does NOT match the device's armed system inventory under profile '{}': signed={} armed={} ({} object(s) armed). This boot is NOT verified; the signed metadata is ignored.",
+                    policy_selection.policy.token(),
+                    kernel::storage::verified::digest_hex(&bind.signed_digest),
+                    armed,
+                    bind.objects
+                );
+            }
+        }
+    }
 
     // 10e. Authenticate the protected system objects before userspace starts.
     //
