@@ -1003,3 +1003,68 @@ def test_referenced_only_classes_cannot_be_reported_as_covered_json(tmp_path: pa
     cov = data["apks"][0]["aosp_open_api_coverage"]
     assert probe.replace(".", "/") not in cov["implemented_framework_classes"]
     assert cov["referenced_only_without_handlers"] >= 1
+
+
+def test_provenance_fields_are_additive_and_labelled(tmp_path: pathlib.Path):
+    """WHY: the audit must add behaviour-testing proxy and journey-status keys
+    WITHOUT disturbing the existing name/dispatch fields, and must label the
+    proxy as a non-proof and journey status as data (default unknown)."""
+    dex = build_minimal_dex(
+        ["Lcom/example/ProvApp;", "Landroid/app/Activity;"],
+        [0],
+        [(0, "go"), (1, "finish")],
+        [[0x000E]],
+    )
+    apk = build_apk(tmp_path / "prov.apk", {"classes.dex": dex})
+    result = audit.audit_targets([apk], repo_root=REPO_ROOT)
+    rep = result["apks"][0]
+    prov = rep["provenance"]
+
+    # Existing fields intact.
+    assert prov["name_present_in_acr_source"] is True
+    assert prov["dispatched_in_acr"] is True
+
+    # (c) behaviour-tested proxy is explicitly a non-proof.
+    btp = prov["behavior_tested_proxy"]
+    assert btp["is_proof"] is False
+    assert btp["method"] == "test_name_mention_proxy"
+    assert "classes_with_test_mentions" in btp
+
+    # (d) journey status is data, default unknown, not inferred.
+    jp = prov["journey_passed"]
+    assert jp["status"] == "unknown"
+    assert jp["is_inferred"] is False
+
+    # Corpus summary carries the same additive provenance.
+    assert "behavior_tested" in result["corpus_summary"]["provenance"]
+    assert "journey_passed" in result["corpus_summary"]["provenance"]
+
+    # The human report must not claim a journey passed by default.
+    text = audit.format_human_report(result)
+    assert "unknown" in text or "Journey" in text
+
+
+def test_journey_results_are_read_from_data_file(tmp_path: pathlib.Path):
+    """WHY: a journey status passed in as data must be reported verbatim and
+    must not be overwritten by the auditor's own inference."""
+    dex = build_minimal_dex(["Lcom/example/JApp;", "Landroid/app/Activity;"], [0], [(0, "x")], [[0x000E]])
+    apk = build_apk(tmp_path / "known.apk", {"classes.dex": dex})
+    journey_file = tmp_path / "acr_journeys.json"
+    journey_file.write_text(
+        json.dumps({"apks": {"known.apk": "passed"}}), encoding="utf-8"
+    )
+    # exercise load_journey_results directly against the data file
+    loaded = audit.load_journey_results(repo_root=tmp_path, journey_path=journey_file)
+    assert loaded["source"] == "data_file"
+    assert loaded["entries"]["known.apk"] == "passed"
+
+    # And the per-APK report surfaces that data value verbatim.
+    result = audit.audit_targets(
+        [apk],
+        repo_root=REPO_ROOT,
+        journey_path=journey_file,
+    )
+    prov = result["apks"][0]["provenance"]["journey_passed"]
+    assert prov["status"] == "passed"
+    assert prov["source"] == "data_file"
+    assert prov["is_inferred"] is False

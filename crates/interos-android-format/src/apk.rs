@@ -473,6 +473,111 @@ impl<'a> ZipArchive<'a> {
     }
 }
 
+/// A preflighted aggregate over one ZIP container's retained members.
+///
+/// WHY this exists: the runtime retains several classes of members (compiled
+/// XML, classpath `.properties`, `resources.arsc`, ABI-matched native libs)
+/// under a *combined* budget. Checking each member against its own limit and
+/// then summing the retained bytes lets the sum exceed the aggregate only
+/// between checks. This type does the whole preflight up front with checked
+/// arithmetic, so the aggregate is known before any member is inflated, and a
+/// refusal leaves the container and every counter untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AggregatePreflight {
+    /// Number of members included in the preflight.
+    pub file_count: usize,
+    /// Sum of the members' uncompressed (retained) sizes.
+    pub total_uncompressed: usize,
+    /// The aggregate limit the preflight was checked against.
+    pub limit: usize,
+}
+
+impl AggregatePreflight {
+    /// True iff the preflight passed (it would only exist if it did).
+    pub fn is_within_limit(&self) -> bool {
+        self.total_uncompressed <= self.limit
+    }
+}
+
+/// Checked addition for the retained aggregate, with an explicit overflow
+/// result. The preflight uses this so a near-`usize::MAX` sum is an error
+/// rather than a wrapped total that could pass an aggregate check.
+pub fn checked_add_for_aggregate(current: usize, increment: u32) -> Option<usize> {
+    current.checked_add(increment as usize)
+}
+
+/// Preflights the retained aggregate of an APK without inflating any member.
+///
+/// `selector` decides which central-directory entries count toward the
+/// aggregate (for example `res/*.xml`, `*.properties`, `resources.arsc`, and
+/// `lib/<abi>/*.so`). Each selected member's declared uncompressed size is
+/// checked against `max_member_bytes` and the running aggregate against
+/// `max_total_bytes`, all with checked arithmetic. On any violation this
+/// returns `Err` and allocates nothing; the caller then refuses the launch.
+///
+/// WHY declared sizes are sufficient here: the ZIP parser requires every
+/// extracted size to equal its central-directory declaration, and extraction
+/// is bounded by the same per-member ceiling, so the retained total is exactly
+/// the sum of the declared sizes the preflight summed. The preflight is a
+/// *count-then-allocate* gate: it answers "may we retain this set?" before
+/// any byte is produced.
+///
+/// This does not replace per-member extraction limits; it adds the aggregate
+/// the per-member checks cannot see.
+pub fn preflight_retained_aggregate(
+    zip: &ZipArchive<'_>,
+    max_files: usize,
+    max_member_bytes: usize,
+    max_total_bytes: usize,
+    selector: impl Fn(&ZipFileEntry) -> bool,
+) -> Result<AggregatePreflight, ApkError> {
+    let mut file_count = 0usize;
+    let mut total = 0usize;
+    for entry in &zip.entries {
+        if !selector(entry) {
+            continue;
+        }
+        if entry.uncompressed_size as usize > max_member_bytes {
+            return Err(ApkError::MemberTooLarge {
+                bytes: entry.uncompressed_size as usize,
+                limit: max_member_bytes,
+            });
+        }
+        file_count = file_count
+            .checked_add(1)
+            .ok_or(ApkError::MemberTooLarge {
+                bytes: usize::MAX,
+                limit: max_files,
+            })?;
+        if file_count > max_files {
+            return Err(ApkError::MemberTooLarge {
+                bytes: file_count,
+                limit: max_files,
+            });
+        }
+        total = match checked_add_for_aggregate(total, entry.uncompressed_size) {
+            Some(value) => value,
+            None => {
+                return Err(ApkError::MemberTooLarge {
+                    bytes: usize::MAX,
+                    limit: max_total_bytes,
+                })
+            }
+        };
+        if total > max_total_bytes {
+            return Err(ApkError::MemberTooLarge {
+                bytes: total,
+                limit: max_total_bytes,
+            });
+        }
+    }
+    Ok(AggregatePreflight {
+        file_count,
+        total_uncompressed: total,
+        limit: max_total_bytes,
+    })
+}
+
 /// Target ABI directory name inside an APK's `lib/<abi>/` hierarchy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeAbi {
@@ -2279,6 +2384,115 @@ mod tests {
         let base = create_test_apk("org.bounds.fixture", &[]);
         let zip = ZipArchive::parse(&base).expect("fixture APK must parse");
         zip.get_file("AndroidManifest.xml").expect("fixture manifest").to_vec()
+    }
+
+    #[test]
+    fn apk_aggregate_preflight_accepts_at_bound_and_refuses_at_bound_plus_one() {
+        // WHY: the aggregate gate is count-then-allocate. At the aggregate bound
+        // it must accept; one byte more must be refused with the aggregate limit,
+        // and the refusal must carry the exact measured total, not the request.
+        // Two stored members of known sizes summing to exactly the aggregate.
+        let a = b"a".repeat(1000);
+        let b = b"b".repeat(2000);
+        let aggregate = 3000usize;
+        let apk = build_zip(&[
+            TestMember { name: "res/layout/a.xml", method: 0, payload: &a, declared: a.len() as u32 },
+            TestMember { name: "res/layout/b.xml", method: 0, payload: &b, declared: b.len() as u32 },
+        ]);
+        let zip = ZipArchive::parse(&apk).expect("container parses");
+        let is_res_xml = |e: &ZipFileEntry| e.name.starts_with("res/") && e.name.ends_with(".xml");
+
+        // At the bound: accepted, total == limit.
+        let preflight = preflight_retained_aggregate(&zip, 16, 4096, aggregate, is_res_xml)
+            .expect("aggregate at its exact bound must be accepted");
+        assert_eq!(preflight.total_uncompressed, aggregate);
+        assert_eq!(preflight.file_count, 2);
+        assert!(preflight.is_within_limit());
+
+        // One byte over the aggregate: refused with the exact total and limit.
+        let apk_over = build_zip(&[
+            TestMember { name: "res/layout/a.xml", method: 0, payload: &a, declared: a.len() as u32 },
+            TestMember { name: "res/layout/b.xml", method: 0, payload: &b, declared: b.len() as u32 },
+            TestMember { name: "res/layout/c.xml", method: 0, payload: b"c", declared: 1 },
+        ]);
+        let zip_over = ZipArchive::parse(&apk_over).expect("container parses");
+        match preflight_retained_aggregate(&zip_over, 16, 4096, aggregate, is_res_xml) {
+            Err(ApkError::MemberTooLarge { bytes, limit }) => {
+                assert_eq!(bytes, aggregate + 1, "must report the measured aggregate, not the request");
+                assert_eq!(limit, aggregate);
+            }
+            other => panic!("expected aggregate refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apk_aggregate_preflight_refuses_one_member_over_its_own_limit_before_aggregate() {
+        // WHY: per-member and aggregate are distinct gates; a single member
+        // over its own ceiling is refused even when the aggregate would fit.
+        let manifest = valid_manifest_bytes();
+        let big = b"x".repeat(5000);
+        let apk = build_zip(&[
+            TestMember { name: "AndroidManifest.xml", method: 0, payload: &manifest, declared: manifest.len() as u32 },
+            TestMember { name: "res/layout/huge.xml", method: 0, payload: &big, declared: big.len() as u32 },
+        ]);
+        let zip = ZipArchive::parse(&apk).expect("container parses");
+        let is_res_xml = |e: &ZipFileEntry| e.name.starts_with("res/") && e.name.ends_with(".xml");
+        match preflight_retained_aggregate(&zip, 16, 4096, 100_000, is_res_xml) {
+            Err(ApkError::MemberTooLarge { bytes, limit }) => {
+                assert_eq!(bytes, 5000);
+                assert_eq!(limit, 4096);
+            }
+            other => panic!("expected per-member refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apk_aggregate_preflight_does_not_count_non_matching_entries() {
+        // WHY: the selector must scope the aggregate to the retained classes;
+        // unrelated entries (e.g. a huge asset) must not trip the resource gate.
+        let manifest = valid_manifest_bytes();
+        let huge_asset = b"z".repeat(100_000);
+        let apk = build_zip(&[
+            TestMember { name: "AndroidManifest.xml", method: 0, payload: &manifest, declared: manifest.len() as u32 },
+            TestMember { name: "assets/huge.bin", method: 0, payload: &huge_asset, declared: huge_asset.len() as u32 },
+            TestMember { name: "res/layout/small.xml", method: 0, payload: b"<x/>", declared: 4 },
+        ]);
+        let zip = ZipArchive::parse(&apk).expect("container parses");
+        let is_res_xml = |e: &ZipFileEntry| e.name.starts_with("res/") && e.name.ends_with(".xml");
+        let preflight = preflight_retained_aggregate(&zip, 16, 4096, 100_000, is_res_xml)
+            .expect("non-matching entries must not count");
+        assert_eq!(preflight.total_uncompressed, 4);
+        assert_eq!(preflight.file_count, 1);
+    }
+
+    #[test]
+    fn apk_aggregate_preflight_checked_sum_does_not_wrap() {
+        // WHY: the aggregate must use checked addition; a sum that overflows
+        // usize must be an error, never a wrapped small number that would pass
+        // the aggregate check. The parser refuses members whose declared size
+        // exceeds the 128 MiB member ceiling, so the overflow branch is tested
+        // directly on the same checked arithmetic the preflight uses.
+        assert_eq!(checked_add_for_aggregate(usize::MAX - 1, 8), None);
+        assert_eq!(checked_add_for_aggregate(usize::MAX - 8, 8), Some(usize::MAX));
+        assert_eq!(checked_add_for_aggregate(10, 20), Some(30));
+
+        // End-to-end: a realistic aggregate refusal (not overflow) is exact.
+        let a = b"a".repeat(1000);
+        let b = b"b".repeat(2000);
+        let apk = build_zip(&[
+            TestMember { name: "res/layout/a.xml", method: 0, payload: &a, declared: a.len() as u32 },
+            TestMember { name: "res/layout/b.xml", method: 0, payload: &b, declared: b.len() as u32 },
+        ]);
+        let zip = ZipArchive::parse(&apk).expect("container parses");
+        let is_res_xml = |e: &ZipFileEntry| e.name.starts_with("res/") && e.name.ends_with(".xml");
+        // Preflight with a small aggregate: refused with the exact measured total.
+        match preflight_retained_aggregate(&zip, 16, 4096, 2999, is_res_xml) {
+            Err(ApkError::MemberTooLarge { bytes, limit }) => {
+                assert_eq!(bytes, 3000);
+                assert_eq!(limit, 2999);
+            }
+            other => panic!("expected aggregate refusal, got {other:?}"),
+        }
     }
 
     #[test]

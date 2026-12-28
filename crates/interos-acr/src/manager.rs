@@ -1117,7 +1117,12 @@ impl AcrAppInstance {
 /// Maximum number of compiled XML resources one APK may contribute to the
 /// runtime. The ZIP container itself admits at most 4096 members, so this
 /// ceiling never truncates a container that the format parser accepted.
-pub const MAX_APK_RUNTIME_RESOURCE_FILES: usize = 4096;
+///
+/// WHY the value lives in `budget` and is re-exported here: the canonical
+/// retained-resource limits are defined once (see `budget::MAX_RETAINED_*`) and
+/// this module re-exports them, so the manager and the diagnostics snapshot can
+/// never disagree about a limit.
+pub use crate::budget::MAX_RETAINED_FILES as MAX_APK_RUNTIME_RESOURCE_FILES;
 
 /// Maximum inflated size of one compiled `res/*.xml` resource.
 ///
@@ -1125,10 +1130,10 @@ pub const MAX_APK_RUNTIME_RESOURCE_FILES: usize = 4096;
 /// carry one very large XML member, but retaining that member in an
 /// application runtime would consume the process budget before the
 /// application executes its first instruction.
-pub const MAX_APK_RUNTIME_RESOURCE_MEMBER_BYTES: usize = 4 * 1024 * 1024;
+pub use crate::budget::MAX_RETAINED_RESOURCE_MEMBER_BYTES as MAX_APK_RUNTIME_RESOURCE_MEMBER_BYTES;
 
 /// Maximum inflated size of `resources.arsc` retained for runtime use.
-pub const MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES: usize = 16 * 1024 * 1024;
+pub use crate::budget::MAX_RETAINED_RESOURCE_TABLE_BYTES as MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES;
 
 /// Maximum aggregate size of all runtime resources retained for one APK.
 ///
@@ -1136,7 +1141,7 @@ pub const MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES: usize = 16 * 1024 * 1024;
 /// individually be within bounds while thousands of them together exceed an
 /// application's memory budget. The aggregate is checked before the next
 /// member is retained.
-pub const MAX_APK_RUNTIME_RESOURCE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+pub use crate::budget::MAX_RETAINED_RESOURCE_TOTAL_BYTES as MAX_APK_RUNTIME_RESOURCE_TOTAL_BYTES;
 
 /// The complete, verified runtime resource set extracted from one APK.
 ///

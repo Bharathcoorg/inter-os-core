@@ -45,9 +45,10 @@ pub use signing::{
 };
 
 pub use apk::{
-    AcrAuditStatus, AcrContainerProfile, ApkError, ApkPackage, DexFileMetadata, DexFileRef,
-    ZipArchive, ZipFileEntry, create_test_apk, create_test_apk_with_dex, create_signed_test_apk,
-    create_signed_test_apk_with_dex, create_signed_ui_test_apk, is_valid_package_name,
+    AggregatePreflight, AcrAuditStatus, AcrContainerProfile, ApkError, ApkPackage, DexFileMetadata,
+    DexFileRef, ZipArchive, ZipFileEntry, create_test_apk, create_test_apk_with_dex,
+    create_signed_test_apk, create_signed_test_apk_with_dex, create_signed_ui_test_apk,
+    is_valid_package_name, preflight_retained_aggregate,
 };
 
 pub use manifest::{

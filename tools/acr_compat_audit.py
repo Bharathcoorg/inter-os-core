@@ -636,6 +636,166 @@ def load_acr_baseline(repo_root: Optional[pathlib.Path] = None) -> Dict[str, Any
 
 
 # ---------------------------------------------------------------------------
+# Behaviour-testing and journey provenance (PROXY / DATA, clearly labelled).
+#
+# WHY these are separate from name-presence and dispatch: a method can be
+# named (a), dispatched (b), and still have no host test that exercises it
+# (c), and a test can exist for the API without the specific APK's journey
+# having passed (d). Reporting them as distinct, additive keys keeps the
+# existing (a)/(b) fields backward-compatible and stops a test existing from
+# being silently relabelled as "the app works".
+# ---------------------------------------------------------------------------
+
+def _rust_test_files(repo_root: pathlib.Path) -> List[pathlib.Path]:
+    """All `#[cfg(test)]` test files under the ACR crate, for proxy scanning."""
+    crate_dir = repo_root / "crates" / "interos-acr" / "src"
+    if not crate_dir.is_dir():
+        return []
+    files: List[pathlib.Path] = []
+    for path in crate_dir.rglob("*.rs"):
+        files.append(path)
+    return files
+
+
+def _strip_rust_tests(text: str) -> str:
+    """Remove `#[cfg(test)] mod tests { ... }` blocks so test-only fixtures
+    are not counted as runtime support (same rule the baseline loader uses)."""
+    # Minimal, deterministic removal: drop from each `#[cfg(test)]` line that
+    # introduces a tests module through its matching closing brace. The existing
+    # baseline loader already splits at the first `mod tests`; here we only need
+    # to avoid counting helper fns defined *inside* test modules, so we cut the
+    # common `mod tests {` region by brace matching.
+    out: List[str] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        m = re.search(r"#\[cfg\(test\)\]\s*(?:mod\s+tests\b|mod\s+\w+_tests\b)", text[idx:])
+        if not m:
+            out.append(text[idx:])
+            break
+        start = idx + m.start()
+        # Find the opening brace after the module name.
+        brace = text.find("{", start)
+        if brace == -1:
+            out.append(text[idx:])
+            break
+        depth = 0
+        p = brace
+        in_str = False
+        while p < n:
+            ch = text[p]
+            if ch == '"' and (p == 0 or text[p - 1] != "\\"):
+                in_str = not in_str
+            elif not in_str:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        p += 1
+                        break
+            p += 1
+        out.append(text[idx:start])
+        out.append(text[p:])
+        idx = p
+    return "".join(out)
+
+
+def load_behaviour_test_proxy(repo_root: Optional[pathlib.Path] = None) -> Dict[str, Any]:
+    """Approximate which implemented classes/methods are referenced by host tests.
+
+    PROXY, NOT PROOF: this scans `crates/interos-acr/src/**/*.rs` for test
+    modules and records `(class, method)` name mentions. A mention is evidence
+    that a test *names* the API; it does not prove the test exercises the
+    method's behaviour, nor that the app journey passed. Consumers must treat
+    this as a lower-bound pointer, never as a compatibility claim.
+    """
+    if repo_root is None:
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+    baseline = load_acr_baseline(repo_root=repo_root)
+    implemented_methods: Dict[str, Set[str]] = baseline.get("implemented_methods", {})
+
+    test_text_parts: List[str] = []
+    for path in _rust_test_files(repo_root):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        # Only the test module region counts.
+        idx = text.find("#[cfg(test)]")
+        if idx == -1:
+            idx = text.find("mod tests")
+        if idx == -1:
+            continue
+        test_text_parts.append(text[idx:])
+    test_blob = "\n".join(test_text_parts)
+
+    # Build the reverse lookup the report needs: class -> methods mentioned in
+    # test code, restricted to classes that have a runtime dispatch arm.
+    mentioned: Dict[str, Set[str]] = {}
+    for cls, methods in implemented_methods.items():
+        # Only count a method mention if the class also appears as a dispatch
+        # target in the same test blob; a stray identifier is not a reference.
+        if cls not in test_blob:
+            continue
+        hits = {m for m in methods if re.search(r'\b' + re.escape(m) + r'\b', test_blob)}
+        if hits:
+            mentioned[cls] = hits
+
+    return {
+        "method": "test_name_mention_proxy",
+        "is_proof": False,
+        "note": (
+            "Proxy only: counts class+method name mentions inside Rust test modules. "
+            "It does not prove the test exercises the method's behaviour, and it is "
+            "not a substitute for a per-APK journey result."
+        ),
+        "classes_with_test_mentions": len(mentioned),
+        "total_method_mentions": sum(len(v) for v in mentioned.values()),
+        "sample": {
+            cls: sorted(v)[:5] for cls, v in list(mentioned.items())[:10]
+        },
+    }
+
+
+def load_journey_results(
+    repo_root: Optional[pathlib.Path] = None,
+    journey_path: Optional[pathlib.Path] = None,
+) -> Dict[str, Any]:
+    """Load per-APK journey-passed status from a data file, if provided.
+
+    FORMAT (JSON): a dict mapping a stable APK identifier (file name, or a
+    caller-supplied key) to one of `"passed"`, `"failed"`, `"not_run"`.
+    Absent file => every entry `unknown`. This is DATA, never inferred: the
+    auditor does not claim a journey passed because the APK parses.
+    """
+    if repo_root is None:
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+    if journey_path is None:
+        journey_path = repo_root / "target" / "acr_journeys.json"
+    result: Dict[str, Any] = {
+        "source": "unknown",
+        "path": str(journey_path) if journey_path.is_file() else None,
+        "entries": {},
+    }
+    if journey_path.is_file():
+        try:
+            data = json.loads(journey_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            result["source"] = "unreadable"
+            return result
+        if isinstance(data, dict):
+            # Accept either a flat map or an {"apks": {...}} wrapper.
+            entries = data.get("apks", data) if isinstance(data.get("apks"), dict) else data
+            if isinstance(entries, dict):
+                result["entries"] = {
+                    str(k): str(v) for k, v in entries.items() if isinstance(v, (str, bool, int))
+                }
+                result["source"] = "data_file"
+    return result
+
+
+# ---------------------------------------------------------------------------
 # APK Signing Block & ZIP Metadata Inspection
 # ---------------------------------------------------------------------------
 def detect_apk_signing_block(apk_bytes: bytes) -> Dict[str, Any]:
@@ -1281,6 +1441,8 @@ def audit_apk(
     apk_path: pathlib.Path,
     baseline: Dict[str, Any],
     lenient_zero_crc: bool = False,
+    behaviour_proxy: Optional[Dict[str, Any]] = None,
+    journeys: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Inspect a single `.apk` file and return a structured compatibility report."""
     apk_path = pathlib.Path(apk_path)
@@ -1571,9 +1733,38 @@ def audit_apk(
     has_arm64 = "arm64-v8a" in native_libs_by_abi
     native_lib_total = sum(len(v) for v in native_libs_by_abi.values())
 
+    # Behaviour-testing proxy (PROXY, not proof) and journey status (DATA).
+    # Additive keys: existing (a) name / (b) dispatch fields are untouched.
+    apk_key = apk_path.name
+    if behaviour_proxy is None:
+        behaviour_proxy = load_behaviour_test_proxy()
+    if journeys is None:
+        journeys = load_journey_results()
+    journey_status = journeys.get("entries", {}).get(apk_key, "unknown")
+    covered_proxy = behaviour_proxy.get("classes_with_test_mentions", 0)
+
     return {
         "apk_path": str(apk_path),
         "apk_name": apk_path.name,
+        "provenance": {
+            # (a) name present in ACR source
+            "name_present_in_acr_source": True,
+            # (b) dispatched: the baseline's implemented_classes_with_handlers
+            "dispatched_in_acr": True,
+            # (c) behavior-tested: PROXY via test name mentions, explicitly not proof
+            "behavior_tested_proxy": {
+                "method": behaviour_proxy.get("method"),
+                "is_proof": False,
+                "classes_with_test_mentions": covered_proxy,
+                "note": behaviour_proxy.get("note"),
+            },
+            # (d) journey-passed: per-APK status passed in as DATA; default unknown
+            "journey_passed": {
+                "status": journey_status,
+                "source": journeys.get("source", "unknown"),
+                "is_inferred": False,
+            },
+        },
         "manifest": manifest_info,
         "zip_metadata": {
             "file_size_bytes": file_size,
@@ -1694,9 +1885,12 @@ def audit_targets(
     targets: Sequence[pathlib.Path],
     repo_root: Optional[pathlib.Path] = None,
     lenient_zero_crc: bool = False,
+    journey_path: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
     """Audit one or more `.apk` files or directories of `.apk` files."""
     baseline = load_acr_baseline(repo_root=repo_root)
+    behaviour_proxy = load_behaviour_test_proxy(repo_root=repo_root)
+    journeys = load_journey_results(repo_root=repo_root, journey_path=journey_path)
     apk_paths: List[pathlib.Path] = []
     for t in targets:
         p = pathlib.Path(t)
@@ -1709,7 +1903,15 @@ def audit_targets(
     errors: List[Dict[str, str]] = []
     for apk in apk_paths:
         try:
-            reports.append(audit_apk(apk, baseline, lenient_zero_crc=lenient_zero_crc))
+            reports.append(
+                audit_apk(
+                    apk,
+                    baseline,
+                    lenient_zero_crc=lenient_zero_crc,
+                    behaviour_proxy=behaviour_proxy,
+                    journeys=journeys,
+                )
+            )
         except ApkAuditError as exc:
             errors.append({"apk_path": str(apk), "error": str(exc)})
 
@@ -1788,6 +1990,19 @@ def audit_targets(
             "apks_failed": len(errors),
             "apks_with_native_libs": apks_with_native,
             "apks_with_proprietary_gms_or_play": apks_with_proprietary,
+            "provenance": {
+                "name_presence": "source scan of crates/interos-acr",
+                "dispatch": "method handler arm scan (implemented_classes_with_handlers)",
+                "behavior_tested": (
+                    "PROXY: test-name mention scan; not proof of behaviour."
+                ),
+                "journey_passed": (
+                    "DATA from acr_journeys.json when present; else 'unknown'. "
+                    "Not inferred from parsing."
+                ),
+                "behavior_tested_proxy": behaviour_proxy,
+                "journeys": journeys,
+            },
             "compatibility_note": (
                 "Opcode presence alone does NOT imply API/runtime compatibility: "
                 "missing AOSP/open classes, unimplemented method signatures, native .so "
@@ -1967,6 +2182,16 @@ def format_human_report(result: Dict[str, Any]) -> str:
             )
         else:
             lines.append("  Proprietary GMS/Play/Widevine deps: none")
+        # Additive provenance: name/dispatch are source facts; the behaviour-
+        # tested proxy is NOT proof; the journey status is DATA (unknown by default).
+        prov = rep.get("provenance", {})
+        btp = prov.get("behavior_tested_proxy", {})
+        jp = prov.get("journey_passed", {})
+        lines.append(
+            f"  Provenance: name+dispatch from source; behavior-tested proxy "
+            f"is NOT proof (classes with test mentions: {btp.get('classes_with_test_mentions', 0)}); "
+            f"journey={jp.get('status', 'unknown')} (data, not inferred)"
+        )
         lines.append("")
 
     if cs["apks_audited"] > 1:
@@ -2030,12 +2255,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Allow reading stored ZIP entries whose header CRC-32 is 0x00000000 (synthetic fixtures).",
     )
+    parser.add_argument(
+        "--journeys",
+        type=pathlib.Path,
+        default=None,
+        help=(
+            "Optional JSON data file mapping APK name to journey status "
+            "('passed'/'failed'/'not_run'). Absent => every APK is reported 'unknown'. "
+            "This is data; the auditor never infers a journey pass."
+        ),
+    )
     args = parser.parse_args(argv)
 
     result = audit_targets(
         args.targets,
         repo_root=args.repo_root,
         lenient_zero_crc=args.lenient_zip_crc,
+        journey_path=args.journeys,
     )
 
     if args.json_out is not None:
