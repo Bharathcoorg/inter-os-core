@@ -10,7 +10,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPLv3-blue.svg)](LICENSE)
 ![Language: Pure Rust](https://img.shields.io/badge/Language-Pure%20Rust%20%23!%5Bno__std%5D-orange.svg)
 ![Architectures: x86_64 / AArch64 / RISC-V 64](https://img.shields.io/badge/Architectures-x86__64%20%7C%20AArch64%20%7C%20RISC--V%2064-success.svg)
-![Build: Reproducible](https://img.shields.io/badge/Build-Reproducible-blue.svg)
+![Build: Deterministic Packages](https://img.shields.io/badge/Build-Deterministic_Packages-blue.svg)
 ![Verification: QEMU Verified](https://img.shields.io/badge/Verification-QEMU%20Verified-success.svg)
 
 ### **InterOS — Research prototype of a mobile operating system written in bare-metal Rust (#![no_std]), running in QEMU only, featuring a capability-gated local AI runtime, native UI, and an isolated Android compatibility boundary.**
@@ -171,7 +171,7 @@ InterOS Core implements a strict **Capability-Based Microkernel** architecture w
                    Launcher Shell
        ┌─────────────────┼─────────────────┐
     Lock Screen     Home Surface      App Drawer
-    Quick Controls  Activity Space    15 First-Party Apps (18 Native Crates)
+    Quick Controls  Activity Space    15 launchable first-party apps (17 application crates incl. launcher + compositor)
                          │
                  Applications (.rapp)
 ```

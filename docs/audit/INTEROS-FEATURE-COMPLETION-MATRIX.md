@@ -1,5 +1,7 @@
 # InterOS Feature Completion Matrix
 
+> **Dated snapshot (2026-12-20, HEAD `39df9810`).** Verify every claim below against current source before relying on it.
+
 Status: **BASELINE** — to be populated from Batch 1 audit #3 (apps/services/disabled
 features) and #4 (AI/Android/browser targets). Do not count an app complete merely
 because it launches (work order Part 6).

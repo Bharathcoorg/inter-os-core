@@ -1,4 +1,6 @@
-# InterOS Autonomous Programme — Progress Log
+# InterOS Autonomous Programme
+
+> **Dated snapshot (2026-12-20, HEAD `39df9810`).** Verify every claim below against current source before relying on it. — Progress Log
 
 Status: **BASELINE / Phase Zero** — Batch 1 read-only audits launched (results pending).
 Branch: `master`

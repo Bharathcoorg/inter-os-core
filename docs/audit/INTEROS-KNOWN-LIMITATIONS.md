@@ -1,5 +1,7 @@
 # InterOS Known Limitations & Documented Risks
 
+> **Dated snapshot (2026-12-20, HEAD `39df9810`).** Verify every claim below against current source before relying on it.
+
 Status: **BASELINE** (will be updated with audit findings). Every item here is a
 real, recorded limitation — not hidden. Untrusted/blocked items must stay visibly
 incomplete (work order §1.2).

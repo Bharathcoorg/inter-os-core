@@ -1,5 +1,7 @@
 # InterOS Cross-Architecture Matrix
 
+> **Dated snapshot (2026-12-20, HEAD `39df9810`).** Verify every claim below against current source before relying on it.
+
 Status: **BASELINE** — Batch 1 read-only audit #4 (cross-arch + named targets) in
 flight; populate with real per-capability per-architecture evidence.
 

@@ -1,5 +1,7 @@
 # InterOS Security Audit
 
+> **Dated snapshot (2026-12-20, HEAD `39df9810`).** Verify every claim below against current source before relying on it.
+
 Status: **BASELINE** — Batch 1 read-only security audits in flight; populate with
 real findings (file:line, severity, proposed fix, tests, uncertainties) per
 work order Part 2.3.

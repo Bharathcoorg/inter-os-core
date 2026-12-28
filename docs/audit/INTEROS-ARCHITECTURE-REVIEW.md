@@ -1,5 +1,7 @@
 # InterOS Architecture Review
 
+> **Dated snapshot (2026-12-20, HEAD `39df9810`).** Verify every claim below against current source before relying on it.
+
 Status: **BASELINE** — Batch 1 read-only architecture/security audits in flight;
 this will be populated with real findings (what inspected, discoveries, severity,
 proposed fix, tests, uncertainties) per work order Part 2.2.

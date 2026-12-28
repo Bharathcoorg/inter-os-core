@@ -41,7 +41,7 @@ class SystemContractTests(unittest.TestCase):
         ):
             self.assertIn(f"pub fn {method}", app)
 
-    def test_developer_cli_exposes_reproducible_core_workflow(self):
+    def test_developer_cli_exposes_core_workflow(self):
         cli = (ROOT / "tools/interos.py").read_text(encoding="utf-8")
         for command in (
             'subparsers.add_parser("doctor"',

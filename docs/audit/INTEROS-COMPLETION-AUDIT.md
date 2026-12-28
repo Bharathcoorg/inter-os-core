@@ -1,4 +1,6 @@
-# InterOS Completion Audit — Master Ledger
+# InterOS Completion Audit
+
+> **Dated snapshot (2026-12-20, HEAD `39df9810`).** Verify every claim below against current source before relying on it. — Master Ledger
 
 Status: **BASELINE / Phase Zero** (Batch 1 read-only audits in flight).
 This is the top-level ledger. It points to the scoped documents rather than
