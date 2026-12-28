@@ -4725,18 +4725,17 @@ pub fn sys_devfs_io(action: u32, path: &str, buf: &mut [u8]) -> Result<usize, Sy
 
 /// Creates and binds a UDP socket for the current calling task.
 pub fn sys_tcp_send(connection_id: u32, payload: &[u8]) -> SyscallResult {
-    let sched = SCHEDULER.lock();
-    let current = match sched.current_task() {
-        Some(t) => t,
+    // Resolve the caller once and check its capability before the connection
+    // table or the budget is touched: a send refused for missing capability
+    // must not debit the background allowance.
+    let (caller_id, caps) = match send_caller() {
+        Some(caller) => caller,
         None => return SyscallResult::PermissionDenied,
     };
-    if !current.cap_table.has_capability(CapabilityType::NetworkSend, Rights::WRITE) {
+    if !caps.has_capability(CapabilityType::NetworkSend, Rights::WRITE) {
         return SyscallResult::PermissionDenied;
     }
-    let owner = current.id.0 as u32;
-    let task_id = current.id;
-    let caps = current.cap_table.clone();
-    drop(sched);
+    let owner = caller_id.0 as u32;
     if payload.len() > crate::net::tcp::TCP_MAX_SEGMENT { return SyscallResult::InvalidArguments; }
     let (src_ip, src_port, dst_ip, dst_port, mut seq, mut ack, mut state, mut window) = {
         let table = crate::net::TCP_TABLE.lock();
@@ -4766,23 +4765,63 @@ pub fn sys_tcp_send(connection_id: u32, payload: &[u8]) -> SyscallResult {
     }
     let available = crate::net::TCP_TABLE.lock().send_window(connection_id).unwrap_or(0) as usize;
     if payload.len() > available { return SyscallResult::NotReady; }
-    // Debit the process budget only once the send can actually go on the
-    // wire. A send refused for a connection that is not established yet
-    // must not spend the caller's allowance.
-    if crate::task::process::consume_background_network(task_id, payload.len()).is_err() {
-        return SyscallResult::NotReady;
-    }
-    crate::net::send_tcp_payload_with_window(src_ip, src_port, dst_ip, dst_port, seq, ack, payload, window, &caps)
-        .map(|n| {
+    // No debit here. `send_tcp_payload_with_window` ->
+    // `transmit_tcp_payload_with_window` performs the single background-network
+    // debit after the capability check and before the frame reaches the device.
+    // A pre-debit at this site would charge the allowance twice on success (once
+    // for payload.len(), once for the frame length) and charge it on a send the
+    // net layer then refuses.
+    match crate::net::send_tcp_payload_with_window(src_ip, src_port, dst_ip, dst_port, seq, ack, payload, window, &caps) {
+        Ok(n) => {
             let now = crate::interrupts::get_system_ticks();
             let mut table = crate::net::TCP_TABLE.lock();
             if let Some(c) = table.get_mut(connection_id) {
                 c.send_seq = c.send_seq.wrapping_add(n as u32);
             }
             if n > 0 { let _ = table.arm_retransmit(connection_id, seq, payload, now); }
-            n
-        })
-        .map(|_| SyscallResult::Success).unwrap_or(SyscallResult::NetworkError)
+            SyscallResult::Success
+        }
+        // WHY quota maps to NotReady rather than NetworkError: the pre-debit
+        // used to produce exactly that refusal before calling the transmit
+        // helper. The mapping is preserved, but the charge now happens once,
+        // after the capability check and inside the net layer.
+        Err(NetError::QueueFull) => SyscallResult::NotReady,
+        Err(_) => SyscallResult::NetworkError,
+    }
+}
+
+/// Test-only: the caller the next network-send syscall acts as.
+///
+/// WHY this exists: the send syscalls bill the background budget to the
+/// scheduler's current task and check that task's capabilities, and the host
+/// suite's current task is the primordial `TaskId(0)`, which has no process
+/// record (`register_leader` refuses that id by design). A case that must
+/// observe a refused or charged send on a background process therefore names
+/// the caller instead of switching the global scheduler, which would change the
+/// identity every concurrently running case sees. `None` (the default) keeps
+/// production behavior exactly: the current task id and a clone of its
+/// capability table.
+#[cfg(test)]
+static TEST_SEND_CALLER_OVERRIDE: spin::Mutex<Option<(TaskId, crate::capability::CapabilityTable)>> =
+    spin::Mutex::new(None);
+
+/// Resolves the caller a network-send syscall acts as.
+///
+/// Production returns the scheduler's current task and a clone of its capability
+/// table, which is what the three send paths already read. The `#[cfg(test)]`
+/// override exists only so a case can drive the send paths as a background
+/// process with a known capability table; it is compiled out of the guest.
+fn send_caller() -> Option<(TaskId, crate::capability::CapabilityTable)> {
+    #[cfg(test)]
+    {
+        let guard = TEST_SEND_CALLER_OVERRIDE.lock();
+        if let Some(entry) = guard.clone() {
+            return Some(entry);
+        }
+    }
+    let sched = SCHEDULER.lock();
+    let current = sched.current_task()?;
+    Some((current.id, current.cap_table.clone()))
 }
 
 pub fn sys_tcp_recv(connection_id: u32, out: &mut [u8]) -> Result<usize, SyscallResult> {
@@ -5187,21 +5226,18 @@ pub fn sys_net_send_socket(
     dst_port: u16,
     payload: &[u8],
 ) -> SyscallResult {
-    let sched = SCHEDULER.lock();
-    let current = match sched.current_task() {
-        Some(t) => t,
+    // Resolve the caller and check its capability before touching the socket
+    // table or the budget: a refused send must not debit the background
+    // allowance. The single debit happens inside `send_udp_datagram` after the
+    // socket check below, so a wrong-owner or unbound socket is refused free.
+    let (caller_id, caps) = match send_caller() {
+        Some(caller) => caller,
         None => return SyscallResult::PermissionDenied,
     };
-    if !current.cap_table.has_capability(CapabilityType::NetworkSend, Rights::WRITE) {
+    if !caps.has_capability(CapabilityType::NetworkSend, Rights::WRITE) {
         return SyscallResult::PermissionDenied;
     }
-    let owner = current.id.0 as u32;
-    let task_id = current.id;
-    let caps = current.cap_table.clone();
-    drop(sched);
-    if crate::task::process::consume_background_network(task_id, payload.len()).is_err() {
-        return SyscallResult::NotReady;
-    }
+    let owner = caller_id.0 as u32;
     let src_port = {
         let table = crate::net::SOCKET_TABLE.lock();
         match table.get(sock_id) {
@@ -5214,28 +5250,28 @@ pub fn sys_net_send_socket(
     match crate::net::send_udp_datagram(src_ip, src_port, dst_ip, dst_port, payload, &caps) {
         Ok(()) => SyscallResult::Success,
         Err(NetError::NoPacketAvailable) => SyscallResult::NotReady,
+        // WHY quota maps to NotReady: this is the refusal the old pre-debit
+        // produced before the charge moved inside the net layer. The mapping is
+        // preserved, and the charge now happens exactly once, after the cap and
+        // socket-ownership checks.
+        Err(NetError::QueueFull) => SyscallResult::NotReady,
         Err(_) => SyscallResult::NetworkError,
     }
 }
 
 pub fn sys_net_sendto(dst_ip: crate::net::Ipv4Address, dst_port: u16, payload: &[u8]) -> SyscallResult {
-    let current_id = match SCHEDULER.lock().current_task_id() {
-        Some(id) => id,
+    // Capability check first, then one debit inside `send_udp_datagram` ->
+    // `authorize_and_debit_network_send`, then the transmit. The old code
+    // debited `payload.len()` before the capability check and debited the frame
+    // length again inside the net layer, so a refused send consumed allowance
+    // and a successful send was charged twice with two different amounts.
+    let (_, caps) = match send_caller() {
+        Some(caller) => caller,
         None => return SyscallResult::PermissionDenied,
     };
-    if crate::task::process::consume_background_network(current_id, payload.len()).is_err() {
-        return SyscallResult::NotReady;
-    }
-    let sched = SCHEDULER.lock();
-    let current = match sched.current_task() {
-        Some(t) => t,
-        None => return SyscallResult::PermissionDenied,
-    };
-    if !current.cap_table.has_capability(CapabilityType::NetworkSend, Rights::WRITE) {
+    if !caps.has_capability(CapabilityType::NetworkSend, Rights::WRITE) {
         return SyscallResult::PermissionDenied;
     }
-    let caps = current.cap_table.clone();
-    drop(sched);
 
     let src_ip = if dst_ip.is_loopback() {
         crate::net::Ipv4Address::LOCALHOST
@@ -5251,6 +5287,11 @@ pub fn sys_net_sendto(dst_ip: crate::net::Ipv4Address, dst_port: u16, payload: &
         &caps,
     ) {
         Ok(()) => SyscallResult::Success,
+        // WHY quota maps to NotReady: this is the refusal the old pre-debit
+        // produced, kept so an exhausted budget still surfaces as NotReady
+        // rather than a generic permission error. The charge now happens once,
+        // after the capability check.
+        Err(NetError::QueueFull) => SyscallResult::NotReady,
         Err(_) => SyscallResult::PermissionDenied,
     }
 }
@@ -14288,6 +14329,340 @@ mod surface_retire_tests {
             caller_state,
             crate::task::TaskState::Zombie,
             "the caller must not be turned into a Zombie by its own launch"
+        );
+    }
+    }
+
+#[cfg(test)]
+mod network_send_tests {
+    use super::*;
+
+    // -----------------------------------------------------------------------
+    // Background network-send accounting (D1)
+    // -----------------------------------------------------------------------
+    //
+    // The three send syscalls used to debit the process budget before, and in
+    // addition to, the net layer's single authorization debit. The invariant
+    // being pinned is the one documented on
+    // `net::authorize_and_debit_network_send` and on the UDP send path:
+    //
+    //   "the background budget is an allowance for bytes that actually went on
+    //    the wire. If the debit ran first, a send that capability authorization
+    //    refuses would still have consumed budget for traffic that never existed"
+    //
+    // and, on the UDP send path: "A refused send must never consume byte
+    // allowance." These cases pin that a capability- or quota-refused send leaves
+    // the allowance untouched, and that a successful send is charged exactly
+    // once, for the frame length.
+
+    /// Test-only seam: makes the send syscalls act as a background process with
+    /// a known capability table, and points the network layer's debit at the
+    /// same process. The primordial `TaskId(0)` has no process record, so the
+    /// global scheduler's current task cannot represent the billed sender.
+    struct SendCallerGuard {
+        task: TaskId,
+        caps: crate::capability::CapabilityTable,
+        _leader: crate::task::process::OwnedLeader,
+        prev_syscall: Option<(TaskId, crate::capability::CapabilityTable)>,
+        prev_net: Option<TaskId>,
+    }
+
+    impl SendCallerGuard {
+        fn new<F>(build_caps: F) -> Self
+        where
+            F: FnOnce(TaskId) -> crate::capability::CapabilityTable,
+        {
+            let (task, leader) = crate::task::process::OwnedLeader::fresh();
+            crate::task::process::set_background(task, crate::interrupts::get_system_ticks())
+                .expect("the case's own process must be able to enter the background state");
+            let caps = build_caps(task);
+            let prev_syscall = TEST_SEND_CALLER_OVERRIDE.lock().clone();
+            let prev_net = *crate::net::TEST_SEND_CALLER.lock();
+            *TEST_SEND_CALLER_OVERRIDE.lock() = Some((task, caps.clone()));
+            *crate::net::TEST_SEND_CALLER.lock() = Some(task);
+            Self { task, caps, _leader: leader, prev_syscall, prev_net }
+        }
+
+        fn task(&self) -> TaskId { self.task }
+
+        fn caps(&self) -> &crate::capability::CapabilityTable { &self.caps }
+    }
+
+    impl Drop for SendCallerGuard {
+        fn drop(&mut self) {
+            *TEST_SEND_CALLER_OVERRIDE.lock() = self.prev_syscall.clone();
+            *crate::net::TEST_SEND_CALLER.lock() = self.prev_net;
+        }
+    }
+
+    fn send_caps(task: TaskId, with_socket: bool) -> crate::capability::CapabilityTable {
+        let mut caps = crate::capability::CapabilityTable::new_for_task(task, 4);
+        caps.insert(crate::capability::Capability {
+            id: crate::capability::CapabilityId(0x5EED_0001),
+            cap_type: crate::capability::CapabilityType::NetworkSend,
+            rights: crate::capability::Rights::WRITE,
+            object_id: 0,
+        })
+        .expect("NetworkSend capability must fit");
+        if with_socket {
+            caps.insert(crate::capability::Capability {
+                id: crate::capability::CapabilityId(0x5EED_0002),
+                cap_type: crate::capability::CapabilityType::NetworkSocket,
+                rights: crate::capability::Rights::WRITE,
+                object_id: 0,
+            })
+            .expect("NetworkSocket capability must fit");
+        }
+        caps
+    }
+
+    fn background_bytes(task: TaskId) -> u32 {
+        let process = crate::task::process::process_for_task(task).expect("test caller has a process");
+        crate::task::process::record_for_process(process)
+            .expect("test caller's process record must exist")
+            .background_network_bytes
+    }
+
+    fn set_background_quota(task: TaskId, max_bytes: u32) {
+        let process = crate::task::process::process_for_task(task).expect("test caller has a process");
+        let mut limits = crate::task::process::record_for_process(process)
+            .expect("test caller's process record must exist")
+            .limits;
+        limits.max_background_network_bytes = max_bytes;
+        crate::task::process::set_limits(process, limits).expect("test quota must be settable");
+    }
+
+    fn next_udp_port() -> u16 {
+        use core::sync::atomic::{AtomicU16, Ordering};
+        static NEXT: AtomicU16 = AtomicU16::new(40000);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn next_tcp_port() -> u16 {
+        use core::sync::atomic::{AtomicU16, Ordering};
+        static NEXT: AtomicU16 = AtomicU16::new(45000);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn create_test_udp_socket(
+        owner: TaskId,
+        caps: &crate::capability::CapabilityTable,
+    ) -> u32 {
+        crate::net::SOCKET_TABLE
+            .lock()
+            .create_socket(owner.0 as u32, next_udp_port(), caps)
+            .expect("test UDP socket must be created")
+            .0
+    }
+
+    fn establish_test_tcp_connection(owner: TaskId, local_port: u16) -> u32 {
+        let id = crate::net::TCP_TABLE
+            .lock()
+            .open(
+                owner.0 as u32,
+                local_port,
+                crate::net::Ipv4Address::LOCALHOST,
+                443,
+                100,
+            )
+            .expect("test TCP connection must open");
+        let mut table = crate::net::TCP_TABLE.lock();
+        let conn = table.get_mut(id).expect("test TCP connection must exist");
+        conn.state = crate::net::TcpState::Established;
+        conn.syn_pending = false;
+        conn.recv_seq = 5000;
+        conn.send_seq = 9000;
+        conn.snd_una = 9000;
+        conn.rcv_wnd = 4096;
+        conn.snd_wnd = 65535;
+        conn.cwnd = 65535;
+        id
+    }
+
+    /// Frame overhead: Ethernet (14) + IPv4 (20) + UDP (8) or TCP (20).
+    const UDP_FRAME_OVERHEAD: usize =
+        crate::net::ethernet::ETHERNET_HEADER_LEN
+            + crate::net::ipv4::IPV4_MIN_HEADER_LEN
+            + crate::net::udp::UDP_HEADER_LEN;
+    const TCP_FRAME_OVERHEAD: usize =
+        crate::net::ethernet::ETHERNET_HEADER_LEN
+            + crate::net::ipv4::IPV4_MIN_HEADER_LEN
+            + crate::net::tcp::TCP_HEADER_LEN;
+
+    fn network_send_scope() -> (
+        std::sync::MutexGuard<'static, ()>,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        let process = crate::task::process::PROCESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let net = crate::net::NET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::net::reset_net_state();
+        (process, net)
+    }
+
+    #[test]
+    fn capability_denied_send_never_debits_the_background_budget() {
+        let (_process, _net) = network_send_scope();
+        let payload = b"refused-send";
+        // No NetworkSend capability at all: every path must refuse before
+        // charging, and the allowance must stay zero. This is the case the old
+        // sys_net_sendto pre-debit failed (it charged payload.len() before the
+        // capability check).
+        let caller = SendCallerGuard::new(|task| crate::capability::CapabilityTable::new_for_task(task, 4));
+
+        assert_eq!(
+            sys_net_sendto(crate::net::Ipv4Address::LOCALHOST, 4242, payload),
+            SyscallResult::PermissionDenied
+        );
+        assert_eq!(
+            background_bytes(caller.task()),
+            0,
+            "a capability-denied sys_net_sendto must not debit"
+        );
+
+        assert_eq!(
+            sys_net_send_socket(
+                crate::net::SocketId(1),
+                crate::net::Ipv4Address::LOCALHOST,
+                4242,
+                payload
+            ),
+            SyscallResult::PermissionDenied
+        );
+        assert_eq!(
+            background_bytes(caller.task()),
+            0,
+            "a capability-denied sys_net_send_socket must not debit"
+        );
+
+        assert_eq!(sys_tcp_send(1, payload), SyscallResult::PermissionDenied);
+        assert_eq!(
+            background_bytes(caller.task()),
+            0,
+            "a capability-denied sys_tcp_send must not debit"
+        );
+    }
+
+    #[test]
+    fn udp_sendto_debits_the_frame_exactly_once() {
+        let (_process, _net) = network_send_scope();
+        let payload = [0x41u8; 64];
+        let caller = SendCallerGuard::new(|task| send_caps(task, false));
+
+        assert_eq!(
+            sys_net_sendto(crate::net::Ipv4Address::LOCALHOST, 4242, &payload),
+            SyscallResult::Success
+        );
+        assert_eq!(
+            background_bytes(caller.task()),
+            (payload.len() + UDP_FRAME_OVERHEAD) as u32,
+            "a successful sys_net_sendto must be charged exactly once, for the frame length"
+        );
+    }
+
+    #[test]
+    fn udp_send_socket_debits_the_frame_exactly_once() {
+        let (_process, _net) = network_send_scope();
+        let payload = [0x42u8; 64];
+        let caller = SendCallerGuard::new(|task| send_caps(task, true));
+        let sock_id = create_test_udp_socket(caller.task(), caller.caps());
+
+        assert_eq!(
+            sys_net_send_socket(
+                crate::net::SocketId(sock_id),
+                crate::net::Ipv4Address::LOCALHOST,
+                4242,
+                &payload
+            ),
+            SyscallResult::Success
+        );
+        assert_eq!(
+            background_bytes(caller.task()),
+            (payload.len() + UDP_FRAME_OVERHEAD) as u32,
+            "a successful sys_net_send_socket must be charged exactly once, for the frame length"
+        );
+    }
+
+    #[test]
+    fn tcp_send_debits_the_frame_exactly_once() {
+        let (_process, _net) = network_send_scope();
+        let payload = [0x43u8; 64];
+        let caller = SendCallerGuard::new(|task| send_caps(task, false));
+        let connection_id = establish_test_tcp_connection(caller.task(), next_tcp_port());
+
+        assert_eq!(sys_tcp_send(connection_id, &payload), SyscallResult::Success);
+        assert_eq!(
+            background_bytes(caller.task()),
+            (payload.len() + TCP_FRAME_OVERHEAD) as u32,
+            "a successful sys_tcp_send must be charged exactly once, for the frame length"
+        );
+    }
+
+    #[test]
+    fn udp_sendto_exhausted_quota_refuses_without_partial_debit() {
+        let (_process, _net) = network_send_scope();
+        let payload = [0x44u8; 64];
+        let caller = SendCallerGuard::new(|task| send_caps(task, false));
+        // Just above the old pre-debit (payload.len()) but below the frame
+        // length: the old code charged payload.len(), then the net layer refused
+        // the frame, leaving a partial debit and the wrong error.
+        set_background_quota(caller.task(), (payload.len() + 10) as u32);
+
+        assert_eq!(
+            sys_net_sendto(crate::net::Ipv4Address::LOCALHOST, 4242, &payload),
+            SyscallResult::NotReady,
+            "an exhausted background budget must surface as NotReady"
+        );
+        assert_eq!(
+            background_bytes(caller.task()),
+            0,
+            "a quota-refused sys_net_sendto must not leave a partial debit"
+        );
+    }
+
+    #[test]
+    fn udp_send_socket_exhausted_quota_refuses_without_partial_debit() {
+        let (_process, _net) = network_send_scope();
+        let payload = [0x45u8; 64];
+        let caller = SendCallerGuard::new(|task| send_caps(task, true));
+        let sock_id = create_test_udp_socket(caller.task(), caller.caps());
+        set_background_quota(caller.task(), (payload.len() + 10) as u32);
+
+        assert_eq!(
+            sys_net_send_socket(
+                crate::net::SocketId(sock_id),
+                crate::net::Ipv4Address::LOCALHOST,
+                4242,
+                &payload
+            ),
+            SyscallResult::NotReady,
+            "an exhausted background budget must surface as NotReady"
+        );
+        assert_eq!(
+            background_bytes(caller.task()),
+            0,
+            "a quota-refused sys_net_send_socket must not leave a partial debit"
+        );
+    }
+
+    #[test]
+    fn tcp_send_exhausted_quota_refuses_without_partial_debit() {
+        let (_process, _net) = network_send_scope();
+        let payload = [0x46u8; 64];
+        let caller = SendCallerGuard::new(|task| send_caps(task, false));
+        let connection_id = establish_test_tcp_connection(caller.task(), next_tcp_port());
+        set_background_quota(caller.task(), (payload.len() + 10) as u32);
+
+        assert_eq!(
+            sys_tcp_send(connection_id, &payload),
+            SyscallResult::NotReady,
+            "an exhausted background budget must surface as NotReady"
+        );
+        assert_eq!(
+            background_bytes(caller.task()),
+            0,
+            "a quota-refused sys_tcp_send must not leave a partial debit"
         );
     }
 }
