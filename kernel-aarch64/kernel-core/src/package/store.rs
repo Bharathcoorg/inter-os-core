@@ -2768,4 +2768,239 @@ mod tests {
         }
         assert!(store2.get("pkg.gate").is_some());
     }
+
+    // ---- D2 arch-glue seam: installing the real InterFS enumeration ----
+
+    /// An in-memory device that can host a real InterFS instance, built the same
+    /// way `storage::filesystem`'s own test does, so a host test can prove that
+    /// the platform lister the arch glue installs is a faithful adapter around
+    /// `for_each_pkg_backing_file_with_device` rather than a reimplementation
+    /// that might drift from the store's naming rule.
+    struct TestBackingDevice {
+        sectors: Vec<u8>,
+        total: u32,
+        writes: usize,
+    }
+
+    impl TestBackingDevice {
+        fn blank(total: u32) -> Self {
+            Self { sectors: vec![0u8; total as usize * crate::storage::block::SECTOR_SIZE], total, writes: 0 }
+        }
+    }
+
+    impl crate::storage::block::BlockDevice for TestBackingDevice {
+        fn read_sector(
+            &mut self,
+            lba: u32,
+            buf: &mut [u8; crate::storage::block::SECTOR_SIZE],
+        ) -> Result<(), crate::storage::block::BlockDeviceError> {
+            if lba >= self.total {
+                return Err(crate::storage::block::BlockDeviceError::LbaOutOfRange);
+            }
+            let start = lba as usize * crate::storage::block::SECTOR_SIZE;
+            buf.copy_from_slice(&self.sectors[start..start + crate::storage::block::SECTOR_SIZE]);
+            Ok(())
+        }
+        fn write_sector(
+            &mut self,
+            lba: u32,
+            buf: &[u8; crate::storage::block::SECTOR_SIZE],
+        ) -> Result<(), crate::storage::block::BlockDeviceError> {
+            if lba >= self.total {
+                return Err(crate::storage::block::BlockDeviceError::LbaOutOfRange);
+            }
+            let start = lba as usize * crate::storage::block::SECTOR_SIZE;
+            self.sectors[start..start + crate::storage::block::SECTOR_SIZE].copy_from_slice(buf);
+            self.writes += 1;
+            Ok(())
+        }
+        fn sector_count(&self) -> u32 {
+            self.total
+        }
+        fn model(&self) -> &str {
+            "vec-mock"
+        }
+    }
+
+    /// The device the arch glue's installed lister scans. A `fn` pointer cannot
+    /// carry a device, so the platform publishes its journal-bound device in
+    /// this one-slot holder before installing the lister; the lister reads it
+    /// at sweep time. The production arch glue has the same shape: it holds the
+    /// bound device and the lister closure borrows it.
+    static ARCH_GLUE_DEVICE: spin::Mutex<Option<TestBackingDevice>> = spin::Mutex::new(None);
+
+    /// The adapter the arch glue installs: enumerate through the D2 core
+    /// primitive (the same one `list_pkg_backing_files` uses on x86) and hand
+    /// each reserved-namespace name to the visitor. Built here so the seam
+    /// contract -- bounded visits, read-only, best-effort -- is proven against
+    /// the real enumeration rather than a mock lister.
+    fn arch_glue_list_pkg_backing_files(visit: &mut dyn FnMut(&str) -> bool) {
+        // WHY the device is read under the lock and released before the scan:
+        // the scan issues device commands, and the caller must not hold the
+        // lock across them. The closure is a `fn` pointer and cannot capture a
+        // device, so the platform publishes it in the holder above.
+        let mut device = match ARCH_GLUE_DEVICE.lock().take() {
+            Some(device) => device,
+            None => return,
+        };
+        // WHY the holder is refilled after the scan: the device is moved out so
+        // the scan can hold `&mut`, and a sweep that ran without a device would
+        // otherwise leave the holder empty for the next boot's sweep. Refilling
+        // keeps the one-slot holder valid across sweep calls.
+        let result = crate::storage::filesystem::for_each_pkg_backing_file_with_device(
+            &mut device,
+            None,
+            visit,
+        );
+        *ARCH_GLUE_DEVICE.lock() = Some(device);
+        let _ = result;
+    }
+
+    /// Publishes the device the installed lister scans, then installs the lister
+    /// that reads it. This is the host-testable form of the arch glue's boot
+    /// wiring: the lister is the D2 primitive, the device is the platform's.
+    ///
+    /// WHY it swaps rather than borrows: the lister is a `fn` pointer and reads
+    /// the device through the holder, so the caller hands over ownership of the
+    /// device it built and gets it back once the install has been refused (a
+    /// second install must not consume it, or a retry would lose the medium).
+    fn install_arch_glue_lister(device: TestBackingDevice) -> Result<(), ()> {
+        let mut holder = ARCH_GLUE_DEVICE.lock();
+        let previous = holder.replace(device);
+        let result = install_pkg_backing_lister(arch_glue_list_pkg_backing_files);
+        if result.is_err() {
+            // A refused install leaves the holder as it was: the platform keeps
+            // its device bound and can retry the wiring on a later boot path.
+            *holder = previous;
+        }
+        drop(holder);
+        result
+    }
+
+    /// Test-only reset of the process-global lister, so a test that installs the
+    /// glue lister does not leak it into a parallel test that must observe the
+    /// no-lister no-op. The core has no production uninstall by design (a boot
+    /// path cannot redirect the sweep); a test slate is the one exception.
+    #[cfg(test)]
+    fn reset_pkg_backing_lister_for_test() {
+        // WHY a separate slot rather than reusing the global: the global is the
+        // production one-slot install, and a test may clear it because the suite
+        // is single-threaded per test and the lister is only ever installed by
+        // the boot path in production, not concurrently with a test.
+        *PKG_BACKING_LISTER.lock() = None;
+    }
+    /// The lister seam is a one-time install: a second install must be refused
+    /// (a boot path cannot silently redirect the sweep at another device), and
+    /// a sweep with no lister installed must be a silent no-op rather than a
+    /// refusal that bricks the boot. The second-install refusal is the guard
+    /// that makes the one-time install at the arch boot point safe.
+    ///
+    /// WHY the reset: the two tests in this module install the glue lister into
+    /// the process-global slot, so each starts by clearing it -- the lister seam
+    /// has no uninstall in production (by design: a boot path cannot redirect
+    /// the sweep), and a test that must observe the single-shot behaviour needs
+    /// a slate that matches a fresh boot.
+    #[test]
+    fn installing_a_pkg_backing_lister_is_single_shot() {
+        let _guard = SWEEP_TEST_LOCK.lock();
+        clear_sweep_statics();
+        reset_pkg_backing_lister_for_test();
+
+        let spare = TestBackingDevice::blank(1);
+        let mut first = TestBackingDevice::blank(65_536);
+        crate::storage::filesystem::init_block_filesystem_with_device(&mut first, None)
+            .expect("format a data device");
+        {
+            let mut fs = crate::storage::interfs::InterFs::mount_at(
+                &mut first,
+                crate::storage::filesystem::BLOCK_FS_BASE_LBA,
+            )
+            .expect("mount");
+            fs.create_file("/data/.pkg.0000000000000009", b"orphan")
+                .expect("plant an orphan");
+        }
+
+        assert!(
+            install_arch_glue_lister(first).is_ok(),
+            "the first install must succeed"
+        );
+        assert!(
+            install_arch_glue_lister(spare).is_err(),
+            "a second install must be refused so the sweep cannot be redirected"
+        );
+        assert!(
+            pkg_backing_lister().is_some(),
+            "the installed lister must be visible to the sweep"
+        );
+    }
+    /// The installed lister, when the medium actually holds an orphan and a
+    /// referenced file, must delete exactly the orphan and keep the referenced
+    /// file -- proving the arch glue's enumeration wiring is the D2 primitive
+    /// and not a per-arch re-implementation.
+    #[test]
+    fn the_installed_lister_wires_the_real_enumeration_into_the_sweep() {
+        let _guard = SWEEP_TEST_LOCK.lock();
+        clear_sweep_statics();
+        reset_pkg_backing_lister_for_test();
+
+        // Generation A: committed and block-backed, so its file is referenced.
+        let payload_a = alloc::vec![0x42u8; MAX_BLOB_SIZE + 256];
+        let digest_a = crate::crypto::Sha256::digest(&payload_a);
+        let name_a = PackageBlobStore::pkg_data_file_name_for_digest(&digest_a);
+
+        let mut device = TestBackingDevice::blank(65_536);
+        crate::storage::filesystem::init_block_filesystem_with_device(&mut device, None)
+            .expect("format a data device");
+        {
+            let mut fs = crate::storage::interfs::InterFs::mount_at(
+                &mut device,
+                crate::storage::filesystem::BLOCK_FS_BASE_LBA,
+            )
+            .expect("mount");
+            fs.create_file(&name_a, &payload_a).expect("create referenced file");
+            fs.create_file("/data/.pkg.0000000000000009", b"orphan")
+                .expect("plant orphan");
+            fs.create_file("/data/notes.txt", b"other").expect("create foreign");
+        }
+
+        // WHY the sweep backend's map is seeded with the same names: the sweep
+        // backend is an in-memory stand-in, and this test proves that the
+        // INSTALLED lister (which reads the device through the D2 primitive)
+        // decides which names the sweep acts on. Seeding the three names makes
+        // the device and the stand-in agree so the assertion is about
+        // selection, not about two unrelated stores.
+        {
+            let mut files = TEST_SWEEP_FILES.lock();
+            files.insert(name_a.clone(), payload_a.clone());
+            files.insert("/data/.pkg.0000000000000009".to_string(), b"orphan".to_vec());
+            files.insert("/data/notes.txt".to_string(), b"other".to_vec());
+        }
+
+        let mut store1 = PackageBlobStore::new();
+        store1.set_backend_for_test(sweep_backend());
+        store1.set_persist_for_test(0);
+        store1
+            .put_verified("pkg.seem.referenced", (1, 0, 0), digest_a, &payload_a)
+            .unwrap();
+
+        let mut store2 = PackageBlobStore::new();
+        store2.set_backend_for_test(sweep_backend());
+        store2.set_persist_for_test(0);
+        assert!(
+            install_arch_glue_lister(device).is_ok(),
+            "the glue lister must install"
+        );
+        store2.restore();
+
+        assert!(
+            !TEST_SWEEP_FILES.lock().contains_key("/data/.pkg.0000000000000009"),
+            "the installed lister must surface the orphan and the sweep must delete it"
+        );
+        assert!(
+            TEST_SWEEP_FILES.lock().contains_key(&name_a),
+            "a referenced file must survive a sweep through the installed lister"
+        );
+        // The foreign name was never visible to the lister, so it is untouched.
+        assert!(TEST_SWEEP_FILES.lock().contains_key("/data/notes.txt"));
+    }
 }

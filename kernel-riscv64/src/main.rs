@@ -156,6 +156,17 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
     storage::install_boot_guard_extent();
     storage::bind_journal_device();
     storage::diagnose_bound_device();
+    // 2c-0. Mount the InterFS data filesystem on the device that just bound
+    // (format a blank region, mount an existing one, refuse a corrupt or
+    // foreign one), and open the package store's block-backed operations only
+    // on success. WHY here: after the journal bind (the mount lends the same
+    // device through the core's exclusive-lending primitive, so the journal
+    // never shares it with the mount) and before the restore below (whose
+    // orphan sweep enumerates the very region this mounts). Mirrors the
+    // AArch64 boot order exactly. Fail-closed: a refused mount leaves the six
+    // filesystem operations answering Unavailable exactly as the stubs did,
+    // with a loud boot line.
+    package::init_pkg_backing_filesystem();
     // 2c-1. Package subsystem (Agent Store cross-architecture parity): install
     // the package blob-store backend onto the core store's seam over the
     // journal device that just bound (kind 5, the package-blob kind, free on
@@ -171,6 +182,16 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
     // persist can never clobber a restored blob.
     package::install();
     package::boot_selftest();
+    // 2c-1b. Install the RISC-V block-backed lister onto the core store's sweep
+    // seam, before any restore runs: the cross-boot orphan sweep fires inside
+    // the core's `restore`, and it must have a working enumeration by then.
+    // The lister enumerates the journal-bound device through the D2 primitive
+    // and deletes only what no restored blob references; with no device bound
+    // it visits nothing and the sweep stays a silent no-op (fail closed). The
+    // put path it makes meaningful is the six wired `fs_*` operations (gated by
+    // the 2c-0 mount), so with put live a crash-orphaned backing file is
+    // reclaimable at the next boot's restore.
+    package::install_pkg_backing_lister();
     // 2c-2. Durable publisher trust (Step 5a): restore the owner-installed
     // trust roots (journal kind 3, TRS1) and the revocation list (kind 2,
     // RVK1) BEFORE the registry/lifecycle pass below, so no registry,
@@ -182,6 +203,18 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
     // fail-closed default against a pristine (empty) store.
     package::restore_trust_state();
     package::restore_durable_state();
+    // 2c-2b. Prove the block-backed put path end to end on the real device:
+    // a >60000-byte payload through `put_verified` (store-direct, bypassing
+    // the ingestion caps by design), the verified read-back, the orphan sweep
+    // against a planted crash-orphan with the referenced file intact, and the
+    // remove that frees the extent. Runs after the restore (the restored blob
+    // set is the state the proof stands on) and before the lifecycle
+    // self-test, which could otherwise observe the test's commits.
+    // State-neutral: the pre-test kind-5 image is re-committed and the store
+    // re-restored, so the device is left exactly as this boot found it.
+    // Skipped — with a loud line — when the boot mount gate is closed (fail
+    // closed, never half-proven). Mirrors the AArch64 boot order exactly.
+    package::boot_block_backed_selftest();
     package::lifecycle::boot_selftest();
     package::boot_store_roundtrip_selftest();
     storage::report_journal_rollback_floor();

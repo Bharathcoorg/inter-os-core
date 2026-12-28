@@ -16,13 +16,22 @@
 //!   5, the package-blob kind. The journal's two-slot alternating pair,
 //!   payload-before-header publish order, keyed record tag and boot-device
 //!   guard are all the core journal's, not reimplemented here.
-//! * The six content-addressed filesystem operations fail closed with
-//!   `Unavailable`: PKG2 block-backed payloads need an InterFS mount on the
-//!   journal-bound device, and AArch64 does not have one yet (its VFS is
-//!   in-RAM with a DTA1 snapshot). The inline lifecycle (payloads up to
-//!   `MAX_BLOB_SIZE`) needs only the journal record and is fully served; a
-//!   block-backed put fails closed inside the store instead of committing a
-//!   digest that points nowhere.
+//! * The six content-addressed filesystem operations route to the shared
+//!   kernel-core InterFS APIs on the journal-bound device, the device lent
+//!   per operation through the core's `with_exclusive_block_device` — the
+//!   same lending primitive the D2 lister uses. They are gated by a
+//!   boot-time mount ([`init_pkg_backing_filesystem`], run after the journal
+//!   bind and before the restore): with the data filesystem mounted they
+//!   serve the store's block-backed put path (checked reservation, chunked
+//!   write, transactional truncate publish, extent-freeing remove — the x86
+//!   facade's semantics, mirrored onto the core's `_with_device` APIs); with
+//!   the mount refused (no device, corrupt or foreign superblock,
+//!   boot-device protection, too-small region) every operation answers
+//!   `Unavailable` exactly as the stubs did, and the boot log says so loudly.
+//!   The inline lifecycle (payloads up to `MAX_BLOB_SIZE`) needs only the
+//!   journal record and is fully served either way; a block-backed put fails
+//!   closed inside the store instead of committing a digest that points
+//!   nowhere when the gate is down.
 //! * `record_capacity` is derived from the journal's own slot geometry, so the
 //!   bound this backend advertises is the bound `commit_kind` enforces.
 
@@ -50,9 +59,14 @@ pub mod launch;
 #[cfg(feature = "debug-control-plane")]
 pub mod fault;
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use interos_kernel_core::package::store::{
     install_package_store_backend, package_store_backend, PackageStoreBackend, PackageStoreError,
+    MAX_BLOB_SIZE,
 };
+use interos_kernel_core::storage::block::BlockDevice;
+use interos_kernel_core::storage::interfs::FsBackendError;
 use interos_kernel_core::storage::persistent::{self, PersistentError};
 use interos_kernel_core::storage::{SECTOR_SIZE, SLOT_SECTORS};
 
@@ -112,46 +126,256 @@ fn load_record(buf: &mut [u8]) -> Result<Option<(u64, usize)>, PackageStoreError
     persistent::load_latest_kind(buf, JOURNAL_KIND_PACKAGE_BLOB).map_err(map_journal_error)
 }
 
-// The six content-addressed filesystem operations, all failing closed.
+// ---- The six content-addressed filesystem operations -----------------------
 //
-// WHY `Unavailable` and not `Failed`: AArch64 has no persistent block
-// filesystem mounted on the journal-bound device, so the platform genuinely
-// cannot serve these operations — `Unavailable` is that answer, and it is the
-// same answer the journal gives with no device bound. `Failed` would claim a
-// backend that exists refused the work. The store treats both as a refusal;
-// what matters here is that no operation ever *succeeds* against a filesystem
-// that does not exist. These become real when the AArch64 InterFS mount lands.
+// WHAT THESE MAP TO (the x86 mirror): the x86 store's `write_backing_file`
+// composes reserve -> chunked write-range -> truncate-publish, its blob read
+// walks `load_data_file_range`, and its delete goes through
+// `remove_data_file` — every one of them an x86-facade call over the same
+// kernel-core `_with_device` APIs this glue calls, with the device reached
+// the same way. The three semantics the store relies on are therefore
+// identical here by construction:
+//
+// * SPACE REFUSAL BEFORE WRITES: `fs_reserve` is the checked reservation
+//   (`reserve_data_file_checked_with_device`), which measures the data
+//   region's allocation bitmap and refuses with measured console numbers
+//   before a single payload sector is written. (The x86 store's facade
+//   composes the unchecked twin; the checked one is this glue's choice
+//   because the store copies the payload in only after the reservation
+//   succeeds, and a refusal halfway through would strand a partial file —
+//   the checked API exists precisely to refuse before the copy, and the
+//   wiring contract for this glue names it. The store maps both refusals to
+//   the same `put_verified` failure, so the put path's behaviour is
+//   unchanged; only the refusal's loudness differs.)
+// * TRANSACTIONAL PUBLISH: `fs_write_range` ->
+//   `store_data_file_range_with_device` and `fs_truncate` ->
+//   `truncate_data_file_with_device` are the same core calls the x86 path
+//   composes; the final truncate publishes the streamed length, the file's
+//   commit point, and the chunk writes carry the transaction that makes an
+//   interrupted stream recoverable.
+// * REMOVE FREES THE EXTENT: `fs_remove` -> `remove_data_file_with_device`,
+//   the transactional delete that hands the sectors back (`FileNotFound`
+//   maps to `Ok` inside the core — the delete's idempotence, which the
+//   sweep's retry-after-crash relies on).
+//
+// WHY the device is lent per operation and not held: the core holds the
+// bound device behind its one-slot binding, and the journal commits through
+// that same slot. `with_exclusive_block_device` takes the device out for the
+// duration of one operation and re-arms the slot unconditionally afterwards
+// (every path, including a closure early-return), so a filesystem operation
+// never shares the device with a concurrent journal commit and never leaves
+// the journal without one. This is the D2 lister's lending pattern, applied
+// to the six operations.
+//
+// WHY `vault_base` is `None`: the same reason the lister gives — the core
+// derives the region from the device size when the caller supplies no vault
+// base, and AArch64 mounts no explicit vault. The region therefore ends
+// exactly at the journal's tail reservation, which is the canonical layout
+// disjointness the journal and InterFS share the device by: every call below
+// reuses the core's region policy rather than naming a sector, so no glue
+// code can hand-roll an overlap.
+//
+// WHY `Unavailable` while the gate is closed: it is the stubs' answer and
+// still the honest one — the platform cannot serve an operation on a
+// filesystem this boot did not mount (or could not prove). `Failed` would
+// claim a filesystem that exists refused the work. The gate opens only on a
+// successful [`init_pkg_backing_filesystem`], so a mount failure leaves
+// every operation refusing exactly as before, with the boot log saying so.
+//
+// THE INGESTION BOUNDARY (do not raise from this file): `MAX_BLOB_SIZE`
+// (60000) still caps what package *ingestion* accepts — the console
+// `RAPP_BEGIN` transfer (`src/input_queue.rs`) and the lifecycle candidate
+// check (`package/lifecycle.rs`) both refuse a container above it, and
+// deliberately so: enabling the store's block-backed put is what this glue
+// does, and making >60000-byte *packages* ingestible is a separate product
+// decision (the future candidate-store path), not a side effect of wiring
+// the filesystem. The boot self-test below proves the store path directly
+// (`put_verified` with a >`MAX_BLOB_SIZE` payload), which bypasses the
+// ingestion caps by design and proves nothing about them.
 
-fn fs_reserve(_path: &str, _capacity: u64) -> Result<(), PackageStoreError> {
-    Err(PackageStoreError::Unavailable)
+/// Whether the block-backed data filesystem is usable this boot.
+///
+/// WHY a boot-time gate and not a per-call probe: the six operations must
+/// agree with each other and with the store about whether the medium can
+/// serve them, and the one fact that decides it — the boot mount succeeded —
+/// is established exactly once, before the first operation can run. A
+/// closed gate reproduces the stubs' `Unavailable` answer verbatim.
+static BLOCK_BACKING_READY: AtomicBool = AtomicBool::new(false);
+
+/// Whether the block-backed data filesystem was mounted this boot.
+pub fn block_backing_ready() -> bool {
+    BLOCK_BACKING_READY.load(Ordering::Acquire)
+}
+
+/// Mounts (or formats a blank) the InterFS data filesystem on the
+/// journal-bound device, and opens the six filesystem operations' gate only
+/// on success.
+///
+/// WHY this runs at boot and not lazily at the first put: the store's put
+/// path writes the backing file *before* the journal commit, so the
+/// filesystem must exist — or be provably formattable — before the first
+/// block-backed put is attempted; a lazy mount that failed halfway would
+/// strand exactly the orphan the boot sweep exists to clean. The x86 kernel
+/// mounts in `fs::init` for the same reason; this is the arch boot path's
+/// equivalent, run after [`crate::storage::bind_journal_device`] and before
+/// [`restore_durable_state`] (whose sweep enumerates the very region this
+/// mounts).
+///
+/// WHY the mount is guarded by the lending primitive: mounting is a device
+/// operation — a blank region is formatted (superblock, bitmap and inode
+/// table written), and a mounted region's interrupted transaction is
+/// recovered through a guarded republish — so the journal must not be
+/// committing through the binding slot while it runs. The primitive empties
+/// the slot for the mount's duration and re-arms it unconditionally; boot is
+/// single-CPU at this point, so the window costs nothing.
+///
+/// WHAT THE MOUNT NEVER TOUCHES: the region ends at the journal's tail
+/// reservation by construction (the core's canonical layout policy,
+/// `vault_base = None`), the boot-area guard refuses any write that would
+/// overlap the running image, and a corrupt or foreign superblock is
+/// refused, never reformatted. The journal region is disjoint from the
+/// filesystem region by the same policy the journal's tail reservation
+/// feeds into — no glue code computes a sector.
+///
+/// Fail-closed contract: every refusal path (no device bound, mount
+/// refused, binding vanished) leaves [`BLOCK_BACKING_READY`] closed, the six
+/// operations answering `Unavailable` exactly as the stubs did, and the boot
+/// log stating the refusal loudly. Never half-enabled.
+pub fn init_pkg_backing_filesystem() {
+    if !persistent::is_block_device_bound() {
+        crate::kprintln!(
+            "[WARN] package store: no block device is bound; the InterFS data filesystem cannot be mounted and block-backed payload put stays disabled this boot (fail closed — the six filesystem operations answer Unavailable; inline payloads up to {} bytes remain durable on the journal).",
+            MAX_BLOB_SIZE
+        );
+        return;
+    }
+    let outcome = persistent::with_exclusive_block_device(|device| {
+        interos_kernel_core::storage::filesystem::init_block_filesystem_with_device(device, None)
+    });
+    match outcome {
+        Some(Ok(())) => {
+            BLOCK_BACKING_READY.store(true, Ordering::Release);
+            crate::kprintln!(
+                "[OK] package store: InterFS data filesystem mounted on the journal-bound device; block-backed payload put enabled (PKG2 payloads above {} bytes reach the block filesystem; the journal tail region is disjoint by the core's canonical layout).",
+                MAX_BLOB_SIZE
+            );
+        }
+        Some(Err(err)) => {
+            crate::kprintln!(
+                "[WARN] package store: InterFS data filesystem mount refused ({:?}); block-backed payload put stays disabled this boot (fail closed — the six filesystem operations answer Unavailable; inline payloads up to {} bytes remain durable on the journal).",
+                err,
+                MAX_BLOB_SIZE
+            );
+        }
+        None => {
+            crate::kprintln!(
+                "[WARN] package store: the journal's device binding went away between the check and the mount; block-backed payload put stays disabled this boot (fail closed)."
+            );
+        }
+    }
+}
+
+/// Maps a filesystem verdict onto the store's error vocabulary.
+///
+/// WHY everything is `Failed`: `Unavailable` means "the platform cannot
+/// serve", and this glue has already answered that for the two situations
+/// that mean it — the gate closed, or the device gone from the binding slot
+/// (see [`with_pkg_backing_device`]). Every `FsBackendError` verdict — no
+/// space, file too large, too many files, corrupt metadata, boot-device
+/// protection, read-only, integrity violation, I/O — is a refusal by a
+/// filesystem that exists and was reached, and the store must hear `Failed`.
+/// Enumerating the variants makes a new one fail this match at compile time
+/// instead of being silently folded into a bucket.
+fn map_fs_error(err: FsBackendError) -> PackageStoreError {
+    match err {
+        FsBackendError::Io(_)
+        | FsBackendError::InvalidFormat
+        | FsBackendError::NoSpace
+        | FsBackendError::TooManyFiles
+        | FsBackendError::FileNotFound
+        | FsBackendError::InvalidPath
+        | FsBackendError::FileTooLarge
+        | FsBackendError::CorruptMetadata
+        | FsBackendError::UnsupportedVersion
+        | FsBackendError::BootDeviceProtected
+        | FsBackendError::ReadOnly
+        | FsBackendError::IntegrityViolation => PackageStoreError::Failed,
+    }
+}
+
+/// Runs one filesystem operation against the journal-bound device, behind
+/// the boot mount gate.
+///
+/// WHY the gate is checked before the loan: a closed gate must not touch the
+/// device at all — the journal keeps the slot for itself, and the operation
+/// answers the stubs' `Unavailable` without a sector read or write.
+fn with_pkg_backing_device<R>(
+    operation: impl FnOnce(&mut (dyn BlockDevice + Send)) -> Result<R, FsBackendError>,
+) -> Result<R, PackageStoreError> {
+    if !BLOCK_BACKING_READY.load(Ordering::Acquire) {
+        return Err(PackageStoreError::Unavailable);
+    }
+    match persistent::with_exclusive_block_device(|device| operation(device)) {
+        Some(result) => result.map_err(map_fs_error),
+        // WHY None is Unavailable and not Failed: the gate says the mount
+        // succeeded, but the binding slot is empty — only an unbind could do
+        // that, and an operation that cannot reach the device cannot be
+        // served. The journal answers the same situation the same way.
+        None => Err(PackageStoreError::Unavailable),
+    }
+}
+
+fn fs_reserve(path: &str, capacity: u64) -> Result<(), PackageStoreError> {
+    with_pkg_backing_device(|device| {
+        interos_kernel_core::storage::filesystem::reserve_data_file_checked_with_device(
+            device, path, capacity, None,
+        )
+        .map(|_report| ())
+    })
 }
 
 fn fs_write_range(
-    _path: &str,
-    _offset: u64,
-    _data: &[u8],
+    path: &str,
+    offset: u64,
+    data: &[u8],
 ) -> Result<usize, PackageStoreError> {
-    Err(PackageStoreError::Unavailable)
+    with_pkg_backing_device(|device| {
+        interos_kernel_core::storage::filesystem::store_data_file_range_with_device(
+            device, path, offset, data, None,
+        )
+    })
 }
 
-fn fs_truncate(_path: &str, _new_size: u64) -> Result<(), PackageStoreError> {
-    Err(PackageStoreError::Unavailable)
+fn fs_truncate(path: &str, new_size: u64) -> Result<(), PackageStoreError> {
+    with_pkg_backing_device(|device| {
+        interos_kernel_core::storage::filesystem::truncate_data_file_with_device(
+            device, path, new_size, None,
+        )
+    })
 }
 
 fn fs_load_range(
-    _path: &str,
-    _offset: u64,
-    _out: &mut [u8],
+    path: &str,
+    offset: u64,
+    out: &mut [u8],
 ) -> Result<usize, PackageStoreError> {
-    Err(PackageStoreError::Unavailable)
+    with_pkg_backing_device(|device| {
+        interos_kernel_core::storage::filesystem::load_data_file_range_with_device(
+            device, path, offset, out, None,
+        )
+    })
 }
 
-fn fs_len(_path: &str) -> Result<u64, PackageStoreError> {
-    Err(PackageStoreError::Unavailable)
+fn fs_len(path: &str) -> Result<u64, PackageStoreError> {
+    with_pkg_backing_device(|device| {
+        interos_kernel_core::storage::filesystem::data_file_len_with_device(device, path, None)
+    })
 }
 
-fn fs_remove(_path: &str) -> Result<(), PackageStoreError> {
-    Err(PackageStoreError::Unavailable)
+fn fs_remove(path: &str) -> Result<(), PackageStoreError> {
+    with_pkg_backing_device(|device| {
+        interos_kernel_core::storage::filesystem::remove_data_file_with_device(device, path, None)
+    })
 }
 
 /// The AArch64 function table for the core blob store's seam.
@@ -171,6 +395,64 @@ pub fn aarch64_package_store_backend() -> PackageStoreBackend {
         fs_remove,
         record_capacity: PACKAGE_RECORD_CAPACITY,
     }
+}
+
+// ---- D2 arch glue: the block-backed lister -------------------------------
+//
+// The store's orphan sweep enumerates the medium's content-addressed backing
+// namespace before deleting what no restored blob references. The D2 primitive
+// that does the enumeration is
+// `storage::filesystem::for_each_pkg_backing_file_with_device`, the same one
+// `kernel/src/storage/filesystem.rs::list_pkg_backing_files` uses on x86. This
+// glue installs that primitive as the store's lister, so the sweep's deletion
+// and the enumeration are the D2 code path and not a per-architecture
+// re-implementation.
+//
+// WHY a `fn` pointer and not a closure: the store's lister seam is a bare
+// function pointer (`PkgBackingLister`), and the core deliberately holds no
+// device, lock or architecture state. The bound device is reached inside the
+// call through the core's own `with_exclusive_block_device`, the same lending
+// primitive the journal and the OTA staging path use, so the sweep never holds
+// a device reference the journal could also be holding.
+//
+// WHY `vault_base` is `None`: the core's filesystem layer derives the vault
+// base from the device size when the caller does not supply one, and the
+// AArch64 glue has no vault placement to state (the journal-bound device is the
+// one the store writes to). The x86 path passes its vault base because x86
+// mounts an explicit vault; AArch64 does not, so it leaves the derived base.
+//
+// WHAT THE LISTER DOES AND DOES NOT DO: the lister only enumerates, and the
+// store only deletes what the reference check gates. The put path it makes
+// meaningful is the six `fs_*` operations above, which now serve the
+// block-backed write whenever the boot mount gate is open — so with put live,
+// a crash-orphaned backing file is creatable on this architecture, and this
+// lister is what reclaims it at the next boot's restore. The enumeration stays
+// read-only (the core primitive mounts read-only) and the deletions stay the
+// store's gated decision, exactly as before.
+
+/// Enumerates the medium's package backing files through the D2 primitive.
+///
+/// The visitor receives every name under `/data/.pkg.` in the bound device's
+/// data region, bounded by `MAX_INODES` visits (the inode table is the only
+/// place such names exist) and read-only: the scan must not write, because it
+/// runs while the device is lent exclusively and a write would re-enter the
+/// journal's binding. Deletion is the store's decision, after the enumeration
+/// returns, and goes through the backend's `fs_remove`.
+fn aarch64_list_pkg_backing_files(visit: &mut dyn FnMut(&str) -> bool) {
+    // WHY the device is lent for the whole enumeration and returned
+    // unconditionally: the core's lending primitive re-arms the binding slot on
+    // every path, including an early return, so the journal stays usable.
+    let _ = interos_kernel_core::storage::persistent::with_exclusive_block_device(|device| {
+        // WHY the error is dropped: the lister contract is best-effort, and the
+        // sweep treats a short enumeration as "nothing swept, retry next boot"
+        // (see `sweep_orphan_backing_files`'s truncation handling). A scan that
+        // could not read the table must not abort the boot.
+        let _ = interos_kernel_core::storage::filesystem::for_each_pkg_backing_file_with_device(
+            device,
+            None,
+            visit,
+        );
+    });
 }
 
 /// Installs the AArch64 backend onto the core blob store's seam.
@@ -195,6 +477,46 @@ pub fn install() -> bool {
         Err(()) => {
             crate::kprintln!(
                 "[WARN] package store: backend install refused (a backend is already installed, or the advertised capacity is outside the journal's band)."
+            );
+            false
+        }
+    }
+}
+
+/// Installs the AArch64 block-backed lister onto the core store's sweep seam.
+///
+/// Called once during boot, after the journal's block device is bound
+/// (`storage::bind_journal_device`) and after the store backend is installed
+/// (`install()`), and **before** [`restore_durable_state`] so the cross-boot
+/// orphan sweep runs with a working enumeration. The sweep itself fires inside
+/// the core's `restore`, which this pass calls after the registry restore.
+///
+/// WHY after the bind and before the restore: the lister enumerates the very
+/// device the journal commits on, so it must exist before the first restore can
+/// sweep, and installing it after the restore would sweep one boot late.
+///
+/// WHY fail closed when no device is bound: if the journal has no device, the
+/// core's lending primitive answers `None` and the lister visits nothing, so
+/// the sweep is a silent no-op. That is the honest answer for a device that
+/// does not exist, and it keeps the boot from refusing over a capability the
+/// platform never claimed.
+///
+/// Returns whether the lister is installed. The core refuses a second install,
+/// so a boot path that calls this twice gets `false` and the first install
+/// still stands.
+pub fn install_pkg_backing_lister() -> bool {
+    match interos_kernel_core::package::store::install_pkg_backing_lister(
+        aarch64_list_pkg_backing_files,
+    ) {
+        Ok(()) => {
+            crate::kprintln!(
+                "[OK] package store: AArch64 backing-file lister installed (orphan sweep enumerates the journal-bound device through the D2 primitive)."
+            );
+            true
+        }
+        Err(()) => {
+            crate::kprintln!(
+                "[WARN] package store: backing-file lister install refused (a lister is already installed, or the platform has no bound device); the orphan sweep stays a no-op this boot."
             );
             false
         }
@@ -413,7 +735,11 @@ pub fn restore_trust_state() {
 /// WHAT THIS PROVES: the backend is installed; its advertised capacity matches
 /// the journal's; the kind-5 read path runs through the bound block device and
 /// reports exactly what is committed there (or that nothing is); and the
-/// content-addressed filesystem operations fail closed.
+/// content-addressed filesystem operations answer exactly what the boot mount
+/// gate says they should — `Unavailable` while the data filesystem is not
+/// mounted, the real filesystem's not-found refusal when it is. The
+/// block-backed write path itself is proven by
+/// [`boot_block_backed_selftest`], which runs after the durable restore.
 ///
 /// WHAT IT DELIBERATELY DOES NOT DO: it does not commit a record. A selftest
 /// commit on kind 5 would publish a generation whose magic is not PKG1/PKG2,
@@ -456,22 +782,42 @@ pub fn boot_selftest() {
         ),
     }
 
-    // The fail-closed contract: with no InterFS mount, a filesystem probe must
-    // be refused, not answered. This is the guarantee a future block-backed
-    // put relies on — a payload that cannot be persisted durably fails closed
-    // instead of committing a digest that points nowhere.
-    match backend.fs_len("/data/.pkg.selftest-probe") {
-        Err(PackageStoreError::Unavailable) => crate::kprintln!(
-            "[OK] package store: block-backed filesystem operations fail closed (Unavailable) until an AArch64 InterFS mount exists."
-        ),
-        Err(err) => crate::kprintln!(
-            "[WARN] package store: filesystem probe returned an unexpected refusal ({:?}).",
-            err
-        ),
-        Ok(len) => crate::kprintln!(
-            "[WARN] package store: filesystem probe unexpectedly succeeded ({} bytes); the fail-closed contract regressed.",
-            len
-        ),
+    // The filesystem contract, mount-aware. With the data filesystem not
+    // mounted this boot (no device, or the mount refused), the probe must be
+    // refused with `Unavailable` — the platform genuinely cannot serve, and
+    // the store's block-backed put fails closed instead of committing a
+    // digest that points nowhere. With the mount live, the probe reaches the
+    // real filesystem: the probe path was never written by anything, so the
+    // honest live answer is the not-found refusal (`Failed`), and a success
+    // here would mean something wrote the probe name — nothing does.
+    if block_backing_ready() {
+        match backend.fs_len("/data/.pkg.selftest-probe") {
+            Err(PackageStoreError::Failed) => crate::kprintln!(
+                "[OK] package store: block-backed filesystem is live (mounted this boot); the probe path is absent, as expected on a device that has never written it."
+            ),
+            Err(err) => crate::kprintln!(
+                "[WARN] package store: filesystem probe returned an unexpected refusal with the mount live ({:?}).",
+                err
+            ),
+            Ok(len) => crate::kprintln!(
+                "[WARN] package store: filesystem probe unexpectedly succeeded ({} bytes) with the mount live; the probe name should never exist.",
+                len
+            ),
+        }
+    } else {
+        match backend.fs_len("/data/.pkg.selftest-probe") {
+            Err(PackageStoreError::Unavailable) => crate::kprintln!(
+                "[OK] package store: block-backed filesystem operations fail closed (Unavailable) — the InterFS data filesystem is not mounted this boot."
+            ),
+            Err(err) => crate::kprintln!(
+                "[WARN] package store: filesystem probe returned an unexpected refusal ({:?}).",
+                err
+            ),
+            Ok(len) => crate::kprintln!(
+                "[WARN] package store: filesystem probe unexpectedly succeeded ({} bytes) with no mount; the fail-closed contract regressed.",
+                len
+            ),
+        }
     }
 
     // The parser/verifier half of the package subsystem: prove the classical
@@ -479,4 +825,381 @@ pub fn boot_selftest() {
     // refusal, revocation) against the installed crypto seam. Runs after the
     // store probe so the two halves report in dependency order.
     rapp::boot_selftest();
+}
+
+// ---- The block-backed put-path boot self-test ([D2PUT]) ---------------------
+//
+// WHAT THIS PROVES, end to end on the real device: the store's block-backed
+// write path — `put_verified` with a payload above `MAX_BLOB_SIZE` — writes a
+// content-addressed backing file through the six wired filesystem operations,
+// commits the PKG2 journal record that references it, verifies the payload
+// back through the store's verified read, survives the orphan sweep with the
+// referenced file intact while deleting a planted crash-orphan, and frees the
+// extent on remove.
+//
+// WHY store-direct: this calls `put_verified` itself, bypassing the package
+// ingestion caps (console `RAPP_BEGIN`, lifecycle candidate refusal) that
+// still refuse containers above `MAX_BLOB_SIZE`. That is deliberate — the
+// deliverable is the STORE path, and making >60000-byte packages ingestible
+// is a separate product decision (the future candidate-store path), not a
+// side effect of this wiring. The caps are not raised and this self-test does
+// not pretend they were.
+//
+// WHY the crash-orphan is planted through the same `fs_*` path: a real orphan
+// is a backing file written by `put_verified` whose journal commit never
+// landed (power loss in the write-before-commit window). Writing a backing
+// file through `fs_reserve`/`fs_write_range`/`fs_truncate` and committing no
+// record reproduces exactly that medium state through the production code
+// path — no hand-rolled sectors, no synthetic inode surgery.
+//
+// State-neutrality follows the lifecycle self-test's discipline: the kind-5
+// record is snapshotted before the test and re-committed after it, and the
+// in-memory store is re-restored from the re-committed image, so the device
+// is left exactly as this boot found it. A failure on any path is reported as
+// it is and then cleaned; a residue that cannot be cleaned (a refused remove)
+// is stated, not hidden — and an uncleanable residue is inert anyway (no
+// registry record, never launchable; its backing file is reclaimed by the
+// next boot's sweep if it becomes unreferenced).
+
+/// The package id the block-backed self-test commits under. A self-test-scoped
+/// identifier: unmistakably a test id, so a record that survived a failed
+/// proof could never be mistaken for an installed package (and no registry
+/// exists to mistake it for anyway).
+const BLOCKED_SELFTEST_ID: &str = "org.interos.selftest.blockbacked";
+
+/// The content-addressed backing-file name the store's naming rule gives a
+/// digest: the reserved prefix, then the digest's first eight bytes,
+/// big-endian, as 16 lowercase hex digits.
+///
+/// WHY the glue re-derives it: the store's own name function is `pub(crate)`
+/// to the core, and the self-test needs to probe the file the store wrote —
+/// present before the remove, gone after. This is the store's documented rule
+/// (`pkg_data_file_name_for_digest`), and the core keeps its writer, its
+/// sweep's name parser and the prefix constant in agreement with its own
+/// tests; the glue never asks the store for names at runtime, so there is no
+/// second source of truth in production.
+fn pkg_backing_file_name(digest: &[u8; 32]) -> alloc::string::String {
+    let tag = u64::from_be_bytes([
+        digest[0],
+        digest[1],
+        digest[2],
+        digest[3],
+        digest[4],
+        digest[5],
+        digest[6],
+        digest[7],
+    ]);
+    alloc::format!(
+        "{}{:016x}",
+        interos_kernel_core::storage::filesystem::PKG_BACKING_FILE_PREFIX,
+        tag
+    )
+}
+
+/// Reads the newest kind-5 record for the snapshot/restore that makes the
+/// self-test state-neutral on a device that already holds blob state. The
+/// lifecycle self-test's [`snapshot_registry_image`] is the same discipline
+/// over the registry's kind.
+fn snapshot_blob_record(backend: PackageStoreBackend) -> Option<alloc::vec::Vec<u8>> {
+    let mut buf = alloc::vec![0u8; backend.record_capacity];
+    match backend.load_record(&mut buf) {
+        Ok(Some((_generation, len))) => Some(buf[..len].to_vec()),
+        _ => None,
+    }
+}
+
+/// Writes a crash-orphan through the very filesystem operations the put path
+/// uses: reserve, chunk-write, truncate-publish — and no journal record.
+fn plant_crash_orphan(
+    backend: PackageStoreBackend,
+    fname: &str,
+    bytes: &[u8],
+) -> Result<(), PackageStoreError> {
+    backend.fs_reserve(fname, bytes.len() as u64)?;
+    let written = backend.fs_write_range(fname, 0, bytes)?;
+    if written != bytes.len() {
+        return Err(PackageStoreError::Failed);
+    }
+    backend.fs_truncate(fname, bytes.len() as u64)
+}
+
+/// Boot self-test of the block-backed put path. Runs after
+/// [`restore_durable_state`] (the restored blob set is the state the proof
+/// stands on) and before any lifecycle or launch surface that could observe
+/// the test's commits. See the section comment above for what it proves and
+/// why it is store-direct.
+pub fn boot_block_backed_selftest() {
+    let Some(backend) = package_store_backend() else {
+        crate::kprintln!(
+            "[WARN] package store: block-backed put selftest skipped — no backend is installed; no durable write attempted."
+        );
+        return;
+    };
+    if !interos_kernel_core::storage::persistent::is_block_device_bound() {
+        crate::kprintln!(
+            "[WARN] package store: block-backed put selftest skipped — no block device is bound; no durable write attempted."
+        );
+        return;
+    }
+    if !block_backing_ready() {
+        crate::kprintln!(
+            "[WARN] package store: block-backed put selftest skipped — the InterFS data filesystem is not mounted this boot (fail closed); no durable write attempted."
+        );
+        return;
+    }
+
+    // The payload: above MAX_BLOB_SIZE so the store takes the block-backed
+    // arm, and above one 64 KiB chunk so the write walks the store's chunk
+    // loop more than once (the reservation, the chunked writes and the
+    // truncate publish are all exercised, not just the single-chunk case).
+    // A deterministic pattern: reproducible on every boot, every machine.
+    let payload_len = MAX_BLOB_SIZE + 65536 + 777;
+    let mut payload = alloc::vec![0u8; payload_len];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+    }
+    let digest = interos_kernel_core::crypto::Sha256::digest(&payload);
+    let fname = pkg_backing_file_name(&digest);
+
+    // Snapshot the kind-5 record so the proof can leave the device exactly as
+    // this boot found it (the journal only appends generations; the only way
+    // to un-write the test's records is to publish the image that replaces
+    // them — the lifecycle self-test's registry discipline, over kind 5).
+    let previous_record = snapshot_blob_record(backend);
+
+    // Case 1: the put. `put_verified` writes the backing file FIRST, then
+    // commits the PKG2 record — the write-before-commit order the orphan sweep
+    // exists for. A refusal here is the honest answer about the write path on
+    // this boot; nothing has been committed, so there is nothing to clean up.
+    let put_ok = {
+        let mut store = interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock();
+        store
+            .put_verified(BLOCKED_SELFTEST_ID, (1, 0, 0), digest, &payload)
+            .is_ok()
+    };
+    if !put_ok {
+        crate::kprintln!(
+            "[WARN] [D2PUT] block-backed put selftest: put_verified was refused on journal kind {}; the store path is unproven on this boot (nothing was committed; the device keeps its pre-test state).",
+            JOURNAL_KIND_PACKAGE_BLOB
+        );
+        return;
+    }
+    crate::kprintln!(
+        "[OK] [D2PUT] put_verified committed a {}-byte block-backed blob on journal kind {} (above the {}-byte inline cap: the payload went to the block filesystem and the PKG2 record references it by digest).",
+        payload_len,
+        JOURNAL_KIND_PACKAGE_BLOB,
+        MAX_BLOB_SIZE
+    );
+
+    // From here the test blob is committed; the cleanup at the end removes it
+    // again and re-commits the pre-test kind-5 image, so every refusal below
+    // is reported and then cleaned, never left.
+
+    // Case 2: the store holds it as a block-backed blob bound to the digest —
+    // the record's reference and the backing file's name come from one digest.
+    let block_backed_ok = {
+        let store = interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock();
+        match store.get(BLOCKED_SELFTEST_ID) {
+            Some(blob) => {
+                blob.is_block_backed()
+                    && blob.backing_digest() == Some(digest)
+                    && blob.len() == payload_len
+            }
+            None => false,
+        }
+    };
+    if !block_backed_ok {
+        crate::kprintln!(
+            "[WARN] [D2PUT] block-backed put selftest: the committed blob is not in the store as a block-backed payload bound to the digest; the store path regressed."
+        );
+    }
+
+    // Case 3: the verified read-back — the seam the launch path will use.
+    // `read_all_verified` recomputes the SHA-256 over the bytes the block
+    // filesystem returns, so this proves the written extents carry the payload
+    // and the digest the record publishes.
+    let verified_read_ok = {
+        let store = interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock();
+        match store.read_all_verified(BLOCKED_SELFTEST_ID) {
+            Ok(bytes) if bytes == payload => {
+                crate::kprintln!(
+                    "[OK] [D2PUT] read-back verified: the {}-byte payload came back through the store's verified read with the matching SHA-256 digest.",
+                    payload_len
+                );
+                true
+            }
+            Ok(_) => {
+                crate::kprintln!(
+                    "[WARN] [D2PUT] read-back verified: the store's verified read returned different bytes than the committed payload."
+                );
+                false
+            }
+            Err(()) => {
+                crate::kprintln!(
+                    "[WARN] [D2PUT] read-back verified: the store's verified read refused the committed block-backed blob."
+                );
+                false
+            }
+        }
+    };
+
+    // Case 4: the backing file is present at the content-addressed name, at
+    // the payload's length — the file the PKG2 record points at exists on the
+    // medium, not only in the journal.
+    let backing_present_ok = match backend.fs_len(&fname) {
+        Ok(len) if len == payload_len as u64 => {
+            crate::kprintln!(
+                "[OK] [D2PUT] backing file present: the medium holds {} bytes at the content-addressed name the digest's tag produces.",
+                len
+            );
+            true
+        }
+        other => {
+            crate::kprintln!(
+                "[WARN] [D2PUT] backing file present: the content-addressed file probe answered {:?}; the block-filesystem write path regressed.",
+                other.err()
+            );
+            false
+        }
+    };
+
+    // Case 5: the sweep, proven against a real orphan. Plant a backing file
+    // with no journal reference (the crash-orphan state, through the same fs_*
+    // path), then re-restore: the restore reads the journal — which now
+    // references the test blob — rebuilds the blob set and runs the orphan
+    // sweep. The referenced file must survive; the orphan must be deleted.
+    let orphan_digest =
+        interos_kernel_core::crypto::Sha256::digest(b"interos-d2put-selftest-crash-orphan");
+    let orphan_fname = pkg_backing_file_name(&orphan_digest);
+    let orphan_bytes = alloc::vec![0x5Au8; 2048];
+    let planted = plant_crash_orphan(backend, &orphan_fname, &orphan_bytes).is_ok();
+    if planted {
+        crate::kprintln!(
+            "[OK] [D2PUT] crash-orphan planted: a backing file exists on the medium with no journal record referencing it — the exact state a power loss in the put window leaves."
+        );
+    } else {
+        crate::kprintln!(
+            "[WARN] [D2PUT] crash-orphan plant refused; the orphan-deletion case is skipped on this boot (the referenced-file survival below still proves the gate does not over-delete)."
+        );
+    }
+    // The re-restore runs the sweep over the settled blob set. WHY this is
+    // safe here and not at boot only: the sweep is idempotent by design, the
+    // journal at this moment references every file this proof needs, and the
+    // store lock is held for the whole pass exactly as the boot restore holds
+    // it (the same lock order: store, then the device lending inside each
+    // filesystem operation).
+    interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock().restore();
+    let referenced_survived = {
+        let store = interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock();
+        store.get(BLOCKED_SELFTEST_ID).is_some()
+            && matches!(backend.fs_len(&fname), Ok(len) if len == payload_len as u64)
+    };
+    let orphan_gone = if planted {
+        backend.fs_len(&orphan_fname).is_err()
+    } else {
+        true
+    };
+    let sweep_ok = referenced_survived && orphan_gone;
+    if sweep_ok {
+        crate::kprintln!(
+            "[OK] [D2PUT] sweep-safe: the re-restore's orphan sweep {} the planted crash-orphan and left the referenced backing file intact ({} bytes).",
+            if planted { "removed" } else { "had nothing to remove beyond" },
+            payload_len
+        );
+    } else {
+        crate::kprintln!(
+            "[WARN] [D2PUT] sweep-safe: the orphan sweep regressed (referenced file survived={}, orphan gone={}).",
+            referenced_survived,
+            orphan_gone
+        );
+    }
+
+    // Case 6: the remove. The store's delete path re-commits the post-removal
+    // image and reclaims the unreferenced backing file — the extent is freed,
+    // not merely unlinked from the record.
+    let removed_ok = {
+        let mut store = interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock();
+        match store.remove(BLOCKED_SELFTEST_ID) {
+            Ok(true) => true,
+            Ok(false) => {
+                crate::kprintln!(
+                    "[WARN] [D2PUT] remove: no test blob was in the store to remove; the store and the device disagree."
+                );
+                false
+            }
+            Err(()) => {
+                crate::kprintln!(
+                    "[WARN] [D2PUT] remove: the post-removal image could not be committed; the test blob remains on kind {} until a later boot.",
+                    JOURNAL_KIND_PACKAGE_BLOB
+                );
+                false
+            }
+        }
+    };
+    let backing_gone_ok = match backend.fs_len(&fname) {
+        Err(_) => {
+            crate::kprintln!(
+                "[OK] [D2PUT] remove cleaned the backing file: the content-addressed file is gone from the medium after the store's remove (the extent was freed)."
+            );
+            true
+        }
+        Ok(len) => {
+            crate::kprintln!(
+                "[WARN] [D2PUT] remove cleaned the backing file: the content-addressed file survived the remove ({} bytes); the delete path regressed.",
+                len
+            );
+            false
+        }
+    };
+
+    // Leave the device exactly as this boot found it: the pre-test kind-5
+    // image replaces the test's generations, and the in-memory store is
+    // re-restored from it, so durable and RAM agree with the state this boot
+    // started with. WHY re-commit and not "leave it": the journal only
+    // appends generations; the only way to un-write the test's records is to
+    // publish the image that replaces them.
+    match previous_record.as_deref() {
+        Some(bytes) => match backend.commit_record(bytes) {
+            Ok(()) => {
+                interos_kernel_core::package::store::PACKAGE_BLOB_STORE.lock().restore();
+                crate::kprintln!(
+                    "[OK] [D2PUT] cleanup: the pre-self-test kind-5 image is re-committed and the store re-restored from it; the proof leaves no durable trace on the device."
+                );
+            }
+            Err(err) => crate::kprintln!(
+                "[WARN] [D2PUT] cleanup: the pre-self-test kind-5 image could not be re-committed ({:?}); the device keeps the self-test's final image (any uncleaned test residue is inert — no registry record, never launchable — and an unreferenced backing file is reclaimed by the next boot's sweep).",
+                err
+            ),
+        },
+        None => {
+            // A device that shipped without a kind-5 record: the post-remove
+            // persist left an empty image, which the next boot's restore reads
+            // as an empty store — the shipped state (the RISC-V round-trip
+            // self-test's documented shape). If the remove was refused, the
+            // test blob's record survives; say so rather than claim neutrality.
+            if removed_ok {
+                crate::kprintln!(
+                    "[OK] [D2PUT] cleanup: the device shipped without a kind-5 record and the post-remove image is empty; the next boot restores an empty store, the shipped state."
+                );
+            } else {
+                crate::kprintln!(
+                    "[WARN] [D2PUT] cleanup: the device shipped without a kind-5 record and the test blob's removal was refused; the test blob's record survives on kind {} (inert — no registry record, never launchable) until a later boot removes it.",
+                    JOURNAL_KIND_PACKAGE_BLOB
+                );
+            }
+        }
+    }
+
+    if block_backed_ok
+        && verified_read_ok
+        && backing_present_ok
+        && sweep_ok
+        && removed_ok
+        && backing_gone_ok
+    {
+        crate::kprintln!(
+            "[OK] [D2PUT] block-backed put path proven end-to-end on journal kind {} (put -> block filesystem -> verified read-back -> sweep-safe -> remove frees the extent); the device is left as this boot found it.",
+            JOURNAL_KIND_PACKAGE_BLOB
+        );
+    }
 }
