@@ -41,12 +41,12 @@ REQUIRED_SIGNALS = [
     "[OK] Cross-Boot VFS Persistence:",
     # Workstream E steps 1-2: the package blob-store backend on journal kind 5
     # and the RAPP parser / classical Ed25519 verifier port. These are
-    # deterministic on every boot: the backend install, the fail-closed
-    # filesystem probe, the verifier's empty-trust default, the accept path,
+    # deterministic on every boot: the backend install, the live
+    # block-backed filesystem probe, the verifier's empty-trust default, the accept path,
     # the digest/signature/arch/v5/revocation refusals, the publisher-gate
     # table, the restore pass, and the state-neutral store round-trip proof.
     "[OK] package store: RISC-V backend installed (journal kind 5, record capacity 65024 bytes).",
-    "[OK] package store: block-backed filesystem operations fail closed (Unavailable) until a RISC-V InterFS mount exists.",
+    "[OK] package store: block-backed filesystem is live (mounted this boot); the probe path is absent, as expected on a device that has never written it.",
     "--- [Testing RAPP package parser & classical Ed25519 verifier] ---",
     "[OK] RAPP verifier: no publisher trust root installed, so an authentic signed container is refused (publisher_untrusted).",
     "[TEST] RAPP parser: signed v2 container (arch riscv64, Ed25519, owner-installed publisher root) verified; protection reported classical_only VERIFIED.",
