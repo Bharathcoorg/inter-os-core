@@ -624,10 +624,74 @@ fn load(sender_task_id: u64, verb: u32, payload: &[u8]) {
     reply(sender_task_id, verb, std::ai::STATUS_SUCCESS, notice.finish());
 }
 
-/// Releases the resident model.
+/// What the device held for one model path, and what releasing it achieved.
 ///
-/// WHY the answer names what was released: the device holds one model's table
-/// at a time, and releasing a model that was not resident changes nothing.
+/// WHY the outcome is measured and not assumed: an unload answers with a fact
+/// about the device, and the device holds a model in two places -- the resident
+/// tensor cache `LOAD` fills, and the backend's loaded model a run creates,
+/// with the broker ledger's reservation for its bytes. Only the measurement
+/// says which of those existed and whether every one of them was let go.
+enum ModelRelease {
+    /// The model was resident, loaded, or both, and every hold the device
+    /// held for it is released: the resident table is gone, and where the
+    /// backend held a loaded model, its handle and the ledger's reservation
+    /// for its bytes are gone with it.
+    Released,
+    /// The device held neither a resident table nor a loaded model for this
+    /// path. Nothing was changed, and no other model's hold was touched.
+    NotHeld,
+    /// The backend refused to release the loaded model. The caller must not
+    /// answer that the model was released.
+    BackendRefused,
+}
+
+/// Releases every hold one model path has on the device.
+///
+/// WHY both halves are released here: the resident cache and the backend load
+/// are made by different verbs -- `LOAD` fills the cache, and a run loads the
+/// model into the backend and charges the ledger for its bytes -- so a model
+/// can be held by one half, the other, or both. Releasing only the cache
+/// leaves the backend holding bytes the ledger still charges for, and an
+/// answer that says "released" would be false at the accounting layer. This
+/// is the same combined release that replacement, revocation and admission
+/// failure already use (`unload_model_everywhere`), reached through the same
+/// path-to-handle lookup `invalidate_model_runtime` uses.
+///
+/// WHY "not held" changes nothing: the device holds one resident table at a
+/// time, so a release that found nothing must not invalidate caches or touch
+/// the ledger -- doing so could destroy a *different* model's hold or its
+/// accounting.
+fn release_model_hold(path: &str) -> ModelRelease {
+    let resident = crate::get_resident_model_cache(path).is_some();
+    let handle = {
+        let backend = crate::NATIVE_GGUF_BACKEND.lock();
+        backend.active_model_by_path(path).map(|(handle, _, _, _)| handle)
+    };
+    if !resident && handle.is_none() {
+        return ModelRelease::NotHeld;
+    }
+    if resident {
+        crate::invalidate_resident_model_cache();
+    }
+    if let Some(handle) = handle {
+        // WHY the ledger release is not conditional on the backend's answer:
+        // the two sides are reclaimed together so neither keeps charging for
+        // bytes the other let go, and the ledger's release is idempotent for
+        // a handle it never charged.
+        if !crate::unload_model_everywhere(handle) {
+            return ModelRelease::BackendRefused;
+        }
+    }
+    ModelRelease::Released
+}
+
+/// Releases the named model from the device.
+///
+/// WHY the answer names both halves: the device holds one model's table at a
+/// time and may additionally hold its loaded model and the ledger's
+/// reservation for it, so the answer says the model is no longer resident and
+/// that no loaded model or reservation of it remains -- but only once the
+/// release of every held half has been measured to have happened.
 fn unload(sender_task_id: u64, verb: u32, payload: &[u8]) {
     let mut text = [0u8; 320];
     let entry = match entry_or_refusal(payload, &mut text) {
@@ -638,19 +702,33 @@ fn unload(sender_task_id: u64, verb: u32, payload: &[u8]) {
         }
     };
     let path = entry.device_path_str();
-    let resident = crate::get_resident_model_cache(path).is_some();
-    if !resident {
-        let mut notice = crate::Notice::new(&mut text);
-        notice.word(b"The model was not resident, so nothing was released.");
-        reply(sender_task_id, verb, std::ai::STATUS_UNAVAILABLE, notice.finish());
-        return;
+    match release_model_hold(path) {
+        ModelRelease::Released => {
+            let mut notice = crate::Notice::new(&mut text);
+            notice.word(b"Model released: ");
+            notice.word(entry.id_str().as_bytes());
+            notice.word(
+                b" is no longer resident, and no loaded model or resource \
+                 reservation of it remains on the device.",
+            );
+            reply(sender_task_id, verb, std::ai::STATUS_SUCCESS, notice.finish());
+        }
+        ModelRelease::NotHeld => {
+            let mut notice = crate::Notice::new(&mut text);
+            notice.word(
+                b"The model was neither resident nor loaded on this device, \
+                 so nothing was released.",
+            );
+            reply(sender_task_id, verb, std::ai::STATUS_UNAVAILABLE, notice.finish());
+        }
+        ModelRelease::BackendRefused => {
+            let mut notice = crate::Notice::new(&mut text);
+            notice.word(b"The model could not be released: the backend refused to unload ");
+            notice.word(entry.id_str().as_bytes());
+            notice.word(b".");
+            reply(sender_task_id, verb, std::ai::STATUS_ERROR, notice.finish());
+        }
     }
-    crate::invalidate_resident_model_cache();
-    let mut notice = crate::Notice::new(&mut text);
-    notice.word(b"Model released: ");
-    notice.word(entry.id_str().as_bytes());
-    notice.word(b" is no longer resident.");
-    reply(sender_task_id, verb, std::ai::STATUS_SUCCESS, notice.finish());
 }
 
 #[cfg(test)]
@@ -737,5 +815,165 @@ mod tests {
         let sentence = core::str::from_utf8(message).unwrap_or("");
         assert!(sentence.contains("The platform will not run this model"), "{sentence:?}");
         assert!(sentence.contains("the graph is unwalkable"));
+    }
+
+    /// The state a generation run leaves behind: the native backend holds a
+    /// model loaded from `path` under `handle`, and the broker ledger charges
+    /// the model's resident bytes to that handle and binds one session to it.
+    ///
+    /// WHY the record is placed directly: a real backend load walks a real
+    /// GGUF file, and this case is about what an unload reclaims afterwards.
+    /// The ledger side goes through the ledger's own admission calls, so the
+    /// reservation is one the platform would really have charged.
+    fn fabricate_loaded_model_with_reservation(
+        path: &str,
+        handle: u64,
+        estimate: crate::backend::ResourceEstimate,
+    ) -> u64 {
+        {
+            let mut backend = crate::NATIVE_GGUF_BACKEND.lock();
+            let slot = backend
+                .models
+                .iter_mut()
+                .find(|model| !model.active)
+                .expect("a free backend model slot");
+            *slot = crate::backend::LoadedModelRecord::default();
+            slot.handle = handle;
+            slot.source[..path.len()].copy_from_slice(path.as_bytes());
+            slot.source_len = path.len();
+            slot.active = true;
+        }
+        crate::with_broker_ledger(|ledger| {
+            ledger
+                .reserve_resident_for(handle, estimate)
+                .expect("the resident reservation is admitted");
+            ledger
+                .create_session_for_model(42, 1, handle, estimate)
+                .expect("the bound session is admitted")
+        })
+    }
+
+    /// MODEL UNLOAD's reclaim releases the backend handle and the ledger's
+    /// reservation, not just the caches.
+    ///
+    /// WHY this case exists: the unload verb once cleared the resident caches
+    /// alone, so a model a run had loaded kept its backend handle and its
+    /// ledger reservation after the device answered "Model released". The
+    /// accounting layer still charged for bytes nobody held.
+    #[test]
+    fn the_unload_reclaim_releases_the_backend_handle_and_the_ledger_reservation() {
+        let _lock = crate::tests::TEST_CANCEL_LOCK.lock().unwrap();
+        // A ledger at its baseline: nothing charged before the run's state
+        // is fabricated, so every byte after the release is measurable.
+        crate::reset_broker_ledger(1 << 30, 0, 0);
+        let path = "/storage/models/unload-reclaim-test.gguf";
+        let estimate = crate::backend::ResourceEstimate {
+            model_weights: 4096,
+            tokenizer: 256,
+            runtime_overhead: 128,
+            kv_cache: 1024,
+            ..crate::backend::ResourceEstimate::ZERO
+        };
+        let resident = estimate.resident_bytes().expect("the estimate sums");
+        let session = estimate.session_bytes().expect("the estimate sums");
+        assert!(resident > 0 && session > 0);
+        let _session_id = fabricate_loaded_model_with_reservation(path, 77, estimate);
+        assert_eq!(
+            crate::with_broker_ledger(|ledger| ledger.model_resident_bytes(77)),
+            Some(resident),
+            "the fabricated reservation is not the one the ledger charged"
+        );
+
+        // The MODEL UNLOAD-equivalent call.
+        assert!(
+            matches!(release_model_hold(path), ModelRelease::Released),
+            "the release did not report every hold reclaimed"
+        );
+
+        // (a) The ledger's reservation is gone and its counters are back to
+        // the baseline they were at before the run.
+        crate::with_broker_ledger(|ledger| {
+            assert_eq!(
+                ledger.model_resident_bytes(77),
+                None,
+                "the ledger still charges the unloaded model's handle"
+            );
+            assert_eq!(
+                ledger.resident_bytes(),
+                0,
+                "the ledger's resident bytes did not return to baseline"
+            );
+            assert_eq!(
+                ledger.session_bytes(),
+                0,
+                "the session bound to the handle was not reaped"
+            );
+            assert_eq!(
+                ledger.active_sessions(),
+                0,
+                "a session bound to the unloaded model survived the release"
+            );
+        });
+
+        // (b) The backend no longer holds the model: no active record for the
+        // path, and no active record under the handle anywhere in the table.
+        let backend = crate::NATIVE_GGUF_BACKEND.lock();
+        assert!(
+            backend.active_model_by_path(path).is_none(),
+            "the backend still reports an active model at the unloaded path"
+        );
+        assert!(
+            backend.models.iter().all(|model| !(model.active && model.handle == 77)),
+            "the backend's model record for the unloaded handle survived"
+        );
+    }
+
+    /// A release of a model the device does not hold fails by name and leaves
+    /// the ledger's accounting untouched.
+    ///
+    /// WHY this case exists: "released" must never be answered for a model
+    /// that was not held, and the failed release must not disturb another
+    /// model's reservation -- the device holds one resident table at a time,
+    /// so a blind reclaim could destroy a different model's hold.
+    #[test]
+    fn the_unload_reclaim_of_a_model_the_device_does_not_hold_changes_nothing() {
+        let _lock = crate::tests::TEST_CANCEL_LOCK.lock().unwrap();
+        crate::reset_broker_ledger(1 << 30, 0, 0);
+        let estimate = crate::backend::ResourceEstimate {
+            model_weights: 2048,
+            tokenizer: 128,
+            ..crate::backend::ResourceEstimate::ZERO
+        };
+        let resident = estimate.resident_bytes().expect("the estimate sums");
+        // Another model's reservation that must survive the unheld release.
+        crate::with_broker_ledger(|ledger| {
+            ledger
+                .reserve_resident_for(99, estimate)
+                .expect("the other model's reservation is admitted");
+        });
+        let charged_before = crate::with_broker_ledger(|ledger| ledger.resident_bytes());
+        assert_eq!(charged_before, resident);
+
+        // A path the backend never loaded and no resident cache names.
+        assert!(
+            matches!(
+                release_model_hold("/storage/models/never-loaded-here.gguf"),
+                ModelRelease::NotHeld
+            ),
+            "releasing a model the device does not hold must report that fact"
+        );
+
+        crate::with_broker_ledger(|ledger| {
+            assert_eq!(
+                ledger.resident_bytes(),
+                charged_before,
+                "the unheld release disturbed the ledger's accounting"
+            );
+            assert_eq!(
+                ledger.model_resident_bytes(99),
+                Some(resident),
+                "the other model's reservation did not survive the unheld release"
+            );
+        });
     }
 }

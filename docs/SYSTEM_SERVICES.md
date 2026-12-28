@@ -186,7 +186,7 @@ the only component that measures the device's own storage.
 | `INSTALL` | asks the storage service to publish the named model's already-present bytes, verifies them against the catalogue, then grants trust to the resulting kernel generation | the byte count and the path it was published at |
 | `UNINSTALL` | asks the storage service to revoke the named publication and every associated generation | that the public model path is no longer on the device |
 | `LOAD` | makes the model resident and holds its tensor table | the tensor count and the bytes of the table |
-| `UNLOAD` | releases the resident model | that it is no longer resident |
+| `UNLOAD` | releases every hold the device has on the model: its resident table and, where a run had loaded it, the backend model with the ledger's reservation and bound sessions for its bytes | that it is no longer resident and no loaded model or reservation of it remains, or that the device held nothing to release |
 
 `LOAD` reports a tensor table, not a computed result: the reader walks the
 file's descriptor table and holds it, and the answer says how many bytes of

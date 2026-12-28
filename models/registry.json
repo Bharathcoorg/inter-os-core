@@ -83,7 +83,7 @@
       "provenance": "offline depot copy of the reference GGUF conversion the ggml organisation published from google/embeddinggemma-2; digest, size and header measured from the file itself on the host (GGUF v3, 413 tensors, 46 metadata pairs)",
       "device_path": "/storage/models/embeddinggemma-2-q8.gguf",
       "admission": "artifact-only",
-      "refusal_reason": "This file's per_layer_model_proj.weight is stored as BF16, a dtype this platform's engine has no layout for, so the engine refuses these bytes rather than reading them approximately. The Q4_K_XL conversion of the same published model is admitted and answers.",
+      "refusal_reason": "Artifact-only: the engine's BF16 refusal is gone -- it now has a dtype 30 layout, and a host test reads this file end-to-end when present -- but this entry has not been promoted: no QEMU guest run of these bytes is recorded, and the Q4_K_XL conversion of the same model is the admitted, guest-verified search model.",
       "notes": "The reference conversion of the published EmbeddingGemma 2: 24 blocks, a 512-wide model dimension, a 512x768 projection, four heads with two key/value heads and no shared key/value layers."
     },
     {
