@@ -2292,27 +2292,23 @@ pub fn run_acr_app_runtime() -> ! {
                                     inst.attach_runtime_resources(resources);
                                 }
 
-                                if let Some(primary) = parsed_dexes
-                                    .first()
-                                    .and_then(|dex| interos_android_format::dex::DexPackage::parse(&dex.raw).ok())
-                                {
+                                // WHY the parse moves instead of repeating:
+                                // the DexParsing state above already parsed
+                                // and audited every DEX file, and that parse
+                                // IS the validated one the VM must run.
+                                // Re-parsing the same bytes here would
+                                // double the launch cost -- minutes of a
+                                // translated guest for a multi-megabyte DEX
+                                // -- for data already in hand. Ownership
+                                // moves into the VM, which then answers
+                                // lifecycle, cross-DEX, touch and callback
+                                // resolution from these arcs.
+                                if !parsed_dexes.is_empty() {
+                                    let primary = parsed_dexes.remove(0);
                                     inst.vm.set_primary_dex(primary);
                                 }
-                                let secondary_copies: Result<alloc::vec::Vec<interos_android_format::dex::DexPackage>, ()> = parsed_dexes
-                                    .iter()
-                                    .skip(1)
-                                    .map(|dex| interos_android_format::dex::DexPackage::parse(&dex.raw).map_err(|_| ()))
-                                    .collect();
-                                match secondary_copies {
-                                    Ok(secondary) => {
-                                        if !secondary.is_empty() {
-                                            inst.vm.set_secondary_dexes(secondary);
-                                        }
-                                    }
-                                    Err(_) => {
-                                        let _ = std::log("[acr-app-runtime] STATE: Failed(DexParseError) - malformed DEX header or bytecode");
-                                        continue;
-                                    }
+                                if !parsed_dexes.is_empty() {
+                                    inst.vm.set_secondary_dexes(parsed_dexes);
                                 }
                                 if let Some(mut apk) = parsed_apk {
                                     if let Some(table) = apk.resource_table.take() {
@@ -2335,8 +2331,14 @@ pub fn run_acr_app_runtime() -> ! {
                                 // bytecode actually reached.
                                 // The local host may resolve this APK's components only.
                                 // Cross-process dispatch remains coordinator-owned.
-                                inst.parsed_dex = Some(parsed_dexes.remove(0));
-                                inst.secondary_dex = parsed_dexes;
+                                // WHY the instance's own parsed tables stay
+                                // empty on this path: the VM's attached DEX
+                                // (moved in above) is the one validated parse
+                                // of this launch, and the manager resolves
+                                // lifecycle, touch and callback bytecode from
+                                // the VM's DEX arcs first. A second owned
+                                // copy would mean a second parse of the same
+                                // bytes.
                                 // ACR-03: the audit's grants are bound BEFORE
                                 // the storage context, so the sandboxed
                                 // identity the bytecode observes from
@@ -2354,6 +2356,15 @@ pub fn run_acr_app_runtime() -> ! {
                                 let pid = inst.pid;
                                 let mut manager = interos_acr::manager::AcrManager::new();
                                 manager.apps.insert(pid, inst);
+                                // WHY this line exists: the lifecycle runs
+                                // the application's own bytecode and can take
+                                // a long time on a translated guest. Naming
+                                // the window keeps a slow launch
+                                // distinguishable from a stuck one, and any
+                                // refusal below reports the exact API and
+                                // call site -- a launch never ends in
+                                // silence.
+                                let _ = std::log("[acr-app-runtime] STATE: ActivityLifecycleStarting");
                                 let lifecycle = manager.run_managed_activity_lifecycle(pid, &entry_activity);
                                 let Some(mut inst) = manager.apps.remove(&pid) else {
                                     let _ = std::log("[acr-app-runtime] STATE: Failed - lifecycle instance lost");
@@ -2562,11 +2573,23 @@ pub fn run_acr_app_runtime() -> ! {
                 // The runnable threads must interpret their DEX instructions,
                 // block on monitors and resume; that is
                 // `step_scheduler_slice_with_dex`, driven with the owned DEX
-                // parsed and validated once at load (`inst.parsed_dex`). An
-                // executable instance without a validated DEX must NOT fall back
-                // to a context-only loop that cannot advance bytecode -- it does
-                // not run.
-                if let Some(dex) = inst.parsed_dex.as_ref() {
+                // parsed and validated once at load. An executable instance
+                // without a validated DEX must NOT fall back to a
+                // context-only loop that cannot advance bytecode -- it does
+                // not run. The child launch path keeps its single validated
+                // parse in the VM (`dex_arcs`); the host path keeps it in
+                // `inst.parsed_dex`. Either source is the same validated DEX.
+                let mut vm_dex_arc: Option<alloc::sync::Arc<interos_android_format::dex::DexPackage>> =
+                    None;
+                if inst.parsed_dex.is_none() {
+                    vm_dex_arc = inst.vm.dex_arcs().into_iter().next();
+                }
+                let frame_dex: Option<&interos_android_format::dex::DexPackage> =
+                    match vm_dex_arc.as_deref() {
+                        Some(arc_dex) => Some(arc_dex),
+                        None => inst.parsed_dex.as_ref(),
+                    };
+                if let Some(dex) = frame_dex {
                     let _ = inst.vm.step_scheduler_slice_with_dex(dex, 4, now);
                     // WHY the VM's own Looper is pumped here as well: a guest
                     // `Handler.post` / `postDelayed` / `sendEmptyMessage`
