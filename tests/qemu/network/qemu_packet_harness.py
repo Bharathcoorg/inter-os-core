@@ -22,7 +22,10 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 from test_interactive_lifecycle import find_qemu, SerialReader
-from frame_codec import PcapWriter, EthernetFrame
+from frame_codec import (
+    PcapWriter, EthernetFrame, EtherType, Ipv4Packet, IpProtocol,
+    UdpDatagram, DnsCodec,
+)
 
 
 class QemuNetworkHarness:
@@ -221,3 +224,90 @@ class QemuNetworkHarness:
                     self.proc.kill()
                 except Exception:
                     pass
+
+    # ------------------------------------------------------------------
+    # DNS answer injection (additive; the socket-netdev journey analogue of
+    # SLIRP's built-in resolver).
+    #
+    # WHY injection and not the QEMU user-net DNS proxy: the guest resolver
+    # pins its answer's sender to 10.0.2.3:53 (`accept_response_from` in
+    # kernel/src/net/dns.rs), and SLIRP's proxy at that address forwards
+    # upstream, where a test-only name like `interos.local` has no answer.
+    # On a socket netdev the test harness *is* the network, so it can answer
+    # the query itself -- from exactly the address and port the resolver
+    # insists on -- which is what these two methods do.
+    # ------------------------------------------------------------------
+
+    #: The resolver address the guest kernel pins (`DNS_SERVER` in
+    #: kernel/src/net/dns.rs). Answers injected here originate from it.
+    DNS_SERVER_IP = "10.0.2.3"
+    DNS_SERVER_PORT = 53
+
+    @staticmethod
+    def parse_dns_query(raw_frame: bytes) -> Optional[dict]:
+        """If `raw_frame` is an IPv4/UDP DNS query to port 53, describe it.
+
+        Returns a dict with the wire transaction `id`, the queried `name`,
+        the querier's `src_ip`/`src_port`, and the Ethernet `eth_src`/
+        `eth_dst` the reply must be addressed from and to -- or `None` when
+        the frame is not a DNS query. Parsing is defensive: any malformed
+        frame is `None`, never an exception, because the caller's pump sees
+        every frame the guest emits.
+        """
+        try:
+            ef = EthernetFrame.parse(raw_frame)
+            if ef.ethertype != EtherType.IPV4:
+                return None
+            ip = Ipv4Packet.parse(ef.payload)
+            if ip.protocol != IpProtocol.UDP:
+                return None
+            udp = UdpDatagram.parse(ip.payload)
+            if udp.dst_port != QemuNetworkHarness.DNS_SERVER_PORT:
+                return None
+            query = DnsCodec.parse_query(udp.payload)
+            questions = query.get("questions") or []
+            if not questions:
+                return None
+            return {
+                "id": query["id"],
+                "name": questions[0]["name"],
+                "src_ip": ip.src,
+                "src_port": udp.src_port,
+                "dst_ip": ip.dst,
+                "eth_src": ef.src_mac,
+                "eth_dst": ef.dst_mac,
+            }
+        except (ValueError, struct.error, IndexError, KeyError):
+            return None
+
+    def inject_dns_answer(self, query: dict, answer_ip: str, ttl: int = 300) -> bytes:
+        """Answer one parsed DNS query with an A record from 10.0.2.3:53.
+
+        `query` is exactly what [`parse_dns_query`] returned for a frame the
+        guest sent: the reply echoes its transaction id and question, goes to
+        the querier's address and port, and originates from the pinned
+        resolver address, so the kernel's resolver accepts it through its own
+        sender check. The frame is pcap'd like every other frame this harness
+        moves. Returns the raw bytes injected.
+        """
+        response = DnsCodec.build_response(query["id"], query["name"], answer_ip, ttl)
+        udp = UdpDatagram(
+            src_port=self.DNS_SERVER_PORT,
+            dst_port=query["src_port"],
+            payload=response,
+        )
+        ip = Ipv4Packet(
+            src=self.DNS_SERVER_IP,
+            dst=query["src_ip"],
+            protocol=IpProtocol.UDP,
+            payload=udp.serialize(self.DNS_SERVER_IP, query["src_ip"]),
+        )
+        frame = EthernetFrame(
+            dst_mac=query["eth_src"],
+            src_mac=query["eth_dst"],
+            ethertype=EtherType.IPV4,
+            payload=ip.serialize(),
+        )
+        raw = frame.serialize(60)
+        self.send_frame(raw)
+        return raw
