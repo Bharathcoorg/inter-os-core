@@ -418,11 +418,17 @@ class JournalDisk:
         if len(valid) > 1:
             older_slot, older_hdr = valid[-2]
             older_payload = self.read_payload(older_hdr.base, older_hdr.length)
-            if not older_payload.startswith(payload_magic):
-                raise LayoutMismatchError(
-                    f"kind {kind} slot {older_slot} @LBA {older_hdr.base}: the OLDER sibling's "
-                    f"payload does not open with {payload_magic!r} (got {older_payload[:8]!r}); "
-                    "the fallback target this journey asserts on is not what it was proven to be")
+            # The older sibling's CONTENT is deliberately NOT constrained here
+            # (this is the documented contract above): the alternating pair can
+            # legitimately park different record magics across generations. The
+            # package-payload kind is the concrete case -- an inline PKG1 sibling
+            # (alpha committed alone) beside a newer block-backed PKG2 (alpha+beta)
+            # is exactly the correct landing for the rollback-seam control leg,
+            # which discards the older sibling and asserts on the newest record.
+            # Callers that DO assert on the older sibling's content (the
+            # storage-attack journeys parse it themselves) keep that guarantee at
+            # their own call site; constraining it here would reject a correct
+            # mixed-magic landing. The header was already validated by scan_pair.
             older_ref = RecordRef(older_hdr, older_payload)
 
         self.log(
