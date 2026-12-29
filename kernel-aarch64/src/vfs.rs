@@ -854,6 +854,20 @@ impl Vfs {
         interos_kernel_core::storage::verified::provision_from_inventory(&refs)?;
         Ok(refs.len())
     }
+
+    /// The read-only system inventory as `(path, sha256)` pairs, in the
+    /// nodes' own order — the same inventory `provision_protected_root`
+    /// arms, exposed so the boot-integrity gate can bind a signed record's
+    /// inventory digest against what this kernel image actually carries.
+    pub fn protected_inventory(&self) -> Vec<(String, [u8; 32])> {
+        let mut entries: Vec<(String, [u8; 32])> = Vec::new();
+        for node in self.nodes.values() {
+            if node.file_type == 2 /* ReadOnlySystem */ {
+                entries.push((node.path.clone(), node.sha256_digest));
+            }
+        }
+        entries
+    }
 }
 
 pub static GLOBAL_VFS: Mutex<Vfs> = Mutex::new(Vfs::empty());

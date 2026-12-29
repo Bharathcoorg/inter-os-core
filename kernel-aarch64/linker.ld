@@ -71,7 +71,17 @@ SECTIONS
      * zeros into the file, and every binary linked with this script (the
      * kernels and all userspace daemons) would carry megabytes of dead zeros. */
     .stack (NOLOAD) : ALIGN(16) {
-        . += 0x10000; /* 64 KiB Primordial Boot Stack (CPU 0) */
+        /* 256 KiB Primordial Boot Stack (CPU 0). WHY enlarged from 64 KiB:
+         * the boot path now runs the signed boot-integrity metadata
+         * verification chain on this stack (kernel_main frame ~29.9 KiB +
+         * the ML-DSA-65 verify chain measured at ~123.3 KiB peak on the
+         * shipped ELF), which does not fit 64 KiB. The reservation is
+         * NOLOAD scratch: every consumer (entry sp init, the secondary
+         * stack arena bounds, the boot-header image_size window) derives
+         * from these linker symbols, so enlarging the window moves them
+         * together and keeps QEMU's DTB/initrd placement outside the
+         * declared image. */
+        . += 0x40000;
         __stack_top = .;
         __secondary_stacks_start = .;
         . += 0x70000; /* 64 KiB per Secondary Core (cores 1..7: 7 * 64 KiB = 448 KiB) */

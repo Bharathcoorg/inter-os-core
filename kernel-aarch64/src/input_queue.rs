@@ -342,6 +342,20 @@ fn process_line(line: &[u8]) {
         handle_rapp_trust(parts);
     } else if verb.eq_ignore_ascii_case("PUBLISHER_REVOKE") {
         handle_publisher_revoke(parts);
+    } else if verb.eq_ignore_ascii_case("OTA_TRUST") {
+        handle_ota_trust(parts);
+    } else if verb.eq_ignore_ascii_case("PQ_TRUST_BEGIN") {
+        handle_pq_trust_begin(parts);
+    } else if verb.eq_ignore_ascii_case("PQ_TRUST_CHUNK") {
+        handle_pq_trust_chunk(parts);
+    } else if verb.eq_ignore_ascii_case("PQ_TRUST_COMMIT") {
+        handle_pq_trust_commit();
+    } else if verb.eq_ignore_ascii_case("BOOT_META_BEGIN") {
+        handle_boot_meta_begin(parts);
+    } else if verb.eq_ignore_ascii_case("BOOT_META_CHUNK") {
+        handle_boot_meta_chunk(parts);
+    } else if verb.eq_ignore_ascii_case("BOOT_META_COMMIT") {
+        handle_boot_meta_commit();
     } else if verb.eq_ignore_ascii_case("RAPP_BEGIN") {
         #[cfg(not(feature = "debug-control-plane"))]
         crate::kprintln!(
@@ -505,6 +519,483 @@ fn handle_publisher_revoke<'a>(mut parts: impl Iterator<Item = &'a str>) {
         match res {
             Ok(()) => crate::kprintln!("[PUBLISHER] REVOKED signer={}", key_hex),
             Err(err) => crate::kprintln!("[PUBLISHER] REVOKE_FAILED {}", err),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Boot-integrity provisioning verbs (F6): update trust roots and the signed
+// boot-metadata pair.
+//
+// WHY these exist on this architecture: the boot gate
+// (interos_kernel_core::boot_trust::run_boot_integrity_gate) verifies the
+// signed boot-integrity metadata pair against the device's update trust
+// roots, and on a provisioning build the owner's host has to be able to put
+// the roots -- and the pair -- on the device. This is the same channel
+// family as RAPP_TRUST: the owner's host hands the bytes over the console
+// the owner holds, in bounded chunks, and nothing is durable until commit.
+//
+// WHY the records persist through the VFS snapshot and not journal kinds
+// 9/11: kind 9 is NOT free on this architecture -- the journal selftest
+// (storage.rs) commits an 8-byte generation counter to it on EVERY boot, so
+// a UTK1 record written there is shadowed before any consumer reads it. The
+// record BYTES are byte-identical to x86's (the core's decoders pass the
+// x86 fixtures); only the carrier moves: the images persist as VFS snapshot
+// nodes (journal kind 4, DTA1) under /data/provision/, written through the
+// same create_file path every other durable VFS node uses.
+//
+// WHY they are compiled out of production behind debug-control-plane: the
+// console carries no CapHandle and no caller identity, so a production image
+// keeps the trust state and metadata it was provisioned with and refuses the
+// mutating verbs by name (the RAPP_TRUST pattern).
+// ---------------------------------------------------------------------------
+
+/// The in-flight post-quantum trust-root transfer (the PQ_TRUST pattern:
+/// an ML-DSA public key is thousands of bytes and the console line buffer
+/// holds 128, so the key arrives in bounded hex chunks). WHY gated: the
+/// transfer state exists only where the mutating verbs are compiled in, so a
+/// production image carries no transfer machinery at all.
+#[cfg(feature = "debug-control-plane")]
+struct PqTrustTransfer {
+    update_domain: bool,
+    algorithm: interos_kernel_core::boot_trust::SignatureAlgorithm,
+    publisher: alloc::string::String,
+    bytes: alloc::vec::Vec<u8>,
+    received: alloc::vec::Vec<bool>,
+}
+
+#[cfg(feature = "debug-control-plane")]
+static PQ_TRUST_TRANSFER: Mutex<Option<PqTrustTransfer>> = Mutex::new(None);
+
+/// The boot-integrity metadata slot an upload targets.
+#[cfg(feature = "debug-control-plane")]
+#[derive(Clone, Copy)]
+enum BootMetaSlot {
+    Record,
+    Envelope,
+}
+
+#[cfg(feature = "debug-control-plane")]
+impl BootMetaSlot {
+    fn path(self) -> &'static str {
+        match self {
+            BootMetaSlot::Record => {
+                interos_kernel_core::boot_trust::BOOT_METADATA_RECORD_PATH
+            }
+            BootMetaSlot::Envelope => {
+                interos_kernel_core::boot_trust::BOOT_METADATA_ENVELOPE_PATH
+            }
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            BootMetaSlot::Record => "record",
+            BootMetaSlot::Envelope => "envelope",
+        }
+    }
+}
+
+#[cfg(feature = "debug-control-plane")]
+struct BootMetaTransfer {
+    slot: BootMetaSlot,
+    bytes: alloc::vec::Vec<u8>,
+    received: alloc::vec::Vec<bool>,
+}
+
+#[cfg(feature = "debug-control-plane")]
+static BOOT_META_TRANSFER: Mutex<Option<BootMetaTransfer>> = Mutex::new(None);
+
+/// Persists one provisioning image through the VFS: the write lands as a
+/// /data/provision/ node and the persistent-path rule syncs it to the
+/// journal kind-4 snapshot immediately, so the next boot's gate reads
+/// exactly these bytes.
+#[cfg(feature = "debug-control-plane")]
+fn persist_provision_image(path: &str, bytes: &[u8]) -> Result<(), ()> {
+    crate::vfs::GLOBAL_VFS.lock().create_file(path, bytes, false).map(|_| ()).map_err(|_| ())
+}
+
+/// Installs an update publisher key from the owner's console, exactly as the
+/// x86 OTA_TRUST verb does: a 64-hex-digit Ed25519 key, with the publisher
+/// identity derived from the key itself so the console line cannot claim a
+/// publisher the key does not belong to.
+#[cfg_attr(not(feature = "debug-control-plane"), allow(unused_mut))]
+fn handle_ota_trust<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        let _ = parts;
+        crate::kprintln!(
+            "[OTA_HOST] REJECT production trust provisioning requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        let Some(key_hex) = parts.next() else {
+            crate::kprintln!("[OTA_HOST] REJECT trust key missing");
+            return;
+        };
+        if key_hex.len() != 64 {
+            crate::kprintln!("[OTA_HOST] REJECT trust key dimensions");
+            return;
+        }
+        let Some(key) = parse_key_hex(key_hex) else {
+            crate::kprintln!("[OTA_HOST] REJECT trust hex");
+            return;
+        };
+        // WHY the publisher is derived from the key: the console line names
+        // the key, and the identity recorded beside it has to be that key's
+        // own (the x86 OTA_TRUST rule).
+        let publisher = alloc::format!(
+            "update-publisher-{}",
+            interos_kernel_core::boot_trust::publisher_fingerprint(&key)
+        );
+        if crate::package::rapp::is_system_publisher_identity(&publisher) {
+            crate::kprintln!(
+                "[OTA_HOST] REJECT system publisher cannot be provisioned via serial"
+            );
+            return;
+        }
+        let res = interos_kernel_core::boot_trust::update_trust()
+            .lock()
+            .trust_update_key_with(key, &publisher, |image| {
+                persist_provision_image(
+                    interos_kernel_core::boot_trust::UPDATE_TRUST_PATH,
+                    image,
+                )
+            });
+        match res {
+            Ok(()) => crate::kprintln!("[OTA_HOST] TRUSTED update publisher={}", publisher),
+            Err(err) => crate::kprintln!("[OTA_HOST] TRUST_FAILED {}", err),
+        }
+    }
+}
+
+/// Begins a post-quantum trust-root transfer (the x86 PQ_TRUST_BEGIN shape:
+/// domain, algorithm, publisher).
+#[cfg_attr(not(feature = "debug-control-plane"), allow(unused_mut))]
+fn handle_pq_trust_begin<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        let _ = parts;
+        crate::kprintln!(
+            "[PQ_HOST] REJECT production trust provisioning requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        use interos_kernel_core::boot_trust::{SignatureAlgorithm, ML_DSA_65_PUBLIC_KEY_LEN};
+        let Some(domain) = parts.next() else {
+            crate::kprintln!("[PQ_HOST] REJECT trust domain missing");
+            return;
+        };
+        let Some(algorithm) = parts.next() else {
+            crate::kprintln!("[PQ_HOST] REJECT trust algorithm missing");
+            return;
+        };
+        let Some(publisher) = parts.next() else {
+            crate::kprintln!("[PQ_HOST] REJECT trust publisher missing");
+            return;
+        };
+        let update_domain = if domain.eq_ignore_ascii_case("UPDATE") {
+            true
+        } else if domain.eq_ignore_ascii_case("PACKAGE") {
+            false
+        } else {
+            crate::kprintln!("[PQ_HOST] REJECT trust domain");
+            return;
+        };
+        let (algorithm, expected_len) = if algorithm.eq_ignore_ascii_case("MLDSA65") {
+            (SignatureAlgorithm::MlDsa65, ML_DSA_65_PUBLIC_KEY_LEN)
+        } else if algorithm.eq_ignore_ascii_case("MLDSA87") {
+            (SignatureAlgorithm::MlDsa87, 2592)
+        } else {
+            crate::kprintln!("[PQ_HOST] REJECT trust algorithm");
+            return;
+        };
+        if publisher.is_empty() || publisher.len() > 32 {
+            crate::kprintln!("[PQ_HOST] REJECT trust publisher dimensions");
+            return;
+        }
+        if crate::package::rapp::is_system_publisher_identity(publisher) {
+            crate::kprintln!(
+                "[PQ_HOST] REJECT system publisher cannot be provisioned via serial"
+            );
+            return;
+        }
+        *PQ_TRUST_TRANSFER.lock() = Some(PqTrustTransfer {
+            update_domain,
+            algorithm,
+            publisher: alloc::string::String::from(publisher),
+            bytes: alloc::vec![0u8; expected_len],
+            received: alloc::vec![false; expected_len],
+        });
+        crate::kprintln!(
+            "[PQ_HOST] READY algorithm={} bytes={}",
+            algorithm.name(),
+            expected_len
+        );
+    }
+}
+
+/// One chunk of a post-quantum trust-root transfer (48 hex characters, the
+/// sibling verbs' bound).
+#[cfg_attr(not(feature = "debug-control-plane"), allow(unused_mut))]
+fn handle_pq_trust_chunk<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        let _ = parts;
+        crate::kprintln!(
+            "[PQ_HOST] REJECT production chunk upload requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        let Some(offset) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {
+            crate::kprintln!("[PQ_HOST] REJECT chunk offset");
+            return;
+        };
+        let Some(hex) = parts.next() else {
+            crate::kprintln!("[PQ_HOST] REJECT chunk");
+            return;
+        };
+        if hex.is_empty() || hex.len() > 48 || hex.len() % 2 != 0 {
+            crate::kprintln!("[PQ_HOST] REJECT chunk");
+            return;
+        }
+        let mut transfer = PQ_TRUST_TRANSFER.lock();
+        let Some(ref mut state) = *transfer else {
+            crate::kprintln!("[PQ_HOST] REJECT no transfer");
+            return;
+        };
+        let chunk_len = hex.len() / 2;
+        if offset.checked_add(chunk_len).map(|end| end <= state.bytes.len()) != Some(true) {
+            crate::kprintln!("[PQ_HOST] REJECT chunk bounds");
+            return;
+        }
+        let raw = hex.as_bytes();
+        for i in 0..chunk_len {
+            let Some(hi) = hex_nibble(raw[i * 2]) else {
+                crate::kprintln!("[PQ_HOST] REJECT hex");
+                return;
+            };
+            let Some(lo) = hex_nibble(raw[i * 2 + 1]) else {
+                crate::kprintln!("[PQ_HOST] REJECT hex");
+                return;
+            };
+            state.bytes[offset + i] = (hi << 4) | lo;
+            state.received[offset + i] = true;
+        }
+        crate::kprintln!("[PQ_HOST] CHUNK offset={} len={}", offset, chunk_len);
+    }
+}
+
+/// Commits a post-quantum trust-root transfer: installs the root, ratchets
+/// the admission floor and persists the PQT2 image through the VFS carrier.
+fn handle_pq_trust_commit() {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        crate::kprintln!(
+            "[PQ_HOST] REJECT production trust commit requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        // WHY the transfer lock is scoped to the take: the install below
+        // takes the VFS lock for the carrier write, and a provisioning act
+        // should hold no lock it does not need across it.
+        let state = {
+            let mut transfer = PQ_TRUST_TRANSFER.lock();
+            transfer.take()
+        };
+        let Some(state) = state else {
+            crate::kprintln!("[PQ_HOST] REJECT no transfer");
+            return;
+        };
+        if state.received.iter().any(|v| !*v) {
+            crate::kprintln!("[PQ_HOST] REJECT incomplete transfer");
+            return;
+        }
+        let key_id = interos_kernel_core::boot_trust::pq_key_id(&state.bytes);
+        let algorithm = state.algorithm;
+        let result = interos_kernel_core::boot_trust::update_trust()
+            .lock()
+            .trust_pq_key_with(
+                state.update_domain,
+                algorithm,
+                &state.bytes,
+                &state.publisher,
+                |image| persist_provision_image(interos_kernel_core::boot_trust::PQ_ROOTS_PATH, image),
+            );
+        match result {
+            Ok(()) => {
+                let mut hex = [0u8; 64];
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                for (i, byte) in key_id.iter().enumerate() {
+                    hex[i * 2] = HEX[(byte >> 4) as usize];
+                    hex[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+                }
+                crate::kprintln!(
+                    "[PQ_HOST] TRUSTED algorithm={} publisher={} key_id={}",
+                    algorithm.name(),
+                    state.publisher,
+                    core::str::from_utf8(&hex).unwrap_or("invalid")
+                );
+                // WHY the floor line carries no registry half: the x86 verb
+                // also ratchets the package registry's minimum protection;
+                // this architecture has no such registry floor, and saying
+                // only what is true here is the honest report.
+                let admission = interos_kernel_core::boot_trust::update_trust()
+                    .lock()
+                    .pq_admission_floor
+                    .token();
+                crate::kprintln!("[PQ_HOST] POLICY_FLOOR admission={}", admission);
+            }
+            Err(err) => crate::kprintln!("[PQ_HOST] TRUST_FAILED {}", err),
+        }
+    }
+}
+
+/// Begins a boot-integrity metadata upload (the x86 BOOT_META_BEGIN shape,
+/// minus the boot-policy slot: this architecture has no boot-policy request
+/// file, and a slot that named one would promise a fact the boot never
+/// reads).
+#[cfg_attr(not(feature = "debug-control-plane"), allow(unused_mut))]
+fn handle_boot_meta_begin<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        let _ = parts;
+        crate::kprintln!(
+            "[BOOT_META] REJECT production boot metadata upload requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        use interos_kernel_core::boot_trust::{
+            BOOT_METADATA_ENVELOPE_WINDOW, BOOT_METADATA_RECORD_WINDOW,
+        };
+        let Some(slot) = parts.next() else {
+            crate::kprintln!("[BOOT_META] REJECT slot missing");
+            return;
+        };
+        let Some(len) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {
+            crate::kprintln!("[BOOT_META] REJECT length missing");
+            return;
+        };
+        let (slot, max) = if slot.eq_ignore_ascii_case("record") {
+            (BootMetaSlot::Record, BOOT_METADATA_RECORD_WINDOW)
+        } else if slot.eq_ignore_ascii_case("envelope") {
+            (BootMetaSlot::Envelope, BOOT_METADATA_ENVELOPE_WINDOW)
+        } else {
+            crate::kprintln!("[BOOT_META] REJECT slot");
+            return;
+        };
+        // WHY the bound is the boot's read window: a file larger than the
+        // window is refused by the boot's read path, so accepting the upload
+        // would promise a fact the next boot cannot read.
+        if len == 0 || len > max {
+            crate::kprintln!("[BOOT_META] REJECT length dimensions");
+            return;
+        }
+        *BOOT_META_TRANSFER.lock() = Some(BootMetaTransfer {
+            slot,
+            bytes: alloc::vec![0u8; len],
+            received: alloc::vec![false; len],
+        });
+        crate::kprintln!(
+            "[BOOT_META] READY slot={} bytes={} path={}",
+            slot.name(),
+            len,
+            slot.path()
+        );
+    }
+}
+
+/// One chunk of a boot-integrity metadata upload (48 hex characters, the
+/// sibling verbs' bound).
+#[cfg_attr(not(feature = "debug-control-plane"), allow(unused_mut))]
+fn handle_boot_meta_chunk<'a>(mut parts: impl Iterator<Item = &'a str>) {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        let _ = parts;
+        crate::kprintln!(
+            "[BOOT_META] REJECT production chunk upload requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        let Some(offset) = parts.next().and_then(|v| v.parse::<usize>().ok()) else {
+            crate::kprintln!("[BOOT_META] REJECT chunk offset");
+            return;
+        };
+        let Some(hex) = parts.next() else {
+            crate::kprintln!("[BOOT_META] REJECT chunk");
+            return;
+        };
+        if hex.is_empty() || hex.len() > 48 || hex.len() % 2 != 0 {
+            crate::kprintln!("[BOOT_META] REJECT chunk");
+            return;
+        }
+        let mut transfer = BOOT_META_TRANSFER.lock();
+        let Some(ref mut state) = *transfer else {
+            crate::kprintln!("[BOOT_META] REJECT no transfer");
+            return;
+        };
+        let chunk_len = hex.len() / 2;
+        if offset.checked_add(chunk_len).map(|end| end <= state.bytes.len()) != Some(true) {
+            crate::kprintln!("[BOOT_META] REJECT chunk bounds");
+            return;
+        }
+        let raw = hex.as_bytes();
+        for i in 0..chunk_len {
+            let Some(hi) = hex_nibble(raw[i * 2]) else {
+                crate::kprintln!("[BOOT_META] REJECT hex");
+                return;
+            };
+            let Some(lo) = hex_nibble(raw[i * 2 + 1]) else {
+                crate::kprintln!("[BOOT_META] REJECT hex");
+                return;
+            };
+            state.bytes[offset + i] = (hi << 4) | lo;
+            state.received[offset + i] = true;
+        }
+        crate::kprintln!("[BOOT_META] CHUNK offset={} len={}", offset, chunk_len);
+    }
+}
+
+/// Writes the completed boot-integrity metadata transfer to its carrier path
+/// and reports the digest the device stored, so the journey can prove the
+/// write was faithful end to end.
+fn handle_boot_meta_commit() {
+    #[cfg(not(feature = "debug-control-plane"))]
+    {
+        crate::kprintln!(
+            "[BOOT_META] REJECT production boot metadata commit requires the debug-control-plane feature"
+        );
+    }
+    #[cfg(feature = "debug-control-plane")]
+    {
+        let state = {
+            let mut transfer = BOOT_META_TRANSFER.lock();
+            transfer.take()
+        };
+        let Some(state) = state else {
+            crate::kprintln!("[BOOT_META] REJECT no transfer");
+            return;
+        };
+        if state.received.iter().any(|v| !*v) {
+            crate::kprintln!("[BOOT_META] REJECT incomplete transfer");
+            return;
+        }
+        let path = state.slot.path();
+        let digest = interos_kernel_core::crypto::Sha256::digest(&state.bytes);
+        match persist_provision_image(path, &state.bytes) {
+            Ok(()) => crate::kprintln!(
+                "[BOOT_META] WRITTEN path={} bytes={} sha256={}",
+                path,
+                state.bytes.len(),
+                interos_kernel_core::boot_trust::digest_hex(&digest)
+            ),
+            Err(()) => crate::kprintln!("[BOOT_META] WRITE_FAILED path={} error=vfs_write_refused", path),
         }
     }
 }

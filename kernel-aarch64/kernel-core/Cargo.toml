@@ -20,3 +20,16 @@ path = "src/lib.rs"
 
 [dependencies]
 spin = "0.9.8"
+# WHY these two joined the core: the boot-image trust resolution
+# (`boot_trust`) verifies the device's hybrid Ed25519 + ML-DSA-65 signature
+# envelopes against the owner-installed update trust roots. Both crates are
+# already in every consuming kernel's dependency graph (the AArch64 and
+# RISC-V kernels link ed25519-dalek directly for their RAPP verifiers, and
+# the x86 kernel links interos-pqc for the same envelope format), so this
+# adds no new crate family to any image -- it moves one verification seam
+# into the core so all three architectures verify boot metadata with one
+# set of rules. interos-pqc carries the `alloc` feature because the
+# envelope parser allocates; the constrained kernels all supply a global
+# allocator.
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc"] }
+interos-pqc = { path = "../../crates/interos-pqc", features = ["alloc"] }

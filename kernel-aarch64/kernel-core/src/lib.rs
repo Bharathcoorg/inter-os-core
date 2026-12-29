@@ -44,6 +44,7 @@ extern crate std;
 
 extern crate alloc;
 
+pub mod boot_trust;
 pub mod console;
 pub mod crypto;
 pub mod package;

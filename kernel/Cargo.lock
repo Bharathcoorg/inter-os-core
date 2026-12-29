@@ -182,6 +182,8 @@ version = "0.1.0"
 name = "interos-kernel-core"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
+ "interos-pqc",
  "spin",
 ]
 

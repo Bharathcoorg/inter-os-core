@@ -147,11 +147,17 @@ version = "0.1.0"
 name = "interos-kernel-core"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
+ "interos-pqc",
  "spin",
 ]
 
 [[package]]
 name = "interos-ota"
+version = "0.1.0"
+
+[[package]]
+name = "interos-pqc"
 version = "0.1.0"
 
 [[package]]

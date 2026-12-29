@@ -559,6 +559,34 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         );
     }
 
+    // 8a5'. Boot-integrity gate (F4/F6 parity with the x86 signed boot
+    // metadata integration). The carrier is this boot's VFS snapshot (journal
+    // kind 4): the BOOT_META / OTA_TRUST / PQ_TRUST provisioning records
+    // persist under /data/provision/ and are restored above before the gate
+    // runs. The gate seeds the update trust store from the carrier, verifies
+    // the record + envelope pair against those roots (Ed25519 + ML-DSA-65,
+    // boot-image class), checks the anchored cross-boot generation floor
+    // (journal kind 12), binds the record's inventory digest to this kernel's
+    // own armed read-only system inventory, and ratchets the floor only after
+    // a successful bind. WHY here: the carrier reads need the restored
+    // snapshot nodes, and the inventory bind needs the same system tree the
+    // protected-read arm above just measured. A refused gate halts here —
+    // before any lifecycle surface or PID 1 — through the kernel panic
+    // banner; an absent pair stands down to the kernel's own
+    // self-provisioning exactly as every earlier boot did.
+    {
+        let inventory = crate::vfs::GLOBAL_VFS.lock().protected_inventory();
+        let inventory_refs: alloc::vec::Vec<(&str, [u8; interos_kernel_core::crypto::SHA256_DIGEST_LENGTH])> =
+            inventory.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        let action = interos_kernel_core::boot_trust::run_boot_integrity_gate(
+            &|path: &str| crate::vfs::GLOBAL_VFS.lock().get_file_content(path),
+            &inventory_refs,
+        );
+        if let interos_kernel_core::boot_trust::BootGateAction::RefuseBoot(reason) = action {
+            panic!("boot refused: {}", reason);
+        }
+    }
+
     // Storage Persistence Verification across reboots
     if interos_kernel_core::storage::persistent::is_block_device_bound() {
         let test_path = "/data/storage_persistence_marker.bin";
