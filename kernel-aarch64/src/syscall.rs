@@ -897,8 +897,34 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                 (a0, (a1 as usize).min(512))
             };
 
+            // WHY the argument check runs before the capability gate: the
+            // range validation below is a pure page-table check — it reads no
+            // user byte — and a kernel-context caller (no current task) must
+            // keep answering -EFAULT exactly as it did before the gate
+            // existed (the RISC-V twin's boot probe pins that contract; this
+            // arm matches it for cross-arch parity). The gate still stands in
+            // front of the COPY: no user byte is read for a caller without
+            // the capability (the deny-before-copy discipline the IPC arms
+            // follow).
             if validate_user_range(addr, len, false).is_err() {
                 return -14; // -EFAULT
+            }
+
+            // Zero ambient authority: an EL0 task may write the kernel log
+            // only while it holds an explicit `SerialOutput` capability with
+            // `Rights::WRITE` — the x86 `sys_log` gate (kernel/src/syscall/
+            // mod.rs), authorised by TYPE and never by the slot the caller
+            // names. Registry-launched packages derive this grant from their
+            // verified manifest (package::launch's allowlist, RAPP id 1); a
+            // task that declared no id 1 is refused -EACCES. Kernel-internal
+            // kprintln paths are unaffected — this gate guards the EL0
+            // syscall only.
+            let caps = match get_caller_identity_and_caps() {
+                Ok((_, caps)) => caps,
+                Err(err) => return err,
+            };
+            if !caps.authorize_capability(CapabilityType::SerialOutput, Rights::WRITE) {
+                return -13; // -EACCES: no serial.output write authority
             }
 
             let mut kbuf = [0u8; 512];

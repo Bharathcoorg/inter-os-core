@@ -51,17 +51,44 @@
 //! ids at 32 bytes, and interning is only reached after a registry match, so
 //! the pool bound is the only growth vector and it is closed.
 //!
-//! ## Capability posture: the launched task starts with an empty table
+//! ## Capability posture: derived from the launch-time verified manifest
 //!
 //! x86 derives the child's capabilities from the verified manifest
-//! (`capabilities_from_rapp_with_trust`). This architecture has no RAPP-id ->
-//! `CapabilityType` mapping yet, and a partial or guessed mapping would be
-//! silent semantic drift (the two capability spaces are not the same type
-//! space). A launched task therefore runs with an **empty capability table**:
-//! every gated syscall fails closed, and only ungated ones (task id, exit)
-//! work. Granting manifest-derived capabilities is a named, deferred follow-up
-//! — never an implicit grant. Capability 41 is minted to no application by
-//! this path; the launch surface's caller gate (the `SYS_APP_LAUNCH` arm's
+//! (`capabilities_from_rapp_with_trust`). This architecture does the same,
+//! through [`capabilities_from_verified_manifest`]: the manifest parsed and
+//! re-verified at steps 4-6 above (container digest, Ed25519 signature,
+//! registry binding) is the ONLY input — untrusted bytes are never re-parsed
+//! separately, and no trust-store state beyond what launch already re-checks
+//! is consulted. The derivation is an explicit allowlist
+//! ([`manifest_cap_mapping`]): an id is granted only when this architecture's
+//! `CapabilityType` enum carries the x86 type of the SAME NAME at that raw
+//! id, at exactly the rights the x86 derivation assigns (untargeted, like
+//! every built-in ladder grant). Everything else a manifest declares is
+//! DROPPED fail-closed and logged, never guessed:
+//!
+//! * consent-gated ids 4/7/8 (camera/microphone/location): x86 refuses them
+//!   without system platform trust, and this kernel has no consent space to
+//!   convert them through — fail-closed exclusion;
+//! * platform-publisher-gated ids 11/12/13/14/18/22/27/41
+//!   ([`rapp::requires_platform_publisher`]): the launch path has no
+//!   platform-trust distinction to consult (the manifest carries a raw key,
+//!   not a publisher identity), so granting them would widen authority beyond
+//!   what launch verifies — fail-closed exclusion;
+//! * IPC ids 5/6: the arch enforcement rights differ from the x86 derivation
+//!   rights (this kernel's `SYS_IPC_SEND` gate authorises `IpcSend`/`INVOKE`,
+//!   x86 grants `WRITE` scoped to the parent), so one manifest id would mean
+//!   different authority on each arch — excluded, not guessed;
+//! * ids with no arch equivalent at all: 15/16 (shared memory), 19..=23
+//!   (service-object control), 24/30/32/42 (types this enum does not carry —
+//!   the AArch64 table maps the ones its enum does), 25/26/28 (differently-
+//!   named types), 40.
+//!
+//! The `SYS_LOG` syscall (3) is gated on the derived `SerialOutput`/`WRITE`
+//! (x86 `sys_log` parity — `syscall.rs`): a package that declares id 1 logs,
+//! a package that declares nothing is refused -EACCES before a single user
+//! byte is read. The boot self-test's denial case proves the refusal on a
+//! real launched task. Capability 41 is minted to no application by this
+//! path; the launch surface's caller gate (the `SYS_APP_LAUNCH` arm's
 //! `SystemResource` WRITE/ADMIN check — this architecture's adaptation of the
 //! x86 launcher/service-manager requirement) stands in front of it.
 //!
@@ -173,6 +200,108 @@ fn intern_package_name(package_id: &str) -> Result<&'static str, PackageError> {
     let leaked: &'static str = Box::leak(String::from(package_id).into_boxed_str());
     pool.push(leaked);
     Ok(leaked)
+}
+
+/// The explicit RAPP-manifest-id -> RISC-V capability allowlist.
+///
+/// WHY an allowlist and WHY exactly these ids: a manifest id is granted only
+/// when this architecture's [`CapabilityType`] enum carries the x86 type of
+/// the SAME NAME at that raw id, and the rights mirror the x86 derivation
+/// (`kernel/src/task/user.rs`, `capabilities_from_rapp_with_trust`) exactly —
+/// never wider, never narrower. Every other declarable id
+/// (`1..=32` plus `{40, 41, 42}`, the parser's ladder) is dropped
+/// fail-closed by [`capabilities_from_verified_manifest`]; the module
+/// documentation lists the exclusion classes and their reasons. The rights
+/// bit values are identical across the two capability spaces (READ = 1<<0,
+/// WRITE = 1<<1, INVOKE = 1<<5), so the mirror is exact.
+///
+/// | id | x86 type (rights)                | x86 derivation line |
+/// |----|----------------------------------|---------------------|
+/// |  1 | SerialOutput (WRITE)             | kernel/src/task/user.rs:835 |
+/// |  2 | FrameBufferDirect (WRITE)        | kernel/src/task/user.rs:836 |
+/// |  3 | TimerTickRead (READ)             | kernel/src/task/user.rs:837 |
+/// |  9 | FileSystemRead (READ)            | kernel/src/task/user.rs:856 |
+/// | 10 | FileSystemWrite (WRITE)          | kernel/src/task/user.rs:857 |
+/// | 17 | EventPoll (READ \| INVOKE)       | kernel/src/task/user.rs:868 |
+/// | 29 | MemoryHeap (READ \| WRITE)       | kernel/src/task/user.rs:887 |
+/// | 31 | InferenceService (READ \| INVOKE)| kernel/src/task/user.rs:909 |
+///
+/// WHY the table is shorter than the AArch64 twin's: ids 24
+/// (RealtimeClockRead), 30 (ProcessThreads), 32 (SearchService) and 42
+/// (SurfaceCreate) name types this enum does not carry, so there is nothing
+/// to grant them into — they are dropped fail-closed here exactly as the
+/// unmapped ids everywhere else are. Adding a type to make one of them
+/// mappable is a cross-arch enum decision, never a launch-path invention.
+fn manifest_cap_mapping(id: u16) -> Option<(CapabilityType, Rights)> {
+    match id {
+        1 => Some((CapabilityType::SerialOutput, Rights::WRITE)),
+        2 => Some((CapabilityType::FrameBufferDirect, Rights::WRITE)),
+        3 => Some((CapabilityType::TimerTickRead, Rights::READ)),
+        9 => Some((CapabilityType::FileSystemRead, Rights::READ)),
+        10 => Some((CapabilityType::FileSystemWrite, Rights::WRITE)),
+        17 => Some((CapabilityType::EventPoll, Rights::READ | Rights::INVOKE)),
+        29 => Some((CapabilityType::MemoryHeap, Rights::READ | Rights::WRITE)),
+        31 => Some((CapabilityType::InferenceService, Rights::READ | Rights::INVOKE)),
+        _ => None,
+    }
+}
+
+/// Derives the launched task's capability table from the launch-time
+/// VERIFIED manifest — the same manifest steps 4-6 re-verified (container
+/// digest, Ed25519 signature) and bound to the registry record. The manifest
+/// is the only input: no bytes are re-parsed, and no trust-store state beyond
+/// what launch already re-checks is consulted.
+///
+/// Fail-closed rules:
+/// * only [`manifest_cap_mapping`] ids are granted, at exactly the x86
+///   derivation rights, untargeted (the same shape every built-in ladder
+///   grant uses);
+/// * every other declared id is DROPPED and the distinct dropped ids are
+///   logged once, loudly — never guessed into a neighbouring type;
+/// * a declaration set too large for one table ([`MAX_CAPS`]) refuses the
+///   spawn ([`PackageError::TaskSpawnRefused`], the spawn-resource refusal —
+///   x86 answers its table-full case by refusing the spawn too), never a
+///   truncated grant set: a package either runs with its full derived
+///   authority or not at all.
+fn capabilities_from_verified_manifest(
+    manifest: &rapp::RappManifest,
+) -> Result<CapabilityTable, PackageError> {
+    let mut caps = CapabilityTable::new();
+    let mut dropped: Vec<u16> = Vec::new();
+    for &id in &manifest.capabilities {
+        match manifest_cap_mapping(id) {
+            Some((cap_type, rights)) => {
+                if caps.mint(cap_type, rights, None).is_err() {
+                    crate::println!(
+                        "[PACKAGE] launch refused: the manifest of '{}' declares more mappable capabilities than one table holds ({}); the spawn is refused fail-closed, never with a truncated grant set.",
+                        manifest.package_id,
+                        crate::capability::MAX_CAPS
+                    );
+                    return Err(PackageError::TaskSpawnRefused);
+                }
+            }
+            None => {
+                // WHY deduplicated and bounded: the parser admits up to 1024
+                // declarations but only 35 distinct declarable ids, so the
+                // distinct-drop set is small; the bound keeps the log line
+                // bounded even if the parser ladder ever widens.
+                if !dropped.contains(&id) && dropped.len() < 64 {
+                    dropped.push(id);
+                }
+            }
+        }
+    }
+    if !manifest.capabilities.is_empty() {
+        let granted = caps.entries.iter().flatten().count();
+        crate::println!(
+            "[PACKAGE] launch: '{}' derives {} of {} declared manifest capabilities through the allowlist (x86-parity rights); unmapped ids dropped fail-closed (never guessed): {:?}.",
+            manifest.package_id,
+            granted,
+            manifest.capabilities.len(),
+            dropped
+        );
+    }
+    Ok(caps)
 }
 
 /// Launches the package the durable registry holds for `pkg_id`.
@@ -340,10 +469,12 @@ pub fn launch_registered_package(pkg_id: &str, parent_id: u32) -> Result<u32, Pa
     //     package id, from the bounded intern pool.
     let task_name = intern_package_name(pkg_id)?;
 
-    // 11. The capability posture: an EMPTY table. See the module documentation
-    //     — manifest-derived granting is a named follow-up, and the zero
-    //     ambient-authority default is the empty table, never an implicit set.
-    let caps = CapabilityTable::new();
+    // 11. The capability posture: derived from the VERIFIED manifest above
+    //     (steps 4-6 re-verified it and bound it to the registry record).
+    //     The allowlist mints only ids with a provable arch equivalent at
+    //     x86-parity rights; every other declared id is dropped fail-closed
+    //     and logged. See `manifest_cap_mapping` and the module documentation.
+    let caps = capabilities_from_verified_manifest(&manifest)?;
 
     // 12. Spawn. The child runs the payload's own instructions in the isolated
     //     Sv39 address space the loader built; the parent binding is what lets
@@ -451,6 +582,105 @@ static SELFTEST_PAYLOAD_ELF: [u8; 4096] = {
     b
 };
 
+/// Writes one little-endian 32-bit word into the payload image (const-context
+/// helper for the denial-probe template below; the pinned `SELFTEST_PAYLOAD_ELF`
+/// above keeps its original byte-at-a-time style untouched).
+const fn put32_le(b: &mut [u8; 4096], off: usize, v: u32) {
+    b[off] = v as u8;
+    b[off + 1] = (v >> 8) as u8;
+    b[off + 2] = (v >> 16) as u8;
+    b[off + 3] = (v >> 24) as u8;
+}
+
+/// The SYS_LOG denial-probe package id: distinct from [`SELFTEST_PKG`] so the
+/// two install/launch cycles cannot interfere through the registry or the
+/// anti-rollback floor.
+const DENY_PKG: &str = "org.interos.selftest.logdeny";
+
+/// The denial-probe payload: the SAME ELF geometry as [`SELFTEST_PAYLOAD_ELF`]
+/// (4 KiB ET_EXEC, EM_RISCV, single RX PT_LOAD at 0x40_0000, entry
+/// 0x40_0078), but its instructions OBSERVE the SYS_LOG gate instead of
+/// exiting unconditionally:
+///
+/// ```text
+/// 0x400078: li   a7, 3          ; SYS_LOG
+/// 0x40007C: li   a0, 0          ; cap slot — the gate authorises by type
+/// 0x400080: lui  a1, 0x400      ; message page 0x40_0000
+/// 0x400084: addi a1, a1, 200    ; message at 0x40_00C8
+/// 0x400088: li   a2, 6          ; length
+/// 0x40008C: ecall
+/// 0x400090: li   t0, -13
+/// 0x400094: bne  a0, t0, +16    ; -> the refusal exit (code 99)
+/// 0x400098: li   a0, 0          ; denial confirmed: exit code 0
+/// 0x40009C: li   a7, 2          ; SYS_EXIT
+/// 0x4000A0: ecall
+/// 0x4000A4: li   a0, 99         ; the log was ADMITTED: gate regression
+/// 0x4000A8: li   a7, 2
+/// 0x4000AC: ecall
+/// 0x4000B0: j    .
+/// ```
+///
+/// The message "LOGDEN" sits at offset 200 (vaddr 0x40_00C8) inside the same
+/// RX segment. WHY this is an honest observable: the package declares NO
+/// capabilities, so its derived table is empty and the gate must refuse
+/// -EACCES BEFORE a single user byte is validated or read; only the payload's
+/// own branch can turn that -13 into exit code 0. A gate regression (log
+/// admitted) returns 0, prints "LOGDEN" on the serial line, and the payload
+/// exits 99 — both outcomes are visible in the boot log, and neither can be
+/// produced by anything but the payload's own instructions.
+static DENY_PAYLOAD_ELF: [u8; 4096] = {
+    let mut b = [0u8; 4096];
+    b[0] = 0x7f;
+    b[1] = 0x45;
+    b[2] = 0x4c;
+    b[3] = 0x46;
+    b[4] = 0x02;
+    b[5] = 0x01;
+    b[6] = 0x01;
+    b[16] = 0x02; // ET_EXEC
+    b[18] = 0xf3; // EM_RISCV
+    b[20] = 0x01;
+    b[24] = 0x78; // e_entry = 0x40_0078
+    b[26] = 0x40;
+    b[32] = 0x40; // e_phoff = 64
+    b[52] = 0x40; // e_ehsize = 64
+    b[54] = 0x38; // e_phentsize = 56
+    b[56] = 0x01; // e_phnum = 1
+    b[58] = 0x40;
+    b[64] = 0x01; // PT_LOAD
+    b[68] = 0x05; // PF_R | PF_X
+    b[82] = 0x40; // p_vaddr = 0x40_0000
+    b[90] = 0x40;
+    b[97] = 0x10; // p_filesz = 0x1000
+    b[105] = 0x10; // p_memsz = 0x1000
+    b[113] = 0x10; // p_align = 0x1000
+    // Code at file offset 120 (0x78) == vaddr 0x40_0078.
+    put32_le(&mut b, 120, 0x0030_0893); // li   a7, 3        (SYS_LOG)
+    put32_le(&mut b, 124, 0x0000_0513); // li   a0, 0        (cap slot; gate is by type)
+    put32_le(&mut b, 128, 0x0040_05B7); // lui  a1, 0x400    (0x40_0000)
+    put32_le(&mut b, 132, 0x0C85_8593); // addi a1, a1, 200  (0x40_00C8)
+    put32_le(&mut b, 136, 0x0060_0613); // li   a2, 6        (message length)
+    put32_le(&mut b, 140, 0x0000_0073); // ecall
+    put32_le(&mut b, 144, 0xFF30_0293); // li   t0, -13
+    put32_le(&mut b, 148, 0x0055_1863); // bne  a0, t0, +16  -> 0x40_00A4 (refusal exit)
+    put32_le(&mut b, 152, 0x0000_0513); // li   a0, 0        (denial confirmed)
+    put32_le(&mut b, 156, 0x0020_0893); // li   a7, 2        (SYS_EXIT)
+    put32_le(&mut b, 160, 0x0000_0073); // ecall
+    put32_le(&mut b, 164, 0x0630_0513); // li   a0, 99       (log admitted: regression)
+    put32_le(&mut b, 168, 0x0020_0893); // li   a7, 2
+    put32_le(&mut b, 172, 0x0000_0073); // ecall
+    put32_le(&mut b, 176, 0x0000_006F); // j    .
+    // Message at offset 200 (vaddr 0x40_00C8), 6 bytes — printed ONLY on a
+    // gate regression (the denial path reads no user byte).
+    b[200] = b'L';
+    b[201] = b'O';
+    b[202] = b'G';
+    b[203] = b'D';
+    b[204] = b'E';
+    b[205] = b'N';
+    b
+};
+
 /// Boot self-test signal lines for the package launch integration (Step 5).
 ///
 /// WHAT THIS PROVES, in the launch chain's order:
@@ -480,6 +710,10 @@ static SELFTEST_PAYLOAD_ELF: [u8; 4096] = {
 ///   the EBUSY refusal was stateful, not permanent;
 /// * relaunch of the uninstalled id is refused (no Active record) — uninstall
 ///   removed the launch authority;
+/// * the SYS_LOG gate denies a launched task whose manifest declares NO
+///   capabilities: the denial-probe payload's own branch observes the -13
+///   (-EACCES) refusal and exits 0 (the x86-parity `sys_log` gate, proven on
+///   a real launched task, deny-before-copy);
 /// * the device is left exactly as this boot found it: the pre-self-test
 ///   registry image is re-committed and the in-memory registry re-restored
 ///   from it, the pre-self-test trust/CRL images are re-committed and the
@@ -819,6 +1053,141 @@ pub fn boot_selftest() {
             "[WARN] package launch: the post-uninstall relaunch refusal regressed ({:?}).",
             other.err()
         ),
+    }
+
+    // Case 8: the SYS_LOG gate denial probe. A package whose manifest declares
+    // NO capabilities derives an EMPTY table; its payload attempts SYS_LOG and
+    // encodes the result in its exit code: exit 0 means the payload's OWN
+    // branch observed the -13 (-EACCES) refusal — the x86-parity gate works,
+    // deny-before-copy (no user byte was read); exit 99 means the log was
+    // ADMITTED (gate regression — the payload's "LOGDEN" message would also
+    // appear on the serial line). The admitted-with-cap half of the gate is
+    // proven journey-side: the fault-contention journey launches caps=(1,)
+    // payloads whose SYS_LOG canaries must return 0.
+    let deny_candidate_path = alloc::format!("{}/{}.rapp", CANDIDATE_DIR, DENY_PKG);
+    let caps_none: [u16; 0] = [];
+    let deny_pkg = rapp::build_signed_test_package_v2(
+        DENY_PKG,
+        RappArch::Riscv64,
+        &caps_none,
+        &DENY_PAYLOAD_ELF,
+        SELFTEST_SEED,
+    );
+    if crate::vfs::GLOBAL_VFS
+        .lock()
+        .create_file(&deny_candidate_path, &deny_pkg, false)
+        .is_err()
+    {
+        crate::println!(
+            "[WARN] package launch: could not stage the SYS_LOG denial candidate in the VFS; the denial probe did not run."
+        );
+    } else if lifecycle::install_package_candidate(&manager, DENY_PKG, true).is_err() {
+        crate::println!(
+            "[WARN] package launch: the install path regressed — a correctly signed, trusted, matching-arch v2 package declaring zero capabilities was refused; the denial probe did not run."
+        );
+        cleanup_candidate(&deny_candidate_path);
+    } else {
+        match launch_registered_package(DENY_PKG, 1) {
+            Ok(deny_tid) => {
+                // Drive the task through U-mode exactly as Case 5 drives its
+                // task (the established synchronous lifecycle discipline),
+                // then reap it.
+                let deny_child = {
+                    let mut sched = SCHEDULER.lock();
+                    match sched.tasks.iter().position(|t| t.id == deny_tid) {
+                        Some(pos) => {
+                            let satp = sched.tasks[pos].page_table.unwrap_or(0);
+                            let entry = sched.tasks[pos].user_entry;
+                            let stack_top = sched.tasks[pos].user_stack_top;
+                            sched.tasks[pos].state = TaskState::Running;
+                            sched.current_task_idx = pos;
+                            (satp, entry, stack_top)
+                        }
+                        None => {
+                            crate::println!(
+                                "[WARN] package launch: the denial-probe Task {} vanished before execution.",
+                                deny_tid
+                            );
+                            (0, 0, 0)
+                        }
+                    }
+                };
+                let (deny_satp, deny_entry, deny_stack) = deny_child;
+                if deny_satp != 0 {
+                    let kernel_satp = unsafe {
+                        let val: usize;
+                        core::arch::asm!("csrr {0}, satp", out(reg) val);
+                        val
+                    };
+                    unsafe {
+                        crate::trap::IN_LIFECYCLE_TEST = true;
+                        crate::mmu::switch_satp(deny_satp);
+                        crate::trap::enter_user_mode_with_return(deny_entry, deny_stack, crate::trap::kernel_stack_top());
+                        crate::mmu::switch_satp(kernel_satp);
+                    }
+                    {
+                        let mut sched = SCHEDULER.lock();
+                        sched.current_task_idx = sched.tasks.len();
+                    }
+                    unsafe {
+                        crate::trap::IN_LIFECYCLE_TEST = false;
+                    }
+
+                    let reaped = crate::task::reap_task_locksafe(1, false, deny_tid);
+                    match reaped {
+                        Ok(code) if code == 0 => crate::println!(
+                            "[OK] package launch: the SYS_LOG gate denied a launched task whose manifest declared no capabilities — the payload's own branch observed the -13 (-EACCES) refusal and exited 0; the denial ran before any user byte was read."
+                        ),
+                        Ok(code) if code == 99 => crate::println!(
+                            "[WARN] package launch: the SYS_LOG gate regressed — a launched task with NO declared capabilities was allowed to log (the payload exited 99; its 'LOGDEN' message is on the serial line)."
+                        ),
+                        Ok(code) => crate::println!(
+                            "[WARN] package launch: the SYS_LOG denial probe ended with an unexpected exit code ({}).",
+                            code
+                        ),
+                        Err(err) => crate::println!(
+                            "[WARN] package launch: reaping the denial-probe task failed ({}).",
+                            err
+                        ),
+                    }
+
+                    // Zero-residue proof for the denial cycle as well: the
+                    // reaped task's frames and TCB are gone.
+                    let frames_now = crate::mmu::active_allocated_frames();
+                    let tasks_now = SCHEDULER.lock().tasks.len();
+                    if frames_now == baseline_frames && tasks_now == baseline_tasks {
+                        crate::println!(
+                            "[OK] package launch: zero frame/task residue after the SYS_LOG denial cycle (frames and task count back to baseline)."
+                        );
+                    } else {
+                        crate::println!(
+                            "[WARN] package launch: residue after the SYS_LOG denial cycle (frames {} vs baseline {}, tasks {} vs baseline {}).",
+                            frames_now,
+                            baseline_frames,
+                            tasks_now,
+                            baseline_tasks
+                        );
+                    }
+                }
+
+                // Leave the device as found: remove the denial record and
+                // payload (the task has exited).
+                match uninstall_package(&manager, DENY_PKG, true) {
+                    Ok(()) => crate::println!(
+                        "[OK] package launch: the SYS_LOG denial package was uninstalled after the probe — no record or payload residue."
+                    ),
+                    Err(err) => crate::println!(
+                        "[WARN] package launch: the SYS_LOG denial package uninstall regressed ({}).",
+                        err.reason_token()
+                    ),
+                }
+            }
+            Err(err) => crate::println!(
+                "[WARN] package launch: the launch path regressed — a zero-capability Active record with a real ELF payload was refused ({}); the denial probe did not run.",
+                err.reason_token()
+            ),
+        }
+        cleanup_candidate(&deny_candidate_path);
     }
 
     // Leave the device exactly as this boot found it.

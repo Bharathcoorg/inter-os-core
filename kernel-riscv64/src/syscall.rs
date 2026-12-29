@@ -445,7 +445,7 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
             0
         }
 
-        // 3: Log (cap_slot, msg_ptr, msg_len)
+        // 3: Log (cap_slot, msg_ptr, msg_len) — gated on SerialOutput/WRITE
         SYS_LOG => {
             let (msg_ptr, msg_len) = if a0 < 0x1000 && a2 > 0 {
                 (a1, a2)
@@ -453,20 +453,47 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                 (a0, a1)
             };
 
+            // WHY the argument checks run before the capability gate: the
+            // range/length validation below is a pure page-table and bounds
+            // check — it reads no user byte — and the boot kernel-context
+            // probe (main.rs's "Kernel DRAM pointer MUST return -EFAULT")
+            // must keep answering -EFAULT exactly as it did before the gate
+            // existed. The gate still stands in front of every COPY: no user
+            // byte is read for a caller without the capability (the
+            // deny-before-copy discipline the IPC arms follow).
             if validate_user_range(msg_ptr, msg_len, false).is_err() {
                 -14 // -EFAULT
             } else if msg_len > 1024 {
                 -22 // -EINVAL
             } else {
-                let mut kbuf = [0u8; 1024];
-                if copy_from_user(&mut kbuf, msg_ptr, msg_len).is_err() {
-                    -14
-                } else if let Ok(s) = core::str::from_utf8(&kbuf[..msg_len]) {
-                    let trimmed = s.trim_end_matches('\n');
-                    println!("{}", trimmed);
-                    0
-                } else {
-                    -22 // -EINVAL (Invalid UTF-8)
+                // Zero ambient authority: a U-mode task may write the kernel
+                // log only while it holds an explicit `SerialOutput`
+                // capability with `Rights::WRITE` — the x86 `sys_log` gate
+                // (kernel/src/syscall/mod.rs), authorised by TYPE and never
+                // by the slot the caller names. Registry-launched packages
+                // derive this grant from their verified manifest
+                // (package::launch's allowlist, RAPP id 1); a task that
+                // declared no id 1 is refused -EACCES. Kernel-internal
+                // println paths are unaffected — this gate guards the U-mode
+                // syscall only.
+                match get_caller_identity_and_caps() {
+                    Err(err) => err,
+                    Ok((_, caps)) => {
+                        if !caps.authorize_capability(CapabilityType::SerialOutput, Rights::WRITE) {
+                            -13 // -EACCES: no serial.output write authority
+                        } else {
+                            let mut kbuf = [0u8; 1024];
+                            if copy_from_user(&mut kbuf, msg_ptr, msg_len).is_err() {
+                                -14
+                            } else if let Ok(s) = core::str::from_utf8(&kbuf[..msg_len]) {
+                                let trimmed = s.trim_end_matches('\n');
+                                println!("{}", trimmed);
+                                0
+                            } else {
+                                -22 // -EINVAL (Invalid UTF-8)
+                            }
+                        }
+                    }
                 }
             }
         }
