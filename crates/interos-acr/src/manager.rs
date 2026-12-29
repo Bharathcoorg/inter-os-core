@@ -1945,27 +1945,26 @@ impl AcrManager {
         if let (Some((vm_object_id, _)), Some(event_obj)) = (touch_target, event_obj) {
             let resolved = self.resolve_touch_event_override(pid, vm_object_id);
             match resolved {
-                Some((dex_bytes, class_name, method_name)) => {
+                Some((dex_arc, class_name, method_name)) => {
                     // WHY the override failure is recorded rather than
                     // returned: the one-shot callbacks below were already
                     // drained from the view and must still run exactly once.
                     // A refused override is reported after the callbacks, not
-                    // by suppressing them.
-                    match DexPackage::parse(dex_bytes.as_slice()) {
-                        Ok(dex) => match self.invoke_app_method_with_args(
-                            pid,
-                            &dex,
-                            &class_name,
-                            &method_name,
-                            &[vm_object_id, event_obj],
-                        ) {
-                            Ok(_) => {
-                                if let Some(app) = self.apps.get_mut(&pid) {
-                                    app.refresh_content_view();
-                                }
+                    // by suppressing them. The DEX arrives already parsed (an
+                    // `Arc` the VM shares), so no per-touch re-parse stands
+                    // between the event and the application's handler.
+                    match self.invoke_app_method_with_args(
+                        pid,
+                        &dex_arc,
+                        &class_name,
+                        &method_name,
+                        &[vm_object_id, event_obj],
+                    ) {
+                        Ok(_) => {
+                            if let Some(app) = self.apps.get_mut(&pid) {
+                                app.refresh_content_view();
                             }
-                            Err(_) => override_result = Err(AcrError::CallbackExecutionFailed),
-                        },
+                        }
                         Err(_) => override_result = Err(AcrError::CallbackExecutionFailed),
                     }
                 }
@@ -1983,13 +1982,37 @@ impl AcrManager {
         // not fabricated labels, through the VM with ComponentHost active.
         let mut any_executed = false;
         for callback_handle in cb_handles.into_iter().flatten() {
-            let (dex_raw, class_name, method_name) = {
+            let (dex_arc, class_name, method_name) = {
                 let Some(app) = self.apps.get(&pid) else {
                     return Err(AcrError::AppNotFound);
                 };
                 let dex_tag = (callback_handle >> 16) as usize;
                 let method_index = callback_handle & 0xFFFF;
-                let found = if dex_tag > 0 {
+                // WHY the VM's attached DEX is searched first: it carries the
+                // same container order as the dex tags (0 = primary,
+                // n = secondary[n-1]), so the callback runs from the
+                // bytecode the application launched with -- an `Arc` clone
+                // replaces copying and re-parsing the whole DEX per callback.
+                // The instance tables remain the fallback.
+                let vm_arcs = app.vm.dex_arcs();
+                let arc_found = (if dex_tag > 0 {
+                    vm_arcs.get(dex_tag)
+                } else {
+                    vm_arcs.first()
+                })
+                .and_then(|arc| {
+                    arc.methods
+                        .iter()
+                        .find(|m| m.method_index as u32 == method_index)
+                        .map(|m| {
+                            (
+                                Arc::clone(arc),
+                                m.class_name.clone(),
+                                m.method_name.clone(),
+                            )
+                        })
+                });
+                let table_found = if dex_tag > 0 {
                     app.secondary_dex.get(dex_tag - 1).and_then(|dex| {
                         dex.methods
                             .iter()
@@ -2007,13 +2030,19 @@ impl AcrManager {
                                 .map(|m| (dex.raw.clone(), m.class_name.clone(), m.method_name.clone()))
                         })
                 };
+                let found = arc_found.or_else(|| {
+                    table_found.and_then(|(raw, class, method)| {
+                        DexPackage::parse(&raw)
+                            .map(|dex| (Arc::new(dex), class, method))
+                            .ok()
+                    })
+                });
                 let Some(found) = found else {
                     return Err(AcrError::CallbackExecutionFailed);
                 };
                 found
             };
-            let dex = DexPackage::parse(&dex_raw).map_err(|_| AcrError::CallbackExecutionFailed)?;
-            self.invoke_app_method(pid, &dex, &class_name, &method_name)
+            self.invoke_app_method(pid, &dex_arc, &class_name, &method_name)
                 .map_err(|_| AcrError::CallbackExecutionFailed)?;
             any_executed = true;
         }
@@ -2135,32 +2164,59 @@ impl AcrManager {
         &self,
         pid: u32,
         vm_object_id: u32,
-    ) -> Option<(Vec<u8>, String, String)> {
+    ) -> Option<(Arc<DexPackage>, String, String)> {
         let app = self.apps.get(&pid)?;
         let obj = app.vm.get_object(vm_object_id).ok()?;
         if !matches!(obj.payload, crate::runtime::ObjectPayload::View { .. }) {
             return None;
         }
+        // WHY the VM's attached DEX is searched first: the guest child path
+        // parses the APK exactly once and the VM owns that parse, so the
+        // override resolves from the same validated bytecode the lifecycle
+        // ran -- an `Arc` clone replaces a multi-megabyte raw copy plus a
+        // re-parse on every touch. The instance-owned tables remain the
+        // fallback for instances built without a VM-attached DEX.
+        let vm_arcs = app.vm.dex_arcs();
+        let table_dexes: Vec<&DexPackage> =
+            app.parsed_dex.iter().chain(app.secondary_dex.iter()).collect();
         let mut current = obj.class_descriptor.clone();
         let mut visited: alloc::vec::Vec<String> = alloc::vec::Vec::new();
         for _ in 0..16 {
             if visited.iter().any(|c| *c == current) {
                 return None;
             }
-            for dex in app.parsed_dex.iter().chain(app.secondary_dex.iter()) {
-                if dex.methods.iter().any(|m| {
+            for arc in vm_arcs.iter() {
+                if arc.methods.iter().any(|m| {
                     m.class_name == current
                         && m.method_name == "onTouchEvent"
                         && Self::is_touch_event_override(m)
                 }) {
-                    return Some((dex.raw.clone(), current.clone(), String::from("onTouchEvent")));
+                    return Some((Arc::clone(arc), current.clone(), String::from("onTouchEvent")));
+                }
+            }
+            if vm_arcs.is_empty() {
+                for dex in table_dexes.iter().copied() {
+                    if dex.methods.iter().any(|m| {
+                        m.class_name == current
+                            && m.method_name == "onTouchEvent"
+                            && Self::is_touch_event_override(m)
+                    }) {
+                        // The table copy is the same bytes that were parsed
+                        // once already, so this re-wrap cannot fail on data
+                        // that resolved a method a moment ago.
+                        let owned = DexPackage::parse(&dex.raw).ok()?;
+                        return Some((Arc::new(owned), current.clone(), String::from("onTouchEvent")));
+                    }
                 }
             }
             visited.push(current.clone());
-            let next_super = app
-                .parsed_dex
-                .iter()
-                .chain(app.secondary_dex.iter())
+            let scan: Vec<&DexPackage> = if vm_arcs.is_empty() {
+                table_dexes.clone()
+            } else {
+                vm_arcs.iter().map(|a| a.as_ref()).collect()
+            };
+            let next_super = scan
+                .into_iter()
                 .find_map(|d| d.superclass_of(&current).map(String::from));
             match next_super {
                 Some(sup) if !sup.is_empty() && sup != "Ljava/lang/Object;" => {
@@ -4658,9 +4714,8 @@ mod tests {
         // `onTouchEvent`. The lifecycle DEX carries no such method, so the
         // truthful answer for a class that never wrote an override is
         // `None` -- the native touch handling stands.
-        assert_eq!(
-            manager.resolve_touch_event_override(pid, obj_id),
-            None,
+        assert!(
+            manager.resolve_touch_event_override(pid, obj_id).is_none(),
             "a class with no onTouchEvent override resolves no override"
         );
         // And an object that is not a view resolves nothing either: the
@@ -4670,9 +4725,9 @@ mod tests {
             let id = app.vm.allocate_object("Ljava/lang/Object;").expect("object");
             id
         };
-        assert_eq!(manager.resolve_touch_event_override(pid, non_view), None);
+        assert!(manager.resolve_touch_event_override(pid, non_view).is_none());
         // An id the heap does not hold resolves nothing.
-        assert_eq!(manager.resolve_touch_event_override(pid, 0x7FFF_FF00), None);
+        assert!(manager.resolve_touch_event_override(pid, 0x7FFF_FF00).is_none());
     }
 
     #[test]

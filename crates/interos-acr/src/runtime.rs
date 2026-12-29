@@ -2234,6 +2234,22 @@ impl DalvikObject {
         }
     }
 
+    /// Reads a wide (`long`/`double`-width) instance field as one `u64`:
+    /// the same `(field_idx, field_idx + 1)` slot pair `iget-wide` reads,
+    /// low word first.
+    fn get_wide_field(&self, field_idx: u16) -> u64 {
+        let lo = self.get_field(field_idx) as u64;
+        let hi = self.get_field(field_idx.wrapping_add(1)) as u64;
+        (hi << 32) | lo
+    }
+
+    /// Writes a wide instance field as its `(field_idx, field_idx + 1)`
+    /// slot pair, mirroring `iput-wide`.
+    fn set_wide_field(&mut self, field_idx: u16, val: u64) {
+        self.set_field(field_idx, val as u32);
+        self.set_field(field_idx.wrapping_add(1), (val >> 32) as u32);
+    }
+
     pub fn estimated_size_bytes(&self) -> usize {
         let mut size = core::mem::size_of::<Self>() + self.class_descriptor.len();
         size += self.fields.len() * (core::mem::size_of::<(u16, u32)>() + 8);
@@ -2392,6 +2408,19 @@ pub const VM_DEFAULT_CHARSET_NAME: &str = "UTF-8";
 const FIELD_VIEW_RAW_LAYOUT_DIRECTION: u16 = 0xFF9C;
 /// Object id of the `ViewGroup` that currently contains this view, or 0.
 const FIELD_VIEW_PARENT: u16 = 0xFF9D;
+/// `View.setKeepScreenOn(boolean)` storage: 1 while this view asks the
+/// window to keep the screen on. Recorded on the view, as the platform does.
+const FIELD_VIEW_KEEP_SCREEN_ON: u16 = 0xFF9E;
+/// `StackTraceElement` declaring-class name string object id slot.
+const FIELD_STE_CLASS_NAME: u16 = 0xFF9F;
+/// `StackTraceElement` method name string object id slot.
+const FIELD_STE_METHOD_NAME: u16 = 0xFFA0;
+/// `StackTraceElement` file name string object id slot (0 = unknown).
+const FIELD_STE_FILE_NAME: u16 = 0xFFA1;
+/// `Throwable` slot holding the `StackTraceElement[]` installed by
+/// `setStackTrace` (0 = none installed; `getStackTrace` then answers from
+/// the VM's captured trace).
+const FIELD_THROWABLE_STACK_TRACE: u16 = 0xFFA2;
 /// `java.lang.Enum` name string object id field slot.
 const FIELD_ENUM_NAME_ID: u16 = 0xFFF0;
 /// `java.lang.Enum` ordinal field slot.
@@ -2481,6 +2510,9 @@ const FIELD_VIEW_CLICKABLE_OVERRIDE: u16 = 0xFFF8;
 const FIELD_VIEW_CLICKABLE: u16 = 0xFFF9;
 const FIELD_VIEW_IMAGE_RES: u16 = 0xFFFA;
 const FIELD_VIEW_HAS_PADDING: u16 = 0xFFFB;
+/// `View.setMinimumWidth(int)` / `TextView.setMinimumWidth(int)` storage: the
+/// minimum width in pixels the view asked its parent to measure it at.
+const FIELD_VIEW_MIN_WIDTH: u16 = 0xFFFC;
 /// Reserved DalvikObject field slot holding an application click DEX index (0 = primary, 1+ = secondary[idx - 1]).
 const FIELD_ON_CLICK_DEX: u16 = 0xFFFD;
 /// Reserved DalvikObject field slot holding an application click method handle.
@@ -2536,6 +2568,10 @@ pub struct DalvikVmState {
     /// `Activity.setContentView` at the VM level (distinct from the
     /// fail-closed pure `framework::dispatch`). Rendered by the system service.
     content_view_id: Option<u32>,
+    /// Object id of this runtime's `Ljava/lang/Runtime;` singleton, minted on
+    /// the first `Runtime.getRuntime()` so every caller observes the one
+    /// instance Java guarantees.
+    runtime_singleton_id: Option<u32>,
     activity_title: Option<String>,
     action_bar_id: Option<u32>,
     options_menu_invalidated: bool,
@@ -3612,7 +3648,7 @@ const JAVA_FORMAT_MAX_FIELD: usize = 4096;
 /// One parsed `%...` conversion of a Java format string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct JavaFormatSpec {
-    /// The conversion character: `s`, `d`, `b`, `c`, `n`, or `%`.
+    /// The conversion character: `s`, `d`, `x`, `X`, `b`, `c`, `n`, or `%`.
     conversion: char,
     /// The `-` flag: left-justify with spaces.
     left_justify: bool,
@@ -3718,7 +3754,7 @@ fn parse_java_format_spec(fmt: &str, start: usize) -> Result<(JavaFormatSpec, us
         return Err(());
     }
     let conversion = match bytes[i] {
-        b's' | b'd' | b'b' | b'c' | b'n' | b'%' => bytes[i] as char,
+        b's' | b'd' | b'x' | b'X' | b'b' | b'c' | b'n' | b'%' => bytes[i] as char,
         _ => return Err(()),
     };
     i += 1;
@@ -3727,6 +3763,14 @@ fn parse_java_format_spec(fmt: &str, start: usize) -> Result<(JavaFormatSpec, us
     // ignored.
     match conversion {
         'd' => {}
+        // Hex digits carry no sign in Java's rendering (a negative value
+        // prints as its unsigned two's-complement digits), so the sign
+        // flags have no meaning to apply; refuse them rather than guess.
+        'x' | 'X' => {
+            if plus_sign || space_sign {
+                return Err(());
+            }
+        }
         's' => {
             if zero_pad || plus_sign || space_sign {
                 return Err(());
@@ -3809,6 +3853,42 @@ fn java_format_integer_field(value: i64, spec: &JavaFormatSpec) -> String {
         out.push_str(&digits);
     } else {
         out.push_str(sign);
+        out.push_str(&digits);
+    }
+    out
+}
+
+/// Formats one `%x`/`%X` field from already-rendered hex digits: precision
+/// zero-fills the digits on the left, then width pads with zeros (the `0`
+/// flag) or spaces, left-justifying under `-`. There is never a sign: Java
+/// renders negative integrals as unsigned two's-complement digits, and the
+/// caller supplies exactly those digits.
+fn java_format_hex_field(mut digits: String, spec: &JavaFormatSpec) -> String {
+    if let Some(p) = spec.precision {
+        while digits.len() < p {
+            digits.insert(0, '0');
+        }
+    }
+    let width = spec.width.unwrap_or(0);
+    if digits.len() >= width {
+        return digits;
+    }
+    let pad = width - digits.len();
+    let mut out = String::with_capacity(width);
+    if spec.left_justify {
+        out.push_str(&digits);
+        for _ in 0..pad {
+            out.push(' ');
+        }
+    } else if spec.zero_pad {
+        for _ in 0..pad {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        for _ in 0..pad {
+            out.push(' ');
+        }
         out.push_str(&digits);
     }
     out
@@ -4707,7 +4787,7 @@ pub fn get_framework_superclass(class_desc: &str) -> Option<&'static str> {
         "Ljava/lang/ClassNotFoundException;"
         | "Lorg/json/JSONException;"
         | "Ljava/io/IOException;" => Some("Ljava/lang/Exception;"),
-        "Ljava/io/FileNotFoundException;" | "Ljava/net/MalformedURLException;" => Some("Ljava/io/IOException;"),
+        "Ljava/io/FileNotFoundException;" | "Ljava/net/MalformedURLException;" | "Ljava/io/EOFException;" => Some("Ljava/io/IOException;"),
         "Ljava/io/InputStream;" | "Ljava/io/OutputStream;" | "Ljava/net/URLConnection;" => Some("Ljava/lang/Object;"),
         "Ljava/io/FileInputStream;" | "Ljava/io/ByteArrayInputStream;" => Some("Ljava/io/InputStream;"),
         "Ljava/io/FileOutputStream;" | "Ljava/io/ByteArrayOutputStream;" => Some("Ljava/io/OutputStream;"),
@@ -4812,6 +4892,13 @@ pub fn class_implements_framework_interface(class_desc: &str, iface_desc: &str) 
             class_desc,
             "Ljava/util/ArrayList;" | "Ljava/util/HashMap;" | "Landroid/content/Intent;" | "Landroid/os/Bundle;"
         ),
+        // `java.lang.Class` itself implements `reflect.Type` (and
+        // `GenericDeclaration`): a raw class used where a `Type` is
+        // expected -- the common case for `getGenericSuperclass()` on a
+        // non-parameterized type -- casts and assigns cleanly.
+        "Ljava/lang/reflect/Type;" | "Ljava/lang/reflect/GenericDeclaration;" => {
+            matches!(class_desc, "Ljava/lang/Class;")
+        }
         "Ljava/util/List;" => matches!(class_desc, "Ljava/util/ArrayList;" | "Ljava/util/AbstractList;"),
         "Ljava/util/Collection;" | "Ljava/lang/Iterable;" => matches!(
             class_desc,
@@ -4919,6 +5006,7 @@ impl DalvikVmState {
             objects: Vec::new(),
             next_object_id: 1,
             content_view_id: None,
+            runtime_singleton_id: None,
             activity_title: None,
             action_bar_id: None,
             options_menu_invalidated: false,
@@ -5872,7 +5960,11 @@ impl DalvikVmState {
         self.secondary_dexes = dexes.into_iter().map(Arc::new).collect();
     }
 
-    pub(crate) fn dex_arcs(&self) -> Vec<Arc<DexPackage>> {
+    /// Every DEX package attached to this VM, in container order: the primary
+    /// first, then the secondary files. The returned `Arc`s are clones of the
+    /// VM's own ownership, so a caller can hold one past any borrow of the VM
+    /// without copying or re-parsing the DEX.
+    pub fn dex_arcs(&self) -> Vec<Arc<DexPackage>> {
         let mut out = Vec::with_capacity(1 + self.secondary_dexes.len());
         if let Some(primary) = &self.primary_dex {
             out.push(Arc::clone(primary));
@@ -6934,6 +7026,52 @@ impl DalvikVmState {
         self.objects.iter_mut().find(|o| o.id == id).ok_or(DalvikVmError::NullPointerDereference)
     }
 
+    /// High-word key offset for a wide value held in a `FieldUpdater`
+    /// fallback map. Object ids are minted sequentially from 1 and the
+    /// object heap is memory-bound long before an id can reach the top
+    /// bit, so `target_id | FIELD_UPDATER_WIDE_HI` cannot collide with a
+    /// real target id in any heap this runtime can actually hold.
+    const FIELD_UPDATER_WIDE_HI: u32 = 0x8000_0000;
+
+    fn field_updater_field_idx(&self, updater_id: u32) -> Result<Option<u16>, DalvikVmError> {
+        Ok(match &self.get_object(updater_id)?.payload {
+            ObjectPayload::FieldUpdater { field_idx, .. } => *field_idx,
+            _ => None,
+        })
+    }
+
+    /// Reads the wide value a field updater names on `target_id`: the
+    /// `(field_idx, field_idx + 1)` slot pair on the target when the field
+    /// resolved in a DEX, else the updater's fallback pair.
+    fn read_updater_wide(&self, updater_id: u32, target_id: u32) -> Result<u64, DalvikVmError> {
+        match &self.get_object(updater_id)?.payload {
+            ObjectPayload::FieldUpdater { field_idx: Some(fidx), .. } => {
+                Ok(self.get_object(target_id)?.get_wide_field(*fidx))
+            }
+            ObjectPayload::FieldUpdater { fallback, .. } => {
+                let lo = fallback.get(&target_id).copied().unwrap_or(0) as u64;
+                let hi = fallback.get(&(target_id | Self::FIELD_UPDATER_WIDE_HI)).copied().unwrap_or(0) as u64;
+                Ok((hi << 32) | lo)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    fn write_updater_wide(&mut self, updater_id: u32, target_id: u32, val: u64) -> Result<(), DalvikVmError> {
+        match self.field_updater_field_idx(updater_id)? {
+            Some(fidx) => {
+                self.get_object_mut(target_id)?.set_wide_field(fidx, val);
+            }
+            None => {
+                if let ObjectPayload::FieldUpdater { fallback, .. } = &mut self.get_object_mut(updater_id)?.payload {
+                    fallback.insert(target_id, val as u32);
+                    fallback.insert(target_id | Self::FIELD_UPDATER_WIDE_HI, (val >> 32) as u32);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn set_array_element(&mut self, array_id: u32, index: usize, value: u32) -> Result<(), DalvikVmError> {
         let obj = self.get_object_mut(array_id)?;
@@ -7166,6 +7304,63 @@ impl DalvikVmState {
         } else {
             String::new()
         }
+    }
+
+    /// The interface type descriptors a DEX records for `descriptor` in
+    /// its class-def table: when a class-def's `interfaces_off` is
+    /// non-zero, the pointed-to encoded list holds `size` type indices
+    /// (uleb128, each a delta from the previous). Searched in the
+    /// executing DEX first, then every DEX attached to this VM; `None`
+    /// when no attached DEX defines the class.
+    fn class_interfaces_across_dexes(&self, dex: &DexPackage, descriptor: &str) -> Option<Vec<String>> {
+        for cand in core::iter::once(dex)
+            .chain(self.primary_dex.as_deref())
+            .chain(self.secondary_dexes.iter().map(|s| s.as_ref()))
+        {
+            let class_defs_size = u32::from_le(cand.header.class_defs_size) as usize;
+            let class_defs_off = u32::from_le(cand.header.class_defs_off) as usize;
+            for i in 0..class_defs_size {
+                let pos = class_defs_off + i * 32;
+                if pos + 32 > cand.raw.len() {
+                    break;
+                }
+                let class_idx = u32::from_le_bytes([
+                    cand.raw[pos],
+                    cand.raw[pos + 1],
+                    cand.raw[pos + 2],
+                    cand.raw[pos + 3],
+                ]) as usize;
+                if cand.types.get(class_idx).map(|s| s.as_str()) != Some(descriptor) {
+                    continue;
+                }
+                let interfaces_off = u32::from_le_bytes([
+                    cand.raw[pos + 12],
+                    cand.raw[pos + 13],
+                    cand.raw[pos + 14],
+                    cand.raw[pos + 15],
+                ]) as usize;
+                if interfaces_off == 0 {
+                    return Some(Vec::new());
+                }
+                let mut cur = interfaces_off;
+                let Ok(size) = read_uleb128(&cand.raw, &mut cur) else {
+                    return Some(Vec::new());
+                };
+                let mut out = Vec::new();
+                let mut last_idx: u32 = 0;
+                for _ in 0..size {
+                    let Ok(delta) = read_uleb128(&cand.raw, &mut cur) else {
+                        break;
+                    };
+                    last_idx = last_idx.wrapping_add(delta);
+                    if let Some(t) = cand.types.get(last_idx as usize) {
+                        out.push(t.clone());
+                    }
+                }
+                return Some(out);
+            }
+        }
+        None
     }
 
     fn get_class_descriptor_for_receiver(&self, arg_values: &[u32]) -> String {
@@ -8710,7 +8905,7 @@ impl DalvikVmState {
             return Err(DalvikVmError::ExecutionStepLimit);
         }
         let full_proto = full_proto_for(param_descriptors, return_descriptor);
-        let saved_proto = self.current_invoke_proto.replace(full_proto);
+        let saved_proto = self.current_invoke_proto.replace(full_proto.clone());
         let saved_strings = core::mem::replace(
             &mut self.string_registers,
             alloc::vec![None; words.len().max(1)],
@@ -8734,7 +8929,44 @@ impl DalvikVmState {
             Err(DalvikVmError::UnhandledException(cause)) => {
                 Err(self.wrap_invocation_target(cause))
             }
-            Err(DalvikVmError::MethodNotFound) => Err(DalvikVmError::UnsupportedFrameworkApi),
+            // WHY only a genuinely absent method becomes NoSuchMethodException:
+            // Java reflection semantics say a missing method throws that, and
+            // applications probe for optional APIs inside try/catch, exactly as
+            // the platform requires. But this runtime also has no arm for
+            // methods that DO exist on the platform and that it refuses to
+            // emulate (for example a newer Android API with no arm here). Reporting
+            // those as NoSuchMethodException would claim the method is absent
+            // when it is not, and would drop the named unsupported-API record
+            // the system service reports. An unsupported-but-existing API
+            // therefore stays a hard, named refusal: record the target and
+            // caller, and return the error unchanged. Nothing is fabricated.
+            Err(DalvikVmError::MethodNotFound) => {
+                let target = alloc::format!(
+                    "{}.{}({}){}",
+                    class_descriptor,
+                    method_name,
+                    param_descriptors.join(""),
+                    return_descriptor
+                );
+                Err(self.throw_exception(
+                    "Ljava/lang/NoSuchMethodException;",
+                    Some(&target),
+                ))
+            }
+            Err(DalvikVmError::UnsupportedFrameworkApi) => {
+                if self.last_unsupported_api.is_none() {
+                    let (caller_class, caller_method) = self.current_caller_location();
+                    self.last_unsupported_api = Some(UnsupportedFrameworkApiInfo {
+                        caller_class,
+                        caller_method,
+                        instruction_offset: 0,
+                        api_class: String::from(class_descriptor),
+                        api_method: String::from(method_name),
+                        api_proto: full_proto,
+                    });
+                }
+                Err(DalvikVmError::UnsupportedFrameworkApi)
+            }
             Err(e) => Err(e),
         }
     }
@@ -9806,6 +10038,35 @@ impl DalvikVmState {
                     self.last_return_string = None;
                     Ok(Some(bits))
                 }
+                // `View.setMinimumWidth` / `TextView.setMinimumWidth`: the
+                // minimum width in pixels the view asks its parent to measure
+                // it at. The value is stored on the view object so a later
+                // read answers what the application set; a call the runtime
+                // cannot honor visually is still recorded truthfully.
+                "setMinWidth" | "setMinimumWidth" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.setMinimumWidth")));
+                    }
+                    let min_width = arg_values.get(1).copied().unwrap_or(0);
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_MIN_WIDTH, min_width);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "getMinWidth" | "getMinimumWidth" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.getMinimumWidth")));
+                    }
+                    let min_width = self
+                        .get_object(receiver)
+                        .map(|o| o.get_field(FIELD_VIEW_MIN_WIDTH))
+                        .unwrap_or(0);
+                    self.last_return_value = min_width;
+                    self.last_return_string = None;
+                    Ok(Some(min_width))
+                }
                 "setShowSoftInputOnFocus" => {
                     if receiver == 0 {
                         return Err(self.throw_npe(Some("Null receiver in TextView.setShowSoftInputOnFocus")));
@@ -10237,6 +10498,30 @@ impl DalvikVmState {
                     self.last_return_value = res;
                     self.last_return_string = None;
                     Ok(Some(res))
+                }
+                "setKeepScreenOn" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.setKeepScreenOn")));
+                    }
+                    let keep = if arg_values.get(1).copied().unwrap_or(0) != 0 { 1 } else { 0 };
+                    if let Ok(obj) = self.get_object_mut(receiver) {
+                        obj.set_field(FIELD_VIEW_KEEP_SCREEN_ON, keep);
+                    }
+                    self.last_return_value = 0;
+                    self.last_return_string = None;
+                    Ok(Some(0))
+                }
+                "isKeepScreenOn" => {
+                    if receiver == 0 {
+                        return Err(self.throw_npe(Some("Null receiver in View.isKeepScreenOn")));
+                    }
+                    let keep = self
+                        .get_object(receiver)
+                        .map(|o| o.get_field(FIELD_VIEW_KEEP_SCREEN_ON))
+                        .unwrap_or(0);
+                    self.last_return_value = keep;
+                    self.last_return_string = None;
+                    Ok(Some(keep))
                 }
                 "setOrientation" => {
                     if receiver == 0 {
@@ -15172,6 +15457,26 @@ impl DalvikVmState {
                 };
                 Ok(java_format_pad_string_field(&text, spec))
             }
+            'x' | 'X' => {
+                // Java renders a negative integral argument as its unsigned
+                // two's-complement digits at its own width: Byte 8 bits,
+                // Short 16, Integer 32, Long 64. Truncating the stored
+                // value to the boxed type's width gives exactly those bits;
+                // a positive value renders with no leading zeros.
+                let bits: u64 = match &obj.payload {
+                    ObjectPayload::BoxedInteger(v) if descriptor == "Ljava/lang/Byte;" => *v as u8 as u64,
+                    ObjectPayload::BoxedInteger(v) if descriptor == "Ljava/lang/Short;" => *v as u16 as u64,
+                    ObjectPayload::BoxedInteger(v) if descriptor == "Ljava/lang/Integer;" => *v as u32 as u64,
+                    ObjectPayload::BoxedLong(v) if descriptor == "Ljava/lang/Long;" => *v as u64,
+                    _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                };
+                let digits = if conversion == 'X' {
+                    alloc::format!("{:X}", bits)
+                } else {
+                    alloc::format!("{:x}", bits)
+                };
+                Ok(java_format_hex_field(digits, spec))
+            }
             'c' => {
                 let ch = match &obj.payload {
                     ObjectPayload::BoxedInteger(v) if descriptor == "Ljava/lang/Character;" => {
@@ -16649,6 +16954,95 @@ impl DalvikVmState {
                         self.last_return_string = None;
                         Ok(val)
                     }
+                    "longLongValue" => {
+                        if arg_values.is_empty() {
+                            return Err(DalvikVmError::InvalidBytecode);
+                        }
+                        let receiver_id = arg_values[0];
+                        let val = if let Ok(obj) = self.get_object(receiver_id) {
+                            match &obj.payload {
+                                ObjectPayload::BoxedLong(v) => *v,
+                                _ => 0,
+                            }
+                        } else {
+                            0
+                        };
+                        self.last_return_value = (val as u64 & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((val as u64 >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    // `Long.parseLong(String)`: the Java contract -- a
+                    // `NumberFormatException` naming the offending input for
+                    // anything that is not a signed decimal long.
+                    "parseLong" => {
+                        let s = self
+                            .resolve_arg_string(dex, arg_registers, arg_values, 0)
+                            .ok_or_else(|| self.throw_npe(Some("null")))?;
+                        let val: i64 = s.trim().parse().map_err(|_| {
+                            self.throw_exception(
+                                "Ljava/lang/NumberFormatException;",
+                                Some(&alloc::format!("For input string: \"{}\"", s)),
+                            )
+                        })?;
+                        self.last_return_value = (val as u64 & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((val as u64 >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    // `Long.getLong(String)` / `Long.getLong(String, long)`:
+                    // unlike `parseLong`, an unparseable (or null) string is
+                    // answered with `null` -- or with the caller's own default
+                    // for the two-argument form. That is the specification,
+                    // not a fallback: the value simply is not a long.
+                    "getLong" => {
+                        let s = self.resolve_arg_string(dex, arg_registers, arg_values, 0);
+                        let parsed = s
+                            .as_deref()
+                            .and_then(|t| t.trim().parse::<i64>().ok());
+                        let val = match parsed {
+                            Some(v) => v,
+                            None => {
+                                if arg_values.len() >= 3 {
+                                    let lo = arg_values.get(1).copied().unwrap_or(0) as u64;
+                                    let hi = arg_values.get(2).copied().unwrap_or(0) as u64;
+                                    ((hi << 32) | lo) as i64
+                                } else {
+                                    self.last_return_value = 0;
+                                    self.last_return_string = None;
+                                    return Ok(0);
+                                }
+                            }
+                        };
+                        let id = self.allocate_object("Ljava/lang/Long;")?;
+                        if let Ok(obj) = self.get_object_mut(id) {
+                            obj.payload = ObjectPayload::BoxedLong(val);
+                        }
+                        self.last_return_value = id;
+                        self.last_return_string = None;
+                        Ok(id)
+                    }
+                    // `Long.toString()` (instance) and `Long.toString(long)`
+                    // (static): the decimal rendering of the value, which is
+                    // a fact about the value itself.
+                    "toString" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        let val = if let Ok(obj) = self.get_object(receiver_id) {
+                            match &obj.payload {
+                                ObjectPayload::BoxedLong(v) => *v,
+                                _ => 0,
+                            }
+                        } else {
+                            let lo = arg_values.get(0).copied().unwrap_or(0) as u64;
+                            let hi = arg_values.get(1).copied().unwrap_or(0) as u64;
+                            ((hi << 32) | lo) as i64
+                        };
+                        let s = alloc::format!("{}", val);
+                        let id = self.allocate_string(&s)?;
+                        self.last_return_value = id;
+                        self.last_return_string = Some(s);
+                        Ok(id)
+                    }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
@@ -17554,6 +17948,8 @@ impl DalvikVmState {
             | "java/util/NoSuchElementException"
             | "java/util/ConcurrentModificationException"
             | "java/lang/reflect/InvocationTargetException"
+            | "java/io/IOException"
+            | "java/io/EOFException"
             | "android/util/AndroidRuntimeException" => {
                 let receiver_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
                 match method_name {
@@ -17619,12 +18015,96 @@ impl DalvikVmState {
                         self.last_return_string = None;
                         Ok(receiver_id)
                     }
+                    // The frames this VM captured for its most recent
+                    // exception, as real `StackTraceElement` objects: each
+                    // captured `Class;->method@pc=N` entry becomes one
+                    // element naming that class and method. Source file and
+                    // line are not captured by this runtime, so the file
+                    // stays null and the line reads -1 (unknown), exactly
+                    // the values Java uses when no debug info exists.
+                    "getStackTrace" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Throwable.getStackTrace")));
+                        }
+                        // A trace installed by `setStackTrace` on this very
+                        // throwable is the answer; only an untouched
+                        // throwable falls back to the VM-captured trace.
+                        let installed = self
+                            .get_object(receiver_id)
+                            .map(|o| o.get_field(FIELD_THROWABLE_STACK_TRACE))
+                            .unwrap_or(0);
+                        if installed != 0 {
+                            self.last_return_value = installed;
+                            self.last_return_string = None;
+                            return Ok(installed);
+                        }
+                        let trace = self.last_exception_trace.clone();
+                        let arr_id = self.allocate_array("[Ljava/lang/StackTraceElement;", trace.len())?;
+                        for (i, entry) in trace.iter().enumerate() {
+                            let (class_part, rest) = entry.split_once("->").unwrap_or((entry.as_str(), ""));
+                            let method_part = rest.split('@').next().unwrap_or("");
+                            let binary_name = class_part
+                                .strip_prefix('L')
+                                .and_then(|s| s.strip_suffix(';'))
+                                .unwrap_or(class_part)
+                                .replace('/', ".");
+                            let elem_id = self.allocate_object("Ljava/lang/StackTraceElement;")?;
+                            let class_id = self.allocate_string(&binary_name)?;
+                            let method_id = self.allocate_string(method_part)?;
+                            if let Ok(obj) = self.get_object_mut(elem_id) {
+                                obj.set_field(FIELD_STE_CLASS_NAME, class_id);
+                                obj.set_field(FIELD_STE_METHOD_NAME, method_id);
+                                obj.set_field(FIELD_STE_FILE_NAME, 0);
+                            }
+                            if let Ok(arr_obj) = self.get_object_mut(arr_id) {
+                                if let Some(elems) = arr_obj.array_elements.as_mut() {
+                                    if i < elems.len() {
+                                        elems[i] = elem_id;
+                                    }
+                                }
+                            }
+                        }
+                        self.last_return_value = arr_id;
+                        self.last_return_string = None;
+                        Ok(arr_id)
+                    }
                     "toString" => {
                         let s = self.stringify_vm_object(receiver_id);
                         let id = self.allocate_string(&s)?;
                         self.last_return_value = id;
                         self.last_return_string = Some(s);
                         Ok(id)
+                    }
+                    // `setStackTrace` installs the caller's array as this
+                    // throwable's trace (Java rejects a null array and null
+                    // elements); `fillStackTrace` discards any installed
+                    // trace so the next `getStackTrace` answers from the
+                    // captured one again, and returns this throwable.
+                    "setStackTrace" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Throwable.setStackTrace")));
+                        }
+                        let arr_id = arg_values.get(1).copied().unwrap_or(0);
+                        if arr_id == 0 {
+                            return Err(self.throw_npe(Some("Null stack trace in Throwable.setStackTrace")));
+                        }
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.set_field(FIELD_THROWABLE_STACK_TRACE, arr_id);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "fillStackTrace" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Throwable.fillStackTrace")));
+                        }
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.set_field(FIELD_THROWABLE_STACK_TRACE, 0);
+                        }
+                        self.last_return_value = receiver_id;
+                        self.last_return_string = None;
+                        Ok(receiver_id)
                     }
                     "addSuppressed" => {
                         if receiver_id == 0 {
@@ -17710,6 +18190,174 @@ impl DalvikVmState {
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/util/concurrent/TimeUnit" => {
+                // Unit conversion between the declared time units is pure
+                // arithmetic on the unit the enum constant names -- no
+                // platform state, no clock, no telemetry. The receiver's
+                // ordinal (registered by the enum's initialization below)
+                // names the source unit; the method names the target.
+                match method_name {
+                    "toNanos" | "toMicros" | "toMillis" | "toSeconds" | "toMinutes" | "toHours" | "toDays" => {
+                        let receiver_id = arg_values.first().copied().unwrap_or(0);
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in TimeUnit conversion")));
+                        }
+                        // Nanoseconds in one of each unit, in Java-spec
+                        // declaration order (the enum's ordinal order).
+                        const NANOS_PER_UNIT: [u64; 7] = [1, 1_000, 1_000_000, 1_000_000_000, 60, 3_600, 86_400];
+                        let ordinal = self
+                            .get_object(receiver_id)
+                            .map(|o| o.get_field(FIELD_ENUM_ORDINAL) as usize)
+                            .unwrap_or(0);
+                        let src_nanos = NANOS_PER_UNIT.get(ordinal).copied().unwrap_or(1);
+                        let target_idx = match method_name {
+                            "toNanos" => 0usize,
+                            "toMicros" => 1,
+                            "toMillis" => 2,
+                            "toSeconds" => 3,
+                            "toMinutes" => 4,
+                            "toHours" => 5,
+                            _ => 6,
+                        };
+                        let target_nanos = NANOS_PER_UNIT[target_idx] as i64;
+                        let lo = arg_values.get(1).copied().unwrap_or(0) as u64;
+                        let hi = arg_values.get(2).copied().unwrap_or(0) as u64;
+                        let value = ((hi << 32) | lo) as i64;
+                        // Java wraps on overflow and truncates toward zero on
+                        // the way to a coarser unit; `wrapping_mul` + integer
+                        // division is exactly that arithmetic.
+                        let result = value.wrapping_mul(src_nanos as i64) / target_nanos;
+                        self.last_return_value = (result as u64 & 0xFFFFFFFF) as u32;
+                        self.last_return_wide_hi = ((result as u64 >> 32) & 0xFFFFFFFF) as u32;
+                        self.last_return_string = None;
+                        Ok(self.last_return_value)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/util/concurrent/atomic/AtomicReferenceArray" => {
+                // `AtomicReferenceArray<E>` is a fixed-length array of object
+                // references. The honest model is exactly that: a bounded
+                // vector of reference ids whose slots hold 0 (null) until the
+                // application stores into them. Every operation is a slot
+                // read, write or compare -- there is no platform state here,
+                // and the length bound keeps untrusted bytecode from
+                // allocating an unbounded container.
+                const MAX_REFERENCE_ARRAY_LENGTH: usize = 1 << 20;
+                let receiver_id = arg_values.first().copied().unwrap_or(0);
+                match method_name {
+                    "<init>" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in AtomicReferenceArray.<init>")));
+                        }
+                        let length = arg_values.get(1).copied().unwrap_or(0) as usize;
+                        if length > MAX_REFERENCE_ARRAY_LENGTH {
+                            return Err(DalvikVmError::ObjectHeapLimitExceeded);
+                        }
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            obj.array_elements = Some(alloc::vec![0u32; length]);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "length" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in AtomicReferenceArray.length")));
+                        }
+                        let len = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .and_then(|o| o.array_elements.as_ref().map(|a| a.len()))
+                            .unwrap_or(0);
+                        self.last_return_value = len as u32;
+                        self.last_return_string = None;
+                        Ok(len as u32)
+                    }
+                    "get" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in AtomicReferenceArray.get")));
+                        }
+                        let idx = arg_values.get(1).copied().unwrap_or(0) as usize;
+                        let elems = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .and_then(|o| o.array_elements.clone())
+                            .unwrap_or_default();
+                        if idx >= elems.len() {
+                            return Err(self.throw_oob(Some("AtomicReferenceArray index out of bounds")));
+                        }
+                        let elem = elems[idx];
+                        self.last_return_value = elem;
+                        self.last_return_string = None;
+                        Ok(elem)
+                    }
+                    "set" | "lazySet" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in AtomicReferenceArray.set")));
+                        }
+                        let idx = arg_values.get(1).copied().unwrap_or(0) as usize;
+                        let val = arg_values.get(2).copied().unwrap_or(0);
+                        if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            let elems = obj.array_elements.get_or_insert_with(Vec::new);
+                            if idx >= elems.len() {
+                                return Err(self.throw_oob(Some("AtomicReferenceArray index out of bounds")));
+                            }
+                            elems[idx] = val;
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
+                    "getAndSet" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in AtomicReferenceArray.getAndSet")));
+                        }
+                        let idx = arg_values.get(1).copied().unwrap_or(0) as usize;
+                        let val = arg_values.get(2).copied().unwrap_or(0);
+                        let old = if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            let elems = obj.array_elements.get_or_insert_with(Vec::new);
+                            if idx >= elems.len() {
+                                return Err(self.throw_oob(Some("AtomicReferenceArray index out of bounds")));
+                            }
+                            let old = elems[idx];
+                            elems[idx] = val;
+                            old
+                        } else {
+                            0
+                        };
+                        self.last_return_value = old;
+                        self.last_return_string = None;
+                        Ok(old)
+                    }
+                    "compareAndSet" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in AtomicReferenceArray.compareAndSet")));
+                        }
+                        let idx = arg_values.get(1).copied().unwrap_or(0) as usize;
+                        let expect = arg_values.get(2).copied().unwrap_or(0);
+                        let update = arg_values.get(3).copied().unwrap_or(0);
+                        let swapped = if let Ok(obj) = self.get_object_mut(receiver_id) {
+                            let elems = obj.array_elements.get_or_insert_with(Vec::new);
+                            if idx >= elems.len() {
+                                return Err(self.throw_oob(Some("AtomicReferenceArray index out of bounds")));
+                            }
+                            if elems[idx] == expect {
+                                elems[idx] = update;
+                                1
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        self.last_return_value = swapped;
+                        self.last_return_string = None;
+                        Ok(swapped)
                     }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
@@ -17808,6 +18456,27 @@ impl DalvikVmState {
                         self.last_return_value = id;
                         self.last_return_string = Some(dotted);
                         Ok(id)
+                    }
+                    // `Class.getModifiers()`: the access flags recorded for
+                    // this class in whichever attached DEX defines it --
+                    // the exact bits `Modifier.is*` helpers consume.
+                    // Primitive and array classes carry Java's fixed
+                    // PUBLIC|FINAL|ABSTRACT (0x411); a framework class no
+                    // attached DEX defines answers PUBLIC, the same modeled
+                    // default `Field.getModifiers` uses, because this
+                    // runtime instantiates framework classes as public
+                    // concrete objects.
+                    "getModifiers" => {
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let mods = self.class_access_flags(dex, &desc);
+                        let mods = mods.unwrap_or(if desc.starts_with('[') || desc.len() == 1 {
+                            0x0411
+                        } else {
+                            0x0001
+                        });
+                        self.last_return_value = mods;
+                        self.last_return_string = None;
+                        Ok(mods)
                     }
                     "getPackage" => {
                         let desc = self.get_class_descriptor_for_receiver(arg_values);
@@ -18226,7 +18895,37 @@ impl DalvikVmState {
                         self.set_last_return(loader_id);
                         Ok(loader_id)
                     }
-                    "getSuperclass" => {
+                    // `Class.getInterfaces()`: the interface type list the
+                    // defining DEX records for this class, as `Class`
+                    // objects in DEX order. A class no attached DEX defines
+                    // (framework or synthetic) answers an empty array:
+                    // these guest-visible reflection paths only ever name
+                    // app classes this runtime can enumerate honestly.
+                    "getInterfaces" => {
+                        if arg_values.first().copied().unwrap_or(0) == 0 {
+                            return Err(self.throw_npe(Some("Null Class in Class.getInterfaces")));
+                        }
+                        let desc = self.get_class_descriptor_for_receiver(arg_values);
+                        let ifaces = self.class_interfaces_across_dexes(dex, &desc).unwrap_or_default();
+                        let arr_id = self.allocate_array("[Ljava/lang/Class;", ifaces.len())?;
+                        for (i, iface_desc) in ifaces.iter().enumerate() {
+                            let iface_id = self.get_or_alloc_class_object(iface_desc)?;
+                            if let Ok(arr_obj) = self.get_object_mut(arr_id) {
+                                if let Some(elems) = arr_obj.array_elements.as_mut() {
+                                    if i < elems.len() {
+                                        elems[i] = iface_id;
+                                    }
+                                }
+                            }
+                        }
+                        self.set_last_return(arr_id);
+                        Ok(arr_id)
+                    }
+                    // DEX carries no generic Signature attributes, so the
+                    // generic superclass is always the raw superclass Class
+                    // -- which is why `Class` implementing `reflect.Type`
+                    // (above) is what makes this cast cleanly for callers.
+                    "getSuperclass" | "getGenericSuperclass" => {
                         if arg_values.first().copied().unwrap_or(0) == 0 {
                             return Err(self.throw_npe(Some("Null Class in Class.getSuperclass")));
                         }
@@ -18323,6 +19022,28 @@ impl DalvikVmState {
                                     "Ljava/io/Serializable;",
                                     "Ljava/lang/Iterable;",
                                     "Ljava/lang/Runnable;",
+                                    "Ljava/lang/reflect/Type;",
+                                    "Ljava/lang/reflect/GenericDeclaration;",
+                                    "Ljava/lang/reflect/AnnotatedElement;",
+                                    "Ljava/lang/reflect/InvocationHandler;",
+                                    "Ljava/util/Collection;",
+                                    "Ljava/util/List;",
+                                    "Ljava/util/Map;",
+                                    "Ljava/util/Set;",
+                                    "Ljava/util/SortedMap;",
+                                    "Ljava/util/SortedSet;",
+                                    "Ljava/util/NavigableMap;",
+                                    "Ljava/util/NavigableSet;",
+                                    "Ljava/util/Iterator;",
+                                    "Ljava/util/ListIterator;",
+                                    "Ljava/util/Comparator;",
+                                    "Ljava/util/Observer;",
+                                    "Ljava/util/concurrent/Callable;",
+                                    "Ljava/util/concurrent/Future;",
+                                    "Ljava/util/concurrent/Executor;",
+                                    "Ljava/util/concurrent/ExecutorService;",
+                                    "Ljava/util/concurrent/ScheduledExecutorService;",
+                                    "Ljava/util/concurrent/BlockingQueue;",
                                     "Landroid/os/Parcelable;",
                                     "Landroid/view/View$OnClickListener;",
                                     "Landroid/view/View$OnLongClickListener;",
@@ -19015,6 +19736,127 @@ impl DalvikVmState {
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/lang/reflect/Array" => {
+                match method_name {
+                    // `Array.newInstance(componentType, length)` and the
+                    // `(componentType, int[])` overload: allocate a real
+                    // array of the named component type. A null component
+                    // is the platform's NullPointerException, a void
+                    // component its IllegalArgumentException, and a negative
+                    // length its NegativeArraySizeException. The multi-
+                    // dimension overload is answered for the one-dimension
+                    // form the guest actually materializes here; deeper
+                    // nestings stay a named unsupported refusal rather than
+                    // a flat array pretending to be nested.
+                    "newInstance" => {
+                        let class_id = arg_values.first().copied().unwrap_or(0);
+                        if class_id == 0 {
+                            return Err(self.throw_npe(Some("Null component type in Array.newInstance")));
+                        }
+                        let comp_desc = self.get_class_descriptor_for_receiver(arg_values);
+                        if comp_desc == "V" {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/IllegalArgumentException;",
+                                Some("void.class"),
+                            ));
+                        }
+                        let array_desc = alloc::format!("[{}", comp_desc);
+                        let second = arg_values.get(1).copied().unwrap_or(0);
+                        let proto = self.current_invoke_proto.as_deref().unwrap_or("");
+                        let second_is_dims = second != 0
+                            && self.get_object(second).map(|o| {
+                                o.array_elements.is_some() && o.class_descriptor.starts_with('[')
+                            }).unwrap_or(false);
+                        let dims_len: i32 = if proto.contains("[I") || second_is_dims {
+                            let dims = self
+                                .get_object(second)?
+                                .array_elements
+                                .clone()
+                                .ok_or(DalvikVmError::UnsupportedFrameworkApi)?;
+                            if dims.len() != 1 {
+                                return Err(DalvikVmError::UnsupportedFrameworkApi);
+                            }
+                            dims.first().copied().unwrap_or(0) as i32
+                        } else {
+                            second as i32
+                        };
+                        if dims_len < 0 {
+                            return Err(self.throw_exception(
+                                "Ljava/lang/NegativeArraySizeException;",
+                                Some(alloc::format!("{}", dims_len).as_str()),
+                            ));
+                        }
+                        let id = self.allocate_array(&array_desc, dims_len as usize)?;
+                        self.last_return_value = id;
+                        self.last_return_string = None;
+                        Ok(id)
+                    }
+                    "getLength" => {
+                        let arr_id = arg_values.first().copied().unwrap_or(0);
+                        if arr_id == 0 {
+                            return Err(self.throw_npe(Some("Null array in Array.getLength")));
+                        }
+                        let obj = self.get_object(arr_id)?;
+                        let slots = obj
+                            .array_elements
+                            .as_ref()
+                            .ok_or_else(|| DalvikVmError::InvalidBytecode)?;
+                        let len = if Self::is_wide_array_descriptor(&obj.class_descriptor) {
+                            slots.len() / 2
+                        } else {
+                            slots.len()
+                        };
+                        self.last_return_value = len as u32;
+                        self.last_return_string = None;
+                        Ok(len as u32)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/lang/StackTraceElement" => {
+                let receiver_id = arg_values.first().copied().unwrap_or(0);
+                if receiver_id == 0 {
+                    return Err(self.throw_npe(Some("Null receiver in StackTraceElement")));
+                }
+                match method_name {
+                    "getClassName" | "getMethodName" | "getFileName" => {
+                        let slot = match method_name {
+                            "getClassName" => FIELD_STE_CLASS_NAME,
+                            "getMethodName" => FIELD_STE_METHOD_NAME,
+                            _ => FIELD_STE_FILE_NAME,
+                        };
+                        let id = self.get_object(receiver_id).map(|o| o.get_field(slot)).unwrap_or(0);
+                        self.last_return_value = id;
+                        self.last_return_string = self.get_string_payload(id);
+                        Ok(id)
+                    }
+                    "getLineNumber" => {
+                        // No source-line debug info is captured for app
+                        // code in this runtime: -1 is Java's "unknown".
+                        self.last_return_value = (-1i32) as u32;
+                        self.last_return_string = None;
+                        Ok((-1i32) as u32)
+                    }
+                    "toString" => {
+                        let class_name = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .and_then(|o| self.get_string_payload(o.get_field(FIELD_STE_CLASS_NAME)))
+                            .unwrap_or_default();
+                        let method_name = self
+                            .get_object(receiver_id)
+                            .ok()
+                            .and_then(|o| self.get_string_payload(o.get_field(FIELD_STE_METHOD_NAME)))
+                            .unwrap_or_default();
+                        let s = alloc::format!("{}.{}({})", class_name, method_name, "Unknown Source");
+                        let id = self.allocate_string(&s)?;
+                        self.last_return_value = id;
+                        self.last_return_string = Some(s);
+                        Ok(id)
                     }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
@@ -19738,6 +20580,16 @@ impl DalvikVmState {
                         if target_id == 0 {
                             return Err(self.throw_npe(Some("Null target in FieldUpdater.get")));
                         }
+                        if class.ends_with("AtomicLongFieldUpdater") {
+                            // A `long` field reads as a register pair: low
+                            // word in the return slot, high word beside it,
+                            // exactly as `iget-wide` delivers it.
+                            let val = self.read_updater_wide(updater_id, target_id)?;
+                            self.last_return_value = val as u32;
+                            self.last_return_wide_hi = (val >> 32) as u32;
+                            self.last_return_string = None;
+                            return Ok(val as u32);
+                        }
                         let val = match &self.get_object(updater_id)?.payload {
                             ObjectPayload::FieldUpdater { field_idx: Some(fidx), .. } => {
                                 self.get_object(target_id)?.get_field(*fidx)
@@ -19758,6 +20610,14 @@ impl DalvikVmState {
                         if target_id == 0 {
                             return Err(self.throw_npe(Some("Null target in FieldUpdater.set")));
                         }
+                        if class.ends_with("AtomicLongFieldUpdater") {
+                            let hi = arg_values.get(3).copied().unwrap_or(0) as u64;
+                            let val = (hi << 32) | new_val as u64;
+                            self.write_updater_wide(updater_id, target_id, val)?;
+                            self.last_return_value = 0;
+                            self.last_return_string = None;
+                            return Ok(0);
+                        }
                         let fidx_opt = match &self.get_object(updater_id)?.payload {
                             ObjectPayload::FieldUpdater { field_idx, .. } => *field_idx,
                             _ => None,
@@ -19777,6 +20637,16 @@ impl DalvikVmState {
                         let new_val = arg_values.get(2).copied().unwrap_or(0);
                         if target_id == 0 {
                             return Err(self.throw_npe(Some("Null target in FieldUpdater.getAndSet")));
+                        }
+                        if class.ends_with("AtomicLongFieldUpdater") {
+                            let hi = arg_values.get(3).copied().unwrap_or(0) as u64;
+                            let val = (hi << 32) | new_val as u64;
+                            let old = self.read_updater_wide(updater_id, target_id)?;
+                            self.write_updater_wide(updater_id, target_id, val)?;
+                            self.last_return_value = old as u32;
+                            self.last_return_wide_hi = (old >> 32) as u32;
+                            self.last_return_string = None;
+                            return Ok(old as u32);
                         }
                         let fidx_opt = match &self.get_object(updater_id)?.payload {
                             ObjectPayload::FieldUpdater { field_idx, .. } => *field_idx,
@@ -19803,6 +20673,22 @@ impl DalvikVmState {
                         let update = arg_values.get(3).copied().unwrap_or(0);
                         if target_id == 0 {
                             return Err(self.throw_npe(Some("Null target in FieldUpdater.compareAndSet")));
+                        }
+                        if class.ends_with("AtomicLongFieldUpdater") {
+                            // Wide compare: expect is the register pair at
+                            // args 2-3, update the pair at args 4-5.
+                            let expect_wide = ((arg_values.get(3).copied().unwrap_or(0) as u64) << 32) | expect as u64;
+                            let update_wide = ((arg_values.get(4).copied().unwrap_or(0) as u64) << 32) | update as u64;
+                            let cur = self.read_updater_wide(updater_id, target_id)?;
+                            let swapped = if cur == expect_wide {
+                                self.write_updater_wide(updater_id, target_id, update_wide)?;
+                                1
+                            } else {
+                                0
+                            };
+                            self.last_return_value = swapped;
+                            self.last_return_string = None;
+                            return Ok(swapped);
                         }
                         let fidx_opt = match &self.get_object(updater_id)?.payload {
                             ObjectPayload::FieldUpdater { field_idx, .. } => *field_idx,
@@ -19831,6 +20717,78 @@ impl DalvikVmState {
                         self.last_return_value = swapped;
                         self.last_return_string = None;
                         Ok(swapped)
+                    }
+                    // Arithmetic updates: `incrementAndGet`/`decrementAndGet`/
+                    // `addAndGet` return the updated value;
+                    // `getAndIncrement`/`getAndDecrement`/`getAndAdd` return
+                    // the value before the update. All arithmetic wraps, as
+                    // the Java specification requires. The long forms read
+                    // and write the wide slot pair; the int forms the single
+                    // slot. Cooperative single-threaded execution makes the
+                    // read-modify-write atomic by construction here.
+                    "incrementAndGet" | "decrementAndGet" | "addAndGet" | "getAndAdd" | "getAndIncrement"
+                    | "getAndDecrement" => {
+                        let updater_id = *arg_values.first().ok_or(DalvikVmError::InvalidBytecode)?;
+                        let target_id = arg_values.get(1).copied().unwrap_or(0);
+                        if target_id == 0 {
+                            return Err(self.throw_npe(Some("Null target in FieldUpdater arithmetic")));
+                        }
+                        let returns_new = matches!(method_name, "incrementAndGet" | "decrementAndGet" | "addAndGet");
+                        if class.ends_with("AtomicLongFieldUpdater") {
+                            let delta: u64 = match method_name {
+                                "incrementAndGet" | "getAndIncrement" => 1,
+                                "decrementAndGet" | "getAndDecrement" => u64::MAX,
+                                _ => {
+                                    let lo = arg_values.get(2).copied().unwrap_or(0) as u64;
+                                    let hi = arg_values.get(3).copied().unwrap_or(0) as u64;
+                                    (hi << 32) | lo
+                                }
+                            };
+                            let old = self.read_updater_wide(updater_id, target_id)?;
+                            let new = old.wrapping_add(delta);
+                            self.write_updater_wide(updater_id, target_id, new)?;
+                            let result = if returns_new { new } else { old };
+                            self.last_return_value = result as u32;
+                            self.last_return_wide_hi = (result >> 32) as u32;
+                            self.last_return_string = None;
+                            return Ok(result as u32);
+                        }
+                        if class.ends_with("AtomicIntegerFieldUpdater") {
+                            let delta: i32 = match method_name {
+                                "incrementAndGet" | "getAndIncrement" => 1,
+                                "decrementAndGet" | "getAndDecrement" => -1,
+                                _ => arg_values.get(2).copied().unwrap_or(0) as i32,
+                            };
+                            let fidx_opt = self.field_updater_field_idx(updater_id)?;
+                            let old: i32 = match fidx_opt {
+                                Some(fidx) => self.get_object(target_id)?.get_field(fidx) as i32,
+                                None => match &self.get_object(updater_id)?.payload {
+                                    ObjectPayload::FieldUpdater { fallback, .. } => {
+                                        fallback.get(&target_id).copied().unwrap_or(0) as i32
+                                    }
+                                    _ => 0,
+                                },
+                            };
+                            let new = old.wrapping_add(delta);
+                            match fidx_opt {
+                                Some(fidx) => {
+                                    self.get_object_mut(target_id)?.set_field(fidx, new as u32);
+                                }
+                                None => {
+                                    if let ObjectPayload::FieldUpdater { fallback, .. } =
+                                        &mut self.get_object_mut(updater_id)?.payload
+                                    {
+                                        fallback.insert(target_id, new as u32);
+                                    }
+                                }
+                            }
+                            let result = if returns_new { new } else { old };
+                            self.last_return_value = result as u32;
+                            self.last_return_wide_hi = if result < 0 { u32::MAX } else { 0 };
+                            self.last_return_string = None;
+                            return Ok(result as u32);
+                        }
+                        Err(DalvikVmError::UnsupportedFrameworkApi)
                     }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
@@ -22213,6 +23171,91 @@ impl DalvikVmState {
                         self.last_return_string = None;
                         Ok(0)
                     }
+                    // WHY a declared table and `null` beyond it: a system
+                    // property is a fact the runtime declares about itself.
+                    // InterOS truthfully declares its own path/line
+                    // conventions and the application's private directory as
+                    // its home; every other property (Android build identities,
+                    // VM vendor strings) is genuinely unset here, and Java's
+                    // contract for an unset property is `null` -- the truthful
+                    // answer, which callers already handle with their defaults.
+                    // Inventing an Android identity string would be a claim
+                    // this platform does not make.
+                    "getProperty" => {
+                        let name = self.resolve_view_string_arg(dex, arg_registers, arg_values, 0);
+                        let declared: Option<String> = match name.as_str() {
+                            "file.separator" => Some(String::from("/")),
+                            "path.separator" => Some(String::from(":")),
+                            "line.separator" => Some(String::from("\n")),
+                            "user.home" | "user.dir" => {
+                                if self.private_data_dir.is_empty() {
+                                    None
+                                } else {
+                                    Some(self.private_data_dir.clone())
+                                }
+                            }
+                            _ => None,
+                        };
+                        let value = match declared {
+                            Some(v) => v,
+                            None => {
+                                // `getProperty(name, default)` answers the
+                                // caller's own default; the one-argument form
+                                // answers `null`.
+                                if arg_values.len() >= 2 {
+                                    self.resolve_view_string_arg(dex, arg_registers, arg_values, 1)
+                                } else {
+                                    self.last_return_value = 0;
+                                    self.last_return_string = None;
+                                    return Ok(0);
+                                }
+                            }
+                        };
+                        let id = self.allocate_string(&value)?;
+                        self.last_return_value = id;
+                        self.last_return_string = Some(value);
+                        Ok(id)
+                    }
+                    _ => Err(DalvikVmError::UnsupportedFrameworkApi),
+                }
+            }
+            "java/lang/Runtime" => {
+                // WHY only `getRuntime` is answered: the singleton instance is
+                // a fact of this runtime's own structure, so handing back the
+                // one `Ljava/lang/Runtime;` object is truthful. Everything
+                // else `Runtime` offers describes or changes the host --
+                // spawning processes, measuring memory, counting processors --
+                // and this runtime either cannot measure those honestly or
+                // must never let guest bytecode reach them (`exec`), so those
+                // stay fail-closed `UnsupportedFrameworkApi`.
+                match method_name {
+                    "getRuntime" => {
+                        let id = match self.runtime_singleton_id {
+                            Some(id) if self.get_object(id).is_ok() => id,
+                            _ => {
+                                let id = self.allocate_object("Ljava/lang/Runtime;")?;
+                                self.runtime_singleton_id = Some(id);
+                                id
+                            }
+                        };
+                        self.last_return_value = id;
+                        self.last_return_string = None;
+                        Ok(id)
+                    }
+                    "availableProcessors" => {
+                        // WHY 1 and not a host core count: ACR interprets one
+                        // application's bytecode on one cooperative task, so
+                        // the processors available to THIS runtime are one no
+                        // matter how many cores the platform boots with. The
+                        // app can never retire more than one of its own
+                        // instructions at a time, and claiming the host's core
+                        // count would be a claim about parallelism the
+                        // sandbox cannot use -- platform truth, not hardware
+                        // telemetry.
+                        self.last_return_value = 1;
+                        self.last_return_string = None;
+                        Ok(1)
+                    }
                     _ => Err(DalvikVmError::UnsupportedFrameworkApi),
                 }
             }
@@ -22343,6 +23386,56 @@ impl DalvikVmState {
                         if let Some(dst) = &mut obj.array_elements {
                             let n = orig_elems.len().min(dst.len());
                             dst[..n].copy_from_slice(&orig_elems[..n]);
+                        }
+                    }
+                    self.last_return_value = new_arr;
+                    self.last_return_string = None;
+                    Ok(new_arr)
+                }
+                // `Arrays.copyOfRange(array, from, to)`: a new array of the
+                // same component type holding elements `[from, to)`, padded
+                // with the element default (zero/null) past the source end.
+                // Java refuses `from < 0` and `from > length` with
+                // ArrayIndexOutOfBoundsException and `from > to` with
+                // IllegalArgumentException; a `to` past the end pads rather
+                // than throwing. Wide-element arrays store slot pairs, so
+                // element indices scale by the slot width.
+                "copyOfRange" => {
+                    let arr_id = arg_values.first().copied().unwrap_or(0);
+                    if arr_id == 0 {
+                        return Err(self.throw_npe(Some("Null array in Arrays.copyOfRange")));
+                    }
+                    let from_i = arg_values.get(1).copied().unwrap_or(0) as i32;
+                    let to_i = arg_values.get(2).copied().unwrap_or(0) as i32;
+                    let (desc, orig_elems) = {
+                        let obj = self.get_object(arr_id)?;
+                        (
+                            obj.class_descriptor.clone(),
+                            obj.array_elements.clone().ok_or(DalvikVmError::InvalidBytecode)?,
+                        )
+                    };
+                    let wide = Self::is_wide_array_descriptor(&desc);
+                    let scale = if wide { 2usize } else { 1usize };
+                    let elem_len = orig_elems.len() / scale;
+                    if from_i < 0 || from_i as usize > elem_len {
+                        return Err(self.throw_exception(
+                            "Ljava/lang/ArrayIndexOutOfBoundsException;",
+                            Some(alloc::format!("{}", from_i).as_str()),
+                        ));
+                    }
+                    if from_i > to_i {
+                        return Err(self.throw_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            Some(alloc::format!("{} > {}", from_i, to_i).as_str()),
+                        ));
+                    }
+                    let new_len = (to_i - from_i) as usize;
+                    let new_arr = self.allocate_array(&desc, new_len)?;
+                    let (from_slot, copy_slots) = (from_i as usize * scale, (elem_len - from_i as usize).min(new_len) * scale);
+                    if let Ok(obj) = self.get_object_mut(new_arr) {
+                        if let Some(dst) = &mut obj.array_elements {
+                            let n = copy_slots.min(dst.len());
+                            dst[..n].copy_from_slice(&orig_elems[from_slot..from_slot + n]);
                         }
                     }
                     self.last_return_value = new_arr;
@@ -24615,6 +25708,51 @@ impl DalvikVmState {
                         self.last_return_string = Some(s);
                         Ok(sid)
                     }
+                    // `Writer.write(...)` as called through the concrete
+                    // class: one char code, a String (Java refuses null
+                    // with a NullPointerException), or a char range.
+                    "write" => {
+                        let to_write = match self.current_invoke_proto.as_deref().unwrap_or("") {
+                            p if p.starts_with("(I)") => {
+                                let mut s = String::new();
+                                s.push(char::from_u32(arg_values.get(1).copied().unwrap_or(0) & 0xFFFF).unwrap_or('\u{FFFD}'));
+                                s
+                            }
+                            p if p.starts_with("([C") => {
+                                let arr_id = arg_values.get(1).copied().unwrap_or(0);
+                                if arr_id == 0 {
+                                    return Err(self.throw_npe(Some("Null char buffer in StringWriter.write")));
+                                }
+                                let off = arg_values.get(2).copied().unwrap_or(0) as usize;
+                                let len = arg_values.get(3).copied().unwrap_or(0) as usize;
+                                let elems = self
+                                    .get_object(arr_id)?
+                                    .array_elements
+                                    .clone()
+                                    .ok_or(DalvikVmError::InvalidBytecode)?;
+                                if off.saturating_add(len) > elems.len() {
+                                    return Err(self.throw_oob(Some("Bounds out of range in StringWriter.write")));
+                                }
+                                elems[off..off + len].iter().map(|&c| char::from_u32(c & 0xFFFF).unwrap_or('\u{FFFD}')).collect()
+                            }
+                            _ => {
+                                let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                                if arg1 == 0 {
+                                    return Err(self.throw_npe(Some("Null String in StringWriter.write")));
+                                }
+                                self.resolve_view_string_arg(dex, arg_registers, arg_values, 1)
+                            }
+                        };
+                        if let ObjectPayload::StringWriter { closed: true, .. } = &self.get_object(receiver_id)?.payload {
+                            return Err(self.throw_exception("Ljava/io/IOException;", Some("Stream closed")));
+                        }
+                        if let ObjectPayload::StringWriter { buffer, .. } = &mut self.get_object_mut(receiver_id)?.payload {
+                            buffer.push_str(&to_write);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
                     "flush" | "close" => {
                         if method_name == "close" {
                             if let ObjectPayload::StringWriter { closed, .. } = &mut self.get_object_mut(receiver_id)?.payload {
@@ -24715,6 +25853,59 @@ impl DalvikVmState {
                         self.last_return_string = None;
                         Ok(0)
                     }
+                    // `Writer.write(...)` through the concrete class. A
+                    // PrintWriter never throws an IOException: writes to a
+                    // closed writer set the error flag instead, which is
+                    // exactly what `checkError` then reports.
+                    "write" => {
+                        let (is_closed, text) = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::PrintWriter { closed, .. } => {
+                                let text = match self.current_invoke_proto.as_deref().unwrap_or("") {
+                                    p if p.starts_with("(I)") => {
+                                        let mut s = String::new();
+                                        s.push(char::from_u32(arg_values.get(1).copied().unwrap_or(0) & 0xFFFF).unwrap_or('\u{FFFD}'));
+                                        s
+                                    }
+                                    p if p.starts_with("([C") => {
+                                        let arr_id = arg_values.get(1).copied().unwrap_or(0);
+                                        if arr_id == 0 {
+                                            return Err(self.throw_npe(Some("Null char buffer in PrintWriter.write")));
+                                        }
+                                        let off = arg_values.get(2).copied().unwrap_or(0) as usize;
+                                        let len = arg_values.get(3).copied().unwrap_or(0) as usize;
+                                        let elems = self
+                                            .get_object(arr_id)?
+                                            .array_elements
+                                            .clone()
+                                            .ok_or(DalvikVmError::InvalidBytecode)?;
+                                        if off.saturating_add(len) > elems.len() {
+                                            return Err(self.throw_oob(Some("Bounds out of range in PrintWriter.write")));
+                                        }
+                                        elems[off..off + len].iter().map(|&c| char::from_u32(c & 0xFFFF).unwrap_or('\u{FFFD}')).collect()
+                                    }
+                                    _ => {
+                                        let arg1 = arg_values.get(1).copied().unwrap_or(0);
+                                        if arg1 == 0 {
+                                            return Err(self.throw_npe(Some("Null String in PrintWriter.write")));
+                                        }
+                                        self.resolve_view_string_arg(dex, arg_registers, arg_values, 1)
+                                    }
+                                };
+                                (*closed, text)
+                            }
+                            _ => return Err(DalvikVmError::InvalidBytecode),
+                        };
+                        if is_closed {
+                            if let ObjectPayload::PrintWriter { error, .. } = &mut self.get_object_mut(receiver_id)?.payload {
+                                *error = true;
+                            }
+                        } else if let ObjectPayload::PrintWriter { buffer, .. } = &mut self.get_object_mut(receiver_id)?.payload {
+                            buffer.push_str(&text);
+                        }
+                        self.last_return_value = 0;
+                        self.last_return_string = None;
+                        Ok(0)
+                    }
                     "checkError" => {
                         let is_closed = match &self.get_object(receiver_id)?.payload {
                             ObjectPayload::PrintWriter { closed, .. } => *closed,
@@ -24759,6 +25950,60 @@ impl DalvikVmState {
                         self.last_return_value = 0;
                         self.last_return_string = None;
                         Ok(0)
+                    }
+                    // An interface-typed `Writer.write(...)` lands here
+                    // while the concrete arms answer on their own class
+                    // keys: resolve the receiver's payload to its concrete
+                    // Writer arm and re-dispatch with the guest's exact
+                    // arguments (the same pattern `close_stream_receiver`
+                    // uses for `close`). A payload this runtime does not
+                    // model as a Writer stays a named refusal.
+                    "write" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Writer.write")));
+                        }
+                        let concrete: &str = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::StringWriter { .. } => "java/io/StringWriter",
+                            ObjectPayload::PrintWriter { .. } => "java/io/PrintWriter",
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                        };
+                        self.dispatch_framework_method_inner(
+                            dex,
+                            concrete,
+                            method_name,
+                            arg_registers,
+                            arg_values,
+                            host,
+                        )
+                    }
+                    // An interface-typed `Reader.read(...)` (the method
+                    // reference names `java/io/Reader`, not the concrete
+                    // class) lands here, while the concrete arms answer the
+                    // same call on their own class keys. Resolve the
+                    // receiver's own payload to its concrete arm and
+                    // re-dispatch with the guest's exact arguments, so the
+                    // read performed is the concrete reader's real read --
+                    // the same pattern `close_stream_receiver` uses for
+                    // `close`. A receiver payload this runtime does not
+                    // model as a Reader stays a named refusal.
+                    "read" | "readLine" | "ready" => {
+                        if receiver_id == 0 {
+                            return Err(self.throw_npe(Some("Null receiver in Reader.read")));
+                        }
+                        let concrete: &str = match &self.get_object(receiver_id)?.payload {
+                            ObjectPayload::StringReader { .. } => "java/io/StringReader",
+                            ObjectPayload::InputStreamReader { .. } => "java/io/InputStreamReader",
+                            ObjectPayload::BufferedReader { .. } => "java/io/BufferedReader",
+                            _ => return Err(DalvikVmError::UnsupportedFrameworkApi),
+                        };
+                        self.dispatch_framework_method_inner(
+                            dex,
+                            concrete,
+                            method_name,
+                            arg_registers,
+                            arg_values,
+                            host,
+                        )
                     }
                     // flush() is a separate API surface: the concrete
                     // Writer/OutputStream arms answer it only on their own
@@ -31102,6 +32347,29 @@ impl DalvikVmState {
                         self.last_return_string = None;
                         Ok(u32::from(accepted))
                     }
+                    // `Handler.createAsync(Looper)` (API 28) and its
+                    // `(Looper, Callback)` overload: a static factory for a
+                    // Handler bound to the given Looper whose dispatch does
+                    // not block that Looper's queue. In this cooperative
+                    // runtime dispatch is already non-blocking per message,
+                    // so the honest model is the same Handler payload the
+                    // `<init>(Looper)` arm builds -- a real object bound to
+                    // the real Looper the caller named, answering posts on
+                    // that Looper exactly like any other Handler. A null
+                    // Looper is the platform's NullPointerException.
+                    "createAsync" => {
+                        let looper_id = arg_values.first().copied().unwrap_or(0);
+                        if looper_id == 0 {
+                            return Err(self.throw_npe(Some("Null Looper in Handler.createAsync")));
+                        }
+                        let id = self.allocate_object("Landroid/os/Handler;")?;
+                        if let Ok(obj) = self.get_object_mut(id) {
+                            obj.payload = ObjectPayload::Handler { looper_id };
+                        }
+                        self.last_return_value = id;
+                        self.last_return_string = None;
+                        Ok(id)
+                    }
                     "getLooper" => {
                         let looper_id = match &self.get_object(receiver_id)?.payload {
                             ObjectPayload::Handler { looper_id } => *looper_id,
@@ -33330,6 +34598,41 @@ impl DalvikVmState {
             }
             return Ok(());
         }
+        if class_name == "Ljava/util/concurrent/TimeUnit;" {
+            // The time units are declared constants of the platform, in the
+            // order the Java specification declares them; registering them
+            // here means `sget-object TimeUnit.MILLISECONDS` (and every other
+            // constant) resolves to the one object that names that unit, so
+            // a conversion answers from the unit the application asked for
+            // instead of a null receiver's default.
+            for (ordinal, field) in [
+                "NANOSECONDS",
+                "MICROSECONDS",
+                "MILLISECONDS",
+                "SECONDS",
+                "MINUTES",
+                "HOURS",
+                "DAYS",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let id = self.allocate_object("Ljava/util/concurrent/TimeUnit;")?;
+                let name_id = self.allocate_string(field)?;
+                if let Ok(obj) = self.get_object_mut(id) {
+                    obj.set_field(FIELD_ENUM_NAME_ID, name_id);
+                    obj.set_field(FIELD_ENUM_ORDINAL, ordinal as u32);
+                }
+                self.named_static_fields.insert(
+                    (
+                        String::from("Ljava/util/concurrent/TimeUnit;"),
+                        String::from(*field),
+                    ),
+                    id,
+                );
+            }
+            return Ok(());
+        }
         if class_name == "Landroid/graphics/PorterDuff$Mode;" {
             for (ordinal, field) in [
                 "CLEAR", "SRC", "DST", "SRC_OVER", "DST_OVER", "SRC_IN", "DST_IN", "SRC_OUT",
@@ -33739,15 +35042,34 @@ impl DalvikVmState {
         let insns = &dex.raw[insns_start..insns_end];
         let prev_exec_class = core::mem::replace(&mut self.current_exec_class, String::from(class_name));
         let prev_exec_method = core::mem::replace(&mut self.current_exec_method, String::from(method_name));
-        let (end_pc, res, _) = self.interpret_slice_with_host(
-            dex,
-            method.registers_size,
-            method.code_offset,
-            insns,
-            0,
-            SLICE_STEP_LIMIT,
-            host,
-        );
+        // WHY this loops instead of running one slice: a synchronous invoke
+        // must run the method to completion -- the caller is a framework
+        // dispatch or a lifecycle step, not a scheduler that could re-enqueue
+        // it. A slice that exhausts [`SLICE_STEP_LIMIT`] with instructions
+        // remaining is a voluntary yield (the register file of this frame is
+        // intact and the slice reports where it stopped), so execution resumes
+        // at the reported pc. A method that never finishes is still bounded:
+        // the cumulative instruction limit inside the slice returns
+        // `ExecutionStepLimit` without the yielded flag, which is a fatal
+        // resource-exhaustion error and propagates unchanged.
+        let mut start_pc = 0usize;
+        let (end_pc, res, _) = loop {
+            let slice = self.interpret_slice_with_host(
+                dex,
+                method.registers_size,
+                method.code_offset,
+                insns,
+                start_pc,
+                SLICE_STEP_LIMIT,
+                host.as_deref_mut(),
+            );
+            match &slice.1 {
+                Err(DalvikVmError::ExecutionStepLimit) if slice.2 => {
+                    start_pc = slice.0;
+                }
+                _ => break slice,
+            }
+        };
         if res.is_err() {
             let op = insns.get(end_pc).copied().unwrap_or(0);
             self.last_exception_trace.push(alloc::format!("{}->{}@pc={}:op=0x{:02x}", class_name, method_name, end_pc, op));
@@ -34603,9 +35925,27 @@ impl DalvikVmState {
         insns: &[u8],
         mut host: Option<&mut (dyn ComponentHost + 'h)>,
     ) -> Result<u32, DalvikVmError> {
-        let (_end_pc, result, _yielded) =
-            self.interpret_slice_with_host(dex, registers_size, code_offset, insns, 0, SLICE_STEP_LIMIT, host);
-        result
+        // Same run-to-completion resumption as the method-invoke path: a
+        // voluntary slice yield resumes at the reported pc, while the
+        // cumulative instruction limit stays a fatal, non-yielding error.
+        let mut start_pc = 0usize;
+        loop {
+            let (_end_pc, result, yielded) = self.interpret_slice_with_host(
+                dex,
+                registers_size,
+                code_offset,
+                insns,
+                start_pc,
+                SLICE_STEP_LIMIT,
+                host.as_deref_mut(),
+            );
+            match &result {
+                Err(DalvikVmError::ExecutionStepLimit) if yielded => {
+                    start_pc = _end_pc;
+                }
+                _ => return result,
+            }
+        }
     }
 
     /// Resumable slice interpreter.
@@ -44405,8 +45745,15 @@ empty=\n";
         // Float conversions are not modeled: Java's %f rounding and decimal
         // separator are not Rust's Display, so %.2f is refused.
         assert_eq!(string_format_call(&mut vm, &dex, "%.2f", &[dbl]), Err(DalvikVmError::UnsupportedFrameworkApi));
-        // Hex/octal/exponent/date conversions and the uppercase aliases.
-        assert_eq!(string_format_call(&mut vm, &dex, "%x", &[n42]), Err(DalvikVmError::UnsupportedFrameworkApi));
+        // Hex IS modeled now (`%x`/`%X` render the boxed type's width as
+        // unsigned two's-complement digits -- Java's exact contract); the
+        // refusal ceiling moves to the conversions still absent.
+        assert_eq!(string_format_call(&mut vm, &dex, "%x", &[n42]), Ok(String::from("2a")));
+        assert_eq!(string_format_call(&mut vm, &dex, "%X", &[n42]), Ok(String::from("2A")));
+        let nneg1 = boxed_arg(&mut vm, "Ljava/lang/Integer;", ObjectPayload::BoxedInteger(-1));
+        assert_eq!(string_format_call(&mut vm, &dex, "%x", &[nneg1]), Ok(String::from("ffffffff")));
+        let n255 = boxed_arg(&mut vm, "Ljava/lang/Integer;", ObjectPayload::BoxedInteger(255));
+        assert_eq!(string_format_call(&mut vm, &dex, "%04x", &[n255]), Ok(String::from("00ff")));
         assert_eq!(string_format_call(&mut vm, &dex, "%o", &[n42]), Err(DalvikVmError::UnsupportedFrameworkApi));
         assert_eq!(string_format_call(&mut vm, &dex, "%e", &[dbl]), Err(DalvikVmError::UnsupportedFrameworkApi));
         assert_eq!(string_format_call(&mut vm, &dex, "%S", &[ntext]), Err(DalvikVmError::UnsupportedFrameworkApi));

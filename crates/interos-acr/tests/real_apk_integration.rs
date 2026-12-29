@@ -3,8 +3,8 @@
 
 use interos_acr::framework::ActivityLifecycleState;
 use interos_acr::manager::{
-    extract_apk_runtime_resources_for_memory_quota, run_manifest_activity_lifecycle,
-    AcrAppInstance, AcrError, AcrManager,
+    extract_apk_runtime_resources_for_memory_quota, resolve_manifest_activity_reporting,
+    run_manifest_activity_lifecycle, AcrAppInstance, AcrError, AcrManager,
 };
 use interos_acr::runtime::DalvikVmError;
 use interos_acr::runtime::DalvikVmState;
@@ -1735,6 +1735,125 @@ fn corpus_apks_host_probe() {
             app.vm.last_exception_trace()
         );
     }
+}
+
+/// Reproduces the reported OpenCalculator stall/silence after
+/// `ComponentsDeclared`: the guest must reach `onResume`, and if it calls an
+/// API this runtime does not emulate the launch must fail with a *named*
+/// unsupported-API record -- never a silent spin and never a fabricated
+/// `NoSuchMethodException` for a method that exists on the platform.
+#[test]
+fn opencalculator_progress_after_components_declared() {
+    let apk_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("apk_corpus")
+        .join("com.darkempire78.opencalculator_53.apk");
+    if !apk_path.exists() {
+        eprintln!("skipping: {:?} not present", apk_path);
+        return;
+    }
+    let bytes = std::fs::read(&apk_path).expect("read opencalculator apk");
+    let mut apk = ApkPackage::parse_for_runtime(&bytes).expect("parse_for_runtime");
+    let resources = extract_apk_runtime_resources_for_memory_quota(&bytes, 64 * 1024 * 1024)
+        .expect("runtime resources");
+
+    // The system service's exact child path: the VM owns the single parse and
+    // the instance's parsed tables stay empty.
+    let primary_dex_bytes = std::mem::take(&mut apk.classes_dex);
+    let mut parsed_dexes = vec![DexPackage::parse(&primary_dex_bytes).expect("primary dex")];
+    let entry = resolve_manifest_activity_reporting(
+        &apk,
+        &parsed_dexes,
+        "com.darkempire78.opencalculator",
+        None,
+    )
+    .expect("resolve entry activity");
+
+    let mut inst = AcrAppInstance::new_with_uid(
+        23,
+        23,
+        10000,
+        "com.darkempire78.opencalculator",
+        apk.manifest.target_sdk.max(34),
+        9000,
+        64 * 1024 * 1024,
+        primary_dex_bytes,
+    );
+    inst.attach_runtime_resources(resources);
+    if let Some(table) = apk.resource_table.take() {
+        inst.vm.set_resource_table(table.clone());
+        inst.resource_table = Some(table);
+    }
+    inst.declared_activities = std::mem::take(&mut apk.manifest.activities);
+    inst.declared_components = apk.manifest.declared_components();
+    inst.vm.set_primary_dex(parsed_dexes.remove(0));
+    if !parsed_dexes.is_empty() {
+        inst.vm.set_secondary_dexes(parsed_dexes);
+    }
+    inst.grant_permissions(Vec::new());
+    inst.bind_storage_context();
+
+    let manager = std::sync::Arc::new(std::sync::Mutex::new(AcrManager::new()));
+    manager.lock().unwrap().apps.insert(23, inst);
+
+    // Watchdog: the reported defect is a silent spin, so the lifecycle must
+    // return within the budget or the test fails instead of hanging the suite.
+    let worker_manager = std::sync::Arc::clone(&manager);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let mut manager = worker_manager.lock().unwrap();
+        let result = manager.run_managed_activity_lifecycle(
+            23,
+            "Lcom/darkempire78/opencalculator/activities/MainActivity;",
+        );
+        let app = manager.apps.get(&23).expect("app still tracked");
+        let unsup = app.vm.last_unsupported_api().map(|u| {
+            format!(
+                "{}.{} from {}.{}@{}",
+                u.api_class,
+                u.api_method,
+                u.caller_class,
+                u.caller_method,
+                u.instruction_offset
+            )
+        });
+        let pending = app.vm.pending_exception.is_some();
+        let trace: Vec<String> = app.vm.last_exception_trace().to_vec();
+        let _ = tx.send((result, unsup, pending, trace));
+    });
+
+    let (outcome, unsup, pending, trace) = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("opencalculator lifecycle must terminate: reported silent spin");
+
+    match outcome {
+        Ok(o) => assert_eq!(
+            o.state,
+            ActivityLifecycleState::Resumed,
+            "opencalculator should reach Resumed, got {:?}",
+            o.state
+        ),
+        Err(_) => {
+            // The launch must fail loudly with a named API, not silently and
+            // not as a false NoSuchMethodException for an existing method.
+            let named = unsup.expect("failure must carry a named unsupported API (not a silent spin)");
+            assert!(
+                named.contains("Landroid/os/Handler;.createAsync"),
+                "first unsupported API must be Handler.createAsync, got: {named}"
+            );
+            assert!(
+                !pending,
+                "refusal must be a hard VM error, not a fabricated NoSuchMethodException"
+            );
+            assert!(
+                trace.iter().any(|t| t.contains("MainActivity;->onResume")),
+                "onResume must have been entered (onCreate/onStart gaps closed), trace: {trace:?}"
+            );
+        }
+    }
+    let _ = handle;
 }
 
 /// Every `(class_descriptor, method_name, proto_descriptor)` the real APK's
