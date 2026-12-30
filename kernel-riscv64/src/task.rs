@@ -13,6 +13,7 @@
 extern crate alloc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::mem::ManuallyDrop;
 use spin::Mutex;
 
 /// Per-task kernel stack size, in bytes.
@@ -1679,7 +1680,7 @@ impl<T> IrqSpinLock<T> {
         let saved_sstatus = save_and_disable_irq();
         let guard = self.inner.lock();
         IrqSpinGuard {
-            guard,
+            guard: ManuallyDrop::new(guard),
             saved_sstatus,
         }
     }
@@ -1688,7 +1689,7 @@ impl<T> IrqSpinLock<T> {
         let saved_sstatus = save_and_disable_irq();
         match self.inner.try_lock() {
             Some(guard) => Some(IrqSpinGuard {
-                guard,
+                guard: ManuallyDrop::new(guard),
                 saved_sstatus,
             }),
             None => {
@@ -1700,7 +1701,11 @@ impl<T> IrqSpinLock<T> {
 }
 
 pub struct IrqSpinGuard<'a, T> {
-    guard: spin::MutexGuard<'a, T>,
+    // `ManuallyDrop` so `Drop::drop` can release the inner lock *before*
+    // restoring the caller's SIE state (see the drop impl). The implicit
+    // field drop of a `ManuallyDrop` is a no-op, so the explicit release in
+    // `drop` is the one and only release -- no double-unlock.
+    guard: ManuallyDrop<spin::MutexGuard<'a, T>>,
     saved_sstatus: usize,
 }
 
@@ -1719,6 +1724,24 @@ impl<T> core::ops::DerefMut for IrqSpinGuard<'_, T> {
 
 impl<T> Drop for IrqSpinGuard<'_, T> {
     fn drop(&mut self) {
+        // Release the inner spinlock BEFORE re-enabling interrupts.
+        //
+        // Rust runs this `drop` body to completion before dropping the
+        // struct's fields. If the `MutexGuard` were left to the implicit
+        // field drop, the release sequence would be: (1) `restore_irq`
+        // sets SIE, (2) the lock word is still held, (3) only then does the
+        // field drop clear it. An asynchronous trap landing in window (2) on
+        // this hart that re-enters `IrqSpinLock::lock` for the lock this hart
+        // has not yet released would spin forever -- the release stranded
+        // beneath the nested trap. Today's asynchronous tick path is
+        // reentrancy-safe by construction (`try_yield_from_irq` uses
+        // `try_lock`, and the spinning `lock()` callers are synchronous ECALL
+        // paths that cannot fire in kernel mode), so this window is latent
+        // rather than active -- but the guard's own contract is to prevent
+        // reentrancy deadlocks, and releasing first, while SIE is still
+        // masked, is what actually delivers that guarantee. Mirrors the
+        // AArch64 `IrqSpinGuard` fix.
+        unsafe { ManuallyDrop::drop(&mut self.guard) };
         restore_irq(self.saved_sstatus);
     }
 }
