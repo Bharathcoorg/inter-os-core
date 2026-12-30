@@ -8,6 +8,7 @@
 //! IRQ-handler reentrancy deadlocks on `SCHEDULER`, `FRAME_ALLOCATOR`, and
 //! hardware-facing state.
 
+use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 use spin::{Mutex, MutexGuard};
 
@@ -59,13 +60,19 @@ impl<T> IrqSpinLock<T> {
     pub fn lock(&self) -> IrqSpinGuard<'_, T> {
         let saved_daif = save_and_disable_irq();
         let guard = self.inner.lock();
-        IrqSpinGuard { guard, saved_daif }
+        IrqSpinGuard {
+            guard: ManuallyDrop::new(guard),
+            saved_daif,
+        }
     }
 
     pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
         let saved_daif = save_and_disable_irq();
         match self.inner.try_lock() {
-            Some(guard) => Some(IrqSpinGuard { guard, saved_daif }),
+            Some(guard) => Some(IrqSpinGuard {
+                guard: ManuallyDrop::new(guard),
+                saved_daif,
+            }),
             None => {
                 restore_irq(saved_daif);
                 None
@@ -75,7 +82,11 @@ impl<T> IrqSpinLock<T> {
 }
 
 pub struct IrqSpinGuard<'a, T> {
-    guard: MutexGuard<'a, T>,
+    // `ManuallyDrop` so `Drop::drop` can release the inner lock *before*
+    // restoring the caller's IRQ state (see the drop impl). The implicit
+    // field drop of a `ManuallyDrop` is a no-op, so the explicit release in
+    // `drop` is the one and only release -- no double-unlock.
+    guard: ManuallyDrop<MutexGuard<'a, T>>,
     saved_daif: u64,
 }
 
@@ -94,6 +105,20 @@ impl<T> DerefMut for IrqSpinGuard<'_, T> {
 
 impl<T> Drop for IrqSpinGuard<'_, T> {
     fn drop(&mut self) {
+        // Release the inner spinlock BEFORE unmasking interrupts.
+        //
+        // Rust runs this `drop` body to completion before dropping the
+        // struct's fields. If the `MutexGuard` were left to the implicit
+        // field drop, the release sequence would be: (1) `restore_irq`
+        // unmasks DAIF.I, (2) the lock word is still set, (3) only then does
+        // the field drop clear it. A timer tick or IPI landing in window (2)
+        // on this very CPU re-enters `IrqSpinLock::lock` for the lock this
+        // CPU has not yet released and spins forever -- the release is
+        // stranded beneath the nested IRQ. That self-deadlock pins the lock
+        // word at 1 with no live holder and convoys every other PE that next
+        // tries to acquire it: the observed non-deterministic SMP boot hang.
+        // Releasing first, while IRQs are still masked, closes the window.
+        unsafe { ManuallyDrop::drop(&mut self.guard) };
         restore_irq(self.saved_daif);
     }
 }
