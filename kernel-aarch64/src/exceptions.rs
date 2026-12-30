@@ -504,7 +504,15 @@ fn handle_sync(frame: &mut ExceptionFrame, context_name: &str) {
             {
                 far = 0;
             }
-            if far < 0x4000_0000 {
+            // User/kernel fault discrimination derives from the platform's real
+            // RAM base, not a hardcoded QEMU-virt literal: a board whose RAM
+            // starts below 1 GiB would otherwise misclassify a kernel fault
+            // below 0x4000_0000 as a fixable user fault (swallowed as -EFAULT
+            // instead of panicking). ACTIVE_RAM_BASE defaults to 0x4000_0000 and
+            // is set to the real base at MMU init, so QEMU virt is unchanged.
+            let ram_base =
+                crate::mmu::ACTIVE_RAM_BASE.load(core::sync::atomic::Ordering::Relaxed);
+            if far < ram_base {
                 frame.elr = fixup_pc;
                 return;
             }

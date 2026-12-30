@@ -4578,6 +4578,17 @@ fn run_smp_scheduler_verification(
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // Mask every interrupt class before emitting or parking. A panic can fire
+    // while SCHEDULER is held (e.g. fail_closed_stack_violation from
+    // finish_reap); with IRQs live, a timer tick re-enters on_timer_tick_irq ->
+    // SCHEDULER.lock() and spins forever in IRQ context behind the dead CPU,
+    // convoying the other PEs. x86 disables interrupts at panic entry first
+    // (kernel/src/main.rs:1006); mirror that here. DAIF bits: D=8 A=4 I=2 F=1.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+        core::arch::asm!("isb", options(nomem, nostack));
+    }
     kprintln!();
     kprintln!("============================================================");
     kprintln!("  [AArch64 KERNEL PANIC]");

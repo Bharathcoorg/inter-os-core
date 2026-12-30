@@ -3990,8 +3990,14 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
         }
         SYS_RESOURCE_QUERY
         | SYS_DISPLAY_SET_MODE
-        | SYS_DISPLAY_SET_ORIENTATION
-        | SYS_PERMISSION_REVOKE => 0,
+        | SYS_DISPLAY_SET_ORIENTATION => 0,
+        // WHY SYS_PERMISSION_REVOKE is NOT stubbed to 0 above: this kernel's
+        // CapabilityTable has no revocation method, so returning 0 would tell an
+        // EL0 caller a permission was withdrawn when nothing happened -- a
+        // Platform Truth Contract violation ("missing functionality must report
+        // unavailable"). It now falls through to the -ENOSYS catch-all, matching
+        // RISC-V's honest behaviour. Real generation-bumped revocation (the x86
+        // capability/revocation.rs model) is a separate, larger increment.
         _ => -38, // -ENOSYS
     }
 }
