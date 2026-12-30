@@ -13,10 +13,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use interos_android_format::apk::{
     is_valid_package_name, AcrAuditStatus, ApkError, ApkPackage, NativeAbi, ZipArchive,
+    ZipFileEntry,
 };
 use interos_android_format::dex::{compute_adler32, DexError, DexPackage};
 use interos_android_format::manifest::AndroidManifest;
 use interos_android_format::resources::ResourceTable;
+use crate::budget::{AcrResourceBudget, BudgetCategory, ReleaseOutcome, Reservation};
 pub use interos_android_format::manifest::{
     ActivityDeclaration, DeclaredComponent, DeclaredComponents, IntentFilter,
     ProviderDeclaration, ReceiverDeclaration, ServiceDeclaration,
@@ -967,6 +969,15 @@ pub struct AcrAppInstance {
     pub services: BTreeMap<String, ServiceRuntimeState>,
     /// Initialized content provider instances tracked by canonical DEX class name.
     pub providers: BTreeMap<String, ProviderRuntimeState>,
+    /// The budget-tracked reservation handles accounting for this instance's
+    /// retained resource set and DEX admission (§5.1). `None` when the
+    /// instance was launched without an injected budget.
+    ///
+    /// WHY the instance carries them: the §5.1 rule is "release ONLY when
+    /// the resource is actually gone" -- the retained bytes are gone when
+    /// this instance is torn down, so the teardown site releases exactly
+    /// these handles with it, and nothing else's accounting.
+    pub resource_reservations: Option<RuntimeResourceReservations>,
 }
 
 impl AcrAppInstance {
@@ -1031,6 +1042,7 @@ impl AcrAppInstance {
             declared_components: DeclaredComponents::default(),
             services: BTreeMap::new(),
             providers: BTreeMap::new(),
+            resource_reservations: None,
         }
     }
 
@@ -1185,6 +1197,80 @@ impl AcrRuntimeResources {
     }
 }
 
+/// The reservation handles a budget-tracked runtime-resource extraction left
+/// live in the budget for the lifetime of the extracted set.
+///
+/// WHY the handles travel with the caller and not hide inside the budget:
+/// the §5.1 rule is "release ONLY when the resource is actually gone". The
+/// retained bytes are gone when the owning instance is torn down, so the
+/// teardown site must be able to release exactly these handles -- no other
+/// scope's or category's accounting, and no double release (a second
+/// [`RuntimeResourceReservations::release`] of a consumed handle is reported
+/// as [`ReleaseOutcome::UnknownReservation`] and moves no counter).
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeResourceReservations {
+    /// `RetainedResources` handle for the aggregate retained bytes of the set.
+    pub retained_resources: Reservation,
+    /// `RetainedFileCount` handle for the retained file cardinality.
+    pub retained_file_count: Reservation,
+    /// `DexClassMetadata` handle for the DEX files a budget-tracked launch
+    /// parsed under the same budget (`None` for the extraction-only API,
+    /// which parses no DEX).
+    pub dex_class_metadata: Option<Reservation>,
+}
+
+impl RuntimeResourceReservations {
+    /// Releases every held handle back to `budget` -- exact, exactly-once.
+    ///
+    /// WHY this is the teardown operation: the caller releases at the point
+    /// the retained resources are actually dropped (instance teardown,
+    /// failed launch rollback). Returns one outcome per handle, in field
+    /// order, so a caller can assert the release was exact; a `None`
+    /// `dex_class_metadata` releases as [`ReleaseOutcome::Released`] of zero
+    /// (a zero-amount reservation is always a harmless no-op).
+    pub fn release(self, budget: &mut AcrResourceBudget) -> [ReleaseOutcome; 3] {
+        [
+            budget.release_reservation(self.retained_resources),
+            budget.release_reservation(self.retained_file_count),
+            match self.dex_class_metadata {
+                Some(token) => budget.release_reservation(token),
+                None => ReleaseOutcome::Released(0),
+            },
+        ]
+    }
+}
+
+/// An injected ACR resource budget and the scope a tracked launch charges.
+///
+/// WHY this exists as a type: `AcrManager::install_and_launch_with_budget`
+/// takes the budget and the scope together so the launch path cannot charge
+/// one budget's admission decision against another budget's scope.
+pub struct TrackedResourceBudget<'a> {
+    /// The one budget contract every admission of this launch is decided by.
+    pub budget: &'a mut AcrResourceBudget,
+    /// The scope (app uid identity) the launch's admissions are charged to.
+    pub scope: u64,
+}
+
+/// Releases a budget-tracked launch's reservations back to its budget.
+///
+/// WHY every failure exit after admission calls this: the §5.1 rule is to
+/// roll back on launch failure. The resources the handles account for are
+/// being dropped at the failure exit, so the accounting is released at that
+/// point -- exact, exactly-once, and flagged (never absorbed) if a handle
+/// was already consumed. Untracked launches hold no reservations and this
+/// is a no-op for them.
+fn release_tracked_launch_reservations(
+    tracked: &mut Option<&mut TrackedResourceBudget<'_>>,
+    reservations: &mut Option<RuntimeResourceReservations>,
+) {
+    if let Some(res) = reservations.take() {
+        if let Some(t) = tracked.as_mut() {
+            res.release(t.budget);
+        }
+    }
+}
+
 /// Returns the aggregate runtime-resource budget for an application process.
 ///
 /// WHY the process quota participates: a fixed platform-wide ceiling can
@@ -1231,24 +1317,47 @@ pub fn extract_apk_runtime_resources_for_memory_quota(
     )
 }
 
-fn extract_apk_runtime_resources_with_limits(
-    apk_bytes: &[u8],
+/// The measured, declared-size view of one APK's retained resource set.
+///
+/// WHY preflight is a separate measurement: the central directory declares
+/// every member's produced size and the container parser enforces
+/// produced == declared, so these declared sizes bound the final retained
+/// bytes before a single member is inflated. The budget admission is taken
+/// against this measurement BEFORE the allocation it admits (§5.1: reserve
+/// before allocation or irreversible work), and the per-group ceilings the
+/// untracked path has always enforced are checked here unchanged.
+struct RetainedResourcePreflight<'a> {
+    xml_entries: Vec<&'a ZipFileEntry>,
+    properties_entries: Vec<&'a ZipFileEntry>,
+    resource_table_entry: Option<&'a ZipFileEntry>,
+    /// Aggregate declared bytes of the retained set (XML + properties +
+    /// table + ABI-matched native libraries).
+    declared_total_bytes: usize,
+    /// The declared bytes of the ABI-matched native libraries alone (the
+    /// native stage's parser working set).
+    native_declared_bytes: usize,
+    /// Number of retained files (XML + properties + table + native).
+    file_count: usize,
+}
+
+/// Preflights the complete retained resource set of one parsed container.
+///
+/// Preflight the complete retained resource set before inflating any
+/// member. The archive parser requires every produced size to equal the
+/// central-directory declaration, so these declared sizes bound the final
+/// retained bytes; checking them together also prevents the sum of
+/// individually valid members from exceeding the process budget.
+fn preflight_retained_resources<'z>(
+    zip: &'z ZipArchive<'_>,
     max_files: usize,
     max_member_bytes: usize,
     max_total_bytes: usize,
-) -> Result<AcrRuntimeResources, AcrError> {
-    let zip = ZipArchive::parse(apk_bytes).map_err(|_| AcrError::ApkParseFailed)?;
-    let mut layout_xmls = BTreeMap::new();
+) -> Result<RetainedResourcePreflight<'z>, AcrError> {
     let mut xml_entries = Vec::new();
     let mut properties_entries = Vec::new();
     let mut resource_table_entry = None;
     let mut declared_total_bytes = 0usize;
 
-    // Preflight the complete retained resource set before inflating any
-    // member. The archive parser requires every produced size to equal the
-    // central-directory declaration, so these declared sizes bound the final
-    // retained bytes; checking them together also prevents the sum of
-    // individually valid members from exceeding the process budget.
     for entry in &zip.entries {
         if entry.name.starts_with("res/") && entry.name.ends_with(".xml") {
             if xml_entries.len() >= max_files {
@@ -1289,12 +1398,15 @@ fn extract_apk_runtime_resources_with_limits(
             resource_table_entry = Some(entry);
         }
     }
+
+    let mut native_declared_bytes = 0usize;
+    let mut native_file_count = 0usize;
     if let Some(abi) = NativeAbi::current() {
-        let native_entries = zip.native_library_entries_for_abi(abi);
-        if native_entries.len() > max_files {
+        let matched = zip.native_library_entries_for_abi(abi);
+        if matched.len() > max_files {
             return Err(AcrError::ResourceBudgetExceeded);
         }
-        for (entry, _) in native_entries {
+        for (entry, _) in &matched {
             let declared = entry.uncompressed_size as usize;
             if declared > max_member_bytes {
                 return Err(AcrError::ResourceBudgetExceeded);
@@ -1302,83 +1414,225 @@ fn extract_apk_runtime_resources_with_limits(
             declared_total_bytes = declared_total_bytes
                 .checked_add(declared)
                 .ok_or(AcrError::ResourceBudgetExceeded)?;
+            native_declared_bytes = native_declared_bytes
+                .checked_add(declared)
+                .ok_or(AcrError::ResourceBudgetExceeded)?;
         }
+        native_file_count = matched.len();
     }
     if declared_total_bytes > max_total_bytes {
         return Err(AcrError::ResourceBudgetExceeded);
     }
 
-    let mut total_bytes = 0usize;
-    for entry in xml_entries {
-        let bytes = zip
-            .extract_file_with_limit(&entry.name, max_member_bytes)
-            .map_err(|error| match error {
-                ApkError::MemberTooLarge { .. } => AcrError::ResourceBudgetExceeded,
-                _ => AcrError::ApkParseFailed,
-            })?;
-        if bytes.len() > max_member_bytes {
-            return Err(AcrError::ResourceBudgetExceeded);
-        }
-        total_bytes = total_bytes
-            .checked_add(bytes.len())
-            .ok_or(AcrError::ResourceBudgetExceeded)?;
-        if total_bytes > max_total_bytes {
-            return Err(AcrError::ResourceBudgetExceeded);
-        }
-        layout_xmls.insert(entry.name.clone(), bytes);
-    }
+    let file_count = xml_entries.len()
+        + properties_entries.len()
+        + usize::from(resource_table_entry.is_some())
+        + native_file_count;
+    Ok(RetainedResourcePreflight {
+        xml_entries,
+        properties_entries,
+        resource_table_entry,
+        declared_total_bytes,
+        native_declared_bytes,
+        file_count,
+    })
+}
 
+/// Charges one member's parser working set to the injected budget, or
+/// `None` when the path runs untracked.
+///
+/// WHY per member: the parser's working set for one unzip member is the
+/// member's decompressed buffer while it is being inflated. The charge is
+/// released when the buffer is handed to the retained set (whose bytes are
+/// already covered by the `RetainedResources` admission), so the same
+/// bytes are never accounted twice at rest. A refusal commits nothing and
+/// refuses the launch with the established error (fail-closed).
+fn charge_member_parser_working_set(
+    charges: Option<&mut (&mut AcrResourceBudget, u64)>,
+    entry: &ZipFileEntry,
+) -> Result<Option<Reservation>, AcrError> {
+    match charges {
+        Some((budget, scope)) => match budget.reserve_tracked(
+            *scope,
+            BudgetCategory::ParserWorkingSet,
+            entry.uncompressed_size as usize,
+        ) {
+            Ok(token) => Ok(Some(token)),
+            Err(_) => Err(AcrError::ResourceBudgetExceeded),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Charges the native stage's parser working set (the aggregate declared
+/// size of the ABI-matched `.so` members measured in preflight), or `None`
+/// when there is nothing to charge or no budget is injected.
+fn charge_native_parser_working_set(
+    charges: Option<&mut (&mut AcrResourceBudget, u64)>,
+    declared_bytes: usize,
+) -> Result<Option<Reservation>, AcrError> {
+    match charges {
+        Some((budget, scope)) if declared_bytes > 0 => match budget.reserve_tracked(
+            *scope,
+            BudgetCategory::ParserWorkingSet,
+            declared_bytes,
+        ) {
+            Ok(token) => Ok(Some(token)),
+            Err(_) => Err(AcrError::ResourceBudgetExceeded),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Releases one transient reservation on BOTH exits of the stage that took
+/// it -- success hands the bytes to the retained set (covered by the
+/// `RetainedResources` admission, so this is not a second account of the
+/// bytes at rest) and failure drops them. The hardened budget API makes the
+/// release exact and flags any mismatch instead of absorbing it.
+fn release_transient_reservation(
+    charges: Option<&mut (&mut AcrResourceBudget, u64)>,
+    token: Option<Reservation>,
+) {
+    if let (Some((budget, _)), Some(token)) = (charges, token) {
+        let _ = budget.release_reservation(token);
+    }
+}
+
+/// Inflates one retained member into `into`, applying the same per-member
+/// and aggregate checks the untracked path has always applied, in the same
+/// order.
+fn inflate_retained_member(
+    zip: &ZipArchive<'_>,
+    entry: &ZipFileEntry,
+    max_member_bytes: usize,
+    total_bytes: &mut usize,
+    max_total_bytes: usize,
+    into: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), AcrError> {
+    let bytes = zip
+        .extract_file_with_limit(&entry.name, max_member_bytes)
+        .map_err(|error| match error {
+            ApkError::MemberTooLarge { .. } => AcrError::ResourceBudgetExceeded,
+            _ => AcrError::ApkParseFailed,
+        })?;
+    if bytes.len() > max_member_bytes {
+        return Err(AcrError::ResourceBudgetExceeded);
+    }
+    *total_bytes = total_bytes
+        .checked_add(bytes.len())
+        .ok_or(AcrError::ResourceBudgetExceeded)?;
+    if *total_bytes > max_total_bytes {
+        return Err(AcrError::ResourceBudgetExceeded);
+    }
+    into.insert(entry.name.clone(), bytes);
+    Ok(())
+}
+
+/// The shared inflate core: turns a preflighted container into the complete
+/// verified resource set.
+///
+/// WHY one core for the tracked and untracked paths: the admission contract
+/// and the extraction it accounts for must never diverge. The tracked path
+/// injects `Some((budget, scope))` and every checkpoint charges or releases
+/// through the hardened budget API; the untracked path injects `None` and
+/// every charge site is a no-op, leaving the historical behavior byte for
+/// byte. Returns the resource set plus the MEASURED aggregate retained
+/// bytes, so the tracked caller can reconcile its declared admission.
+fn inflate_retained_resources(
+    zip: &ZipArchive<'_>,
+    preflight: &RetainedResourcePreflight<'_>,
+    max_files: usize,
+    max_member_bytes: usize,
+    max_total_bytes: usize,
+    mut charges: Option<(&mut AcrResourceBudget, u64)>,
+) -> Result<(AcrRuntimeResources, usize), AcrError> {
+    let mut layout_xmls = BTreeMap::new();
     let mut classpath_properties = BTreeMap::new();
-    for entry in properties_entries {
-        let bytes = zip
-            .extract_file_with_limit(&entry.name, max_member_bytes)
-            .map_err(|error| match error {
-                ApkError::MemberTooLarge { .. } => AcrError::ResourceBudgetExceeded,
-                _ => AcrError::ApkParseFailed,
-            })?;
-        if bytes.len() > max_member_bytes {
-            return Err(AcrError::ResourceBudgetExceeded);
-        }
-        total_bytes = total_bytes
-            .checked_add(bytes.len())
-            .ok_or(AcrError::ResourceBudgetExceeded)?;
-        if total_bytes > max_total_bytes {
-            return Err(AcrError::ResourceBudgetExceeded);
-        }
-        classpath_properties.insert(entry.name.clone(), bytes);
+    let mut total_bytes = 0usize;
+
+    for entry in &preflight.xml_entries {
+        let working_set =
+            charge_member_parser_working_set(charges.as_mut(), entry)?;
+        let outcome = inflate_retained_member(
+            zip,
+            entry,
+            max_member_bytes,
+            &mut total_bytes,
+            max_total_bytes,
+            &mut layout_xmls,
+        );
+        release_transient_reservation(charges.as_mut(), working_set);
+        outcome?;
     }
 
-    let (resource_table, style_bags) = if let Some(entry) = resource_table_entry {
+    for entry in &preflight.properties_entries {
+        let working_set =
+            charge_member_parser_working_set(charges.as_mut(), entry)?;
+        let outcome = inflate_retained_member(
+            zip,
+            entry,
+            max_member_bytes,
+            &mut total_bytes,
+            max_total_bytes,
+            &mut classpath_properties,
+        );
+        release_transient_reservation(charges.as_mut(), working_set);
+        outcome?;
+    }
+
+    let (resource_table, style_bags) = if let Some(entry) = preflight.resource_table_entry {
         let table_limit = core::cmp::min(MAX_APK_RUNTIME_RESOURCE_TABLE_BYTES, max_total_bytes);
-        let arsc = zip
-            .extract_file_with_limit(&entry.name, table_limit)
-            .map_err(|error| match error {
-                ApkError::MemberTooLarge { .. } => AcrError::ResourceBudgetExceeded,
-                _ => AcrError::ApkParseFailed,
-            })?;
-        if arsc.len() > table_limit {
-            return Err(AcrError::ResourceBudgetExceeded);
-        }
-        total_bytes = total_bytes
-            .checked_add(arsc.len())
-            .ok_or(AcrError::ResourceBudgetExceeded)?;
-        if total_bytes > max_total_bytes {
-            return Err(AcrError::ResourceBudgetExceeded);
-        }
-        // The resource table must be a complete, parseable table before any
-        // of its style bags are used. A malformed table is refused rather
-        // than reported as an application with no themes.
-        let table = ResourceTable::parse(&arsc).map_err(|_| AcrError::ApkParseFailed)?;
-        let bags = DalvikVmState::parse_style_bags_from_arsc(&arsc)
-            .map_err(|_| AcrError::ApkParseFailed)?;
-        (Some(table), bags)
+        // §5.1 charge point: the table's decompressed bytes are the unzip
+        // output feeding the resource-table parse. Charged for the parse's
+        // duration and released when the parse consumes them -- on both
+        // exits, success and failure.
+        let unzip_output = match charges.as_mut() {
+            Some((budget, scope)) => match budget.reserve_tracked(
+                *scope,
+                BudgetCategory::UnzipOutput,
+                entry.uncompressed_size as usize,
+            ) {
+                Ok(token) => Some(token),
+                Err(_) => return Err(AcrError::ResourceBudgetExceeded),
+            },
+            None => None,
+        };
+        let parsed = (|| -> Result<(Option<ResourceTable>, BTreeMap<u32, StyleBag>), AcrError> {
+            let arsc = zip
+                .extract_file_with_limit(&entry.name, table_limit)
+                .map_err(|error| match error {
+                    ApkError::MemberTooLarge { .. } => AcrError::ResourceBudgetExceeded,
+                    _ => AcrError::ApkParseFailed,
+                })?;
+            if arsc.len() > table_limit {
+                return Err(AcrError::ResourceBudgetExceeded);
+            }
+            total_bytes = total_bytes
+                .checked_add(arsc.len())
+                .ok_or(AcrError::ResourceBudgetExceeded)?;
+            if total_bytes > max_total_bytes {
+                return Err(AcrError::ResourceBudgetExceeded);
+            }
+            // The resource table must be a complete, parseable table before any
+            // of its style bags are used. A malformed table is refused rather
+            // than reported as an application with no themes.
+            let table = ResourceTable::parse(&arsc).map_err(|_| AcrError::ApkParseFailed)?;
+            let bags = DalvikVmState::parse_style_bags_from_arsc(&arsc)
+                .map_err(|_| AcrError::ApkParseFailed)?;
+            Ok((Some(table), bags))
+        })();
+        release_transient_reservation(charges.as_mut(), unzip_output);
+        let (table, bags) = parsed?;
+        (table, bags)
     } else {
         (None, BTreeMap::new())
     };
 
     let native_libraries = if let Some(abi) = NativeAbi::current() {
+        let working_set =
+            charge_native_parser_working_set(charges.as_mut(), preflight.native_declared_bytes)?;
         let remaining_budget = max_total_bytes.saturating_sub(total_bytes);
-        let libs = zip
+        let extracted = zip
             .extract_native_libraries_with_limits(
                 abi,
                 max_files,
@@ -1388,7 +1642,12 @@ fn extract_apk_runtime_resources_with_limits(
             .map_err(|error| match error {
                 ApkError::MemberTooLarge { .. } => AcrError::ResourceBudgetExceeded,
                 _ => AcrError::ApkParseFailed,
-            })?;
+            });
+        // The extraction buffers are handed to the retained set (or dropped
+        // on failure); the stage's parser working set is released on both
+        // exits, before the post-extraction aggregate checks below.
+        release_transient_reservation(charges.as_mut(), working_set);
+        let libs = extracted?;
         for bytes in libs.values() {
             total_bytes = total_bytes
                 .checked_add(bytes.len())
@@ -1402,13 +1661,154 @@ fn extract_apk_runtime_resources_with_limits(
         BTreeMap::new()
     };
 
-    Ok(AcrRuntimeResources {
-        resource_table,
-        layout_xmls,
-        style_bags,
-        native_libraries,
-        classpath_properties,
-    })
+    Ok((
+        AcrRuntimeResources {
+            resource_table,
+            layout_xmls,
+            style_bags,
+            native_libraries,
+            classpath_properties,
+        },
+        total_bytes,
+    ))
+}
+
+fn extract_apk_runtime_resources_with_limits(
+    apk_bytes: &[u8],
+    max_files: usize,
+    max_member_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<AcrRuntimeResources, AcrError> {
+    let zip = ZipArchive::parse(apk_bytes).map_err(|_| AcrError::ApkParseFailed)?;
+    let preflight =
+        preflight_retained_resources(&zip, max_files, max_member_bytes, max_total_bytes)?;
+    let (resources, _measured_total) = inflate_retained_resources(
+        &zip,
+        &preflight,
+        max_files,
+        max_member_bytes,
+        max_total_bytes,
+        None,
+    )?;
+    Ok(resources)
+}
+
+/// Extracts the complete bounded runtime resource set from an APK container
+/// under an application's process memory quota, with the retained set
+/// admitted through one ACR resource budget (the §5.1 production wiring).
+///
+/// WHY this exists beside the untracked variant: the untracked path enforces
+/// the per-artifact ceilings alone; this path routes the SAME extraction
+/// through [`AcrResourceBudget`], so the per-app limit, the system-wide
+/// limit, and the diagnostics snapshot all speak about one contract. The
+/// admission is taken BEFORE any member is inflated (reserve before
+/// allocation), every failure exit releases exactly the tokens taken, and
+/// the returned [`RuntimeResourceReservations`] handles are released only
+/// when the retained set is actually gone (instance teardown).
+///
+/// A refusal is deterministic and fail-closed: [`AcrError::ResourceBudgetExceeded`],
+/// with the refusal's exact numbers recorded in the budget's own counters
+/// ([`AcrResourceBudget::refusals_by`] and the snapshot) and no state moved.
+pub fn extract_apk_runtime_resources_for_memory_quota_tracked(
+    budget: &mut AcrResourceBudget,
+    scope: u64,
+    apk_bytes: &[u8],
+    memory_quota_bytes: usize,
+) -> Result<(AcrRuntimeResources, RuntimeResourceReservations), AcrError> {
+    let total_budget = runtime_resource_budget(memory_quota_bytes);
+    extract_apk_runtime_resources_with_limits_tracked(
+        budget,
+        scope,
+        apk_bytes,
+        MAX_APK_RUNTIME_RESOURCE_FILES,
+        core::cmp::min(MAX_APK_RUNTIME_RESOURCE_MEMBER_BYTES, total_budget),
+        total_budget,
+    )
+}
+
+fn extract_apk_runtime_resources_with_limits_tracked(
+    budget: &mut AcrResourceBudget,
+    scope: u64,
+    apk_bytes: &[u8],
+    max_files: usize,
+    max_member_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<(AcrRuntimeResources, RuntimeResourceReservations), AcrError> {
+    // Phase 1: container parse + preflight. Read-only: a parse or preflight
+    // failure has allocated and retained nothing, so there is nothing to
+    // roll back and no handle to release.
+    let zip = ZipArchive::parse(apk_bytes).map_err(|_| AcrError::ApkParseFailed)?;
+    let preflight =
+        preflight_retained_resources(&zip, max_files, max_member_bytes, max_total_bytes)?;
+
+    // Phase 2: admission BEFORE any inflation. Both lifetime admissions are
+    // taken against the measured declared set; a refusal of either commits
+    // nothing (the budget's contract), and a refusal of the second rolls the
+    // first back so no partial admission can linger.
+    let mut retained_token = match budget.reserve_tracked(
+        scope,
+        BudgetCategory::RetainedResources,
+        preflight.declared_total_bytes,
+    ) {
+        Ok(token) => token,
+        Err(_) => return Err(AcrError::ResourceBudgetExceeded),
+    };
+    let file_token = match budget.reserve_tracked(
+        scope,
+        BudgetCategory::RetainedFileCount,
+        preflight.file_count,
+    ) {
+        Ok(token) => token,
+        Err(_) => {
+            let _ = budget.release_reservation(retained_token);
+            return Err(AcrError::ResourceBudgetExceeded);
+        }
+    };
+
+    // Phase 3: inflate under the per-checkpoint working-set charges. Every
+    // failure exit releases exactly the lifetime tokens taken; the transient
+    // per-member tokens are released inside the shared core on both exits.
+    let (resources, measured_total) = match inflate_retained_resources(
+        &zip,
+        &preflight,
+        max_files,
+        max_member_bytes,
+        max_total_bytes,
+        Some((&mut *budget, scope)),
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = budget.release_reservation(retained_token);
+            let _ = budget.release_reservation(file_token);
+            return Err(err);
+        }
+    };
+
+    // Phase 4: reconcile the declared admission with the MEASURED total.
+    // The container parser enforces produced == declared for every member it
+    // returns, so this correction is defense in depth; if the measured set
+    // ever differs, the accounting follows the measurement -- and a measured
+    // set the budget will not admit refuses the launch (fail-closed), with
+    // the inflated set dropped rather than presented as admitted.
+    if measured_total != preflight.declared_total_bytes {
+        let _ = budget.release_reservation(retained_token);
+        match budget.reserve_tracked(scope, BudgetCategory::RetainedResources, measured_total) {
+            Ok(token) => retained_token = token,
+            Err(_) => {
+                let _ = budget.release_reservation(file_token);
+                return Err(AcrError::ResourceBudgetExceeded);
+            }
+        }
+    }
+
+    Ok((
+        resources,
+        RuntimeResourceReservations {
+            retained_resources: retained_token,
+            retained_file_count: file_token,
+            dex_class_metadata: None,
+        },
+    ))
 }
 
 /// Extracts compiled `res/*.xml` AXML buffers from an APK container.
@@ -1641,6 +2041,68 @@ impl AcrManager {
         memory_quota_bytes: usize,
         assigned_task_id: Option<u64>,
     ) -> Result<u32, AcrError> {
+        self.install_and_launch_tracked_inner(
+            apk_bytes,
+            surface_id,
+            memory_quota_bytes,
+            assigned_task_id,
+            None,
+        )
+    }
+
+    /// Verifies, installs, and launches an Android APK with the DEX admission
+    /// and the runtime-resource extraction routed through one injected ACR
+    /// resource budget (the §5.1 production wiring, host side).
+    ///
+    /// WHY the budget is injected rather than owned by the manager: the
+    /// budget is the platform's one contract and its scopes outlive a single
+    /// launch -- the coordinator daemons and the child runtimes hold it --
+    /// while the manager is a per-launch execution surface. Injecting it
+    /// keeps one instance of the contract and lets the scope owner reap or
+    /// release what it owns.
+    ///
+    /// The refusal is deterministic and fail-closed: an over-budget resource
+    /// set or DEX cardinality refuses the launch with
+    /// [`AcrError::ResourceBudgetExceeded`], commits nothing to the budget,
+    /// and installs no instance. On success the instance carries the
+    /// lifetime reservation handles
+    /// ([`AcrAppInstance::resource_reservations`]);
+    /// [`AcrManager::terminate_app_releasing_budget`] releases them at
+    /// teardown, and every failure exit after admission rolls its own
+    /// reservations back.
+    pub fn install_and_launch_with_budget(
+        &mut self,
+        apk_bytes: &[u8],
+        surface_id: u32,
+        memory_quota_bytes: usize,
+        assigned_task_id: Option<u64>,
+        budget: &mut AcrResourceBudget,
+        scope: u64,
+    ) -> Result<u32, AcrError> {
+        self.install_and_launch_tracked_inner(
+            apk_bytes,
+            surface_id,
+            memory_quota_bytes,
+            assigned_task_id,
+            Some(&mut TrackedResourceBudget { budget, scope }),
+        )
+    }
+
+    /// The shared launch core.
+    ///
+    /// `tracked` is `None` for the historical untracked path -- every budget
+    /// hook below is then a no-op and the behavior is byte for byte the old
+    /// `install_and_launch_with_task_id` -- or the injected budget and scope
+    /// of a §5.1 tracked launch, whose admission precedes the allocation it
+    /// admits and whose handles roll back on every failure exit.
+    fn install_and_launch_tracked_inner(
+        &mut self,
+        apk_bytes: &[u8],
+        surface_id: u32,
+        memory_quota_bytes: usize,
+        assigned_task_id: Option<u64>,
+        mut tracked: Option<&mut TrackedResourceBudget<'_>>,
+    ) -> Result<u32, AcrError> {
         // Verify the package signature here, but defer resource-table parsing
         // until the process quota is known. The shared runtime resource path
         // below then applies the same bounds used by the child-runtime launch.
@@ -1678,19 +2140,49 @@ impl AcrManager {
         }
         let dex_bytes = apk.classes_dex;
 
+        // §5.1 charge point (host launch DEX stage): the DEX-file cardinality
+        // is measured from the parsed container BEFORE any DEX is parsed, and
+        // admitted through the injected budget when one is. A refusal commits
+        // nothing and refuses the launch (fail-closed). The handle lives with
+        // the instance's reservations until teardown.
+        let mut dex_reservation: Option<Reservation> = None;
+        if let Some(t) = tracked.as_mut() {
+            let dex_file_count = 1usize.saturating_add(apk.secondary_dex.len());
+            match t.budget.reserve_tracked(
+                t.scope,
+                BudgetCategory::DexClassMetadata,
+                dex_file_count,
+            ) {
+                Ok(token) => dex_reservation = Some(token),
+                Err(_) => return Err(AcrError::ResourceBudgetExceeded),
+            }
+        }
+
         // WHY every DEX file is parsed: an application may ship more than one
         // DEX file, and the class its manifest names as the launcher activity
         // may live in any of them. A runtime that read only `classes.dex`
         // would refuse an application whose entry activity was compiled into
         // a later file.
         let mut parsed_dexes: Vec<DexPackage> = Vec::with_capacity(1 + apk.secondary_dex.len());
-        let primary_dex = DexPackage::parse(&dex_bytes).map_err(|_| AcrError::DexParseFailed)?;
-        audit_dex_package(&primary_dex)?;
-        parsed_dexes.push(primary_dex);
-        for secondary in &apk.secondary_dex {
-            let dex = DexPackage::parse(secondary).map_err(|_| AcrError::DexParseFailed)?;
-            audit_dex_package(&dex)?;
-            parsed_dexes.push(dex);
+        let dex_parse = (|| -> Result<(), AcrError> {
+            let primary_dex =
+                DexPackage::parse(&dex_bytes).map_err(|_| AcrError::DexParseFailed)?;
+            audit_dex_package(&primary_dex)?;
+            parsed_dexes.push(primary_dex);
+            for secondary in &apk.secondary_dex {
+                let dex = DexPackage::parse(secondary).map_err(|_| AcrError::DexParseFailed)?;
+                audit_dex_package(&dex)?;
+                parsed_dexes.push(dex);
+            }
+            Ok(())
+        })();
+        if let Err(err) = dex_parse {
+            // Roll back the DEX admission: nothing parsed, so the count the
+            // budget holds would account for DEX that does not exist.
+            if let (Some(t), Some(token)) = (tracked.as_mut(), dex_reservation) {
+                let _ = t.budget.release_reservation(token);
+            }
+            return Err(err);
         }
 
         let pid = self.next_pid;
@@ -1713,22 +2205,68 @@ impl AcrManager {
         vm.set_granted_permissions(profile.granted_permissions.iter().cloned());
         vm.set_private_data_dir(data_dir.clone());
         vm.set_package_name(&profile.package_name);
-        let runtime_resources =
-            extract_apk_runtime_resources_for_memory_quota(apk_bytes, memory_quota_bytes)?;
+        // §5.1 charge point: the retained resource set is admitted through
+        // the injected budget BEFORE it is inflated (the tracked extraction
+        // reserves the measured declared set, then inflates under
+        // per-checkpoint working-set charges). With no injected budget the
+        // historical untracked extraction runs unchanged.
+        let (runtime_resources, mut reservations) = match tracked.as_mut() {
+            Some(t) => {
+                match extract_apk_runtime_resources_for_memory_quota_tracked(
+                    t.budget,
+                    t.scope,
+                    apk_bytes,
+                    memory_quota_bytes,
+                ) {
+                    Ok((resources, mut tracked_handles)) => {
+                        // The DEX admission belongs to the same launch's
+                        // accounting: it travels with the resource handles so
+                        // one teardown releases the whole set.
+                        tracked_handles.dex_class_metadata = dex_reservation;
+                        (resources, Some(tracked_handles))
+                    }
+                    Err(err) => {
+                        // Roll back the DEX admission before the refusal:
+                        // the extraction committed nothing and no DEX was
+                        // parsed for it.
+                        if let Some(token) = dex_reservation {
+                            let _ = t.budget.release_reservation(token);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            None => (
+                extract_apk_runtime_resources_for_memory_quota(apk_bytes, memory_quota_bytes)?,
+                None,
+            ),
+        };
         vm.set_application_class_name(extract_apk_application_class(
             apk_bytes,
             &profile.package_name,
         ));
         if let Some(primary) = parsed_dexes.first() {
-            let primary_copy = DexPackage::parse(&primary.raw).map_err(|_| AcrError::DexParseFailed)?;
+            let primary_copy = match DexPackage::parse(&primary.raw) {
+                Ok(d) => d,
+                Err(_) => {
+                    release_tracked_launch_reservations(&mut tracked, &mut reservations);
+                    return Err(AcrError::DexParseFailed);
+                }
+            };
             vm.set_primary_dex(primary_copy);
         }
         if parsed_dexes.len() > 1 {
-            let secs = parsed_dexes[1..]
+            let secs = match parsed_dexes[1..]
                 .iter()
                 .map(|d| DexPackage::parse(&d.raw))
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| AcrError::DexParseFailed)?;
+            {
+                Ok(secs) => secs,
+                Err(_) => {
+                    release_tracked_launch_reservations(&mut tracked, &mut reservations);
+                    return Err(AcrError::DexParseFailed);
+                }
+            };
             vm.set_secondary_dexes(secs);
         }
         vm.set_caller_context(crate::vfs::AndroidCaller::app(
@@ -1736,11 +2274,17 @@ impl AcrManager {
             &profile.package_name,
             profile.granted_permissions.clone(),
         ));
-        let main_activity_class = resolve_entry_activity(
+        let main_activity_class = match resolve_entry_activity(
             apk_bytes,
             &parsed_dexes,
             &profile.package_name,
-        )?;
+        ) {
+            Ok(class) => class,
+            Err(err) => {
+                release_tracked_launch_reservations(&mut tracked, &mut reservations);
+                return Err(err);
+            }
+        };
 
         let mut instance = AcrAppInstance::new_with_uid(
             pid,
@@ -1755,6 +2299,10 @@ impl AcrManager {
         instance.vm = vm;
         instance.vm.pid = pid;
         instance.attach_runtime_resources(runtime_resources);
+        // §5.1: the lifetime handles travel with the instance -- the
+        // retained resources are gone when the instance is torn down, and
+        // the accounting is released at exactly that point.
+        instance.resource_reservations = reservations;
         // WHY the primary DEX is kept apart from the secondary ones: the
         // instance's own `classes.dex` is the one the audit bound, and the
         // secondary files are the rest of the application.
@@ -1786,6 +2334,14 @@ impl AcrManager {
                     failed_app.vm.last_exception_trace().to_vec(),
                     failed_app.vm.last_unsupported_api().cloned(),
                 ));
+                // §5.1 teardown: the failed instance is gone, so the
+                // accounting its handles hold is released with it -- exact
+                // and exactly-once, never before.
+                if let (Some(t), Some(res)) =
+                    (tracked.as_mut(), failed_app.resource_reservations)
+                {
+                    res.release(t.budget);
+                }
             }
             self.active_pid = prev_active_pid;
             return Err(err);
@@ -2284,6 +2840,30 @@ impl AcrManager {
             self.active_pid = self.apps.keys().find(|other| **other != pid).copied();
         }
         self.apps.remove(&pid)
+    }
+
+    /// Stops and terminates an application domain, releasing the budget
+    /// reservations its instance held (§5.1 teardown).
+    ///
+    /// WHY this exists beside [`Self::terminate_app`]: the handles a tracked
+    /// launch left live account for resources that are gone the moment the
+    /// instance is dropped, so the teardown site that owns a budget must be
+    /// able to release them with it -- exact, exactly-once, and flagged
+    /// (never absorbed) if a handle was already consumed. Instances launched
+    /// without an injected budget carry no reservations and behave
+    /// identically to [`Self::terminate_app`] here.
+    pub fn terminate_app_releasing_budget(
+        &mut self,
+        pid: u32,
+        budget: &mut AcrResourceBudget,
+    ) -> Option<AcrAppInstance> {
+        let mut instance = self.terminate_app(pid);
+        if let Some(ref mut inst) = instance {
+            if let Some(res) = inst.resource_reservations.take() {
+                res.release(budget);
+            }
+        }
+        instance
     }
 
     /// Brings a running application back to the front.

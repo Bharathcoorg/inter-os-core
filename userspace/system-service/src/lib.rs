@@ -1618,6 +1618,316 @@ pub(crate) fn inst_install_sender_admitted(sender: u64) -> bool {
     sender == 0
 }
 
+// ---------------------------------------------------------------------------
+// §5.1 ACR resource-budget production wiring (acrd + guest child).
+//
+// WHY the wiring lives here and not only in the acr crate: the budgets are
+// per-process contracts. `acrd` and each `acr-app-runtime` child are separate
+// tasks in separate address spaces, so each side holds its own
+// `AcrResourceBudget` and enforces the one contract against the scopes it can
+// actually observe. The pure decision logic below is extracted from the daemon
+// loops so the host suite can drive it directly (the `run_acr` /
+// `run_acr_app_runtime` loops themselves cannot run on the host -- the same
+// ceiling the ACR-09 pins document); the pins at the end of this file pin the
+// daemon loops' consultation of it.
+// ---------------------------------------------------------------------------
+
+use interos_acr::budget::{
+    AcrResourceBudget, BudgetCategory, BudgetFormatter, BudgetRefusal, Reservation,
+};
+#[cfg(test)]
+use interos_acr::budget::{PerAppLimits, SystemLimits};
+use interos_acr::manager::RuntimeResourceReservations;
+
+/// The ACR budget decision for one committed artifact registration (§5.1,
+/// `acrd` side).
+///
+/// WHY the charge follows the commit: the kernel assigns the stable app uid
+/// INSIDE `package_register_apk_ext` (kernel/src/package/registry.rs,
+/// `allocate_android_uid`; an update reuses the previous entry's uid), so
+/// before the commit there is no scope to charge -- and the budget contract
+/// forbids inventing app identities ("the key is the scope label the caller
+/// owns; this module does not invent app identities"). The kernel's own
+/// blob-store quota is the pre-commit admission (it accounts the replacement
+/// net: the stored blob replaces the package's previous one); this charge is
+/// the ACR contract's accounting of what was committed, and it gates the
+/// launch: a refusal blocks the launch (fail-closed) and is logged with the
+/// refusal's category and reason (the exact figures stay in the budget's own
+/// counters, per the aggregate-only diagnostics convention), while the
+/// registration the kernel already committed stays committed and the log
+/// says exactly that.
+///
+/// WHY the previous charge is released on a replacement: the kernel blob
+/// store keys one blob per package and `put_verified` replaces it (the old
+/// backing file is reclaimed when unreferenced), so the resource the old
+/// charge accounted for is actually gone by the time the commit answers --
+/// releasing it is the "release ONLY when the resource is actually gone"
+/// rule applied to real ownership, and the hardened API makes the release
+/// exact and flags any mismatch instead of absorbing it.
+pub(crate) fn acrd_charge_committed_storage(
+    budget: &mut AcrResourceBudget,
+    committed: &mut alloc::collections::BTreeMap<u32, Reservation>,
+    app_uid: u32,
+    artifact_bytes: usize,
+) -> Result<(), BudgetRefusal> {
+    // The replacement made the previous artifact gone: release its charge
+    // before admitting the new one.
+    if let Some(previous) = committed.remove(&app_uid) {
+        let _ = budget.release_reservation(previous);
+    }
+    let token = budget.reserve_tracked(
+        u64::from(app_uid),
+        BudgetCategory::PackageStorage,
+        artifact_bytes,
+    )?;
+    committed.insert(app_uid, token);
+    Ok(())
+}
+
+/// The budget-tracked reservations one guest-child launch attempt holds.
+///
+/// WHY the handles are kept per attempt: the §5.1 rules are "roll back on
+/// failure", "release ONLY when the resource is actually gone", and "never
+/// double-release". Each handle is consumed exactly once by the release at
+/// the point its resource drops, and a hardened-API diagnostic (rather than
+/// a silent absorb) reports any handle that was already consumed.
+#[derive(Debug, Default)]
+pub(crate) struct ChildLaunchReservations {
+    /// `ApkBytes` for the artifact buffer while it is alive in this task.
+    apk_bytes: Option<Reservation>,
+    /// `DexClassMetadata` for the DEX files this launch parsed.
+    dex_class_metadata: Option<Reservation>,
+    /// The retained-resource extraction handles (bytes + file count).
+    resources: Option<RuntimeResourceReservations>,
+}
+
+impl ChildLaunchReservations {
+    /// Releases exactly what was taken. Every handle is consumed; an empty
+    /// set is a no-op and can never flag a mismatch.
+    fn release_all(&mut self, budget: &mut AcrResourceBudget) {
+        if let Some(token) = self.apk_bytes.take() {
+            let _ = budget.release_reservation(token);
+        }
+        if let Some(token) = self.dex_class_metadata.take() {
+            let _ = budget.release_reservation(token);
+        }
+        if let Some(res) = self.resources.take() {
+            let _ = res.release(budget);
+        }
+    }
+}
+
+/// One guest child's ACR resource budget and its launch-accounting state.
+///
+/// WHY two reservation sets (`attempt` and `live`): a re-launch reserves the
+/// new instance's resources while the old instance is still running, so both
+/// are genuinely alive at once and both must be accounted -- releasing the
+/// old one earlier would under-report live memory, and never releasing it
+/// would leak the accounting. The previous instance's accounting is released
+/// exactly when the old instance value is replaced (its resources drop
+/// there); the finished attempt is adopted then. A failed launch rolls its
+/// own attempt back and never touches the live instance's accounting.
+///
+/// WHY instance replacement releases instead of reaping: the scope (this
+/// child's uid) survives a re-launch, and [`AcrResourceBudget::reap_scope`]
+/// drops the WHOLE scope -- it would take the new instance's admission with
+/// it. `reap_scope` is reserved for the point the scope itself is gone
+/// ([`Self::reap_scope`]), which for a child is process death (the budget
+/// dies with the task; nothing observes the accounting afterwards).
+#[derive(Debug)]
+pub(crate) struct AcrChildBudget {
+    budget: AcrResourceBudget,
+    scope: u64,
+    attempt: ChildLaunchReservations,
+    live: ChildLaunchReservations,
+}
+
+impl AcrChildBudget {
+    /// Builds the child's own budget with canonical limits, scoped to the
+    /// child's own kernel-attested uid ("scope = self").
+    pub(crate) fn new(scope: u64) -> Self {
+        Self {
+            budget: AcrResourceBudget::new(),
+            scope,
+            attempt: ChildLaunchReservations::default(),
+            live: ChildLaunchReservations::default(),
+        }
+    }
+
+    /// Builds the child's budget with explicit limits (test seam for
+    /// refusal cases the canonical limits cannot reach on host sizes).
+    ///
+    /// WHY `cfg(test)`: the daemon path constructs with canonical limits;
+    /// explicit limits exist so the host suite can drive the refusals the
+    /// canonical ceilings cannot reach at host sizes.
+    #[cfg(test)]
+    pub(crate) fn with_limits(scope: u64, per_app: PerAppLimits, system: SystemLimits) -> Self {
+        Self {
+            budget: AcrResourceBudget::with_limits(per_app, system),
+            scope,
+            attempt: ChildLaunchReservations::default(),
+            live: ChildLaunchReservations::default(),
+        }
+    }
+
+    // WHY the accessors and the scope reap are `cfg(test)`: the daemon path
+    // drives the budget exclusively through the charge / rollback / install
+    // methods below (each at the point its rule demands); these seams exist
+    // for the host suite to observe the counters and to exercise the scope
+    // teardown the budget API owns. The production scope-death point for a
+    // child is process death -- the budget dies with the task and nothing
+    // observes the accounting afterwards -- so the daemon never reaps; see
+    // the type-level comment on [`Self::reap_scope`] for why instance
+    // replacement releases instead.
+    /// The one budget contract this child's launch path is admitted by.
+    #[cfg(test)]
+    pub(crate) fn budget(&self) -> &AcrResourceBudget {
+        &self.budget
+    }
+
+    /// Mutable access for tests that mint stand-in handles; the daemon's
+    /// real extraction goes through [`Self::extract_runtime_resources_tracked`].
+    #[cfg(test)]
+    pub(crate) fn budget_mut(&mut self) -> &mut AcrResourceBudget {
+        &mut self.budget
+    }
+
+    /// This child's scope: its own kernel-attested uid.
+    #[cfg(test)]
+    pub(crate) fn scope(&self) -> u64 {
+        self.scope
+    }
+
+    /// §5.1 rule -- reserve BEFORE the allocation: charges the MEASURED
+    /// artifact size for the read stage before the artifact buffer is
+    /// allocated. A refusal commits nothing, so the caller allocates nothing
+    /// and fails closed.
+    pub(crate) fn reserve_artifact(&mut self, bytes: usize) -> Result<(), BudgetRefusal> {
+        debug_assert!(
+            self.attempt.apk_bytes.is_none(),
+            "an attempt charges its artifact once"
+        );
+        let token = self
+            .budget
+            .reserve_tracked(self.scope, BudgetCategory::ApkBytes, bytes)?;
+        self.attempt.apk_bytes = Some(token);
+        Ok(())
+    }
+
+    /// The artifact buffer is gone (dropped at the end of the read stage, or
+    /// the launch failed): release its charge at exactly this point. In the
+    /// bare-DEX path the buffer IS the DEX payload and moves into the
+    /// attempt instead, so this is not called there.
+    pub(crate) fn release_artifact_charge(&mut self) {
+        if let Some(token) = self.attempt.apk_bytes.take() {
+            let _ = self.budget.release_reservation(token);
+        }
+    }
+
+    /// §5.1 charge point (child DEX stage): the DEX-file cardinality
+    /// measured from the parsed container, admitted BEFORE any DEX is
+    /// parsed. A refusal commits nothing and refuses the launch.
+    pub(crate) fn charge_dex_files(&mut self, count: usize) -> Result<(), BudgetRefusal> {
+        debug_assert!(
+            self.attempt.dex_class_metadata.is_none(),
+            "an attempt charges its DEX count once"
+        );
+        let token = self
+            .budget
+            .reserve_tracked(self.scope, BudgetCategory::DexClassMetadata, count)?;
+        self.attempt.dex_class_metadata = Some(token);
+        Ok(())
+    }
+
+    /// The transient per-parse parser working set for one DEX member: the
+    /// parse's working buffer, charged for the parse's duration. The parsed
+    /// DEX's retained raw bytes stay bounded by the launch's memory-quota
+    /// read bound (the pre-existing ad-hoc limit for that resource); this
+    /// increment routes the parse-stage working set through the one contract
+    /// without forking a second DEX-byte limit the platform never had.
+    pub(crate) fn reserve_dex_parse_working_set(
+        &mut self,
+        bytes: usize,
+    ) -> Result<Reservation, BudgetRefusal> {
+        self.budget
+            .reserve_tracked(self.scope, BudgetCategory::ParserWorkingSet, bytes)
+    }
+
+    /// Releases one transient parse working-set reservation (both exits).
+    pub(crate) fn release_transient_reservation(&mut self, token: Reservation) {
+        let _ = self.budget.release_reservation(token);
+    }
+
+    /// Adopts a set of lifetime reservation handles into this attempt.
+    pub(crate) fn attach_resource_reservations(
+        &mut self,
+        reservations: RuntimeResourceReservations,
+    ) {
+        debug_assert!(
+            self.attempt.resources.is_none(),
+            "an attempt extracts its resources once"
+        );
+        self.attempt.resources = Some(reservations);
+    }
+
+    /// §5.1 charge point (child resource stage): runs the REAL extraction
+    /// (`extract_apk_runtime_resources_for_memory_quota_tracked`) through
+    /// this child's budget and adopts its lifetime handles. The extraction
+    /// itself reserves the measured declared set before inflating anything,
+    /// charges the per-member working sets, and rolls its own transient
+    /// tokens back on every failure exit; a refusal commits nothing.
+    pub(crate) fn extract_runtime_resources_tracked(
+        &mut self,
+        apk_bytes: &[u8],
+        memory_quota_bytes: usize,
+    ) -> Result<interos_acr::manager::AcrRuntimeResources, interos_acr::manager::AcrError> {
+        let (resources, reservations) =
+            interos_acr::manager::extract_apk_runtime_resources_for_memory_quota_tracked(
+                &mut self.budget,
+                self.scope,
+                apk_bytes,
+                memory_quota_bytes,
+            )?;
+        self.attach_resource_reservations(reservations);
+        Ok(resources)
+    }
+
+    /// Rolls back the current attempt: releases exactly the tokens it took.
+    /// Called at EVERY failure exit after the first admission.
+    pub(crate) fn rollback_attempt(&mut self) {
+        self.attempt.release_all(&mut self.budget);
+    }
+
+    /// Instance replacement / teardown (§5.1): the previous live instance's
+    /// resources are gone at this point (the old instance value was just
+    /// dropped by the caller), so its accounting is released with it, and
+    /// the finished attempt becomes the live accounting.
+    pub(crate) fn install_live(&mut self) {
+        self.live.release_all(&mut self.budget);
+        self.live = core::mem::take(&mut self.attempt);
+    }
+
+    /// Scope teardown: drops the scope's whole accounting AND consumes its
+    /// live handles. WHY the local sets are dropped un-released: the budget
+    /// consumes this scope's handles with the reap, so releasing them
+    /// afterwards would be a flagged double release. This is the operation
+    /// for the point the SCOPE is gone -- instance replacement uses
+    /// [`Self::install_live`] instead, because the scope survives a
+    /// re-launch and reaping would drop the new instance's admission too.
+    #[cfg(test)]
+    pub(crate) fn reap_scope(&mut self) -> bool {
+        self.attempt = ChildLaunchReservations::default();
+        self.live = ChildLaunchReservations::default();
+        self.budget.reap_scope(self.scope)
+    }
+
+    /// Aggregate-only diagnostics (never per-app identities): the
+    /// deterministic budget snapshot for the serial path.
+    pub(crate) fn diagnostics(&self) -> alloc::string::String {
+        BudgetFormatter::format(&self.budget.snapshot())
+    }
+}
+
 /// Android Compatibility Runtime daemon execution path (`acrd`).
 ///
 /// Designated as userspace compatibility service coordinator.
@@ -1630,6 +1940,25 @@ pub fn run_acr() -> ! {
     let has_epoll = std::cap_lookup(std::cap_type::EVENT_POLL, 0).is_ok();
     let mut last_tick = 0u64;
     let mut coordinator = AcrComponentCoordinator::new();
+
+    // §5.1 production wiring (acrd side): ONE budget contract for every
+    // installed-app scope, rather than one budget per app. WHY: the
+    // system-wide slice of the limits is only enforceable as a single
+    // aggregate counter across all scopes -- N independent per-app budgets
+    // cannot enforce a system limit at all (each one's "system" total would
+    // be its own app's usage) -- and the budget type already owns the
+    // per-app slice (`scope` = the kernel-assigned app uid), so every
+    // installed app gets its own admission boundary inside one contract
+    // whose invariant (`system_used == sum(per_app_used)`) the system limit
+    // is trusted by.
+    let mut resource_budget = AcrResourceBudget::new();
+    // The committed-artifact storage reservations by app uid. WHY they
+    // outlive the INST arm: the committed blobs stay in the kernel store
+    // until replaced, so their handles must survive the arm to be released
+    // exactly when a replacement makes them gone (see
+    // `acrd_charge_committed_storage`).
+    let mut committed_storage: alloc::collections::BTreeMap<u32, Reservation> =
+        alloc::collections::BTreeMap::new();
 
     let mut rx_buf = [0u8; 1024];
 
@@ -1774,6 +2103,56 @@ pub fn run_acr() -> ! {
                                     candidate_handle,
                                 ) {
                                     let _ = std::log("[acrd] verified and registered Android package with stable UID");
+                                    // §5.1 production wiring (acrd side): account
+                                    // the MEASURED committed artifact under the
+                                    // kernel-assigned scope and gate the launch on
+                                    // it. A refusal commits nothing to the budget,
+                                    // blocks the launch (fail-closed), and is
+                                    // logged with the refusal's category and
+                                    // reason -- the exact figures stay in the
+                                    // budget's own counters, per the aggregate-only
+                                    // diagnostics convention; the registration the
+                                    // kernel already committed stays committed and
+                                    // the log says so. See
+                                    // `acrd_charge_committed_storage` for why the
+                                    // charge follows the commit (the uid scope is
+                                    // assigned inside it).
+                                    match acrd_charge_committed_storage(
+                                        &mut resource_budget,
+                                        &mut committed_storage,
+                                        app_uid,
+                                        candidate_bytes.len(),
+                                    ) {
+                                        Ok(()) => {
+                                            let _ = std::log(&alloc::format!(
+                                                "[acrd] committed storage admitted for the registered app scope; budget snapshot (aggregate only):\n{}",
+                                                BudgetFormatter::format(&resource_budget.snapshot())
+                                            ));
+                                        }
+                                        Err(refusal) => {
+                                            // WHY category + reason and not the
+                                            // refusal's full Display: the refusal
+                                            // carries the refused scope's actual
+                                            // and requested byte figures, and the
+                                            // diagnostics convention here is
+                                            // aggregate-only -- no per-app bytes
+                                            // in the log. The exact numbers live
+                                            // in the budget's own counters
+                                            // (`refusals_by`) and the aggregate
+                                            // snapshot below.
+                                            let _ = std::log(&alloc::format!(
+                                                "[acrd] REJECT package storage budget (uid={}, category={}, reason={:?}): the kernel-committed artifact stays registered under the store quota; launch blocked, accounting refused",
+                                                app_uid,
+                                                refusal.category.name(),
+                                                refusal.reason
+                                            ));
+                                            let _ = std::log(&alloc::format!(
+                                                "[acrd] budget snapshot after refused storage admission (aggregate only):\n{}",
+                                                BudgetFormatter::format(&resource_budget.snapshot())
+                                            ));
+                                            continue;
+                                        }
+                                    }
                                     if let Ok(task_id) = std::app_launch(&apk.manifest.package_name) {
                                         let _ = std::log("[acrd] spawned isolated Android child task");
                                         // ACR-03: the registry holds the audit's
@@ -2028,6 +2407,19 @@ pub fn run_acr_app_runtime() -> ! {
         }
     };
 
+    // §5.1 production wiring (child side): ONE budget per guest child,
+    // scoped to the child's own kernel-attested uid ("scope = self").
+    // WHY here and not only in acrd: this child is a separate task in a
+    // separate address space -- only this process can observe its own
+    // extractions, and the budget it holds is the one contract its launch
+    // path is admitted by. The child cannot see other children's usage and
+    // does not claim to; the system-wide slice of the limits is enforced
+    // where scopes converge (acrd's committed-storage contract above, and
+    // the host-side manager). The scope dies with this process; instance
+    // replacement releases the old instance's handles exactly (see
+    // `AcrChildBudget::install_live`).
+    let mut child_budget = AcrChildBudget::new(u64::from(self_id.user_id));
+
     let mut instance: Option<interos_acr::manager::AcrAppInstance> = None;
     let mut shared_render_buf: Option<alloc::vec::Vec<u32>> = None;
     let mut rx_buf = [0u8; 1024];
@@ -2095,6 +2487,23 @@ pub fn run_acr_app_runtime() -> ! {
                                     let _ = std::log("[acr-app-runtime] STATE: Failed - unable to read complete package artifact");
                                     continue;
                                 }
+                                // §5.1 rule: reserve BEFORE the allocation. The
+                                // MEASURED artifact size is charged to this child's
+                                // scope for the buffer's lifetime; a refusal commits
+                                // nothing, so nothing is allocated and the launch
+                                // fails closed.
+                                if let Err(refusal) = child_budget.reserve_artifact(total_bytes) {
+                                    let _ = std::log(&alloc::format!(
+                                        "[acr-app-runtime] STATE: Failed(BudgetRefused) - artifact read refused by the resource budget (category={}, reason={:?}); the aggregate snapshot follows",
+                                        refusal.category.name(),
+                                        refusal.reason
+                                    ));
+                                    let _ = std::log(&alloc::format!(
+                                        "[acr-app-runtime] STATE: BudgetSnapshot\n{}",
+                                        child_budget.diagnostics()
+                                    ));
+                                    continue;
+                                }
                                 let mut full_artifact = alloc::vec::Vec::with_capacity(total_bytes);
                                 let mut offset = 0u32;
                                 while (offset as usize) < total_bytes {
@@ -2113,6 +2522,10 @@ pub fn run_acr_app_runtime() -> ! {
                                 }
                                 if read_failed || full_artifact.len() != total_bytes {
                                     let _ = std::log("[acr-app-runtime] STATE: Failed - unable to read complete package artifact");
+                                    // The partial buffer drops with this arm: the
+                                    // artifact resource is gone, so the charge is
+                                    // released at exactly this point.
+                                    child_budget.rollback_attempt();
                                     continue;
                                 }
                                 let _ = std::log("[acr-app-runtime] STATE: ArtifactOpened");
@@ -2121,6 +2534,7 @@ pub fn run_acr_app_runtime() -> ! {
                                 let computed_digest = std::crypto::Sha256::digest(&full_artifact);
                                 if computed_digest != self_id.code_digest {
                                     let _ = std::log("[acr-app-runtime] STATE: Failed - artifact digest mismatch");
+                                    child_budget.rollback_attempt();
                                     continue;
                                 }
                                 let _ = std::log("[acr-app-runtime] STATE: ArtifactDigestVerified");
@@ -2133,6 +2547,11 @@ pub fn run_acr_app_runtime() -> ! {
                                 let mut runtime_resources: Option<interos_acr::manager::AcrRuntimeResources> = None;
                                 let mut audit_granted_permissions: alloc::vec::Vec<alloc::string::String> =
                                     alloc::vec::Vec::new();
+                                // §5.1 charge point (child DEX stage): the
+                                // DEX-file cardinality, measured from the parsed
+                                // container before any DEX is parsed. A bare DEX
+                                // artifact carries exactly one.
+                                let mut dex_file_count = 1usize;
                                 if let Ok(mut apk) = interos_android_format::apk::ApkPackage::parse_for_runtime(&full_artifact) {
                                     let _ = std::log("[acr-app-runtime] STATE: ApkParsed");
                                     // ACR-03: the permissions this instance runs with
@@ -2156,6 +2575,10 @@ pub fn run_acr_app_runtime() -> ! {
                                             let _ = std::log(&alloc::format!(
                                                 "[acr-app-runtime] STATE: Failed(AuditRejected) - attested artifact digest check failed ({err:?})"
                                             ));
+                                            // The artifact buffer drops with this
+                                            // arm: roll back exactly what the
+                                            // attempt took.
+                                            child_budget.rollback_attempt();
                                             continue;
                                         }
                                     };
@@ -2166,6 +2589,7 @@ pub fn run_acr_app_runtime() -> ! {
                                             "[acr-app-runtime] STATE: Failed(AuditRejected) - permission audit refused the kernel-verified artifact (status={:?})",
                                             audit.profile.status
                                         ));
+                                        child_budget.rollback_attempt();
                                         continue;
                                     }
                                     audit_granted_permissions = audit.profile.granted_permissions;
@@ -2177,27 +2601,62 @@ pub fn run_acr_app_runtime() -> ! {
                                     // can inflate the application's own layout
                                     // instead of presenting an empty screen.
                                     let _ = std::log("[acr-app-runtime] STATE: ResourcesPreparing");
-                                    match interos_acr::manager::extract_apk_runtime_resources_for_memory_quota(&full_artifact, memory_quota) {
+                                    // §5.1 charge point (child resource stage): the
+                                    // REAL extraction runs through this child's
+                                    // budget -- the measured declared set is
+                                    // reserved before any member is inflated, the
+                                    // per-member working sets are charged and
+                                    // released at their checkpoints, and every
+                                    // failure exit inside the extraction releases
+                                    // exactly the tokens it took. A refusal commits
+                                    // nothing and fails closed.
+                                    match child_budget.extract_runtime_resources_tracked(
+                                        &full_artifact,
+                                        memory_quota,
+                                    ) {
                                         Ok(resources) => {
                                             let _ = std::log("[acr-app-runtime] STATE: ResourcesReady");
                                             runtime_resources = Some(resources);
                                         }
                                         Err(_) => {
                                             let _ = std::log("[acr-app-runtime] STATE: Failed - APK runtime resource budget exceeded");
+                                            child_budget.rollback_attempt();
                                             continue;
                                         }
                                     }
                                     drop(full_artifact);
+                                    // The artifact buffer is gone: release its
+                                    // ApkBytes charge at exactly this point. The
+                                    // DEX member bytes extracted from it are
+                                    // accounted by the DEX stage below.
+                                    child_budget.release_artifact_charge();
+                                    // §5.1 charge point (child DEX stage): the
+                                    // cardinality is measured from the parsed
+                                    // container here, before the members are
+                                    // taken and parsed.
+                                    dex_file_count = 1usize.saturating_add(apk.secondary_dex.len());
                                     primary_dex_bytes = core::mem::take(&mut apk.classes_dex);
                                     parsed_apk = Some(apk);
                                 } else if interos_android_format::dex::DexPackage::parse(&full_artifact).is_ok() {
+                                    // The artifact IS the DEX payload: the buffer
+                                    // is not gone, so its ApkBytes charge stays
+                                    // with the attempt until the instance is
+                                    // installed (or the launch rolls back).
                                     primary_dex_bytes = full_artifact;
                                 } else {
                                     drop(full_artifact);
+                                    // The buffer is gone: release its charge.
+                                    child_budget.release_artifact_charge();
                                 }
 
                                 if primary_dex_bytes.is_empty() {
                                     let _ = std::log("[acr-app-runtime] STATE: Failed(NoDex) - no valid DEX payload found in artifact");
+                                    // The arm aborts with whatever the attempt
+                                    // took (e.g. resources extracted for an APK
+                                    // whose DEX set is empty): roll back exactly
+                                    // those tokens. The artifact charge is
+                                    // already released at its drop point above.
+                                    child_budget.rollback_attempt();
                                     continue;
                                 }
 
@@ -2209,30 +2668,94 @@ pub fn run_acr_app_runtime() -> ! {
                                 // activity was compiled into a later file.
                                 let mut parsed_dexes: alloc::vec::Vec<interos_android_format::dex::DexPackage> = alloc::vec::Vec::new();
                                 let _ = std::log("[acr-app-runtime] STATE: DexParsing");
-                                match interos_android_format::dex::DexPackage::parse(&primary_dex_bytes) {
-                                    Ok(d) => {
-                                        let _ = std::log("[acr-app-runtime] STATE: DexVerified");
-                                        parsed_dexes.push(d);
+                                // §5.1 charge point (child DEX stage): the
+                                // DEX-file cardinality is admitted BEFORE any DEX
+                                // is parsed. A refusal commits nothing, so the
+                                // attempt rolls back and the launch fails closed.
+                                if let Err(refusal) = child_budget.charge_dex_files(dex_file_count) {
+                                    let _ = std::log(&alloc::format!(
+                                        "[acr-app-runtime] STATE: Failed(BudgetRefused) - DEX admission refused by the resource budget (category={}, reason={:?}); the aggregate snapshot follows",
+                                        refusal.category.name(),
+                                        refusal.reason
+                                    ));
+                                    let _ = std::log(&alloc::format!(
+                                        "[acr-app-runtime] STATE: BudgetSnapshot\n{}",
+                                        child_budget.diagnostics()
+                                    ));
+                                    child_budget.rollback_attempt();
+                                    continue;
+                                }
+                                // Each parse's working set is charged for the
+                                // parse's duration and released on BOTH exits;
+                                // the parsed DEX's retained raw bytes stay
+                                // bounded by the launch's memory-quota read bound
+                                // (see `AcrChildBudget::reserve_dex_parse_working_set`).
+                                match child_budget.reserve_dex_parse_working_set(primary_dex_bytes.len()) {
+                                    Ok(working_set) => {
+                                        match interos_android_format::dex::DexPackage::parse(&primary_dex_bytes) {
+                                            Ok(d) => {
+                                                child_budget.release_transient_reservation(working_set);
+                                                let _ = std::log("[acr-app-runtime] STATE: DexVerified");
+                                                parsed_dexes.push(d);
+                                            }
+                                            Err(_) => {
+                                                child_budget.release_transient_reservation(working_set);
+                                                let _ = std::log("[acr-app-runtime] STATE: Failed(DexParseError) - malformed DEX header or bytecode");
+                                                child_budget.rollback_attempt();
+                                                continue;
+                                            }
+                                        }
                                     }
-                                    Err(_) => {
-                                        let _ = std::log("[acr-app-runtime] STATE: Failed(DexParseError) - malformed DEX header or bytecode");
+                                    Err(refusal) => {
+                                        let _ = std::log(&alloc::format!(
+                                            "[acr-app-runtime] STATE: Failed(BudgetRefused) - DEX parse working set refused (category={}, reason={:?})",
+                                            refusal.category.name(),
+                                            refusal.reason
+                                        ));
+                                        child_budget.rollback_attempt();
                                         continue;
                                     }
                                 }
                                 let secondary_dexes: Result<alloc::vec::Vec<interos_android_format::dex::DexPackage>, ()> =
                                     match parsed_apk.as_mut() {
-                                        Some(apk) => core::mem::take(&mut apk.secondary_dex)
-                                            .into_iter()
-                                            .map(|bytes| {
-                                                interos_android_format::dex::DexPackage::parse(&bytes).map_err(|_| ())
-                                            })
-                                            .collect(),
+                                        Some(apk) => {
+                                            let secondaries = core::mem::take(&mut apk.secondary_dex);
+                                            let mut parsed_secondary: alloc::vec::Vec<interos_android_format::dex::DexPackage> = alloc::vec::Vec::new();
+                                            let mut failure = false;
+                                            for bytes in &secondaries {
+                                                match child_budget.reserve_dex_parse_working_set(bytes.len()) {
+                                                    Ok(working_set) => {
+                                                        match interos_android_format::dex::DexPackage::parse(bytes) {
+                                                            Ok(d) => {
+                                                                child_budget.release_transient_reservation(working_set);
+                                                                parsed_secondary.push(d);
+                                                            }
+                                                            Err(_) => {
+                                                                child_budget.release_transient_reservation(working_set);
+                                                                failure = true;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(_) => {
+                                                        failure = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if failure {
+                                                Err(())
+                                            } else {
+                                                Ok(parsed_secondary)
+                                            }
+                                        }
                                         None => Ok(alloc::vec::Vec::new()),
                                     };
                                 match secondary_dexes {
                                     Ok(secondary) => parsed_dexes.extend(secondary),
                                     Err(_) => {
                                         let _ = std::log("[acr-app-runtime] STATE: Failed(DexParseError) - malformed DEX header or bytecode");
+                                        child_budget.rollback_attempt();
                                         continue;
                                     }
                                 }
@@ -2258,6 +2781,11 @@ pub fn run_acr_app_runtime() -> ! {
                                             let _ = std::log("[acr-app-runtime] STATE: Failed(ClassNotFound) - no launcher activity the application declares and defines");
                                             let _ = std::log("[acr-app-runtime] entry activity resolution refused");
                                             let _ = error;
+                                            // The launch aborts before any instance
+                                            // exists: roll back exactly what the
+                                            // attempt took (resources, DEX count,
+                                            // and the bare-path artifact charge).
+                                            child_budget.rollback_attempt();
                                             continue;
                                         }
                                     },
@@ -2271,6 +2799,7 @@ pub fn run_acr_app_runtime() -> ! {
                                             let _ = std::log("[acr-app-runtime] STATE: Failed(ClassNotFound) - no launcher activity the application declares and defines");
                                             let _ = std::log("[acr-app-runtime] entry activity resolution refused");
                                             let _ = error;
+                                            child_budget.rollback_attempt();
                                             continue;
                                         }
                                     },
@@ -2394,6 +2923,11 @@ pub fn run_acr_app_runtime() -> ! {
                                             unsupported,
                                             trace
                                         ));
+                                        // The failed instance drops at the end of
+                                        // this arm: its retained resources are
+                                        // gone, so the attempt's accounting is
+                                        // released with it -- exact, never before.
+                                        child_budget.rollback_attempt();
                                         continue;
                                     }
                                 }
@@ -2476,6 +3010,16 @@ pub fn run_acr_app_runtime() -> ! {
                                 inst.root_view = Some(root_view);
                                 let _ = std::log("[acr-app-runtime] STATE: DexCached");
                                 instance = Some(inst);
+                                // §5.1 instance replacement/teardown: the previous
+                                // instance (and its retained resources) dropped at
+                                // the assignment above, so its accounting is
+                                // released at exactly this point, and this launch's
+                                // attempt accounting becomes the live accounting.
+                                child_budget.install_live();
+                                let _ = std::log(&alloc::format!(
+                                    "[acr-app-runtime] STATE: BudgetAccounted (aggregate only)\n{}",
+                                    child_budget.diagnostics()
+                                ));
                             }
                         }
                         // "CRSH" (0x4853_5243) Deliberate fault injection to prove crash containment
@@ -18826,5 +19370,415 @@ mod artifact_measurement_tests {
         assert!(hash_exact_model_bytes(data.len() as u64 - 1, read).is_none());
         assert!(hash_exact_model_bytes(4, |_, out| Some(out.len() + 1)).is_none());
         assert!(hash_exact_model_bytes(4, |_, _| None).is_none());
+    }
+}
+
+/// §5.1 wiring pin: the `acrd` and `acr-app-runtime` daemon loops must
+/// consult the ACR resource budget at the exact points the production
+/// wiring declares -- committed-storage admission between the kernel
+/// registration commit and the launch, the child's artifact charge BEFORE
+/// the artifact allocation, the REAL tracked extraction, the DEX admission,
+/// a rollback at every failure exit, and `install_live` at instance
+/// replacement.
+///
+/// WHY a source-level pin: `run_acr()` and `run_acr_app_runtime()` are
+/// infinite `no_main` daemon loops that block on the kernel's IPC receive
+/// syscall, so a host unit test cannot drive them -- the same ceiling the
+/// ACR-09 pins document. The pure decision logic they consult IS driven
+/// directly by the host suite (`acr_child_budget_tests` below); this pin
+/// proves the loops still consult it, and where.
+///
+/// WHY the scans are windowed: the needles below appear in this module as
+/// string literals, so each window is cut between two production landmarks
+/// and everything from the first module declaration onward is excluded --
+/// a pin can never satisfy itself against its own bytes or a sibling test
+/// module's.
+#[cfg(test)]
+mod acr_budget_wiring_pins {
+    /// The `acrd` loop's budget contract: one budget for every installed-app
+    /// scope, the committed-storage charge between the registration commit
+    /// and the launch, a fail-closed refusal, and an aggregate-only
+    /// diagnostics emission.
+    #[test]
+    fn acrd_charges_committed_storage_between_commit_and_launch() {
+        let source = include_str!("lib.rs");
+        let (_, after_head) = source
+            .split_once("pub fn run_acr() -> !")
+            .expect("the acrd daemon entry point must exist");
+        let (acrd, _) = after_head
+            .split_once("pub fn run_acr_app_runtime")
+            .expect("the child runtime must follow the acrd daemon");
+
+        // ONE budget contract for every installed-app scope ...
+        assert!(
+            acrd.contains("let mut resource_budget = AcrResourceBudget::new();"),
+            "acrd must hold the one ACR resource budget contract"
+        );
+        assert!(
+            acrd.contains("committed_storage: alloc::collections::BTreeMap<u32, Reservation>"),
+            "acrd must keep the committed-storage reservation handles by app uid"
+        );
+
+        // ... and the charge sits BETWEEN the irreversible kernel commit and
+        // the launch it gates.
+        let commit = acrd
+            .find("std::package_register_apk_ext(")
+            .expect("acrd must still register the verified package");
+        let charge = acrd
+            .find("acrd_charge_committed_storage(")
+            .expect("acrd must charge the committed artifact through the budget");
+        let launch = acrd
+            .find("std::app_launch(&apk.manifest.package_name)")
+            .expect("acrd must still launch the registered package");
+        assert!(
+            commit < charge && charge < launch,
+            "the committed-storage charge must follow the kernel commit (the uid \
+             scope is assigned inside it) and precede the launch it gates \
+             (commit at {commit}, charge at {charge}, launch at {launch})"
+        );
+
+        // A refused charge blocks the launch: the refusal path (which ends in
+        // `continue`) textually precedes the launch, so a refused scope can
+        // never reach it.
+        let refusal = acrd
+            .find("REJECT package storage budget")
+            .expect("acrd must log a refusal when the budget refuses the charge");
+        assert!(
+            refusal < launch,
+            "the storage-budget refusal must precede the launch (refusal at \
+             {refusal}, launch at {launch})"
+        );
+
+        // The diagnostics path emits the aggregate-only formatter.
+        assert!(
+            acrd.contains("BudgetFormatter::format(&resource_budget.snapshot())"),
+            "acrd must emit the aggregate budget snapshot on the serial path"
+        );
+    }
+
+    /// The child loop's budget contract: its own budget scoped to its own
+    /// uid, the artifact charge BEFORE the allocation, the REAL tracked
+    /// extraction (never the untracked one), the DEX admission, rollbacks at
+    /// the failure exits, `install_live` at instance replacement, and the
+    /// aggregate-only diagnostics.
+    #[test]
+    fn child_runtime_routes_launch_through_its_own_budget() {
+        let source = include_str!("lib.rs");
+        let (_, after_head) = source
+            .split_once("pub fn run_acr_app_runtime")
+            .expect("the child runtime entry point must exist");
+        let (child, _) = after_head
+            .split_once("pub fn route_acr_input_event")
+            .expect("the input router must follow the child runtime");
+
+        // The child holds its OWN budget, scoped to its own kernel-attested
+        // uid ("scope = self").
+        assert!(
+            child.contains("AcrChildBudget::new(u64::from(self_id.user_id))"),
+            "the child must build its own budget scoped to its own uid"
+        );
+
+        // §5.1 rule: reserve BEFORE the allocation -- the artifact charge
+        // precedes the artifact buffer's allocation.
+        let reserve = child
+            .find("child_budget.reserve_artifact(total_bytes)")
+            .expect("the child must charge the measured artifact before allocating it");
+        let allocate = child
+            .find("alloc::vec::Vec::with_capacity(total_bytes)")
+            .expect("the child must still allocate the artifact buffer once");
+        assert!(
+            reserve < allocate,
+            "the artifact charge must precede the artifact allocation \
+             (reserve at {reserve}, allocate at {allocate})"
+        );
+
+        // The REAL extraction runs through the budget -- the untracked call
+        // shape is gone from the child.
+        assert!(
+            child.contains("child_budget.extract_runtime_resources_tracked("),
+            "the child must route its resource extraction through its budget"
+        );
+        assert!(
+            !child.contains("extract_apk_runtime_resources_for_memory_quota(&full_artifact"),
+            "the child must not call the untracked extraction any more"
+        );
+
+        // The DEX stage is admitted and charged.
+        assert!(
+            child.contains("child_budget.charge_dex_files(dex_file_count)"),
+            "the child must admit the DEX cardinality before parsing DEX"
+        );
+        assert!(
+            child.contains("child_budget.reserve_dex_parse_working_set("),
+            "the child must charge each DEX parse's working set"
+        );
+
+        // Every failure exit after the first admission rolls back exactly
+        // what the attempt took. The count is a floor, not an equality: the
+        // wiring must not lose rollback sites.
+        let rollbacks = child.matches("child_budget.rollback_attempt()").count();
+        assert!(
+            rollbacks >= 8,
+            "the child's failure exits must roll back the attempt \
+             (found {rollbacks} rollback sites, expected at least 8)"
+        );
+
+        // Instance replacement releases the old accounting and adopts the
+        // new attempt; the diagnostics path emits the aggregate snapshot.
+        assert!(
+            child.contains("child_budget.install_live();"),
+            "the child must release the replaced instance's accounting at replacement"
+        );
+        assert!(
+            child.contains("child_budget.diagnostics()"),
+            "the child must emit its aggregate budget snapshot on the serial path"
+        );
+    }
+}
+
+/// Host-driven cases for the §5.1 budget decision logic the daemon loops
+/// consult: the child's attempt/live accounting state machine, the transient
+/// working-set discipline, the scope reap, and the acrd committed-storage
+/// charge. These fail if the wiring logic is wrong even when the pins hold.
+#[cfg(test)]
+mod acr_child_budget_tests {
+    use super::*;
+    use interos_acr::budget::{ALL_CATEGORIES, ReleaseOutcome};
+
+    /// WHY: a refused artifact charge commits nothing -- the caller then
+    /// allocates nothing and fails closed (the §5.1 reserve-before-allocation
+    /// rule seen from the child side).
+    #[test]
+    fn artifact_refusal_commits_nothing() {
+        let mut per_app = PerAppLimits::canonical();
+        per_app.apk_bytes = 1024;
+        let mut child = AcrChildBudget::with_limits(7, per_app, SystemLimits::canonical());
+
+        let refusal = child
+            .reserve_artifact(1025)
+            .expect_err("an artifact over the per-app limit must refuse");
+        assert_eq!(refusal.category, BudgetCategory::ApkBytes);
+        assert_eq!(child.budget().used(7, BudgetCategory::ApkBytes), 0);
+        assert_eq!(child.budget().system_used(BudgetCategory::ApkBytes), 0);
+        assert_eq!(child.budget().tracked_reservations(), 0);
+        assert!(child.budget().invariant_holds());
+    }
+
+    /// WHY: the attempt/live state machine accounts exactly what a launch
+    /// took, rolls a failed launch back exactly, and -- on re-launch
+    /// replacement -- releases the old instance's accounting at the point
+    /// its resources are gone while both instances are genuinely alive the
+    /// system aggregate holds both.
+    #[test]
+    fn launch_accounting_rolls_back_and_replaces_exactly() {
+        let mut child = AcrChildBudget::new(7);
+
+        // First launch attempt: artifact + DEX + a synthetic retained set
+        // (the real extraction mints those handles; the state machine is
+        // what is under test here).
+        child.reserve_artifact(1000).expect("grant");
+        child.charge_dex_files(2).expect("grant");
+        let retained = child
+            .budget_mut()
+            .reserve_tracked(7, BudgetCategory::RetainedResources, 500)
+            .expect("grant");
+        let files = child
+            .budget_mut()
+            .reserve_tracked(7, BudgetCategory::RetainedFileCount, 2)
+            .expect("grant");
+        child.attach_resource_reservations(RuntimeResourceReservations {
+            retained_resources: retained,
+            retained_file_count: files,
+            dex_class_metadata: None,
+        });
+        assert_eq!(child.budget().used(7, BudgetCategory::ApkBytes), 1000);
+        assert_eq!(child.budget().used(7, BudgetCategory::DexClassMetadata), 2);
+        assert_eq!(child.budget().used(7, BudgetCategory::RetainedResources), 500);
+
+        // A failed launch rolls back exactly what the attempt took.
+        child.rollback_attempt();
+        for category in ALL_CATEGORIES {
+            assert_eq!(child.budget().used(7, category), 0);
+        }
+        assert_eq!(child.budget().tracked_reservations(), 0);
+        assert_eq!(child.budget().release_mismatch_total(), 0);
+        assert!(child.budget().invariant_holds());
+
+        // Second attempt, installed live.
+        child.reserve_artifact(2000).expect("grant");
+        let retained2 = child
+            .budget_mut()
+            .reserve_tracked(7, BudgetCategory::RetainedResources, 600)
+            .expect("grant");
+        let files2 = child
+            .budget_mut()
+            .reserve_tracked(7, BudgetCategory::RetainedFileCount, 3)
+            .expect("grant");
+        child.attach_resource_reservations(RuntimeResourceReservations {
+            retained_resources: retained2,
+            retained_file_count: files2,
+            dex_class_metadata: None,
+        });
+        child.install_live();
+
+        // Re-launch: the new attempt charges while the old instance is
+        // still alive -- both are genuinely in memory, so both are accounted.
+        child.reserve_artifact(3000).expect("grant");
+        let retained3 = child
+            .budget_mut()
+            .reserve_tracked(7, BudgetCategory::RetainedResources, 700)
+            .expect("grant");
+        let files3 = child
+            .budget_mut()
+            .reserve_tracked(7, BudgetCategory::RetainedFileCount, 4)
+            .expect("grant");
+        child.attach_resource_reservations(RuntimeResourceReservations {
+            retained_resources: retained3,
+            retained_file_count: files3,
+            dex_class_metadata: None,
+        });
+        assert_eq!(
+            child.budget().used(7, BudgetCategory::ApkBytes),
+            5000,
+            "the old and new instances are alive at once and both must be accounted"
+        );
+
+        // Replacement: the caller drops the old instance, THEN installs the
+        // live accounting -- the old charge is released at exactly that
+        // point and the new attempt becomes live.
+        child.install_live();
+        assert_eq!(child.budget().used(7, BudgetCategory::ApkBytes), 3000);
+        assert_eq!(child.budget().used(7, BudgetCategory::RetainedResources), 700);
+        assert_eq!(child.budget().used(7, BudgetCategory::RetainedFileCount), 4);
+        assert_eq!(child.budget().system_used(BudgetCategory::RetainedResources), 700);
+        assert_eq!(child.budget().release_mismatch_total(), 0);
+        assert!(child.budget().invariant_holds());
+    }
+
+    /// WHY: the transient per-parse working set is exact and a stale release
+    /// of it is detected, never absorbed.
+    #[test]
+    fn transient_dex_working_set_is_exact_and_stale_releases_detected() {
+        let mut child = AcrChildBudget::new(7);
+        let token = child
+            .reserve_dex_parse_working_set(4096)
+            .expect("grant");
+        assert_eq!(child.budget().used(7, BudgetCategory::ParserWorkingSet), 4096);
+
+        child.release_transient_reservation(token);
+        assert_eq!(child.budget().used(7, BudgetCategory::ParserWorkingSet), 0);
+        assert_eq!(child.budget().release_mismatch_total(), 0);
+
+        // Stale token: detected, nothing moves, invariant holds.
+        child.release_transient_reservation(token);
+        assert_eq!(child.budget().used(7, BudgetCategory::ParserWorkingSet), 0);
+        assert_eq!(child.budget().invalid_release_total(), 1);
+        assert!(child.budget().invariant_holds());
+    }
+
+    /// WHY: scope reap zeros the scope AND consumes its handles; a later
+    /// release of the consumed handles is a detected no-op.
+    #[test]
+    fn scope_reap_consumes_handles_and_zeros_the_scope() {
+        let mut child = AcrChildBudget::new(7);
+        child.reserve_artifact(100).expect("grant");
+        let retained = child
+            .budget_mut()
+            .reserve_tracked(7, BudgetCategory::RetainedResources, 50)
+            .expect("grant");
+        let files = child
+            .budget_mut()
+            .reserve_tracked(7, BudgetCategory::RetainedFileCount, 1)
+            .expect("grant");
+        let reservations = RuntimeResourceReservations {
+            retained_resources: retained,
+            retained_file_count: files,
+            dex_class_metadata: None,
+        };
+        let stale = reservations; // Copy: a consumed-handle check for after the reap
+        child.attach_resource_reservations(reservations);
+        assert_eq!(child.budget().used(7, BudgetCategory::ApkBytes), 100);
+        assert_eq!(child.budget().used(7, BudgetCategory::RetainedResources), 50);
+
+        assert!(child.reap_scope());
+        for category in ALL_CATEGORIES {
+            assert_eq!(child.budget().used(7, category), 0);
+            assert_eq!(child.budget().system_used(category), 0);
+        }
+        assert_eq!(child.budget().tracked_reservations(), 0);
+
+        let [o1, o2, o3] = stale.release(child.budget_mut());
+        assert_eq!(o1, ReleaseOutcome::UnknownReservation);
+        assert_eq!(o2, ReleaseOutcome::UnknownReservation);
+        assert_eq!(o3, ReleaseOutcome::Released(0));
+        assert_eq!(child.budget().invalid_release_total(), 2);
+        assert!(child.budget().invariant_holds());
+    }
+
+    /// WHY: the acrd committed-storage charge accounts the measured artifact
+    /// under the kernel-assigned scope, releases the replaced charge exactly
+    /// when a replacement makes the old artifact gone, and a refused charge
+    /// commits nothing while leaving other scopes' accounting intact.
+    #[test]
+    fn acrd_committed_storage_charge_replacement_and_refusal() {
+        let mut budget = AcrResourceBudget::new();
+        let mut committed: alloc::collections::BTreeMap<u32, Reservation> =
+            alloc::collections::BTreeMap::new();
+
+        // First registration: the measured artifact is accounted.
+        acrd_charge_committed_storage(&mut budget, &mut committed, 10001, 4096)
+            .expect("the canonical budget admits the artifact");
+        assert_eq!(budget.used(10001, BudgetCategory::PackageStorage), 4096);
+        assert_eq!(budget.system_used(BudgetCategory::PackageStorage), 4096);
+
+        // Replacement: the old blob is gone (the kernel store replaces it),
+        // so the old charge is released and the new one charged -- exact.
+        acrd_charge_committed_storage(&mut budget, &mut committed, 10001, 6144)
+            .expect("the replacement is admitted");
+        assert_eq!(budget.used(10001, BudgetCategory::PackageStorage), 6144);
+        assert_eq!(budget.system_used(BudgetCategory::PackageStorage), 6144);
+        assert_eq!(budget.release_mismatch_total(), 0);
+        assert!(budget.invariant_holds());
+
+        // Two scopes share one system aggregate: a tight system limit refuses
+        // the second charge without touching the first's accounting, and the
+        // refusal is recorded against the category.
+        let mut system = SystemLimits::canonical();
+        system.package_storage = 5000;
+        let mut tight =
+            AcrResourceBudget::with_limits(PerAppLimits::canonical(), system);
+        let mut committed2: alloc::collections::BTreeMap<u32, Reservation> =
+            alloc::collections::BTreeMap::new();
+        acrd_charge_committed_storage(&mut tight, &mut committed2, 1, 3000)
+            .expect("the first scope is admitted");
+        assert!(
+            acrd_charge_committed_storage(&mut tight, &mut committed2, 2, 3000).is_err(),
+            "the second scope must be refused by the system limit"
+        );
+        assert_eq!(tight.used(2, BudgetCategory::PackageStorage), 0);
+        assert!(!committed2.contains_key(&2), "a refused charge holds no handle");
+        assert_eq!(tight.used(1, BudgetCategory::PackageStorage), 3000);
+        assert_eq!(tight.system_used(BudgetCategory::PackageStorage), 3000);
+        assert_eq!(tight.refusals_by(BudgetCategory::PackageStorage), 1);
+        assert!(tight.invariant_holds());
+    }
+
+    /// WHY: the diagnostics line is the aggregate-only formatter -- measured
+    /// usage is observable and no scope identity or per-app breakdown is
+    /// rendered into the serial path.
+    #[test]
+    fn diagnostics_are_aggregate_only_and_measured() {
+        let mut child = AcrChildBudget::new(7);
+        child.reserve_artifact(4096).expect("grant");
+        let text = child.diagnostics();
+        assert!(
+            text.contains("ACR resource budget (aggregate, no per-app identities):"),
+            "the diagnostics must be the aggregate-only formatter output"
+        );
+        assert!(
+            text.contains("used=4096"),
+            "the snapshot must report the MEASURED usage"
+        );
+        assert!(text.contains("apk_bytes"));
     }
 }
