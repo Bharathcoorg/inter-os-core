@@ -30,6 +30,40 @@ fn protected_path(path: &str) -> bool {
         || path.starts_with("/data/.vfs.")
 }
 
+/// App-facing write-block predicate: [`protected_path`] plus the boot-trust
+/// carrier directory `/data/provision/` (see
+/// `interos_kernel_core::boot_trust::{UPDATE_TRUST_PATH, PQ_ROOTS_PATH,
+/// BOOT_METADATA_RECORD_PATH, BOOT_METADATA_ENVELOPE_PATH}`).
+///
+/// WHY this is a separate predicate and not an extension of
+/// `protected_path`: `protected_path` does DOUBLE duty. It is the app-write
+/// block (open/write/unlink/mkdir) AND the snapshot-decode validity gate
+/// ([`decode_snapshot`] refuses any record whose path it covers). The
+/// provisioning carrier lives under `/data/provision/` and MUST stay
+/// decodable: `restore_persistent_snapshot` restores it from journal kind 4
+/// before the boot-integrity gate reads it. Folding `/data/provision/` into
+/// `protected_path` would make the decoder refuse the carrier, restore would
+/// fail on every provisioning boot, and the gate would then see an absent
+/// pair and silently stand down — a brick wrapped as a downgrade. So the two
+/// concerns are separated: `protected_path` stays the decode-validity gate,
+/// `app_write_protected` adds the carrier to the app-write block only.
+///
+/// WHAT this predicate does NOT block, deliberately:
+/// - Reads of `/data/provision/` stay allowed: the carrier holds public keys
+///   and metadata, not secrets, and the boot gate reads it through
+///   [`Vfs::get_file_content`], which has no write check.
+/// - [`Vfs::create_file`] is not gated by it: `create_file` is
+///   kernel-internal (not reachable from any syscall — the syscall surface is
+///   open/read/write/unlink/mkdir/close/sync/get_file_content) and is exactly
+///   how the debug-console provisioning verbs persist the carrier, including
+///   re-provision overwrites.
+/// - [`Vfs::restore_persistent_snapshot`] is not gated by it: restore inserts
+///   nodes directly into the node map, bypassing the checked public methods,
+///   which is what keeps the carrier restorable.
+fn app_write_protected(path: &str) -> bool {
+    protected_path(path) || path == "/data/provision" || path.starts_with("/data/provision/")
+}
+
 /// Mandatory protected-read gate for read-only system files, mirroring the x86
 /// kernel's `protected_read_gate` + `protected_read_check` pair in one call.
 ///
@@ -293,7 +327,7 @@ impl Vfs {
         if !valid_path(path) || rights == 0 || rights & !3 != 0 { return Err(-22); }
         let is_write = (rights & 2) != 0;
         let is_read = (rights & 1) != 0;
-        if is_write && protected_path(path) { return Err(-30); }
+        if is_write && app_write_protected(path) { return Err(-30); }
         if self.descriptors.get(&task_id).is_some_and(|fds| fds.len() >= MAX_FD_PER_TASK) {
             return Err(-24);
         }
@@ -463,6 +497,14 @@ impl Vfs {
             .values_mut()
             .find(|n| n.inode == inode)
             .ok_or(-2i64)?;
+        // Defense in depth: the open() gate already refuses a write descriptor
+        // on an app-write-protected path, but the write itself resolves the
+        // node by inode, so re-check the resolved node's path here. A carrier
+        // node is never mutated through this channel even if a descriptor
+        // ever pointed at one.
+        if app_write_protected(&node.path) {
+            return Err(-30); // -EROFS
+        }
         if node.read_only {
             return Err(-30); // -EROFS
         }
@@ -557,7 +599,7 @@ impl Vfs {
     pub fn mkdir(&mut self, path: &str, caps: &CapabilityTable) -> Result<u64, i64> {
         self.ensure_initialized();
         if !valid_path(path) { return Err(-22); }
-        if protected_path(path) { return Err(-30); }
+        if app_write_protected(path) { return Err(-30); }
         self.validate_parent_dirs(path)?;
         if caps
             .check(CapabilityType::FileSystemWrite, Rights::WRITE)
@@ -596,7 +638,7 @@ impl Vfs {
     pub fn unlink(&mut self, path: &str, caps: &CapabilityTable) -> Result<(), i64> {
         self.ensure_initialized();
         if !valid_path(path) { return Err(-22); }
-        if protected_path(path) { return Err(-30); }
+        if app_write_protected(path) { return Err(-30); }
         if caps
             .check(CapabilityType::FileSystemWrite, Rights::WRITE)
             .is_err()
@@ -923,6 +965,163 @@ mod tests {
         assert_eq!(stat_file_type(3), Ok(1));
         assert_eq!(stat_file_type(4), Ok(3));
         assert_eq!(stat_file_type(0), Err(-22));
+    }
+
+    // ---------------------------------------------------------------------
+    // Boot-trust carrier protection (G1/F1).
+    //
+    // HOST-RUNNABILITY NOTE: these tests live in the aarch64 kernel's bin
+    // target, whose test harness cannot be CODE-GENERATED on an x86/ARM host
+    // (the crate's aarch64 inline assembly fails to assemble for the host
+    // target), so `cargo test` cannot execute them here. They are type-checked
+    // on the host with `cargo check --tests --manifest-path
+    // kernel-aarch64/Cargo.toml` and are the in-guest specification of the
+    // carrier contract. The host-runnable static contract for the same wiring
+    // is tests/test_boot_carrier_protection.py.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn app_write_block_covers_the_carrier_and_nothing_else_under_data() {
+        // The carrier container and every carrier file are app-write blocked.
+        assert!(app_write_protected("/data/provision"));
+        assert!(app_write_protected("/data/provision/"));
+        assert!(app_write_protected("/data/provision/update.trust"));
+        assert!(app_write_protected("/data/provision/update.pqroots"));
+        assert!(app_write_protected("/data/provision/boot.metadata"));
+        assert!(app_write_protected("/data/provision/boot.metadata.env"));
+        // The original protected surface is still covered.
+        assert!(app_write_protected("/"));
+        assert!(app_write_protected("/system/etc/new"));
+        assert!(app_write_protected("/dev/null"));
+        assert!(app_write_protected("/data/.vfs.journal"));
+        // Everything else under /data/ stays writable for apps: the protection
+        // is specific to the carrier, not to all of /data/.
+        assert!(!app_write_protected("/data"));
+        assert!(!app_write_protected("/data/app/notes.txt"));
+        assert!(!app_write_protected("/data/models/model.bin"));
+        assert!(!app_write_protected("/data/provisional"));
+        assert!(!app_write_protected("/data/provisionx/evil"));
+        assert!(!app_write_protected("/storage/shared/file"));
+        assert!(!app_write_protected("/user/notes"));
+    }
+
+    #[test]
+    fn snapshot_decoder_still_accepts_the_boot_trust_carrier() {
+        // THE BRICKING GUARD: protected_path() is the snapshot-decode
+        // validity gate. It must NOT cover /data/provision/, or
+        // restore_persistent_snapshot would refuse the carrier generation and
+        // every provisioning boot would lose its roots and metadata pair --
+        // the gate would then classify the pair as Absent and silently stand
+        // down (BootGateAction::Continue), a downgrade wrapped as a boot.
+        // Restore itself inserts nodes directly into the node map (it cannot
+        // run in these tests: it needs a bound block device), so the decode
+        // gate is the part that can silently brick, and it is the part pinned
+        // here.
+        assert!(!protected_path("/data/provision"));
+        assert!(!protected_path("/data/provision/update.trust"));
+        assert!(!protected_path("/data/provision/boot.metadata"));
+        assert!(!protected_path("/data/provision/boot.metadata.env"));
+
+        // Carrier file records decode.
+        let mut bytes = b"DTA1\x02\x00".to_vec();
+        record(&mut bytes, "/data/provision/update.trust", b"UTK1-carrier");
+        record(&mut bytes, "/data/provision/boot.metadata", b"record-bytes");
+        let records = decode_snapshot(&bytes).expect("carrier snapshot must decode");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].0, "/data/provision/update.trust");
+        assert_eq!(records[0].2, b"UTK1-carrier");
+        assert_eq!(records[1].0, "/data/provision/boot.metadata");
+
+        // The carrier container as a directory record (0x2000_0000 dir bit,
+        // zero payload) decodes too.
+        let mut bytes = b"DTA1\x01\x00".to_vec();
+        let path = "/data/provision";
+        bytes.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(path.as_bytes());
+        bytes.extend_from_slice(&0x2000_0000u32.to_le_bytes());
+        let records = decode_snapshot(&bytes).expect("carrier dir record must decode");
+        assert_eq!(records.len(), 1);
+        assert!(records[0].1, "dir bit must survive the round trip");
+    }
+
+    #[test]
+    fn app_context_cannot_open_write_unlink_or_mkdir_the_carrier() {
+        let mut vfs = Vfs::empty();
+        vfs.init_defaults();
+        let mut caps = CapabilityTable::new();
+        // A full-privilege app: FileSystemWrite. Every refusal below must be
+        // the carrier rule, never a missing capability.
+        caps.mint(CapabilityType::FileSystemWrite, Rights::WRITE, None)
+            .expect("fresh table cannot reach MAX_CAPS");
+
+        // A carrier node exactly as the provisioning verbs leave it.
+        vfs.create_file("/data/provision/update.trust", b"UTK1-bytes", false)
+            .expect("kernel provisioning create_file must succeed");
+
+        // open(WRITE) on an existing carrier node: refused, no fd.
+        assert_eq!(
+            vfs.open(7, "/data/provision/update.trust", 2, &caps),
+            Err(-30)
+        );
+        // open(WRITE) creating a NEW node under the carrier: refused, and no
+        // node is created (the check precedes node insertion).
+        assert_eq!(vfs.open(7, "/data/provision/evil", 2, &caps), Err(-30));
+        assert!(!vfs.nodes.contains_key("/data/provision/evil"));
+        // unlink of the carrier pair member: refused, node survives.
+        assert_eq!(vfs.unlink("/data/provision/update.trust", &caps), Err(-30));
+        assert!(vfs.nodes.contains_key("/data/provision/update.trust"));
+        // unlink of the container directory itself: refused.
+        assert_eq!(vfs.unlink("/data/provision", &caps), Err(-30));
+        // mkdir under the carrier: refused.
+        assert_eq!(vfs.mkdir("/data/provision/x", &caps), Err(-30));
+        assert!(!vfs.nodes.contains_key("/data/provision/x"));
+        // Defense in depth: even a forged write descriptor resolved by inode
+        // cannot mutate the carrier through write().
+        let inode = vfs.nodes["/data/provision/update.trust"].inode;
+        vfs.descriptors.entry(7).or_default().insert(41, OpenFile {
+            inode, offset: 0, is_write: true, is_read: false,
+        });
+        assert_eq!(vfs.write(7, 41, b"tamper", &caps), Err(-30));
+        assert_eq!(&vfs.nodes["/data/provision/update.trust"].data, b"UTK1-bytes");
+    }
+
+    #[test]
+    fn provisioning_create_file_and_app_storage_writes_both_still_work() {
+        let mut vfs = Vfs::empty();
+        vfs.init_defaults();
+        let mut caps = CapabilityTable::new();
+        caps.mint(CapabilityType::FileSystemWrite, Rights::WRITE, None)
+            .expect("fresh table cannot reach MAX_CAPS");
+
+        // Positive control: the app's own /data/ tree stays writable. The
+        // carrier rule is specific to /data/provision/, not to all of /data/.
+        let fd = vfs
+            .open(7, "/data/app/notes.txt", 2, &caps)
+            .expect("app storage must stay writable for a FileSystemWrite app");
+        assert_eq!(vfs.write(7, fd, b"hello", &caps), Ok(5));
+        assert_eq!(vfs.unlink("/data/app/notes.txt", &caps), Ok(()));
+
+        // Kernel-internal provisioning: create_file is not syscall-exposed and
+        // must keep working for the carrier, including a re-provision
+        // overwrite of an existing writable carrier node.
+        assert!(vfs
+            .create_file("/data/provision/update.trust", b"generation-1", false)
+            .is_ok());
+        assert!(vfs
+            .create_file("/data/provision/update.trust", b"generation-2", false)
+            .is_ok());
+        assert_eq!(&vfs.nodes["/data/provision/update.trust"].data, b"generation-2");
+        assert!(vfs
+            .create_file("/data/provision/boot.metadata.env", b"envelope", false)
+            .is_ok());
+
+        // Reads of the carrier stay allowed: it holds public keys and
+        // metadata, not secrets, and the boot gate reads it through
+        // get_file_content, which has no write check.
+        assert_eq!(
+            vfs.get_file_content("/data/provision/update.trust").as_deref(),
+            Some(&b"generation-2"[..])
+        );
     }
 
     #[test]

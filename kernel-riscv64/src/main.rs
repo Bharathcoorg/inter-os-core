@@ -59,6 +59,14 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
     println!("============================================================");
     println!("[BOOT] Booting on Hart ID: {}", hart_id);
     println!("[BOOT] Device Tree Blob (DTB) loaded at: 0x{:016x}", dtb_addr);
+    // Platform-truth contract: this kernel links the shared boot-trust core
+    // but never calls its gate, has no provisioning verbs and no inventory
+    // digests, so any signed boot-metadata pair on the data disk is ignored
+    // at boot. That is a gap, not a feature: say so once, explicitly, instead
+    // of booting silently. See docs/CRYPTOGRAPHY_ARCHITECTURE.md (Boot
+    // Integrity section) for the full per-architecture status and the
+    // evidenced blockers on this architecture.
+    println!("[BOOT] boot-integrity verification NOT IMPLEMENTED on RISC-V: signed boot metadata on the data disk is ignored; this boot is NOT attested. See docs/CRYPTOGRAPHY_ARCHITECTURE.md.");
 
     // 1. Initialize Sv39 Virtual Memory Management
     unsafe {

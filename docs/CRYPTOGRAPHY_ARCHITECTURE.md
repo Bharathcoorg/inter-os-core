@@ -51,7 +51,10 @@ This document covers:
 7. the TLS 1.3 hybrid key exchange requirement,
 8. the staged adoption plan, with the status of each stage,
 9. the test and measurement requirements a primitive must pass before it is used,
-10. the dependency policy for post-quantum primitives.
+10. the dependency policy for post-quantum primitives,
+11. the signed boot-metadata chain per architecture, the AArch64 carrier
+    protection over it, and an explicit statement of what no architecture
+    has (no hardware root of trust).
 
 It does not claim that any of this has been independently reviewed.
 
@@ -275,11 +278,23 @@ container must never be reported as an untrusted publisher.
 
 **What is implemented and what is not.** The kernel side is implemented and
 unit-tested (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`)
-— and that is the **x86_64 kernel only**: the AArch64 and RISC-V kernels do
-not link `interos-pqc` and refuse a v5 container explicitly at version
-dispatch (`RappError::HybridEnvelopeUnsupported`), because the ML-DSA
-verifier is stated to exceed their 16 KiB kernel task stacks (the x86 kernel
-runs at 128 KiB task stacks); see `docs/PLATFORM_PORTING_CONTRACT.md`.
+— and for RAPP v5 *packages* that is the **x86_64 kernel only**: the AArch64
+and RISC-V kernels refuse a v5 container explicitly at version dispatch
+(`RappError::HybridEnvelopeUnsupported`), because the ML-DSA verifier is
+stated to exceed their 16 KiB kernel task stacks (the x86 kernel runs at
+128 KiB task stacks); see `docs/PLATFORM_PORTING_CONTRACT.md`. An earlier
+revision of this paragraph also claimed the AArch64 and RISC-V kernels "do
+not link `interos-pqc`". That claim was false from commit 72b534ae onward
+and is corrected here: both constrained kernels link `interos-kernel-core`
+(`kernel-aarch64/kernel-core`), and that core links `interos-pqc` because
+its `boot_trust` seam verifies the boot-image class's hybrid Ed25519 +
+ML-DSA-65 envelope (Section 11). The two seams must not be conflated in
+either direction: the task-stack refusal is about the RAPP *package
+verification* path on the constrained kernels, and linking `interos-pqc`
+does not make those kernels verify RAPP v5 packages; conversely, refusing
+RAPP v5 packages does not mean those kernels link nothing post-quantum — the
+AArch64 boot path verifies ML-DSA-65 in the boot gate on an enlarged boot
+stack.
 The host side is implemented: `tools/interos.py` builds and signs a v5
 container with a real Ed25519 key and a real ML-DSA-65 key, and verifies one,
 and `tests/test_rapp_hybrid_envelope_contract.py` checks the host's offsets
@@ -553,6 +568,7 @@ then admit.
 | OTA metadata | `crates/interos-ota/src/state.rs` | SHA-256 over the record's own bytes, **unkeyed** | **none**: the digest detects a torn write, not a forged record; an attacker who can write the whole disk can forge a record and its digest, which `crates/interos-ota/src/lib.rs` states in the crate's own words |
 | boot image (slot package) | `kernel/src/boot/mod.rs` | SHA-256 over the package manifest; hybrid envelope over `SHA-256(manifest.signed_bytes())` | update trust store, gated by the same **durable admission floor** consulted unconditionally: a ratcheted or corrupt floor requires a hybrid envelope even with no trusted update post-quantum root; on a never-provisioned device the legacy triggers apply (a trusted, non-revoked update root, or an `IOSQ` envelope on the slot). Under the hybrid path the kernel requires Ed25519 **and** ML-DSA-65 under the `BootImage` policy |
 | boot image (task images inside the kernel) | `kernel/src/task/images.rs` | compiled into the kernel image | **no authenticity**: nothing in this path checks a signature |
+| boot-integrity metadata pair (record + envelope) | x86_64: `kernel/src/storage/verified.rs`; AArch64: `kernel-aarch64/kernel-core/src/boot_trust.rs`; RISC-V: **nothing — NOT IMPLEMENTED** (Section 11) | SHA-256 of the record bytes inside the envelope's payload digest | update trust store installed by the owner, under the boot-image class policy (Ed25519 + ML-DSA-65, both must verify); the RISC-V kernel verifies no pair and its boot line says so |
 | recovery artifact | `kernel/src/recovery.rs` | a durable boot-state journal record (`BootRecord`), not a signed artifact | **none — this path verifies no signature at all** |
 | update record | `kernel/src/update.rs` — **reference seam, not production** | `SHA-256(manifest.canonical_bytes())` | **no production verifier**: the `VerifiedUpdate`/`UpdateTransaction` seam (`verify_hybrid_envelope`, `commit`) is `#[cfg(test)]`-gated and never invoked by production code — `kernel/src/update.rs` says so in its own header; no update-record artifact is admitted anywhere today |
 | APK | `kernel/src/compat/android/signing.rs` | AOSP chunked Merkle digest | certificate chain + revocation |
@@ -609,7 +625,7 @@ built.
 | 6 | Kernel verification seam over the envelope | **Implemented and tested** (`kernel/src/crypto/signature_envelope.rs`; verifies Ed25519, ML-DSA-65 and ML-DSA-87 against the owner-installed roots; refuses to verify SLH-DSA-SHA2-128s and ECDSA-P256-SHA256, and fails closed for a device on which the owner installed no post-quantum root) |
 | 7 | Wire-format migration: RAPP v5, OTA v2, update record v2 | **RAPP v5 implemented and tested** (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`, `tools/interos.py`, `tests/test_rapp_hybrid_envelope_contract.py`; Section 3.5). OTA v2 and update record v2 specified, not implemented. The kernel enforces the hybrid policy on the OTA package (`kernel/src/ota.rs`) and the boot slot package (`kernel/src/boot/mod.rs`) through the **durable admission floor** (Section 5.4), consulted unconditionally: a device whose floor is ratcheted — or whose kind-11 record could not be read, which fails closed — requires a hybrid envelope even with no trusted update post-quantum root today. Only a never-provisioned device (Absent floor, nothing ratcheted, no trailing envelope) admits the classical-only path — the staged fleet behaviour — and a provisioned device keeps hybrid-required for life: the ratchet never lowers, so revoking every root does not silently downgrade the device's admission policy. The update record has **no production enforcement**: `kernel/src/update.rs` is a `#[cfg(test)]`-gated reference seam. What is still missing for the OTA package and the update record is a new versioned container format |
 | 8 | TLS 1.3 hybrid key exchange X25519MLKEM768 | **Implemented and tested in the SDK client** (`sdk/rust/interos-std/src/tls/handshake.rs`, `0x11EC` preferred with an `X25519` `0x001D` fallback still offered; see Section 8) |
-| 9 | Boot-chain post-quantum verification (requires a boot component that can be measured) | Specified, not implemented; blocked on the absence of a repository-owned bootloader |
+| 9 | Boot-chain post-quantum verification (requires a boot component that can be measured) | Signed boot-metadata verification is implemented for x86_64 and AArch64 (Section 11) and NOT IMPLEMENTED for RISC-V; a *measured* boot chain remains specified, not implemented, and is blocked on the absence of a repository-owned bootloader and any hardware anchor (Section 11.3) |
 | 10 | Independent review of the end-to-end path | Not started |
 
 The order matters. Stage 6 lands before Stage 7 on purpose: the seam and its
@@ -884,7 +900,156 @@ FIPS 204 ML-DSA in `mldsa.rs`. The `ml-kem` fallback above has not been
 approved and has not been added, and the `ml-dsa` crate has not been added
 because the standard was implemented first-party instead.
 
-## 11. Related documents
+## 11. Boot integrity: the signed boot-metadata chain
+
+This section is the normative status of signed boot-integrity metadata per
+architecture. It exists because the rest of this document describes
+signature *envelopes* and *policies*, and a reader could reasonably conclude
+from Section 6's table that every architecture verifies the same things at
+boot. They do not.
+
+### 11.1 Status per architecture
+
+**x86_64 — implemented and tested.** The signed boot-metadata pair (record +
+envelope) is verified in `kernel/src/storage/verified.rs`
+(`load_signed_boot_metadata`, `verify_signed_boot_metadata_bytes`) under the
+boot-image class policy (Ed25519 + ML-DSA-65, Section 4.3). The verified
+profile refuses invalid metadata and refuses replayed metadata whose
+generation is below the anchored **cross-boot generation floor** (the F4-1b
+check), and binds the record's inventory digest to the device's armed system
+inventory. The floor is anchored on **journal kind 12** with the `IOBG`
+record (`BOOT_GENERATION_FLOOR_JOURNAL_KIND`): accept-equal, refuse-older,
+ratchet-upward-only, software-trusted replay refusal. The guest journey is
+`tests/verify_signed_boot_metadata_x86_64.py`.
+
+**AArch64 — implemented (commit 72b534ae) and guest-journey tested.** The
+architecture-neutral half lives in the shared core,
+`kernel-aarch64/kernel-core/src/boot_trust.rs` (`run_boot_integrity_gate`),
+which both constrained kernels link; the AArch64 boot path calls the gate in
+`kernel-aarch64/src/main.rs` after the VFS snapshot restore and the
+protected-read arm. The gate seeds the update trust store from the carrier,
+verifies the record + envelope pair (Ed25519 + ML-DSA-65, boot-image class:
+both signatures must verify, an envelope smuggling another scheme is
+refused, a missing post-quantum root is a refusal and never a classical
+fallback), checks the anchored generation floor (journal kind 12, `IOBG`),
+binds the record's inventory digest to this kernel's armed read-only system
+inventory, and ratchets the floor only after a successful bind. An **absent**
+pair stands down to the kernel's own self-provisioning and the boot says so
+("this boot is NOT attested"); a **refused** pair halts through the panic
+banner before any lifecycle surface or PID 1. The carrier is the VFS snapshot
+(journal kind 4, `DTA1`) under `/data/provision/` — not journal kinds 9/11,
+because on this architecture kind 9 is the journal selftest's per-boot
+generation counter and would shadow a `UTK1` record at the next boot. The
+primordial boot stack was enlarged to 256 KiB for this path (measured peak:
+`kernel_main` frame ≈29.9 KiB + the ML-DSA-65 verify chain ≈123.3 KiB).
+Provisioning verbs (`OTA_TRUST`, `PQ_TRUST_BEGIN/CHUNK/COMMIT`,
+`BOOT_META_BEGIN/CHUNK/COMMIT`) exist only under the `debug-control-plane`
+feature. The guest journey is
+`tests/verify_signed_boot_metadata_aarch64.py` (six boots: fresh disk
+absent → provision → upload; reboot verifies, binds and ratchets the floor;
+reboot accepts an equal generation; a replayed generation 0 is refused and
+halts; a tampered record is refused by the signature).
+
+**RISC-V — NOT IMPLEMENTED.** `kernel-riscv64` links the boot-trust core as
+dead weight and verifies nothing at boot: any signed boot-metadata pair on
+the data disk is ignored. The kernel prints one explicit honest line during
+early boot ("boot-integrity verification NOT IMPLEMENTED on RISC-V: signed
+boot metadata on the data disk is ignored; this boot is NOT attested")
+instead of booting silently. The five evidenced blockers, each checked
+against the tree:
+
+1. **No call site.** `run_boot_integrity_gate` is called from
+   `kernel-aarch64/src/main.rs` only; nothing in `kernel-riscv64` invokes it.
+2. **No provisioning verbs.** The RISC-V console has the RAPP publisher
+   trust verbs but no `OTA_TRUST` / `PQ_TRUST_*` / `BOOT_META_*` verbs, so
+   no carrier can be provisioned on this architecture even if a gate existed.
+3. **Stack budget.** The RISC-V kernel task stack is 64 KiB
+   (`kernel-riscv64/src/task.rs`, `STACK_SIZE`); the ML-DSA-65 verify chain
+   measured ≈123.3 KiB on AArch64, which is why that architecture needed a
+   256 KiB boot stack. The chain does not fit the RISC-V budget as the code
+   stands.
+4. **No inventory digests.** `kernel-riscv64`'s VFS has no
+   `protected_inventory` / `provision_protected_root` equivalent, so there is
+   no armed system inventory for a gate to bind a record's digest against.
+5. **No journey.** Guest boot journeys exist for x86_64 and AArch64
+   (`tests/verify_signed_boot_metadata_*.py`); none exists for RISC-V.
+
+Full RISC-V gate integration is a separate increment; until it lands, the
+status word for RISC-V boot integrity is **Not implemented** (Section 0),
+and every boot reports that honestly.
+
+### 11.2 Carrier protection on AArch64 (the `/data/provision/` write block)
+
+The AArch64 carrier nodes live under `/data/provision/` inside the app-visible
+VFS, so the VFS had to be told that the carrier is not app-writable — and had
+to be told carefully, because the existing `protected_path()` predicate does
+**double duty**: it is the app-write block (open/write/unlink/mkdir) *and*
+the snapshot-decode validity gate (`decode_snapshot` refuses any record whose
+path it covers). Folding `/data/provision/` into `protected_path()` would
+make the decoder refuse the carrier, so `restore_persistent_snapshot` would
+fail on every provisioning boot and the gate would then classify the pair as
+Absent and silently stand down — a brick wrapped as an attestation downgrade.
+
+The fix separates the two concerns (`kernel-aarch64/src/vfs.rs`):
+
+- `protected_path()` is **unchanged** and remains the decode-validity gate:
+  `/data/provision/` records must stay decodable so the carrier can be
+  restored.
+- A new `app_write_protected()` predicate — `protected_path()` plus
+  `/data/provision` and its `/data/provision/` prefix — is the app-write
+  block. It is enforced in `open()` (write opens), `unlink()`, `mkdir()`, and
+  as defense in depth in `write()`, which re-checks the resolved node's path
+  by inode. An app holding `FileSystemWrite` can no longer overwrite the
+  trust roots, delete the metadata pair, or create nodes under the carrier.
+- Two kernel-internal paths deliberately bypass the block, and must keep
+  doing so: `create_file()` (not reachable from any syscall — the syscall
+  surface is open/read/write/unlink/mkdir/close/sync/get_file_content — and
+  exactly how the debug-console provisioning verbs persist the carrier,
+  including re-provision overwrites) and `restore_persistent_snapshot()`
+  (inserts nodes directly into the node map, which is what keeps the carrier
+  restorable).
+- Reads of `/data/provision/` stay allowed: the carrier holds public keys and
+  metadata, not secrets, and the boot gate reads it through
+  `get_file_content`, which has no write check.
+
+The wiring is pinned by a host-runnable contract
+(`tests/test_boot_carrier_protection.py`) and by in-guest unit tests in
+`kernel-aarch64/src/vfs.rs`'s test module (app-context refusals for
+open/unlink/mkdir/write, kernel `create_file` provisioning and re-provision,
+decoder acceptance of carrier records — the bricking guard — and the
+positive control that the rest of `/data/` stays app-writable). The unit
+tests are type-checked on the host with `cargo check --tests` but cannot be
+*executed* on a host: the aarch64 kernel's inline assembly cannot be
+code-generated for an x86/ARM host target, so its test harness does not
+build here. That is stated rather than papered over.
+
+### 11.3 What no architecture has — the honest baseline
+
+- **No hardware root of trust.** No architecture in this repository has a
+  ROM anchor, measured boot, or a secure element / TPM. No boot path is
+  hardware secure boot or measured boot, on any architecture.
+- **The roots are software-held on writable media.** The trust anchor is the
+  kernel image plus the owner-installed roots, and on AArch64 the carrier
+  itself lives on the writable data disk. An attacker who can rewrite the
+  whole disk defeats the generation floor, the CRL and the roots: signatures
+  bind what the anchor attests, and the anchor is software on the same
+  media being protected. The carrier write block (Section 11.2) raises the
+  bar for an app-shaped attacker holding a filesystem capability; it is not
+  a defense against disk-level attack.
+- **All trust provisioning and revocation channels are debug-console-only.**
+  They are compiled out of production images (the `debug-control-plane`
+  feature gates them), the console carries no capability and no caller
+  identity, and no owner-facing authenticated provisioning channel (a
+  syscall or an owner service) exists yet.
+- **There is no field trust-rotation path today.** Installed roots cannot be
+  rotated or replaced on a shipped device through any authenticated channel.
+- **A hash is not a signature, and a test-only verifier is not a secure boot
+  chain.** Unkeyed digests (the OTA metadata record) detect torn writes, not
+  forgery. The generation floor is a software-trusted journal record. A
+  verifier exercised only by unit tests or a synthetic guest journey proves
+  the device's admission behaviour, not a production boot chain.
+
+## 12. Related documents
 
 - [Platform Reality Contract](PLATFORM_REALITY_CONTRACT.md) — the vocabulary
   for implemented, tested and verified.
