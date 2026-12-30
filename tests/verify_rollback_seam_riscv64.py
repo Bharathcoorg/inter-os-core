@@ -7,16 +7,25 @@ sibling of tests/verify_rollback_seam_aarch64.py, driving the IDENTICAL
 scenario (imported from that module, not a copy) against the riscv64 kernel.
 
 WHY the same scenario transfers: the riscv64 kernel consumes the SAME
-kernel-core blob store and journal geometry as aarch64, so the trigger
-arithmetic is identical (alpha's 50000-byte container commits alone inside
-the 65024-byte PKG1 record; alpha+beta overflows it at 70068, beta's PKG2
-inline arm overflows at 70070, and the block-backed fallback is refused
-because RISC-V -- like AArch64 -- has no InterFS mount and its store backend
-answers `Unavailable`). The lifecycle transaction, the `rollback_install`
-seam placement (between `apply_rollback` and `persist`) and every console
-marker are the verified twins of the aarch64 ones; the halt parks on `wfi`
-under a cleared SIE instead of `wfi` under masked DAIF, and the journey's
-frozen-guest assertions are marker-based, so they hold unchanged.
+kernel-core blob store and journal geometry as aarch64 (it depends on
+kernel-aarch64/kernel-core, which carries the InterFS minimum and the boot
+gate), so the trigger arithmetic is identical (alpha's 50000-byte container
+commits alone inside the 65024-byte PKG1 record; alpha+beta overflows it at
+70068, beta's PKG2 inline arm overflows at 70070, and the block-backed
+fallback is refused by the boot-time InterFS gate on the primary's 512 MiB
+disk, whose superblock at LBA 4096 is pre-poisoned so the mount returns
+CorruptMetadata before any write and closes the gate (the small-disk
+alternative is impossible: OTA3 needs the fixed 73728-sector region and
+crash-loops below the 7459-sector InterFS refusal threshold), and the six
+fs_* answer `Unavailable` exactly as the pre-D2 stubs).
+The lifecycle transaction, the `rollback_install` seam placement (between
+`apply_rollback` and `persist`) and every console marker are the verified
+twins of the aarch64 ones; the halt parks on `wfi` under a cleared SIE
+instead of `wfi` under masked DAIF, and the journey's frozen-guest
+assertions are marker-based, so they hold unchanged. LEG 2 (SAME 512 MiB
+disk, unpoisoned, seam armed, mount live) proves the same overflow commits
+PKG2 block-backed with no halt, so the poison -- not the disk size -- is the
+trigger, not an uncommittable overflow.
 
 IMAGE POLICY
     Consumes the debug-control-plane ELF AS BUILT at
@@ -26,8 +35,18 @@ IMAGE POLICY
       $env:CARGO_TARGET_DIR = "$PWD\\target\\kernel-riscv64-rollback-seam"
       cargo build --locked --manifest-path kernel-riscv64/Cargo.toml --target riscv64gc-unknown-none-elf --features debug-control-plane
       Copy-Item target\\kernel-riscv64-rollback-seam\\riscv64gc-unknown-none-elf\\debug\\kernel-riscv64 target\\verify_rollback_seam_riscv64\\kernel-riscv64
-    The data drive is a FRESH scratch file under OUT_DIR (cache=directsync);
-    the canonical master data disk is never attached.
+    Isolated verification build (this working tree, canonical target untouched):
+      $env:CARGO_TARGET_DIR = "$PWD\\target\\verify_rbseam_riscv64\\build"
+      cargo build --locked --manifest-path kernel-riscv64/Cargo.toml --target riscv64gc-unknown-none-elf --features debug-control-plane
+      Copy-Item target\\verify_rbseam_riscv64\\build\\riscv64gc-unknown-none-elf\\debug\\kernel-riscv64 target\\verify_rbseam_riscv64\\kernel-riscv64
+    RBSEAM_KERNEL_IMAGE=<path> (default: the canonical OUT_DIR ELF above)
+    points the journey at an isolated copy; unset in CI. The override never
+    rewrites the canonical artifact.
+    The primary data drive is a FRESH 512 MiB scratch file under OUT_DIR
+    (cache=directsync, no snapshot) with its InterFS superblock at LBA 4096
+    pre-poisoned; the canonical master data disk is never attached. Leg 2 uses
+    a fresh 512 MiB scratch file on the same OUT_DIR, unpoisoned (clean
+    control).
 
 RUN
     python tests/verify_rollback_seam_riscv64.py
@@ -70,11 +89,19 @@ from verify_rollback_seam_aarch64 import (  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_DIR = os.path.abspath(os.path.join("target", "verify_rollback_seam_riscv64"))
 
+#: IMAGE PATH OVERRIDE (verification-only; defaults to canonical).
+#: RBSEAM_KERNEL_IMAGE=<path> boots an isolated riscv64 ELF copy instead of
+#: this journey's own OUT_DIR copy. It defaults to the canonical path built by
+#: the documented command above, so CI and a clean checkout are unchanged.
+_IMAGE_OVERRIDE = os.environ.get("RBSEAM_KERNEL_IMAGE")
+_KERNEL_IMAGE = _IMAGE_OVERRIDE or os.path.join(
+    "target", "verify_rollback_seam_riscv64", "kernel-riscv64")
+
 #: This journey's own ELF copy (never the shared debugcp intermediate).
 PROFILE = GuestProfile(
     name="riscv64",
     arch_field=RISCV64_PROFILE.arch_field,
-    kernel_relpath=os.path.join("target", "verify_rollback_seam_riscv64", "kernel-riscv64"),
+    kernel_relpath=_KERNEL_IMAGE,
     qemu_env=RISCV64_PROFILE.qemu_env,
     qemu_names=RISCV64_PROFILE.qemu_names,
     machine_args=RISCV64_PROFILE.machine_args,
@@ -134,8 +161,17 @@ def main():
         f"[{TAG}] COVERAGE NOTES (honest): identical to the aarch64 sibling --\n"
         f"[{TAG}]   proven: seam-pinned interrupted-rollback landing, frozen guest,\n"
         f"[{TAG}]   fail-closed boot-2 recovery (reconcile demotion), RAM-only seams,\n"
-        f"[{TAG}]   fresh-install convergence. NOT proven: hardware power-cut, lock\n"
-        f"[{TAG}]   recovery, the rollback's own persist path, concurrency.",
+        f"[{TAG}]   fresh-install convergence. Trigger after D2-put: the primary\n"
+        f"[{TAG}]   512 MiB disk's InterFS superblock at LBA 4096 is pre-poisoned,\n"
+        f"[{TAG}]   so the boot refuses the mount with CorruptMetadata before any\n"
+        f"[{TAG}]   write and closes the block-backed gate (the small-disk\n"
+        f"[{TAG}]   alternative is impossible: OTA3 needs the fixed 73728-sector\n"
+        f"[{TAG}]   region and crash-loops below the 7459-sector InterFS refusal\n"
+        f"[{TAG}]   threshold; the console has no fill primitive). LEG 2 uses the\n"
+        f"[{TAG}]   SAME 512 MiB disk unpoisoned and proves the same overflow\n"
+        f"[{TAG}]   commits PKG2 block-backed with no halt, so the poison -- not\n"
+        f"[{TAG}]   the disk size -- is the trigger. NOT proven: hardware power-cut,\n"
+        f"[{TAG}]   lock recovery, the rollback's own persist path, concurrency.",
         flush=True)
     if status == "FAIL":
         print(f"[{TAG}] FAILED", flush=True)
