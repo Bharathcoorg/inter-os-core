@@ -10,6 +10,11 @@
 
 #![no_std]
 #![no_main]
+// WHY gated to non-test bare-metal builds: alloc_error_handler is an unstable
+// nightly feature (toolchain pinned in rust-toolchain.toml) and the handler at
+// the bottom of this file is only compiled for the kernel; host `cargo check
+// --tests` skips it. Mirrors x86 exactly (kernel/src/lib.rs:17).
+#![cfg_attr(all(not(test), target_os = "none"), feature(alloc_error_handler))]
 
 extern crate alloc;
 
@@ -4594,6 +4599,39 @@ fn panic(info: &PanicInfo) -> ! {
     kprintln!("  [AArch64 KERNEL PANIC]");
     kprintln!("  {}", info);
     kprintln!("============================================================");
+    loop {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("wfe");
+        }
+    }
+}
+
+/// Explicit out-of-memory policy for the aarch64 kernel heap.
+///
+/// WHY this exists: allocator.rs defines a LockedHeap over a static 64 MiB
+/// region but no #[alloc_error_handler], so a NON-stack allocation failure
+/// (e.g. a registry Vec growing past the heap) would hit Rust's default
+/// handler -- an uncontrolled abort with no diagnostic. Task-stack allocation
+/// is already fallible (task::alloc_task_stack returns None -> spawn refused
+/// with a clear diagnostic), so this only covers the non-stack path. Mirrors
+/// x86's handler (kernel/src/lib.rs:99-112): mask IRQs, print one bounded
+/// panic-safe line, then park. NOT device-exercised (no QEMU run was performed
+/// for this change); it is compile-verified on aarch64-unknown-none.
+#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+#[alloc_error_handler]
+fn interos_alloc_error(layout: core::alloc::Layout) -> ! {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+        core::arch::asm!("isb", options(nomem, nostack));
+    }
+    kprintln!(
+        "\n[OOM] aarch64 kernel heap allocation failed: size={} align={}",
+        layout.size(),
+        layout.align()
+    );
+    kprintln!("[OOM] policy: HALT (allocator cannot recover; no panic recursion)");
     loop {
         #[cfg(target_arch = "aarch64")]
         unsafe {
