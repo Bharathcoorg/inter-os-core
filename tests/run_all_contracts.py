@@ -37,6 +37,16 @@ RUNTIME_DEPENDENT_SKIPPED_FILES = frozenset({
     "tests/qemu/network/test_qemu_net_ipv6_ndp.py",
     "tests/qemu/network/test_qemu_net_robustness.py",
     "tests/qemu/network/test_qemu_net_tcp_dns.py",
+    # WHY this journey is on the skip list: it is a multi-leg, multi-boot QEMU
+    # journey (no-anchor refusal, anchor+padlock+cookie, wrong-name refusal,
+    # reboot, post-reboot trust-gone/cookie-persists) driven over the real
+    # netdev path with host TLS fixtures and PPM screendump pixel checks --
+    # minutes of emulated time and a live emulator, not a host-side contract.
+    # Against the runner's default 90 s script budget it cannot finish: it is
+    # cut off mid-journey, which also orphans its QEMU and stalls the battery.
+    # It is verified directly instead:
+    # `python tests/qemu/network/test_qemu_net_https_journey.py`.
+    "tests/qemu/network/test_qemu_net_https_journey.py",
     "tests/qemu/test_boot_image_immutable.py",
     "tests/qemu/test_e2b_guest_generation.py",
     "tests/qemu/test_fossify_guest_apk.py",
