@@ -162,6 +162,74 @@ impl AdmissionDecision {
     }
 }
 
+/// An opaque handle for one tracked reservation.
+///
+/// WHY a handle: releasing by `(scope, category, increment)` forces the caller
+/// to remember exactly what was reserved, and an over-release used to
+/// saturate the per-app and system counters independently — which let one
+/// scope's over-release silently weaken the *system* limit below the total
+/// other scopes still retain (drift). A handle carries the reserved
+/// `(scope, category, amount)` plus a serial this budget issued, so a later
+/// [`AcrResourceBudget::release_reservation`] is *exact* (it releases only
+/// what was actually reserved) and a double release is *detectable* (the
+/// handle is consumed on first release; releasing it again is reported, not
+/// silently absorbed).
+///
+/// Handles are values (`Copy`): callers may store and compare them. They
+/// carry no authority by themselves — only the budget that issued them
+/// recognizes their serial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reservation {
+    serial: u64,
+    scope: u64,
+    category: BudgetCategory,
+    amount: usize,
+}
+
+impl Reservation {
+    /// The budget-issued serial of this reservation.
+    pub fn serial(self) -> u64 {
+        self.serial
+    }
+    /// The scope this reservation charged.
+    pub fn scope(self) -> u64 {
+        self.scope
+    }
+    /// The category this reservation charged.
+    pub fn category(self) -> BudgetCategory {
+        self.category
+    }
+    /// The reserved amount. Zero for a zero-increment admission, which
+    /// retains nothing and releases as an idempotent no-op.
+    pub fn amount(self) -> usize {
+        self.amount
+    }
+}
+
+/// Deterministic diagnostic for one release attempt.
+///
+/// WHY a returned diagnostic instead of silent saturation: an over-release
+/// must never silently weaken the system limit, and a release against a
+/// handle that is no longer live must never move counters. Every release
+/// reports exactly what it did (or refused to do), and the budget records
+/// mismatch counters ([`AcrResourceBudget::over_release_total`] /
+/// [`AcrResourceBudget::invalid_release_total`]) for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseOutcome {
+    /// The full requested amount was retained for the scope/category and has
+    /// been released from both scopes.
+    Released(usize),
+    /// The requested amount exceeded what the scope/category still retained.
+    /// Only `released` (the retained amount) was subtracted; the excess was
+    /// *not* silently absorbed into the system counter, so
+    /// `system_used == sum(per_app_used)` still holds afterwards.
+    ClampedToRetained { requested: usize, released: usize },
+    /// The reservation handle was not recognized: it was already released,
+    /// reaped together with its scope, or never issued by this budget. A
+    /// double release of the same handle lands here. Nothing changed.
+    UnknownReservation,
+}
+
 /// Canonical per-application limits.
 ///
 /// WHY these specific values: they are the same ceilings the format crate and
@@ -296,6 +364,16 @@ impl BudgetCategory {
 ///
 /// Counters are all-or-nothing: `reserve` either commits the whole increment or
 /// refuses and leaves every counter untouched. There is no partial allocation.
+///
+/// ## Reservation handles and the release invariant
+///
+/// `reserve_tracked` mints a [`Reservation`] handle so a later release is
+/// exact and a double release is detectable. Every release path
+/// ([`Self::release`], [`Self::release_reservation`]) clamps to what the scope
+/// actually retains and reports the outcome via [`ReleaseOutcome`], so an
+/// over-release is flagged, never silently absorbed. The invariant
+/// `system_used == sum(per_app_used)` holds after every operation and is
+/// checkable with [`Self::invariant_holds`].
 #[derive(Debug, Clone)]
 pub struct AcrResourceBudget {
     per_app: PerAppLimits,
@@ -312,6 +390,20 @@ pub struct AcrResourceBudget {
     /// High-water mark per category (system-wide), i.e. the largest retained
     /// value ever committed for that category.
     peak_by_category: [usize; CATEGORY_COUNT],
+    /// Live tracked reservations keyed by issued serial. Only reservations
+    /// that were granted and not yet released or reaped live here, so the
+    /// table shrinks on release/reap and is bounded by live reservations.
+    live_reservations: BTreeMap<u64, Reservation>,
+    /// Serial dispenser for tracked reservations (monotonic; saturates only
+    /// after 2^64 tracked reservations, which cannot occur in practice).
+    next_reservation_serial: u64,
+    /// Releases that exceeded what the scope/category retained. These are
+    /// clamped to the retained amount and flagged here; they never silently
+    /// weaken the system counter.
+    over_release_total: usize,
+    /// Release attempts against unrecognized handles (double releases, forged
+    /// handles, handles reaped with their scope). Nothing changed for these.
+    invalid_release_total: usize,
 }
 
 /// Number of budget categories.
@@ -329,6 +421,10 @@ impl AcrResourceBudget {
             refused_total: 0,
             refusals_by_category: BTreeMap::new(),
             peak_by_category: [0usize; CATEGORY_COUNT],
+            live_reservations: BTreeMap::new(),
+            next_reservation_serial: 1,
+            over_release_total: 0,
+            invalid_release_total: 0,
         }
     }
 
@@ -344,6 +440,10 @@ impl AcrResourceBudget {
             refused_total: 0,
             refusals_by_category: BTreeMap::new(),
             peak_by_category: [0usize; CATEGORY_COUNT],
+            live_reservations: BTreeMap::new(),
+            next_reservation_serial: 1,
+            over_release_total: 0,
+            invalid_release_total: 0,
         }
     }
 
@@ -450,23 +550,130 @@ impl AcrResourceBudget {
         self.system_used[slot] = new_system;
         self.peak_by_category[slot] = core::cmp::max(self.peak_by_category[slot], new_system);
         self.admitted_total = self.admitted_total.saturating_add(1);
+        self.debug_assert_invariant();
         AdmissionDecision::Granted
     }
 
-    /// Releases `increment` of `category` for `scope`, clamped at zero.
+    /// Admits `increment` and returns an opaque [`Reservation`] handle for it.
     ///
-    /// WHY saturating: a double-release or a release larger than the retained
-    /// amount must not underflow. The accounting stays exact under normal
-    /// matching releases; an over-release saturates to zero.
-    pub fn release(&mut self, scope: u64, category: BudgetCategory, increment: usize) {
+    /// The admission is the same all-or-nothing decision as [`Self::reserve`]:
+    /// on refusal the deterministic error is returned and *no* state — used
+    /// totals, system totals, peak, admission counters, handle table — is
+    /// changed and no handle is minted. On grant the handle records exactly
+    /// what was reserved, so [`Self::release_reservation`] can release it
+    /// exactly and detect a double release.
+    pub fn reserve_tracked(
+        &mut self,
+        scope: u64,
+        category: BudgetCategory,
+        increment: usize,
+    ) -> Result<Reservation, BudgetRefusal> {
+        match self.reserve(scope, category, increment) {
+            AdmissionDecision::Granted => {
+                if increment == 0 {
+                    // Nothing retained, nothing to track. The handle is still
+                    // a valid no-op to release (releasing zero is always
+                    // harmless and can never be a mismatch).
+                    Ok(Reservation {
+                        serial: 0,
+                        scope,
+                        category,
+                        amount: 0,
+                    })
+                } else {
+                    let serial = self.next_reservation_serial;
+                    self.next_reservation_serial = self.next_reservation_serial.saturating_add(1);
+                    let token = Reservation {
+                        serial,
+                        scope,
+                        category,
+                        amount: increment,
+                    };
+                    self.live_reservations.insert(serial, token);
+                    Ok(token)
+                }
+            }
+            AdmissionDecision::Refused(refusal) => Err(refusal),
+        }
+    }
+
+    /// Releases exactly what `token` reserved and consumes the handle.
+    ///
+    /// A second release of the same handle — or a handle reaped together with
+    /// its scope by [`Self::reap_scope`] — is reported as
+    /// [`ReleaseOutcome::UnknownReservation`] and changes no counter. If an
+    /// untracked release already drained the scope/category below the token's
+    /// amount, the release clamps to what is retained and reports
+    /// [`ReleaseOutcome::ClampedToRetained`]; the handle is consumed either
+    /// way, so a partially drained reservation can never be released again.
+    pub fn release_reservation(&mut self, token: Reservation) -> ReleaseOutcome {
+        if token.amount == 0 {
+            return ReleaseOutcome::Released(0);
+        }
+        let recognized = match self.live_reservations.get(&token.serial) {
+            Some(stored) => *stored == token,
+            None => false,
+        };
+        if !recognized {
+            // Unknown handle: double release, forged handle, or reaped with
+            // its scope. Flag the mismatch; change nothing.
+            self.invalid_release_total = self.invalid_release_total.saturating_add(1);
+            return ReleaseOutcome::UnknownReservation;
+        }
+        // Consume the handle *before* releasing, so exactly-once semantics
+        // hold even if the release below clamps.
+        self.live_reservations.remove(&token.serial);
+        self.release(token.scope, token.category, token.amount)
+    }
+
+    /// Releases `increment` of `category` for `scope`, clamped to what the
+    /// scope actually retains.
+    ///
+    /// WHY clamping instead of independent saturation: saturating the per-app
+    /// and system counters independently let an over-release by one scope
+    /// silently weaken the *system* limit below the total the other scopes
+    /// still retain — the invariant `system_used == sum(per_app_used)` broke,
+    /// and later admissions passed the system check against the drifted-zero
+    /// counter while the phantom retention persisted. This release subtracts
+    /// exactly `min(increment, retained_for_this_scope)` from both scopes, so
+    /// the invariant is preserved after every call, and an over-release is
+    /// flagged through the returned diagnostic and the `over_release_total`
+    /// counter instead of being silently absorbed.
+    pub fn release(
+        &mut self,
+        scope: u64,
+        category: BudgetCategory,
+        increment: usize,
+    ) -> ReleaseOutcome {
         let slot = Self::index(category);
         if increment == 0 {
-            return;
+            return ReleaseOutcome::Released(0);
         }
-        if let Some(entry) = self.per_app_used.get_mut(&scope) {
-            entry[slot] = entry[slot].saturating_sub(increment);
+        let retained = self
+            .per_app_used
+            .get(&scope)
+            .map(|entry| entry[slot])
+            .unwrap_or(0);
+        let released = core::cmp::min(increment, retained);
+        if released > 0 {
+            if let Some(entry) = self.per_app_used.get_mut(&scope) {
+                entry[slot] = entry[slot] - released; // exact: released <= retained
+            }
+            // Under the invariant `system_used[slot] >= per_app_used[slot]`
+            // this subtraction is exact; saturating only guards a hypothetical
+            // pre-broken invariant in release builds against a panic.
+            self.system_used[slot] = self.system_used[slot].saturating_sub(released);
         }
-        self.system_used[slot] = self.system_used[slot].saturating_sub(increment);
+        self.debug_assert_invariant();
+        if increment > retained {
+            self.over_release_total = self.over_release_total.saturating_add(1);
+            ReleaseOutcome::ClampedToRetained {
+                requested: increment,
+                released,
+            }
+        } else {
+            ReleaseOutcome::Released(increment)
+        }
     }
 
     fn refuse(
@@ -530,7 +737,13 @@ impl AcrResourceBudget {
     }
 
     /// Drops one scope's retained accounting (e.g. process teardown).
-    /// Returns true if the scope existed.
+    ///
+    /// Live tracked handles for this scope are consumed together with it: a
+    /// later [`Self::release_reservation`] against such a handle is reported
+    /// as [`ReleaseOutcome::UnknownReservation`] and changes nothing, so a
+    /// scope teardown cannot leave a release path that would subtract from a
+    /// counter that no longer contains the scope. Returns true if the scope
+    /// existed.
     pub fn reap_scope(&mut self, scope: u64) -> bool {
         let Some(used) = self.per_app_used.remove(&scope) else {
             return false;
@@ -538,7 +751,59 @@ impl AcrResourceBudget {
         for slot in 0..CATEGORY_COUNT {
             self.system_used[slot] = self.system_used[slot].saturating_sub(used[slot]);
         }
+        self.live_reservations.retain(|_, token| token.scope != scope);
+        self.debug_assert_invariant();
         true
+    }
+
+    /// True iff the core invariant `system_used[c] == sum over scopes of
+    /// per_app_used[scope][c]` holds for every category `c`.
+    ///
+    /// WHY this is public: the invariant is what makes the system limit
+    /// trustworthy — a system counter that drifted below the true retained
+    /// total would admit past the system limit while scopes still hold real
+    /// bytes. Mutating operations check it with `debug_assert!` in debug
+    /// builds; diagnostics and tests can check it on demand.
+    pub fn invariant_holds(&self) -> bool {
+        for slot in 0..CATEGORY_COUNT {
+            let sum: usize = self
+                .per_app_used
+                .values()
+                .fold(0usize, |acc, entry| acc.saturating_add(entry[slot]));
+            if sum != self.system_used[slot] {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn debug_assert_invariant(&self) {
+        debug_assert!(
+            self.invariant_holds(),
+            "budget invariant broken: system_used != sum(per_app_used)"
+        );
+    }
+
+    /// Releases that exceeded what the scope/category retained. Clamped to
+    /// the retained amount and flagged here; never silently absorbed.
+    pub fn over_release_total(&self) -> usize {
+        self.over_release_total
+    }
+
+    /// Release attempts against unrecognized handles (double releases, forged
+    /// handles, handles reaped with their scope). Nothing changed for these.
+    pub fn invalid_release_total(&self) -> usize {
+        self.invalid_release_total
+    }
+
+    /// Total release mismatches (over-release + invalid handle attempts).
+    pub fn release_mismatch_total(&self) -> usize {
+        self.over_release_total.saturating_add(self.invalid_release_total)
+    }
+
+    /// Number of live tracked reservation handles.
+    pub fn tracked_reservations(&self) -> usize {
+        self.live_reservations.len()
     }
 }
 
@@ -986,5 +1251,252 @@ mod tests {
         assert!(rendered.contains("per-app"));
         assert!(rendered.contains("apk_bytes"));
         assert_eq!(rendered, refusal.to_string(), "Display must be stable");
+    }
+
+    /// WHY: the drift scenario from the resource-budget review — two scopes
+    /// retain 100 each (system 200); scope A over-releases 200. Independent
+    /// saturation used to drop the system counter to 0 while scope B's 100
+    /// persisted, so later admissions passed the system check against 0.
+    /// Now the over-release clamps to A's retained 100, the system counter
+    /// still accounts for B's true 100, the mismatch is flagged, and the
+    /// invariant holds.
+    #[test]
+    fn over_release_clamps_and_preserves_the_system_sum_invariant() {
+        let mut budget = AcrResourceBudget::new();
+        assert!(budget.reserve(1, BudgetCategory::RuntimeHeap, 100).is_granted());
+        assert!(budget.reserve(2, BudgetCategory::RuntimeHeap, 100).is_granted());
+        assert_eq!(budget.system_used(BudgetCategory::RuntimeHeap), 200);
+
+        let outcome = budget.release(1, BudgetCategory::RuntimeHeap, 200);
+        assert_eq!(
+            outcome,
+            ReleaseOutcome::ClampedToRetained {
+                requested: 200,
+                released: 100
+            }
+        );
+        assert_eq!(budget.used(1, BudgetCategory::RuntimeHeap), 0);
+        // The system counter still accounts for scope 2's true retained 100;
+        // the over-release did not silently weaken the system limit.
+        assert_eq!(budget.used(2, BudgetCategory::RuntimeHeap), 100);
+        assert_eq!(budget.system_used(BudgetCategory::RuntimeHeap), 100);
+        assert_eq!(budget.over_release_total(), 1);
+        assert!(budget.invariant_holds());
+    }
+
+    /// WHY: a release against a scope that retains nothing must not subtract
+    /// from the system counter at all — the old code saturated the system
+    /// counter down, draining bytes other scopes still retained.
+    #[test]
+    fn release_of_unretained_scope_is_flagged_and_changes_nothing() {
+        let mut budget = AcrResourceBudget::new();
+        assert!(budget.reserve(1, BudgetCategory::IpcInFlight, 50).is_granted());
+        let before = (
+            budget.used(1, BudgetCategory::IpcInFlight),
+            budget.system_used(BudgetCategory::IpcInFlight),
+        );
+        let outcome = budget.release(999, BudgetCategory::IpcInFlight, 50);
+        assert_eq!(
+            outcome,
+            ReleaseOutcome::ClampedToRetained {
+                requested: 50,
+                released: 0
+            }
+        );
+        assert_eq!(
+            (
+                budget.used(1, BudgetCategory::IpcInFlight),
+                budget.system_used(BudgetCategory::IpcInFlight)
+            ),
+            before
+        );
+        assert_eq!(budget.over_release_total(), 1);
+        assert!(budget.invariant_holds());
+    }
+
+    /// WHY: a tracked reservation releases exactly what was reserved, and a
+    /// double release of the same handle is detected with no counter movement
+    /// (no drift, no underflow).
+    #[test]
+    fn reservation_token_releases_exactly_and_detects_double_release() {
+        let mut budget = AcrResourceBudget::new();
+        let token = budget
+            .reserve_tracked(5, BudgetCategory::ThreadStacks, 7)
+            .expect("admission within limits must grant");
+        assert_eq!(token.scope(), 5);
+        assert_eq!(token.category(), BudgetCategory::ThreadStacks);
+        assert_eq!(token.amount(), 7);
+        assert_eq!(budget.used(5, BudgetCategory::ThreadStacks), 7);
+        assert_eq!(budget.tracked_reservations(), 1);
+
+        assert_eq!(budget.release_reservation(token), ReleaseOutcome::Released(7));
+        assert_eq!(budget.used(5, BudgetCategory::ThreadStacks), 0);
+        assert_eq!(budget.system_used(BudgetCategory::ThreadStacks), 0);
+        assert_eq!(budget.tracked_reservations(), 0);
+        assert_eq!(budget.release_mismatch_total(), 0);
+
+        // Double release: detected, no counter moves, no underflow.
+        let used_before = budget.used(5, BudgetCategory::ThreadStacks);
+        let system_before = budget.system_used(BudgetCategory::ThreadStacks);
+        assert_eq!(
+            budget.release_reservation(token),
+            ReleaseOutcome::UnknownReservation
+        );
+        assert_eq!(budget.used(5, BudgetCategory::ThreadStacks), used_before);
+        assert_eq!(budget.system_used(BudgetCategory::ThreadStacks), system_before);
+        assert_eq!(budget.invalid_release_total(), 1);
+        assert!(budget.invariant_holds());
+    }
+
+    /// WHY: a tracked admission that is refused returns the deterministic
+    /// error and mints no handle and commits nothing.
+    #[test]
+    fn reserve_tracked_refusal_mints_no_handle() {
+        let mut per_app = PerAppLimits::canonical();
+        per_app.thread_stacks = 3;
+        let mut budget = AcrResourceBudget::with_limits(per_app, SystemLimits::canonical());
+        let refusal = budget
+            .reserve_tracked(1, BudgetCategory::ThreadStacks, 4)
+            .expect_err("4 over a per-app limit of 3 must refuse");
+        assert_eq!(refusal.reason, BudgetRefusalReason::PerAppLimit);
+        assert_eq!(budget.used(1, BudgetCategory::ThreadStacks), 0);
+        assert_eq!(budget.system_used(BudgetCategory::ThreadStacks), 0);
+        assert_eq!(budget.tracked_reservations(), 0);
+        assert_eq!(budget.totals(), (0, 1));
+        assert!(budget.invariant_holds());
+    }
+
+    /// WHY: reaping a scope consumes its live handles with it; a later release
+    /// against such a handle is flagged and changes nothing.
+    #[test]
+    fn reap_scope_consumes_live_reservation_handles() {
+        let mut budget = AcrResourceBudget::new();
+        let token = budget
+            .reserve_tracked(8, BudgetCategory::UnzipOutput, 120)
+            .expect("grant");
+        assert!(budget.reap_scope(8));
+        assert_eq!(budget.tracked_reservations(), 0);
+        assert_eq!(
+            budget.release_reservation(token),
+            ReleaseOutcome::UnknownReservation
+        );
+        assert_eq!(budget.system_used(BudgetCategory::UnzipOutput), 0);
+        assert_eq!(budget.invalid_release_total(), 1);
+        assert!(budget.invariant_holds());
+    }
+
+    /// WHY: a token whose scope/category was already partly drained by an
+    /// untracked release clamps to what remains and consumes the handle
+    /// exactly once — a third release is detected, not absorbed.
+    #[test]
+    fn reservation_release_after_untracked_drain_clamps_once() {
+        let mut budget = AcrResourceBudget::new();
+        let token = budget
+            .reserve_tracked(2, BudgetCategory::PackageStorage, 100)
+            .expect("grant");
+        // An untracked partial release drains 60 of the 100.
+        assert_eq!(
+            budget.release(2, BudgetCategory::PackageStorage, 60),
+            ReleaseOutcome::Released(60)
+        );
+        // The token releases the 40 that remain retained, clamped and flagged.
+        assert_eq!(
+            budget.release_reservation(token),
+            ReleaseOutcome::ClampedToRetained {
+                requested: 100,
+                released: 40
+            }
+        );
+        assert_eq!(budget.used(2, BudgetCategory::PackageStorage), 0);
+        assert_eq!(budget.system_used(BudgetCategory::PackageStorage), 0);
+        // ...and the handle cannot be released a third time.
+        assert_eq!(
+            budget.release_reservation(token),
+            ReleaseOutcome::UnknownReservation
+        );
+        assert_eq!(budget.over_release_total(), 1);
+        assert!(budget.invariant_holds());
+    }
+
+    /// WHY: randomized reserve/release/reap sequences must never break
+    /// `system_used == sum(per_app_used)` and must never panic (no
+    /// underflow/overflow) whatever order operations arrive in. This is the
+    /// contract the production wiring will rely on.
+    #[test]
+    fn randomized_operation_sequences_preserve_the_invariant() {
+        // Deterministic xorshift PRNG: no external dependency, and a failing
+        // run is exactly reproducible from the seed.
+        let mut state: u64 = 0x1234_5678_9ABC_DEF1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        let mut budget = AcrResourceBudget::new();
+        let scopes = [1u64, 2, 3, 4];
+        let mut live_tokens: Vec<Reservation> = Vec::new();
+
+        for step in 0..4000u32 {
+            let scope = scopes[(next() % 4) as usize];
+            let category = ALL_CATEGORIES[(next() % CATEGORY_COUNT as u64) as usize];
+            let increment = (next() % 64) as usize; // includes 0
+            match next() % 10 {
+                0..=4 => {
+                    // Untracked admission (grants and refusals alike).
+                    budget.reserve(scope, category, increment);
+                }
+                5 => {
+                    // Tracked admission; remember the handle while live.
+                    if let Ok(token) = budget.reserve_tracked(scope, category, increment) {
+                        if token.amount() > 0 {
+                            live_tokens.push(token);
+                        }
+                    }
+                }
+                6 => {
+                    budget.release(scope, category, increment);
+                }
+                7 => {
+                    // Release a random live handle. Sometimes the handle is
+                    // kept, so a later release of the same handle is a double
+                    // release that must be detected, never absorbed.
+                    if let Some(idx) = live_tokens.iter().position(|_| next() % 4 == 0) {
+                        let token = live_tokens[idx];
+                        budget.release_reservation(token);
+                        if next() % 2 == 0 {
+                            live_tokens.remove(idx);
+                        }
+                    }
+                }
+                8 => {
+                    // Over-release beyond any plausible retained amount.
+                    budget.release(scope, category, increment.saturating_add(1000));
+                }
+                _ => {
+                    // Occasionally reap a scope; otherwise exercise the
+                    // lookup-only path.
+                    if next() % 8 == 0 {
+                        budget.reap_scope(scope);
+                    }
+                }
+            }
+            assert!(budget.invariant_holds(), "invariant broken after step {step}");
+        }
+
+        // Drain every still-live handle; the invariant must hold throughout.
+        while let Some(token) = live_tokens.pop() {
+            budget.release_reservation(token);
+            assert!(budget.invariant_holds(), "invariant broken while draining");
+        }
+        // Reap every scope: afterwards the system counters must be exactly 0.
+        for &scope in &scopes {
+            budget.reap_scope(scope);
+            assert!(budget.invariant_holds(), "invariant broken while reaping");
+        }
+        for category in ALL_CATEGORIES {
+            assert_eq!(budget.system_used(category), 0);
+        }
     }
 }

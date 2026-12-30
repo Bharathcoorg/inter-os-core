@@ -47,6 +47,10 @@ pub enum DalvikVmError {
     SecurityViolationForbiddenApi,
     UnsupportedFrameworkApi,
     ObjectHeapLimitExceeded,
+    /// The VM already holds the maximum number of live thread stacks
+    /// ([`crate::budget::MAX_THREAD_STACKS`]); the spawn is refused with this
+    /// deterministic named error and commits nothing.
+    ThreadLimitExceeded,
     DivideByZero,
     ArrayIndexOutOfBounds,
     NullPointerDereference,
@@ -2391,6 +2395,18 @@ pub const DEFAULT_HEAP_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MB default quo
 pub const MAX_HEAP_CEILING_BYTES: usize = 64 * 1024 * 1024; // 64 MB maximum ceiling
 pub const MAX_REGISTERS_LIMIT: usize = 2048;
 
+/// Modeled footprint accounted per live managed thread.
+///
+/// WHY an estimate: this VM models a thread as a `JavaThreadState` entry
+/// (register file, call stack, name), not as a mapped native stack, and no
+/// real memory is committed per thread. The counter exists so thread growth
+/// is *accounted* against the same heap quota that bounds objects — before
+/// this accounting existed, `heap_used_bytes` summed object bytes only and
+/// thread growth was invisible to the quota. The value is a conservative
+/// modeled footprint per thread (register file + call stack + name), and is
+/// documented as an estimate, never as a mapped stack size.
+pub const ESTIMATED_THREAD_STACK_BYTES: usize = 64 * 1024;
+
 /// Epoch-millisecond anchor for the synthetic VM clock (see
 /// [`DalvikVmState::current_time_millis`]). The ACR has no RTC source, so
 /// this is a documented constant, never a reading from hardware.
@@ -2554,6 +2570,11 @@ pub struct DalvikVmState {
     pub current_thread_id: u64,
     /// Thread execution contexts managed by this VM.
     pub threads: BTreeMap<u64, JavaThreadState>,
+    /// Monotonic dispenser for thread ids handed to guest `Thread.start`.
+    /// Ids are never reused during this VM's life, so a guest `Thread` object
+    /// that still references a reaped thread's id can never resolve to a
+    /// different, newer thread.
+    next_thread_id: u64,
     /// Cooperative green-thread execution run queue.
     pub run_queue: VecDeque<u64>,
     /// Current virtual machine monotonic tick count for timer and waiter expiration.
@@ -2617,6 +2638,12 @@ pub struct DalvikVmState {
     secondary_dexes: Vec<Arc<DexPackage>>,
     pub heap_max_bytes: usize,
     pub heap_used_bytes: usize,
+    /// Accounted footprint of the live threads ([`ESTIMATED_THREAD_STACK_BYTES`]
+    /// each), kept separate from object bytes so object accounting (GC
+    /// recompute, free path) stays exact while thread growth is still visible
+    /// to the quota. [`DalvikVmState::heap_accounted_bytes`] sums the two, and
+    /// the allocation ceiling checks that sum.
+    pub thread_stack_bytes: usize,
     pub gc_trigger_threshold_bytes: usize,
     pub gc_cycles: u64,
     pub gc_reclaimed_objects: usize,
@@ -4999,6 +5026,9 @@ impl DalvikVmState {
             current_task_id: 1,
             current_thread_id: 1,
             threads,
+            // The main thread occupies id 1, so the dispenser starts at 2 —
+            // the same id the former `threads.keys().max() + 1` minted first.
+            next_thread_id: 2,
             run_queue,
             now_ticks: 0,
             caller_context: None,
@@ -5030,6 +5060,10 @@ impl DalvikVmState {
             secondary_dexes: Vec::new(),
             heap_max_bytes: DEFAULT_HEAP_MAX_BYTES,
             heap_used_bytes: 0,
+            // The main thread is a live thread: it is accounted from
+            // construction, so `thread_stack_bytes` always equals
+            // `ESTIMATED_THREAD_STACK_BYTES * (number of non-Terminated entries)`.
+            thread_stack_bytes: ESTIMATED_THREAD_STACK_BYTES,
             gc_trigger_threshold_bytes: DEFAULT_HEAP_MAX_BYTES * 3 / 4,
             gc_cycles: 0,
             gc_reclaimed_objects: 0,
@@ -6122,13 +6156,33 @@ impl DalvikVmState {
     }
 
     /// Enqueues a thread into the cooperative run queue and marks it Runnable.
+    ///
+    /// WHY the membership guard: an unknown (never materialized, or already
+    /// purged) thread id must never enter the run queue as a phantom, or the
+    /// queue could grow without bound on ids no thread backs.
     pub fn enqueue_runnable(&mut self, thread_id: u64) {
-        if let Some(t) = self.threads.get_mut(&thread_id) {
-            t.status = JavaThreadStatus::Runnable;
-        }
+        let Some(t) = self.threads.get_mut(&thread_id) else {
+            return;
+        };
+        t.status = JavaThreadStatus::Runnable;
         if !self.run_queue.contains(&thread_id) {
             self.run_queue.push_back(thread_id);
         }
+    }
+
+    /// Reclaims thread entries whose thread has terminated.
+    ///
+    /// WHY at materialization points: a start/exit loop must never grow the
+    /// thread table. Every path that materializes a new thread entry calls
+    /// this first, so the table holds at most [`crate::budget::MAX_THREAD_STACKS`]
+    /// entries and dead entries are reclaimed before any growth. Entries stay
+    /// queryable as `Terminated` until the next materialization, so
+    /// post-exit observability (reading a dead thread's final status) is
+    /// preserved; their accounted stack footprint is returned by
+    /// [`DalvikVmState::thread_exit`] the moment the thread terminates.
+    fn reap_terminated_threads(&mut self) {
+        self.threads
+            .retain(|_, t| t.status != JavaThreadStatus::Terminated);
     }
 
     /// Pops the next runnable thread ID from the cooperative run queue.
@@ -6310,27 +6364,85 @@ impl DalvikVmState {
     }
 
     /// Sets the currently active thread identity for this VM.
+    ///
+    /// An unknown id materializes a thread entry only while the VM is below
+    /// [`crate::budget::MAX_THREAD_STACKS`] live threads — the same cap
+    /// [`DalvikVmState::spawn_thread`] enforces, so no path can grow the
+    /// thread table past the cap. At the cap an unknown id is a safe no-op:
+    /// the current thread is unchanged.
     pub fn set_current_thread(&mut self, thread_id: u64) {
         self.save_current_thread_context();
         if !self.threads.contains_key(&thread_id) {
-            let name = alloc::format!("Thread-{}", thread_id);
-            self.threads.insert(thread_id, JavaThreadState::new(thread_id, &name));
+            self.reap_terminated_threads();
+            if self.threads.len() < crate::budget::MAX_THREAD_STACKS {
+                let name = alloc::format!("Thread-{}", thread_id);
+                self.threads.insert(thread_id, JavaThreadState::new(thread_id, &name));
+                self.thread_stack_bytes = self
+                    .thread_stack_bytes
+                    .saturating_add(ESTIMATED_THREAD_STACK_BYTES);
+            }
         }
+        self.next_thread_id = self.next_thread_id.max(thread_id.saturating_add(1));
         self.load_current_thread_context(thread_id);
         self.enqueue_runnable(thread_id);
     }
 
     /// Spawns a new managed thread in the VM.
-    pub fn spawn_thread(&mut self, thread_id: u64, name: &str) {
-        self.threads.insert(thread_id, JavaThreadState::new(thread_id, name));
+    ///
+    /// WHY a cap and a named error: an uncapped `Thread.start` loop grew the
+    /// thread table without bound — each retained `JavaThreadState` holds a
+    /// name, a register file and a call stack — until the process died as an
+    /// unattributed abort. The VM now refuses once it already holds
+    /// [`crate::budget::MAX_THREAD_STACKS`] live threads, with the
+    /// deterministic [`DalvikVmError::ThreadLimitExceeded`]. A refused spawn
+    /// commits nothing: no entry, no run-queue slot, no accounting.
+    ///
+    /// Spawning over an existing id replaces that thread (harnesses use this
+    /// to re-seat the main thread) and is not refused at the cap, because it
+    /// does not grow the table.
+    pub fn spawn_thread(&mut self, thread_id: u64, name: &str) -> Result<(), DalvikVmError> {
+        if !self.threads.contains_key(&thread_id) {
+            // Reap dead entries first so churn cannot grow the table, then
+            // enforce the canonical cap.
+            self.reap_terminated_threads();
+            if self.threads.len() >= crate::budget::MAX_THREAD_STACKS {
+                return Err(DalvikVmError::ThreadLimitExceeded);
+            }
+        }
+        if self
+            .threads
+            .insert(thread_id, JavaThreadState::new(thread_id, name))
+            .is_none()
+        {
+            self.thread_stack_bytes = self
+                .thread_stack_bytes
+                .saturating_add(ESTIMATED_THREAD_STACK_BYTES);
+        }
+        self.next_thread_id = self.next_thread_id.max(thread_id.saturating_add(1));
         self.enqueue_runnable(thread_id);
+        Ok(())
     }
 
-    /// Releases all monitors held by a terminating thread, waking up contending waiters.
+    /// Releases all monitors held by a terminating thread, waking up contending
+    /// waiters, and returns the thread's accounted stack footprint.
+    ///
+    /// WHY the entry is not removed here: a start/exit loop must not grow the
+    /// thread table — that is guaranteed by [`DalvikVmState::reap_terminated_threads`],
+    /// which every thread-materializing path calls before growing the table —
+    /// while the `Terminated` entry stays queryable until then so post-exit
+    /// observability (reading a dead thread's final status) is preserved. The
+    /// accounted footprint leaves the accounting immediately, so a thread that
+    /// has terminated never counts against the heap quota.
     pub fn thread_exit(&mut self, thread_id: u64) {
         self.run_queue.retain(|&tid| tid != thread_id);
         let owned = if let Some(t) = self.threads.get_mut(&thread_id) {
+            let already_terminated = t.status == JavaThreadStatus::Terminated;
             t.status = JavaThreadStatus::Terminated;
+            if !already_terminated {
+                self.thread_stack_bytes = self
+                    .thread_stack_bytes
+                    .saturating_sub(ESTIMATED_THREAD_STACK_BYTES);
+            }
             core::mem::take(&mut t.owned_monitors)
         } else {
             Vec::new()
@@ -6759,15 +6871,28 @@ impl DalvikVmState {
         Ok(())
     }
 
+    /// Total footprint accounted against the heap quota: object bytes plus
+    /// the accounted live-thread footprint ([`ESTIMATED_THREAD_STACK_BYTES`]
+    /// per non-terminated thread). The allocation ceiling checks this sum, so
+    /// thread growth is no longer invisible to the quota.
+    pub fn heap_accounted_bytes(&self) -> usize {
+        self.heap_used_bytes.saturating_add(self.thread_stack_bytes)
+    }
+
     /// Allocates an actual VM-local object identity; IDs are never reused during this VM's life.
     pub fn allocate_object(&mut self, class_descriptor: &str) -> Result<u32, DalvikVmError> {
         let est_size = 64 + class_descriptor.len();
+        // The GC trigger is object pressure: only object bytes can be
+        // reclaimed by a sweep, so the trigger reads `heap_used_bytes`.
         if self.heap_used_bytes.saturating_add(est_size) > self.gc_trigger_threshold_bytes {
             self.gc_mark_and_sweep();
         }
-        if self.heap_used_bytes.saturating_add(est_size) > self.heap_max_bytes {
+        // The ceiling accounts the thread footprint too: a VM whose live
+        // threads consume the quota must be refused by name, not silently
+        // admitted past the cap.
+        if self.heap_accounted_bytes().saturating_add(est_size) > self.heap_max_bytes {
             self.gc_mark_and_sweep();
-            if self.heap_used_bytes.saturating_add(est_size) > self.heap_max_bytes {
+            if self.heap_accounted_bytes().saturating_add(est_size) > self.heap_max_bytes {
                 return Err(DalvikVmError::ObjectHeapLimitExceeded);
             }
         }
@@ -6809,9 +6934,10 @@ impl DalvikVmState {
         if self.heap_used_bytes.saturating_add(est_size) > self.gc_trigger_threshold_bytes {
             self.gc_mark_and_sweep();
         }
-        if self.heap_used_bytes.saturating_add(est_size) > self.heap_max_bytes {
+        // The ceiling accounts the thread footprint too (see `allocate_object`).
+        if self.heap_accounted_bytes().saturating_add(est_size) > self.heap_max_bytes {
             self.gc_mark_and_sweep();
-            if self.heap_used_bytes.saturating_add(est_size) > self.heap_max_bytes {
+            if self.heap_accounted_bytes().saturating_add(est_size) > self.heap_max_bytes {
                 return Err(DalvikVmError::ObjectHeapLimitExceeded);
             }
         }
@@ -15787,9 +15913,15 @@ impl DalvikVmState {
                         Ok(0)
                     }
                     "start" => {
-                        let new_tid = self.threads.keys().max().copied().unwrap_or(1) + 1;
+                        // Thread ids come from the monotonic dispenser so a
+                        // reaped thread's id is never reused while a guest
+                        // `Thread` object may still reference the old id.
+                        let new_tid = self.next_thread_id;
                         let name = alloc::format!("Thread-{}", new_tid);
-                        self.spawn_thread(new_tid, &name);
+                        // A spawn refused at the VM's thread cap is the named
+                        // `ThreadLimitExceeded` error and commits nothing: no
+                        // entry, no payload mutation, no run-queue slot.
+                        self.spawn_thread(new_tid, &name)?;
                         let target_obj = arg_values.first().copied().unwrap_or(0);
                         let target_desc = if target_obj > 0 {
                             self.get_object(target_obj).ok().map(|o| o.class_descriptor.clone())
@@ -39921,7 +40053,7 @@ mod tests {
         assert_eq!(mon.recursion_count, 1);
 
         // Thread 2 attempts to acquire: contention -> MonitorBlocked(obj_id)
-        vm.spawn_thread(2, "Worker-1");
+        vm.spawn_thread(2, "Worker-1").expect("spawn within the VM thread cap");
         vm.set_current_thread(2);
         vm.registers[0] = obj_id;
         let err = vm.interpret_insns(&dex, 2, &insns_enter).unwrap_err();
@@ -39948,8 +40080,8 @@ mod tests {
         let mut vm = DalvikVmState::new();
         let obj_id = vm.allocate_string("cond_var").unwrap();
 
-        vm.spawn_thread(10, "Producer");
-        vm.spawn_thread(20, "Consumer");
+        vm.spawn_thread(10, "Producer").expect("spawn within the VM thread cap");
+        vm.spawn_thread(20, "Consumer").expect("spawn within the VM thread cap");
 
         // Consumer enters monitor
         vm.set_current_thread(20);
@@ -39994,8 +40126,8 @@ mod tests {
         let mut vm = DalvikVmState::new();
         let obj_id = vm.allocate_string("shared_resource").unwrap();
 
-        vm.spawn_thread(100, "Worker");
-        vm.spawn_thread(200, "Waiter");
+        vm.spawn_thread(100, "Worker").expect("spawn within the VM thread cap");
+        vm.spawn_thread(200, "Waiter").expect("spawn within the VM thread cap");
 
         vm.set_current_thread(100);
         vm.registers[0] = obj_id;
@@ -40027,8 +40159,8 @@ mod tests {
         assert_eq!(vm.run_queue.len(), 1);
 
         // Spawn two additional worker threads
-        vm.spawn_thread(2, "Worker-1");
-        vm.spawn_thread(3, "Worker-2");
+        vm.spawn_thread(2, "Worker-1").expect("spawn within the VM thread cap");
+        vm.spawn_thread(3, "Worker-2").expect("spawn within the VM thread cap");
         assert_eq!(vm.run_queue.len(), 3);
 
         // Step 3 quanta: threads 1, 2, 3 take turns in round-robin order
@@ -40044,7 +40176,7 @@ mod tests {
     #[test]
     fn test_timed_waiting_and_scheduler_wakeup() {
         let mut vm = DalvikVmState::new();
-        vm.spawn_thread(10, "SleepingThread");
+        vm.spawn_thread(10, "SleepingThread").expect("spawn within the VM thread cap");
         vm.set_current_thread(10);
 
         // Thread 10 sleeps until tick 500
@@ -40206,7 +40338,7 @@ mod tests {
         assert!(vm.interpret_insns(&dex, 2, &insns_enter).is_ok());
 
         // Spawn consumer thread (tid=2)
-        vm.spawn_thread(2, "Consumer");
+        vm.spawn_thread(2, "Consumer").expect("spawn within the VM thread cap");
         vm.set_current_thread(2);
         vm.registers[0] = lock_obj;
 
@@ -40248,7 +40380,9 @@ mod tests {
         // Context-only path: the thread is switched but its PC never moves and
         // it stays Runnable -- no bytecode executed.
         let mut ctx_only = DalvikVmState::new();
-        ctx_only.spawn_thread(1, "T1");
+        ctx_only
+            .spawn_thread(1, "T1")
+            .expect("spawn within the VM thread cap");
         {
             let t = ctx_only.threads.get_mut(&1).unwrap();
             t.code_offset = code_off;
@@ -40263,7 +40397,9 @@ mod tests {
 
         // DEX path: the same thread interprets its instruction and terminates.
         let mut with_dex = DalvikVmState::new();
-        with_dex.spawn_thread(1, "T1");
+        with_dex
+            .spawn_thread(1, "T1")
+            .expect("spawn within the VM thread cap");
         {
             let t = with_dex.threads.get_mut(&1).unwrap();
             t.code_offset = code_off;
@@ -40292,7 +40428,7 @@ mod tests {
         assert!(m.instruction_count >= 2, "fixture method must have >1 instruction");
 
         let mut vm = DalvikVmState::new();
-        vm.spawn_thread(1, "T1");
+        vm.spawn_thread(1, "T1").expect("spawn within the VM thread cap");
         {
             let t = vm.threads.get_mut(&1).unwrap();
             t.code_offset = code_off;
@@ -40332,7 +40468,7 @@ mod tests {
         let dex = DexPackage::parse(&dex_bytes).unwrap();
         let m = &dex.methods[0];
         let mut vm = DalvikVmState::new();
-        vm.spawn_thread(1, "T1");
+        vm.spawn_thread(1, "T1").expect("spawn within the VM thread cap");
         {
             let t = vm.threads.get_mut(&1).unwrap();
             t.code_offset = m.code_offset;
@@ -40370,7 +40506,7 @@ mod tests {
         let dex_bytes = create_test_dex("Lorg/interos/Forged;", "run", "test");
         let dex = DexPackage::parse(&dex_bytes).unwrap();
         let mut vm = DalvikVmState::new();
-        vm.spawn_thread(1, "T1");
+        vm.spawn_thread(1, "T1").expect("spawn within the VM thread cap");
         vm.set_current_thread(1);
 
         // code_offset == 0 (no code item) is fatal.
@@ -43046,7 +43182,7 @@ mod tests {
         );
 
         // Background thread: Handler() fails before Looper.prepare(), binds after Looper.prepare()
-        vm.spawn_thread(2, "worker-1");
+        vm.spawn_thread(2, "worker-1").expect("spawn within the VM thread cap");
         vm.current_thread_id = 2;
         assert_eq!(
             vm.dispatch_framework_method(&dex, "Landroid/os/Looper;", "isCurrentThread", &[0], &[main_looper]).unwrap(),
@@ -46047,6 +46183,231 @@ empty=\n";
             Err(DalvikVmError::MethodNotFound)
         );
         assert!(vm.main_looper.queue.is_empty(), "the refused call must not queue anything");
+    }
+
+    #[test]
+    fn thread_spawns_are_capped_with_a_named_refusal() {
+        // WHAT THIS IS FOR: an uncapped Thread.start loop used to grow the VM's
+        // thread table without bound until the process died as an unattributed
+        // abort. The cap is the canonical budget::MAX_THREAD_STACKS, and
+        // crossing it is a deterministic named error, never an abort.
+        let mut vm = DalvikVmState::new();
+        // The VM starts with the main thread (id 1) already in the table.
+        assert_eq!(vm.threads.len(), 1);
+        let cap = crate::budget::MAX_THREAD_STACKS;
+
+        let mut spawned = 0usize;
+        let mut next_id = 2u64;
+        loop {
+            match vm.spawn_thread(next_id, &alloc::format!("T-{next_id}")) {
+                Ok(()) => {
+                    spawned += 1;
+                    next_id += 1;
+                }
+                Err(DalvikVmError::ThreadLimitExceeded) => break,
+                Err(other) => {
+                    panic!("only the named thread-limit refusal is expected, got {other:?}")
+                }
+            }
+            assert!(vm.threads.len() <= cap, "the table must never exceed the cap");
+            assert_eq!(
+                vm.thread_stack_bytes,
+                ESTIMATED_THREAD_STACK_BYTES * vm.threads.len(),
+                "the accounted thread footprint must track the live table"
+            );
+        }
+        assert_eq!(spawned, cap - 1, "main + cap-1 spawns fill the cap exactly");
+        assert_eq!(vm.threads.len(), cap);
+        assert_eq!(vm.thread_stack_bytes, ESTIMATED_THREAD_STACK_BYTES * cap);
+
+        // A refused spawn commits nothing: table, run queue and accounting are
+        // unchanged by the refusal.
+        let len_before = vm.threads.len();
+        let queue_before = vm.run_queue.len();
+        let bytes_before = vm.thread_stack_bytes;
+        assert_eq!(
+            vm.spawn_thread(next_id, "Overflow"),
+            Err(DalvikVmError::ThreadLimitExceeded)
+        );
+        assert_eq!(vm.threads.len(), len_before);
+        assert_eq!(vm.run_queue.len(), queue_before);
+        assert_eq!(vm.thread_stack_bytes, bytes_before);
+
+        // Reaping frees capacity: terminate every worker, then the next spawn
+        // must succeed (dead entries are reclaimed before the cap check), and
+        // dead entries never block or inflate admission.
+        for id in 2..=cap as u64 {
+            vm.thread_exit(id);
+        }
+        assert_eq!(vm.thread_stack_bytes, ESTIMATED_THREAD_STACK_BYTES);
+        assert!(vm.spawn_thread(next_id, "AfterReap").is_ok());
+        assert_eq!(vm.threads.len(), 2, "main + the new worker; dead entries reaped");
+        assert!(!vm.threads.contains_key(&(cap as u64)), "the last dead worker was reclaimed");
+    }
+
+    #[test]
+    fn thread_start_dispatch_refuses_at_the_cap_committing_nothing() {
+        // WHAT THIS IS FOR: the guest-visible path (Thread.start dispatch)
+        // must surface the cap as the named error and leave no partial state:
+        // no thread entry, no run-queue slot, no committed object, and the id
+        // dispenser must not advance.
+        let dex_bytes = create_test_dex("Lorg/interos/ThreadCap;", "run", "()V");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let mut vm = DalvikVmState::new();
+        let cap = crate::budget::MAX_THREAD_STACKS;
+        for id in 2..=cap as u64 {
+            vm.spawn_thread(id, &alloc::format!("T-{id}"))
+                .expect("spawns below the cap must be granted");
+        }
+        assert_eq!(vm.threads.len(), cap);
+
+        let queue_before = vm.run_queue.len();
+        let objects_before = vm.objects.len();
+        let dispenser_before = vm.next_thread_id;
+        assert_eq!(
+            vm.dispatch_framework_method(&dex, "java/lang/Thread", "start", &[], &[]),
+            Err(DalvikVmError::ThreadLimitExceeded)
+        );
+        assert_eq!(vm.threads.len(), cap, "the refused start must not add an entry");
+        assert_eq!(vm.run_queue.len(), queue_before, "the refused start must not enqueue");
+        assert_eq!(vm.objects.len(), objects_before, "the refused start must commit no object");
+        assert_eq!(
+            vm.next_thread_id, dispenser_before,
+            "the refused start must not advance the id dispenser"
+        );
+    }
+
+    #[test]
+    fn thread_spawn_exit_loop_keeps_table_and_footprint_bounded() {
+        // WHAT THIS IS FOR: a hostile APK looping Thread.start/start-exit used
+        // to grow the thread table (and its retained per-thread state) until
+        // the process died. 1000 spawn/exit cycles must leave the table and
+        // the accounted footprint bounded at every step, and thread ids must
+        // stay monotonic (never reused while a guest object may reference
+        // them).
+        let mut vm = DalvikVmState::new();
+        let baseline_len = vm.threads.len();
+        let baseline_bytes = vm.thread_stack_bytes;
+        let mut prev_id = 1u64; // ids below 2 belong to the initial main thread
+
+        for i in 0..1000u64 {
+            let id = vm.next_thread_id;
+            assert!(id > prev_id, "thread ids must be monotonic, never reused");
+            prev_id = id;
+            vm.spawn_thread(id, &alloc::format!("Worker-{i}"))
+                .expect("the table never grows past the cap in this loop");
+            assert!(
+                vm.threads.len() <= baseline_len + 1,
+                "a start/exit cycle must not accumulate entries"
+            );
+            assert!(vm.thread_stack_bytes <= baseline_bytes + ESTIMATED_THREAD_STACK_BYTES);
+            vm.thread_exit(id);
+            assert_eq!(
+                vm.threads.len(),
+                baseline_len + 1,
+                "the dead worker stays queryable until the next materialization"
+            );
+            assert_eq!(
+                vm.thread_stack_bytes, baseline_bytes,
+                "the terminated thread's footprint is returned immediately"
+            );
+        }
+        assert_eq!(vm.next_thread_id, 1002, "the dispenser advanced exactly once per cycle");
+
+        // The next materialization reclaims the dead entry: the table stays
+        // at baseline plus the new worker only.
+        let new_id = vm.next_thread_id;
+        vm.spawn_thread(new_id, "Final")
+            .expect("spawn after the loop");
+        assert_eq!(vm.threads.len(), baseline_len + 1);
+        assert!(!vm.threads.contains_key(&1001), "the last cycle's dead worker was reclaimed");
+    }
+
+    #[test]
+    fn scheduler_terminates_thread_and_next_spawn_reaps_its_entry() {
+        // WHAT THIS IS FOR: the scheduler path (step_scheduler_slice_with_dex
+        // -> thread_exit) must terminate the thread, return its accounted
+        // footprint immediately, and let the next thread materialization
+        // reclaim the dead entry.
+        let dex_bytes = create_test_dex("Lorg/interos/Reap;", "run", "test");
+        let dex = DexPackage::parse(&dex_bytes).unwrap();
+        let m = &dex.methods[0];
+        let mut vm = DalvikVmState::new();
+        vm.spawn_thread(2, "Reaped")
+            .expect("spawn below the cap");
+        {
+            let t = vm.threads.get_mut(&2).unwrap();
+            t.code_offset = m.code_offset;
+            t.registers_size = m.registers_size;
+            t.pc = 0;
+        }
+        assert_eq!(vm.thread_stack_bytes, 2 * ESTIMATED_THREAD_STACK_BYTES);
+
+        // Keep main (id 1, no code) out of the way so the scheduler steps only
+        // the worker.
+        vm.run_queue.retain(|&tid| tid != 1);
+        assert_eq!(vm.run_queue.len(), 1);
+
+        let steps = vm.step_scheduler_slice_with_dex(&dex, 1, 10);
+        assert_eq!(steps, 1);
+        assert!(
+            matches!(
+                vm.threads.get(&2).unwrap().status,
+                JavaThreadStatus::Terminated
+            ),
+            "the scheduler must execute the thread's return and terminate it"
+        );
+        assert_eq!(
+            vm.thread_stack_bytes, ESTIMATED_THREAD_STACK_BYTES,
+            "the terminated thread's footprint is returned immediately"
+        );
+        assert!(!vm.run_queue.contains(&2), "a terminated thread must not linger in the run queue");
+
+        // The next materialization reclaims the dead entry.
+        vm.spawn_thread(3, "Successor")
+            .expect("spawn below the cap");
+        assert!(!vm.threads.contains_key(&2), "the dead entry was reclaimed");
+        assert_eq!(vm.threads.len(), 2, "main + successor");
+    }
+
+    #[test]
+    fn thread_footprint_is_visible_to_the_heap_quota() {
+        // WHAT THIS IS FOR: heap_used_bytes summed object bytes only, so
+        // thread growth was invisible to the 16 MiB cap. The accounted sum
+        // (objects + thread footprint) is what the allocation ceiling checks.
+        let mut vm = DalvikVmState::new();
+        let obj = vm.allocate_object("Ljava/lang/Object;").unwrap();
+        assert_eq!(
+            vm.heap_accounted_bytes(),
+            vm.heap_used_bytes + vm.thread_stack_bytes
+        );
+        assert!(
+            vm.thread_stack_bytes >= ESTIMATED_THREAD_STACK_BYTES,
+            "the main thread is accounted from construction"
+        );
+
+        // A second live thread doubles the accounted thread footprint. Pin
+        // the quota below the two threads' stacks alone: after any sweep
+        // reclaims the objects, the thread footprint still crosses the
+        // ceiling, so the next allocation must be refused by name.
+        vm.spawn_thread(2, "Heavy")
+            .expect("spawn below the cap");
+        assert_eq!(vm.thread_stack_bytes, 2 * ESTIMATED_THREAD_STACK_BYTES);
+        vm.heap_max_bytes = vm.thread_stack_bytes - 1;
+        assert_eq!(
+            vm.allocate_object("Ljava/lang/Overflow;"),
+            Err(DalvikVmError::ObjectHeapLimitExceeded),
+            "thread footprint must count against the quota"
+        );
+
+        // Terminating the thread returns the footprint and re-opens the quota.
+        vm.thread_exit(2);
+        assert_eq!(vm.thread_stack_bytes, ESTIMATED_THREAD_STACK_BYTES);
+        assert!(vm.thread_stack_bytes < vm.heap_max_bytes);
+        let id2 = vm
+            .allocate_object("Ljava/lang/AfterReap;")
+            .expect("the quota is re-opened by the termination");
+        assert_ne!(id2, obj, "object ids are never reused");
     }
 }
 
