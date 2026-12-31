@@ -34,6 +34,17 @@
 //! point: a subsystem whose entire architecture surface is three seams can be
 //! extracted, and the next ones (VFS, InterFS, keystore, IPC) can follow the
 //! same shape.
+//!
+//! # Network core (extraction, not yet bound)
+//!
+//! `net` is the newest extraction: the architecture-neutral Ethernet II /
+//! IPv4 / ARP / UDP protocol core, the UDP socket table with its port policy,
+//! and the `NetworkDevice` seam with the loopback backend, taken from the x86
+//! kernel's `kernel/src/net`. **No architecture kernel consumes it yet** — it
+//! binds no hardware, registers no syscalls, and makes networking work on no
+//! architecture; the seams (device, tick source, logging, capability, quota,
+//! entropy, resolver activity) are declared in `net` and the arch bindings are
+//! follow-up increments. See `net`'s module documentation for the full status.
 
 #![no_std]
 // WHY: `cargo test` builds this library for the host, and the host test harness
@@ -47,5 +58,6 @@ extern crate alloc;
 pub mod boot_trust;
 pub mod console;
 pub mod crypto;
+pub mod net;
 pub mod package;
 pub mod storage;
