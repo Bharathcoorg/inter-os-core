@@ -5443,6 +5443,12 @@ impl DalvikVmState {
                     self.heap_used_bytes.saturating_sub(obj.estimated_size_bytes());
             }
             self.objects.retain(|o| o.id != id);
+            // Removal is retain-based, so the sorted-by-id invariant the
+            // binary-search accessors rely on still holds (see `get_object`).
+            debug_assert!(
+                self.objects.windows(2).all(|w| w[0].id < w[1].id),
+                "ACR object heap must remain sorted by id after freeing a motion event"
+            );
         }
     }
 
@@ -6670,7 +6676,11 @@ impl DalvikVmState {
         // Traverse fields and stateful payloads of marked objects
         let mut queue: Vec<u32> = marked.iter().copied().collect();
         while let Some(obj_id) = queue.pop() {
-            if let Some(obj) = self.objects.iter().find(|o| o.id == obj_id) {
+            // Binary search: the heap is sorted by id by construction (see
+            // `get_object`), so marking stays O(log N) per object instead of
+            // degrading the whole sweep to O(N^2) on a large heap.
+            if let Ok(idx) = self.objects.binary_search_by_key(&obj_id, |o| o.id) {
+                let obj = &self.objects[idx];
                 for (_, f_val) in &obj.fields {
                     if *f_val > 0 && *f_val < self.next_object_id && marked.insert(*f_val) {
                         queue.push(*f_val);
@@ -6848,6 +6858,15 @@ impl DalvikVmState {
 
         let initial_count = self.objects.len();
         self.objects.retain(|o| marked.contains(&o.id));
+        // The binary-search accessors (`get_object`, `get_object_mut`, the mark
+        // loop above) require the heap to stay sorted by id. `retain` preserves
+        // order and ids come from a monotonic dispenser, so this must always
+        // hold; a future order-breaking removal path would silently corrupt
+        // every lookup, so pin it here.
+        debug_assert!(
+            self.objects.windows(2).all(|w| w[0].id < w[1].id),
+            "ACR object heap must remain sorted by id after a GC sweep"
+        );
         let reclaimed = initial_count.saturating_sub(self.objects.len());
         self.heap_used_bytes = self.objects.iter().map(|o| o.estimated_size_bytes()).sum();
         self.gc_cycles += 1;
@@ -7144,12 +7163,31 @@ impl DalvikVmState {
         }
     }
 
+    /// Looks up a heap object by id with a binary search.
+    ///
+    /// WHY this is safe: the object heap is sorted by id by construction. Ids
+    /// are minted from the monotonic `next_object_id` dispenser (never reused,
+    /// never rewound) and pushed at the end of the Vec, and every removal path
+    /// (`gc_mark_and_sweep`, `free_motion_event_object`) is retain-based, which
+    /// preserves order. The sweep and the free path carry a `debug_assert` that
+    /// pins this invariant, and `heap_binary_search_lookups_are_equivalent_to_a_linear_scan`
+    /// pins the behavioral equivalence against a linear scan. Same object found
+    /// for the same id, same `NullPointerDereference` for a missing id -- only
+    /// the lookup cost changes, from O(N) to O(log N).
     pub(crate) fn get_object(&self, id: u32) -> Result<&DalvikObject, DalvikVmError> {
-        self.objects.iter().find(|o| o.id == id).ok_or(DalvikVmError::NullPointerDereference)
+        let idx = self
+            .objects
+            .binary_search_by_key(&id, |o| o.id)
+            .map_err(|_| DalvikVmError::NullPointerDereference)?;
+        Ok(&self.objects[idx])
     }
 
     pub(crate) fn get_object_mut(&mut self, id: u32) -> Result<&mut DalvikObject, DalvikVmError> {
-        self.objects.iter_mut().find(|o| o.id == id).ok_or(DalvikVmError::NullPointerDereference)
+        let idx = self
+            .objects
+            .binary_search_by_key(&id, |o| o.id)
+            .map_err(|_| DalvikVmError::NullPointerDereference)?;
+        Ok(&mut self.objects[idx])
     }
 
     /// High-word key offset for a wide value held in a `FieldUpdater`
@@ -40321,6 +40359,173 @@ mod tests {
         vm.heap_max_bytes = 100; // Artificially constrain quota
         let err = vm.allocate_object("Ljava/lang/String;").unwrap_err();
         assert_eq!(err, DalvikVmError::ObjectHeapLimitExceeded);
+    }
+
+    /// The binary-search heap accessors must be behavior-identical to the
+    /// linear scan they replaced: same object found for every live id, same
+    /// `NullPointerDereference` for every missing id -- including ids removed
+    /// by a sweep (the gaps) and ids that were never minted.
+    #[test]
+    fn heap_binary_search_lookups_are_equivalent_to_a_linear_scan() {
+        let mut vm = DalvikVmState::new();
+        // Sequential ids from the dispenser, pushed in order.
+        let mut ids = Vec::new();
+        for expected in 1..=64u32 {
+            let id = vm.allocate_object("Lorg/interos/HeapNode;").unwrap();
+            assert_eq!(id, expected, "ids are minted sequentially by the dispenser");
+            ids.push(id);
+        }
+        // Root a sparse subset so the sweep leaves gaps in the heap.
+        let rooted: Vec<u32> = ids.iter().step_by(8).copied().collect();
+        for (slot, &id) in rooted.iter().enumerate() {
+            vm.set_static_field(slot as u16, id).unwrap();
+        }
+        let (reclaimed, _) = vm.gc_mark_and_sweep();
+        assert_eq!(reclaimed, ids.len() - rooted.len());
+
+        // Probe set: live ids, ids removed by the sweep (the gaps), and ids
+        // that were never minted. Binary search must agree with a linear scan
+        // on every one of them.
+        let mut probes: Vec<u32> = ids.clone();
+        probes.push(0);
+        probes.push(vm.next_object_id); // future id, never allocated
+        probes.push(u32::MAX);
+        for &probe in &probes {
+            // Reference answer from a linear scan, copied out so no borrow of
+            // the heap outlives this iteration.
+            let linear = vm
+                .objects
+                .iter()
+                .find(|o| o.id == probe)
+                .map(|o| (o.id, o.class_descriptor.clone()));
+            let binary = vm.get_object(probe);
+            match linear {
+                Some((expected_id, expected_desc)) => {
+                    let got = binary.expect("binary search must find every live id");
+                    assert_eq!(got.id, expected_id);
+                    assert_eq!(got.class_descriptor, expected_desc);
+                    let mutable = vm
+                        .get_object_mut(probe)
+                        .expect("the mutable accessor must resolve live ids");
+                    assert_eq!(mutable.id, expected_id);
+                }
+                None => {
+                    assert_eq!(
+                        binary,
+                        Err(DalvikVmError::NullPointerDereference),
+                        "binary search must not fabricate an object for missing id {probe}"
+                    );
+                    assert!(vm.get_object_mut(probe).is_err());
+                }
+            }
+        }
+    }
+
+    /// Pins the sorted-by-id invariant after a sweep that removes objects:
+    /// the binary-search accessors are only correct while the heap stays in
+    /// id order, and `retain`-based removals must never reorder it.
+    #[test]
+    fn heap_stays_sorted_by_id_after_gc_sweep_removals() {
+        let mut vm = DalvikVmState::new();
+        let mut ids = Vec::new();
+        for _ in 0..100 {
+            ids.push(vm.allocate_object("Lorg/interos/HeapNode;").unwrap());
+        }
+        // Root every other object so the sweep removes half and leaves gaps.
+        for (slot, &id) in ids.iter().step_by(2).enumerate() {
+            vm.set_static_field(slot as u16, id).unwrap();
+        }
+        let (reclaimed, _) = vm.gc_mark_and_sweep();
+        assert_eq!(reclaimed, 50);
+        assert_eq!(vm.objects.len(), 50);
+        // The invariant itself (`gc_mark_and_sweep` also carries a
+        // debug_assert for this in debug builds).
+        assert!(
+            vm.objects.windows(2).all(|w| w[0].id < w[1].id),
+            "the heap must remain strictly sorted by id after a sweep that removes objects"
+        );
+        // Survivors are exactly the rooted ids, in their original order.
+        let survivors: Vec<u32> = vm.objects.iter().map(|o| o.id).collect();
+        let expected: Vec<u32> = ids.iter().step_by(2).copied().collect();
+        assert_eq!(survivors, expected);
+        // Lookups still agree with the heap contents across the gaps.
+        for &id in &ids {
+            let live = expected.contains(&id);
+            assert_eq!(vm.get_object(id).is_ok(), live, "id {id} liveness must match the heap");
+        }
+    }
+
+    /// The second removal path (`free_motion_event_object`) is also
+    /// retain-based, so the sorted-by-id invariant must survive it too.
+    #[test]
+    fn heap_stays_sorted_after_freeing_a_motion_event_object() {
+        let mut vm = DalvikVmState::new();
+        let mut ids = Vec::new();
+        for _ in 0..10 {
+            ids.push(vm.allocate_object("Lorg/interos/HeapNode;").unwrap());
+        }
+        // Mint the in-flight MotionEvent object like the input pipeline does.
+        vm.motion_event_object_id = ids[3];
+        vm.free_motion_event_object();
+        assert_eq!(vm.motion_event_object_id, 0);
+        assert_eq!(vm.objects.len(), 9);
+        assert!(vm.objects.iter().all(|o| o.id != ids[3]));
+        assert!(
+            vm.objects.windows(2).all(|w| w[0].id < w[1].id),
+            "the heap must remain sorted by id after the retain-based free"
+        );
+        for &id in &ids {
+            assert_eq!(vm.get_object(id).is_ok(), id != ids[3]);
+        }
+    }
+
+    /// Measurement only: prints the relative cost of the two lookup strategies
+    /// on the same heap and asserts behavioral equivalence -- never a
+    /// wall-clock bound, so it cannot flake.
+    #[test]
+    fn heap_lookup_binary_search_vs_linear_scan_measurement() {
+        // The crate is `#![no_std]`, but the test harness links std; pull it
+        // in by name for the timing printout below (test builds only).
+        extern crate std;
+        use std::println;
+        let mut vm = DalvikVmState::new();
+        const N: u32 = 8_192;
+        let mut ids = Vec::with_capacity(N as usize);
+        for _ in 0..N {
+            ids.push(vm.allocate_object("Lorg/interos/HeapNode;").unwrap());
+        }
+        // Warm both paths so first-touch cache effects do not dominate.
+        let mut sink = 0u64;
+        for &id in &ids {
+            sink += vm.get_object(id).map_or(0, |o| o.id as u64);
+            sink += vm.objects.iter().find(|o| o.id == id).map_or(0, |o| o.id as u64);
+        }
+        let start = std::time::Instant::now();
+        let mut binary_hits = 0usize;
+        for &id in &ids {
+            if vm.get_object(id).is_ok() {
+                binary_hits += 1;
+            }
+        }
+        let binary = start.elapsed();
+        let start = std::time::Instant::now();
+        let mut linear_hits = 0usize;
+        for &id in &ids {
+            if vm.objects.iter().any(|o| o.id == id) {
+                linear_hits += 1;
+            }
+        }
+        let linear = start.elapsed();
+        assert_eq!(binary_hits, N as usize);
+        assert_eq!(linear_hits, binary_hits);
+        assert!(sink > 0);
+        println!(
+            "ACR heap lookup over {} live objects: binary_search {:?} vs linear_scan {:?} ({:.1}x)",
+            N,
+            binary,
+            linear,
+            linear.as_secs_f64() / binary.as_secs_f64()
+        );
     }
 
     #[test]
