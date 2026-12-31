@@ -1850,7 +1850,14 @@ pub fn extract_apk_application_class(apk_bytes: &[u8], package_name: &str) -> Op
 /// Audits DEX bytecode, delegating to `DexPackage::audit_bytecode` and additionally
 /// verifying standard Dalvik `23x` arithmetic/logic opcodes (`0x90..=0xAF`) that
 /// `DexPackage::audit_bytecode` omits.
-fn audit_dex_package(dex: &DexPackage) -> Result<u32, AcrError> {
+///
+/// WHY this is public: the production ACR child runtime launch path
+/// (`run_acr_app_runtime` in the system service) admits every shipped DEX
+/// through this same audit -- via its `admit_child_dex` seam -- before the
+/// DEX is attached to the VM, so a child launch and the host
+/// `install_and_launch` path refuse the same bytecode. One audit, both
+/// paths; the child path never carries a weaker copy of it.
+pub fn audit_dex_package(dex: &DexPackage) -> Result<u32, AcrError> {
     match dex.audit_bytecode() {
         Ok(count) => Ok(count),
         Err(DexError::IllegalBytecodeInstruction(op)) if (0x90..=0xAF).contains(&op) => {

@@ -2383,6 +2383,52 @@ pub fn run_acr() -> ! {
     }
 }
 
+/// The named refusal of one shipped DEX at the child admission seam.
+///
+/// WHY a named enum and not a bare `Result<(), ()>`: the child launch log
+/// must say WHY a DEX was refused. A malformed file (structure, magic, or
+/// Adler-32 checksum) and a file that parses but fails the bytecode audit
+/// are different failures with different remedies, and the platform-truth
+/// contract forbids collapsing them into one unnamed failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildDexAdmissionError {
+    /// `DexPackage::parse` refused the bytes: the DEX is malformed.
+    ParseFailed,
+    /// The DEX parses, but the bytecode audit refused its instruction
+    /// stream (illegal opcode, out-of-range branch, smuggled payload, or a
+    /// register/array budget).
+    AuditFailed,
+}
+
+/// The child path's DEX admission seam: parse one shipped DEX and run the
+/// SAME bytecode audit the host launch path runs, before the DEX can be
+/// attached to the VM.
+///
+/// WHY this exists: the production child loop (`run_acr_app_runtime`) and
+/// the host manager path (`AcrManager::install_and_launch`) must refuse the
+/// same bytecode. The host path audits every parsed DEX through
+/// `interos_acr::manager::audit_dex_package`; this seam is the child path's
+/// single point where that audit runs, so a crafted DEX with out-of-range
+/// branches or illegal opcodes is refused at launch on device (fail-closed,
+/// named error) exactly as the host path refuses it -- not merely caught
+/// later by the interpreter's runtime checks. The audit is NOT reimplemented
+/// here: both paths call the same `audit_dex_package`, and the child path
+/// never attaches a DEX this function refused.
+///
+/// The cost is one instruction walk per DEX, bounded by the DEX's own
+/// instruction counts -- the same bounded cost the host path already pays.
+pub fn admit_child_dex(
+    bytes: &[u8],
+) -> Result<interos_android_format::dex::DexPackage, ChildDexAdmissionError> {
+    match interos_android_format::dex::DexPackage::parse(bytes) {
+        Ok(dex) => match interos_acr::manager::audit_dex_package(&dex) {
+            Ok(_) => Ok(dex),
+            Err(_) => Err(ChildDexAdmissionError::AuditFailed),
+        },
+        Err(_) => Err(ChildDexAdmissionError::ParseFailed),
+    }
+}
+
 /// Unprivileged Android Application Runtime (`acr-app-runtime`).
 ///
 /// Executes inside an isolated per-APK Ring-3 child task/address space.
@@ -2692,15 +2738,27 @@ pub fn run_acr_app_runtime() -> ! {
                                 // (see `AcrChildBudget::reserve_dex_parse_working_set`).
                                 match child_budget.reserve_dex_parse_working_set(primary_dex_bytes.len()) {
                                     Ok(working_set) => {
-                                        match interos_android_format::dex::DexPackage::parse(&primary_dex_bytes) {
+                                        // WHY the seam and not a bare parse: the
+                                        // seam runs the bytecode audit the host
+                                        // launch path runs, so a DEX that parses
+                                        // but fails the audit is refused here --
+                                        // before the VM attach below -- with a
+                                        // named error (fail-closed).
+                                        match admit_child_dex(&primary_dex_bytes) {
                                             Ok(d) => {
                                                 child_budget.release_transient_reservation(working_set);
                                                 let _ = std::log("[acr-app-runtime] STATE: DexVerified");
                                                 parsed_dexes.push(d);
                                             }
-                                            Err(_) => {
+                                            Err(ChildDexAdmissionError::ParseFailed) => {
                                                 child_budget.release_transient_reservation(working_set);
                                                 let _ = std::log("[acr-app-runtime] STATE: Failed(DexParseError) - malformed DEX header or bytecode");
+                                                child_budget.rollback_attempt();
+                                                continue;
+                                            }
+                                            Err(ChildDexAdmissionError::AuditFailed) => {
+                                                child_budget.release_transient_reservation(working_set);
+                                                let _ = std::log("[acr-app-runtime] STATE: Failed(DexAuditFailed) - bytecode audit refused the DEX before VM attach");
                                                 child_budget.rollback_attempt();
                                                 continue;
                                             }
@@ -2716,45 +2774,62 @@ pub fn run_acr_app_runtime() -> ! {
                                         continue;
                                     }
                                 }
-                                let secondary_dexes: Result<alloc::vec::Vec<interos_android_format::dex::DexPackage>, ()> =
+                                let secondary_dexes: Result<alloc::vec::Vec<interos_android_format::dex::DexPackage>, &'static str> =
                                     match parsed_apk.as_mut() {
                                         Some(apk) => {
                                             let secondaries = core::mem::take(&mut apk.secondary_dex);
                                             let mut parsed_secondary: alloc::vec::Vec<interos_android_format::dex::DexPackage> = alloc::vec::Vec::new();
-                                            let mut failure = false;
+                                            // WHY a named refusal string: the failure
+                                            // log must name the reason -- a malformed
+                                            // file and a bytecode-audit refusal are
+                                            // different failures. The parse/budget
+                                            // lines are the strings this path logged
+                                            // before the audit seam existed; the
+                                            // audit line is new.
+                                            let mut refusal: Option<&'static str> = None;
                                             for bytes in &secondaries {
                                                 match child_budget.reserve_dex_parse_working_set(bytes.len()) {
                                                     Ok(working_set) => {
-                                                        match interos_android_format::dex::DexPackage::parse(bytes) {
+                                                        // The same parse + bytecode-audit
+                                                        // seam as the primary DEX: a
+                                                        // secondary that parses but
+                                                        // fails the audit is refused
+                                                        // before the set can reach the
+                                                        // VM (fail-closed).
+                                                        match admit_child_dex(bytes) {
                                                             Ok(d) => {
                                                                 child_budget.release_transient_reservation(working_set);
                                                                 parsed_secondary.push(d);
                                                             }
-                                                            Err(_) => {
+                                                            Err(ChildDexAdmissionError::ParseFailed) => {
                                                                 child_budget.release_transient_reservation(working_set);
-                                                                failure = true;
+                                                                refusal = Some("Failed(DexParseError) - malformed DEX header or bytecode");
+                                                                break;
+                                                            }
+                                                            Err(ChildDexAdmissionError::AuditFailed) => {
+                                                                child_budget.release_transient_reservation(working_set);
+                                                                refusal = Some("Failed(DexAuditFailed) - bytecode audit refused a shipped DEX before VM attach");
                                                                 break;
                                                             }
                                                         }
                                                     }
                                                     Err(_) => {
-                                                        failure = true;
+                                                        refusal = Some("Failed(DexParseError) - malformed DEX header or bytecode");
                                                         break;
                                                     }
                                                 }
                                             }
-                                            if failure {
-                                                Err(())
-                                            } else {
-                                                Ok(parsed_secondary)
+                                            match refusal {
+                                                Some(reason) => Err(reason),
+                                                None => Ok(parsed_secondary),
                                             }
                                         }
                                         None => Ok(alloc::vec::Vec::new()),
                                     };
                                 match secondary_dexes {
                                     Ok(secondary) => parsed_dexes.extend(secondary),
-                                    Err(_) => {
-                                        let _ = std::log("[acr-app-runtime] STATE: Failed(DexParseError) - malformed DEX header or bytecode");
+                                    Err(reason) => {
+                                        let _ = std::log(&alloc::format!("[acr-app-runtime] STATE: {reason}"));
                                         child_budget.rollback_attempt();
                                         continue;
                                     }
@@ -18193,6 +18268,110 @@ mod acr_component_ipc_tests {
         );
     }
 
+    /// The child path refuses a DEX that fails the bytecode audit BEFORE the
+    /// DEX can be attached to the VM.
+    ///
+    /// WHY this case exists: parsing a DEX validates its structure and
+    /// checksum, not its instruction stream. A crafted DEX with an illegal
+    /// opcode or an out-of-range branch used to reach the VM's attach points
+    /// in the production child loop and fail -- if at all -- inside the
+    /// interpreter at execution time. The admission seam `admit_child_dex`
+    /// now runs the SAME bytecode audit the host `install_and_launch` path
+    /// runs, so the child refuses such a DEX at launch with a named error,
+    /// exactly as the host path refuses it.
+    ///
+    /// WHAT IS COVERED: the seam the child loop calls for every shipped DEX
+    /// -- a DEX that parses but fails the audit is refused with the named
+    /// `AuditFailed` error (so no `DexPackage` exists to attach or run), a
+    /// malformed file with `ParseFailed`, and a well-formed DEX is admitted
+    /// (the positive control below). WHAT IS NOT COVERED here: the full
+    /// `run_acr_app_runtime` daemon loop, which is a `no_main` task that
+    /// reads the kernel's candidate store and blocks on IPC -- the same
+    /// ceiling the looper case above documents. The source pin
+    /// `child_runtime_audits_every_dex_before_vm_attach` proves the loop
+    /// consults this seam for every DEX and that every VM attach sits
+    /// downstream of it.
+    #[test]
+    fn the_child_dex_seam_refuses_an_unaudited_dex_before_vm_attach() {
+        // Fixture in the dex.rs audit-test style: a well-formed DEX whose
+        // first instruction byte is replaced with the unused Dalvik opcode
+        // 0x3E, with the Adler-32 checksum recomputed so the STRUCTURE still
+        // parses. The refusal must therefore come from the audit's
+        // instruction walk -- not from the parser -- which is exactly the
+        // gap the child path used to have.
+        let mut raw = interos_android_format::dex::create_test_dex(
+            "Lorg/interos/Child;",
+            "onCreate",
+            "child",
+        );
+        let parsed = interos_android_format::dex::DexPackage::parse(&raw)
+            .expect("the unmodified fixture parses");
+        let code_offset = parsed.methods[0].code_offset;
+        raw[code_offset + 16] = 0x3E;
+        let checksum = interos_android_format::dex::compute_adler32(&raw[12..]);
+        raw[8..12].copy_from_slice(&checksum.to_le_bytes());
+
+        // The corrupted DEX still parses: magic, structure, and checksum are
+        // valid; only the instruction stream is illegal.
+        assert!(
+            interos_android_format::dex::DexPackage::parse(&raw).is_ok(),
+            "the fixture must parse so the refusal provably comes from the audit"
+        );
+
+        // The seam refuses it with the named audit error: no DexPackage is
+        // produced, so the loop's attach points (downstream of the seam) can
+        // never see it and the lifecycle can never run it.
+        match admit_child_dex(&raw) {
+            Err(ChildDexAdmissionError::AuditFailed) => {}
+            Ok(_) => panic!(
+                "the child seam must refuse an unaudited DEX, but it was admitted"
+            ),
+            Err(other) => panic!(
+                "the child seam must refuse an unaudited DEX with AuditFailed, got {other:?}"
+            ),
+        }
+
+        // Mirroring the child loop's decision shape -- the VM receives a DEX
+        // only from the seam's Ok arm -- a refused DEX leaves nothing to
+        // attach and nothing to run.
+        let mut vm = interos_acr::runtime::DalvikVmState::new();
+        let mut attached = false;
+        if let Ok(dex) = admit_child_dex(&raw) {
+            vm.set_primary_dex(dex);
+            attached = true;
+        }
+        assert!(!attached, "a refused DEX is never attached to the VM");
+
+        // A malformed file is refused with its own named error, distinct
+        // from the audit refusal.
+        match admit_child_dex(b"not a dex file at all") {
+            Err(ChildDexAdmissionError::ParseFailed) => {}
+            Ok(_) => panic!(
+                "the child seam must refuse a malformed DEX, but it was admitted"
+            ),
+            Err(other) => panic!(
+                "the child seam must refuse a malformed DEX with ParseFailed, got {other:?}"
+            ),
+        }
+    }
+
+    /// Positive control for the child DEX admission seam: a well-formed DEX
+    /// -- the same fixture the runtime lifecycle and looper cases use --
+    /// passes the seam, so the audit added to the child path does not
+    /// false-positive on the DEX real applications ship.
+    #[test]
+    fn the_child_dex_seam_admits_a_well_formed_dex() {
+        let raw =
+            interos_android_format::dex::create_test_dex("Lorg/interos/Child;", "onCreate", "child");
+        match admit_child_dex(&raw) {
+            Ok(dex) => assert!(
+                dex.methods.iter().any(|m| m.method_name == "onCreate"),
+                "the admitted DEX is the application's own parse"
+            ),
+            Err(err) => panic!("a well-formed DEX must pass the child seam, got {err:?}"),
+        }
+    }
+
     /// The input router keeps the gestures the shell depends on.
     #[test]
     fn acr_input_router_preserves_pan_cancel_scroll_and_key_sync() {
@@ -19532,6 +19711,61 @@ mod acr_budget_wiring_pins {
         assert!(
             child.contains("child_budget.diagnostics()"),
             "the child must emit its aggregate budget snapshot on the serial path"
+        );
+    }
+
+    /// The child loop's bytecode-audit contract: every shipped DEX passes
+    /// through `admit_child_dex` -- the parse AND the host path's bytecode
+    /// audit -- and every VM attach sits downstream of the seam, so a DEX
+    /// the audit refuses can never be attached to the VM or run.
+    ///
+    /// WHY a source-level pin: same ceiling as the budget pins above --
+    /// `run_acr_app_runtime()` is a `no_main` daemon loop a host test cannot
+    /// drive. The seam's decision logic IS driven directly by the host suite
+    /// (`the_child_dex_seam_refuses_an_unaudited_dex_before_vm_attach` and
+    /// its positive control); this pin proves the loop still consults the
+    /// seam, and where. The window is cut between the same production
+    /// landmarks as the budget pin, so the seam's own definition (which
+    /// precedes `run_acr_app_runtime`) can never satisfy the pin.
+    #[test]
+    fn child_runtime_audits_every_dex_before_vm_attach() {
+        let source = include_str!("lib.rs");
+        let (_, after_head) = source
+            .split_once("pub fn run_acr_app_runtime")
+            .expect("the child runtime entry point must exist");
+        let (child, _) = after_head
+            .split_once("pub fn route_acr_input_event")
+            .expect("the input router must follow the child runtime");
+
+        // The primary AND the secondary DEXes go through the seam.
+        let admits = child.matches("admit_child_dex(").count();
+        assert!(
+            admits >= 2,
+            "the child must admit every shipped DEX through the parse+audit \
+             seam (found {admits} admit sites, expected at least 2)"
+        );
+
+        // Every VM attach is downstream of the last admission: the attach
+        // points are reachable only from the seam's Ok flow.
+        let last_admit = child
+            .rfind("admit_child_dex(")
+            .expect("the child must admit its DEXes through the seam");
+        let attach_primary = child
+            .find("inst.vm.set_primary_dex(")
+            .expect("the child must still attach the parsed primary DEX");
+        let attach_secondary = child
+            .find("inst.vm.set_secondary_dexes(")
+            .expect("the child must still attach the parsed secondary DEXes");
+        assert!(
+            last_admit < attach_primary && last_admit < attach_secondary,
+            "the bytecode audit must precede every VM attach (last admission \
+             at {last_admit}, attaches at {attach_primary}/{attach_secondary})"
+        );
+
+        // A refused DEX fails closed with a NAMED error, never a silent skip.
+        assert!(
+            child.contains("Failed(DexAuditFailed)"),
+            "the child must name the bytecode-audit refusal in its state log"
         );
     }
 }
