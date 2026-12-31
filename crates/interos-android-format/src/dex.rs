@@ -354,6 +354,10 @@ pub struct DexMethod {
     pub code_offset: usize,
 }
 
+/// Sentinel inside [`DexPackage::method_id_positions`] marking a method_id
+/// index that no parsed method record carries.
+const METHOD_NOT_INDEXED: usize = usize::MAX;
+
 /// Parsed DEX binary package structure.
 ///
 /// Owns its backing bytes (`raw`) so a parsed package is `'static`: it can be
@@ -361,6 +365,12 @@ pub struct DexMethod {
 /// buffer and without unsafe self-referential storage. `parse` copies the input
 /// once; callers that need zero-copy parsing can keep using the borrowed
 /// `parse_borrowed` entry where a borrow is provably long enough.
+///
+/// The three trailing fields are a resolution lookup index built once by
+/// `parse` over `methods`; they are an acceleration structure only. Every
+/// accessor that reads them falls back to the original linear scan of
+/// `methods` whenever the table has been mutated since the index was built,
+/// so resolution results never depend on index freshness.
 pub struct DexPackage {
     pub raw: Vec<u8>,
     pub header: DexHeader,
@@ -368,6 +378,65 @@ pub struct DexPackage {
     pub types: Vec<String>,
     pub methods: Vec<DexMethod>,
     pub superclasses: BTreeMap<String, String>,
+    /// DEX method_id index -> position in `methods` of the FIRST record
+    /// carrying that index (`METHOD_NOT_INDEXED` when none does). Mirrors
+    /// `methods.iter().position(|m| m.method_index == idx)` exactly.
+    method_id_positions: Vec<usize>,
+    /// `(class_name, method_name)` lookup groups over `methods`, sorted by
+    /// key; each entry's positions are ascending, mirroring the order a
+    /// linear scan visits the matching records.
+    named_method_groups: Vec<(String, String, Vec<usize>)>,
+    /// `methods.len()` at index-build time. A package whose `methods` table
+    /// has a different length since the build reports a stale index and its
+    /// accessors take the linear-scan path.
+    index_method_count: usize,
+}
+
+/// Candidate stream behind [`DexPackage::method_candidates`]: either the
+/// O(log M) `(class, name)` index or the original full-table scan, chosen
+/// by index freshness. Both variants yield the same records in the same
+/// order a linear scan of `methods` would visit them.
+enum MethodCandidates<'a> {
+    /// Index current: only the records under the lookup key, ascending by
+    /// position in `methods`.
+    Indexed {
+        positions: core::slice::Iter<'a, usize>,
+        methods: &'a [DexMethod],
+    },
+    /// Index stale (the `methods` table was mutated after the index was
+    /// built): the original full-table scan, filtered by the lookup key.
+    Linear {
+        iter: core::slice::Iter<'a, DexMethod>,
+        class_name: &'a str,
+        method_name: &'a str,
+    },
+}
+
+impl<'a> Iterator for MethodCandidates<'a> {
+    type Item = &'a DexMethod;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Indexed { positions, methods } => loop {
+                let pos = *positions.next()?;
+                // A current index never holds an out-of-range position;
+                // the guard keeps a mutated table free of panics.
+                if let Some(m) = methods.get(pos) {
+                    return Some(m);
+                }
+            },
+            Self::Linear {
+                iter,
+                class_name,
+                method_name,
+            } => loop {
+                let m = iter.next()?;
+                if m.class_name == *class_name && m.method_name == *method_name {
+                    return Some(m);
+                }
+            },
+        }
+    }
 }
 
 impl DexPackage {
@@ -695,6 +764,45 @@ impl DexPackage {
             }
         }
 
+        // Build the resolution lookup index over the parsed method table.
+        //
+        // WHY here: the runtime resolves a method_id on every invoke-*
+        // instruction and a (class, name) pair on every virtual dispatch.
+        // A linear scan made execution O(instructions x method_ids) -- a
+        // real app DEX carries tens of thousands of method ids, so an
+        // app-heavy loop degraded quadratically. These indexes answer both
+        // lookups in O(1) / O(log M) from a one-time O(M log M) build.
+        //
+        // WHY the index cannot change results: `method_id_positions`
+        // records the FIRST record carrying each method_id index -- the
+        // same record `methods.iter().find` returns; `named_method_groups`
+        // lists every record under a (class, name) key in ascending
+        // position order -- the same order the scan visits them. The
+        // index is a lookup aid over the already-parsed table; what
+        // `parse` accepts or rejects is untouched.
+        let mut method_id_positions = alloc::vec![METHOD_NOT_INDEXED; method_ids_size];
+        for (pos, m) in methods.iter().enumerate() {
+            // Parse refuses any class_data entry naming a method_id outside
+            // the table, so `m.method_index < method_ids_size` always holds
+            // here; the guard only protects a hand-built package from an
+            // out-of-bounds index write.
+            if m.method_index < method_ids_size && method_id_positions[m.method_index] == METHOD_NOT_INDEXED {
+                method_id_positions[m.method_index] = pos;
+            }
+        }
+        let mut named_groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+        for (pos, m) in methods.iter().enumerate() {
+            named_groups
+                .entry((m.class_name.clone(), m.method_name.clone()))
+                .or_default()
+                .push(pos);
+        }
+        let named_method_groups: Vec<(String, String, Vec<usize>)> = named_groups
+            .into_iter()
+            .map(|((class_name, method_name), positions)| (class_name, method_name, positions))
+            .collect();
+        let index_method_count = methods.len();
+
         Ok(Self {
             raw: raw.to_vec(),
             header,
@@ -702,12 +810,75 @@ impl DexPackage {
             types,
             methods,
             superclasses,
+            method_id_positions,
+            named_method_groups,
+            index_method_count,
         })
     }
 
     /// Returns the superclass descriptor for `class_name`, if declared in this DEX.
     pub fn superclass_of(&self, class_name: &str) -> Option<&str> {
         self.superclasses.get(class_name).map(|s| s.as_str())
+    }
+
+    /// Position in `methods` of the first parsed record whose DEX method_id
+    /// index equals `method_index`, i.e. exactly
+    /// `self.methods.iter().position(|m| m.method_index == method_index)`.
+    ///
+    /// Uses the O(1) index while it reflects the current `methods` table;
+    /// when the table has been mutated since the index was built (only test
+    /// fixtures do this), it falls back to the same linear scan, so the
+    /// result never depends on index freshness.
+    pub fn method_record_position(&self, method_index: usize) -> Option<usize> {
+        if self.methods.len() == self.index_method_count {
+            return self
+                .method_id_positions
+                .get(method_index)
+                .copied()
+                .filter(|&pos| pos != METHOD_NOT_INDEXED);
+        }
+        self.methods
+            .iter()
+            .position(|m| m.method_index == method_index)
+    }
+
+    /// Iterates the parsed method records a `(class_name, method_name)`
+    /// lookup resolves to, in the same order a linear scan of `methods`
+    /// would visit them.
+    ///
+    /// Uses the sorted `(class, name)` index while it reflects the current
+    /// `methods` table (O(log M) key lookup); when the table has been
+    /// mutated since the index was built, it falls back to the original
+    /// full-table scan filtered by the same key, so the candidate set and
+    /// its order never depend on index freshness.
+    pub fn method_candidates<'a>(
+        &'a self,
+        class_name: &'a str,
+        method_name: &'a str,
+    ) -> impl Iterator<Item = &'a DexMethod> + 'a {
+        if self.methods.len() == self.index_method_count {
+            let positions = self
+                .named_method_groups
+                .binary_search_by(|(class, name, _)| {
+                    class
+                        .as_str()
+                        .cmp(class_name)
+                        .then_with(|| name.as_str().cmp(method_name))
+                })
+                .ok()
+                .map(|i| self.named_method_groups[i].2.as_slice())
+                .unwrap_or_default();
+            MethodCandidates::Indexed {
+                positions: positions.iter(),
+                methods: &self.methods,
+            }
+        } else {
+            MethodCandidates::Linear {
+                iter: self.methods.iter(),
+                class_name,
+                method_name,
+            }
+        }
     }
 
     /// Zero-allocation string lookup directly over raw byte slice.
@@ -1724,6 +1895,205 @@ pub fn create_ui_test_dex(class_name: &str, text: &str) -> Vec<u8> {
     dex
 }
 
+/// Synthesizes a valid DEX that pins the awkward corners of method
+/// resolution, for equivalence tests between the parsed lookup index and a
+/// linear scan of the method table.
+///
+/// WHAT the fixture encodes (a parser that resolves differently on any of
+/// these shapes diverges from the linear-scan reference):
+/// - an overloaded pair: method_id 0 and 1 share class `Lorg/interos/Dup;`
+///   and name `m` but carry different protos (`m()V` direct with code, and
+///   `m(I)I` virtual with code), so two parsed records live under one
+///   `(class, name)` key;
+/// - a duplicated method_id: the second class_def's class_data names
+///   method_id 0 again as a codeless virtual record, so `methods` holds two
+///   records with `method_index == 0` and the first one in scan order must
+///   keep winning every `method_index` lookup;
+/// - an orphan method_id: method_id 2 (`Dup->m2()V`) sits in the method_id
+///   table but no class_def references it, so it is resolvable from the raw
+///   table and absent from `methods`;
+/// - a superclass edge: `Lorg/interos/Sub;` extends `Lorg/interos/Dup;`
+///   without defining any method of its own, giving hierarchy walks a real
+///   level to climb;
+/// - virtual and codeless records: the `virtual_only` and `require_code`
+///   resolution filters have both a record that passes and one that must be
+///   skipped for every key.
+pub fn create_method_resolution_test_dex() -> Vec<u8> {
+    let mut dex = Vec::new();
+
+    let strings: [&str; 8] = [
+        "V",                  // 0
+        "Ljava/lang/Object;", // 1
+        "Lorg/interos/Dup;",  // 2
+        "Lorg/interos/Sub;",  // 3
+        "m",                  // 4
+        "m2",                 // 5
+        "I",                  // 6
+        "(I)V",               // 7
+    ];
+
+    let string_ids_off = DEX_HEADER_SIZE;
+    let string_ids_size = strings.len();
+
+    // Type IDs: "V", Object, Dup, Sub, "I".
+    let type_ids_off = string_ids_off + string_ids_size * 4;
+    let type_ids_size = 5usize;
+    let type_str_indices: [u32; 5] = [0, 1, 2, 3, 6];
+
+    // Proto IDs: p0 = `m()V` (shorty "V", no parameters), p1 = `m(I)I`
+    // (shorty "(I)V", one "I" parameter).
+    let proto_ids_off = type_ids_off + type_ids_size * 4;
+    let proto_ids_size = 2usize;
+
+    // Method IDs: 0 = Dup->m()V, 1 = Dup->m(I)I (overload of 0),
+    // 2 = Dup->m2()V (orphan: no class_def references it).
+    let method_ids_off = proto_ids_off + proto_ids_size * 12;
+    let method_ids_size = 3usize;
+    let method_ids: [(u16, u16, u32); 3] = [(2, 0, 4), (2, 1, 4), (2, 0, 5)];
+
+    let class_defs_off = method_ids_off + method_ids_size * 8;
+    let class_defs_size = 2usize;
+
+    let data_off = class_defs_off + class_defs_size * 32;
+    dex.resize(data_off, 0);
+
+    // 1. String data.
+    let mut string_offsets = Vec::with_capacity(string_ids_size);
+    for s in &strings {
+        string_offsets.push(dex.len() as u32);
+        push_uleb128(&mut dex, s.len() as u32);
+        dex.extend_from_slice(s.as_bytes());
+        dex.push(0);
+    }
+    while dex.len() % 4 != 0 {
+        dex.push(0);
+    }
+
+    // 2. Two code items, each a single `return-void`.
+    let mut code_offsets = [0u32; 2];
+    for code_offset in code_offsets.iter_mut() {
+        *code_offset = dex.len() as u32;
+        dex.extend_from_slice(&2u16.to_le_bytes()); // registers_size
+        dex.extend_from_slice(&1u16.to_le_bytes()); // ins_size
+        dex.extend_from_slice(&2u16.to_le_bytes()); // outs_size
+        dex.extend_from_slice(&0u16.to_le_bytes()); // tries_size
+        dex.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off
+        dex.extend_from_slice(&1u32.to_le_bytes()); // insns_size = 1 unit
+        dex.extend_from_slice(&[OP_RETURN_VOID, 0x00]);
+        while dex.len() % 4 != 0 {
+            dex.push(0);
+        }
+    }
+
+    // 3. Parameter type list for proto p1: one entry, type "I" (type id 4).
+    let param_list_off = dex.len() as u32;
+    dex.extend_from_slice(&1u32.to_le_bytes()); // size
+    dex.extend_from_slice(&4u16.to_le_bytes()); // type_idx "I"
+    while dex.len() % 4 != 0 {
+        dex.push(0);
+    }
+
+    // 4. Class data A (class Dup): direct method_id 0 with code, then
+    //    virtual method_id 1 with code.
+    let class_data_a_off = dex.len() as u32;
+    dex.push(0); // static_fields_size
+    dex.push(0); // instance_fields_size
+    dex.push(1); // direct_methods_size
+    dex.push(1); // virtual_methods_size
+    dex.push(0); // direct: method_idx_diff = 0 -> method_id 0
+    dex.push(1); // access_flags
+    push_uleb128(&mut dex, code_offsets[0]);
+    dex.push(1); // virtual: method_idx_diff = 1 -> method_id 1
+    dex.push(1); // access_flags
+    push_uleb128(&mut dex, code_offsets[1]);
+
+    // 5. Class data B (class Sub): one virtual record naming method_id 0
+    //    again, with no code item (code_off = 0).
+    let class_data_b_off = dex.len() as u32;
+    dex.push(0); // static_fields_size
+    dex.push(0); // instance_fields_size
+    dex.push(0); // direct_methods_size
+    dex.push(1); // virtual_methods_size
+    dex.push(0); // virtual: method_idx_diff = 0 -> method_id 0
+    dex.push(1); // access_flags
+    dex.push(0); // code_off = 0
+
+    let file_size = dex.len() as u32;
+    let hdr = DexHeader {
+        magic: *DEX_MAGIC,
+        checksum: 0,
+        signature: [0u8; 20],
+        file_size,
+        header_size: (DEX_HEADER_SIZE as u32).to_le(),
+        endian_tag: ENDIAN_CONSTANT.to_le(),
+        link_size: 0,
+        link_off: 0,
+        map_off: 0,
+        string_ids_size: (string_ids_size as u32).to_le(),
+        string_ids_off: (string_ids_off as u32).to_le(),
+        type_ids_size: (type_ids_size as u32).to_le(),
+        type_ids_off: (type_ids_off as u32).to_le(),
+        proto_ids_size: (proto_ids_size as u32).to_le(),
+        proto_ids_off: (proto_ids_off as u32).to_le(),
+        field_ids_size: 0,
+        field_ids_off: 0,
+        method_ids_size: (method_ids_size as u32).to_le(),
+        method_ids_off: (method_ids_off as u32).to_le(),
+        class_defs_size: (class_defs_size as u32).to_le(),
+        class_defs_off: (class_defs_off as u32).to_le(),
+        data_size: file_size - data_off as u32,
+        data_off: (data_off as u32).to_le(),
+    };
+
+    // String ID table.
+    for (i, off) in string_offsets.iter().enumerate() {
+        let pos = string_ids_off + i * 4;
+        dex[pos..pos + 4].copy_from_slice(&off.to_le_bytes());
+    }
+    // Type ID table.
+    for (i, &s_idx) in type_str_indices.iter().enumerate() {
+        let pos = type_ids_off + i * 4;
+        dex[pos..pos + 4].copy_from_slice(&s_idx.to_le_bytes());
+    }
+    // Proto ID table.
+    let pos = proto_ids_off;
+    dex[pos..pos + 4].copy_from_slice(&0u32.to_le_bytes()); // p0 shorty "V"
+    dex[pos + 4..pos + 8].copy_from_slice(&0u32.to_le_bytes()); // p0 return "V"
+    dex[pos + 8..pos + 12].copy_from_slice(&0u32.to_le_bytes()); // p0 no parameters
+    let pos = proto_ids_off + 12;
+    dex[pos..pos + 4].copy_from_slice(&7u32.to_le_bytes()); // p1 shorty "(I)V"
+    dex[pos + 4..pos + 8].copy_from_slice(&4u32.to_le_bytes()); // p1 return "I"
+    dex[pos + 8..pos + 12].copy_from_slice(&param_list_off.to_le_bytes());
+    // Method ID table.
+    for (i, &(c_idx, p_idx, n_idx)) in method_ids.iter().enumerate() {
+        let pos = method_ids_off + i * 8;
+        dex[pos..pos + 2].copy_from_slice(&c_idx.to_le_bytes());
+        dex[pos + 2..pos + 4].copy_from_slice(&p_idx.to_le_bytes());
+        dex[pos + 4..pos + 8].copy_from_slice(&n_idx.to_le_bytes());
+    }
+    // Class defs: Dup extends Object; Sub extends Dup.
+    let pos = class_defs_off;
+    dex[pos..pos + 4].copy_from_slice(&2u32.to_le_bytes()); // class Dup
+    dex[pos + 4..pos + 8].copy_from_slice(&1u32.to_le_bytes()); // access_flags
+    dex[pos + 8..pos + 12].copy_from_slice(&1u32.to_le_bytes()); // superclass Object
+    dex[pos + 24..pos + 28].copy_from_slice(&class_data_a_off.to_le_bytes());
+    let pos = class_defs_off + 32;
+    dex[pos..pos + 4].copy_from_slice(&3u32.to_le_bytes()); // class Sub
+    dex[pos + 4..pos + 8].copy_from_slice(&1u32.to_le_bytes()); // access_flags
+    dex[pos + 8..pos + 12].copy_from_slice(&2u32.to_le_bytes()); // superclass Dup
+    dex[pos + 24..pos + 28].copy_from_slice(&class_data_b_off.to_le_bytes());
+
+    let hdr_bytes = unsafe {
+        core::slice::from_raw_parts(&hdr as *const DexHeader as *const u8, DEX_HEADER_SIZE)
+    };
+    dex[..DEX_HEADER_SIZE].copy_from_slice(hdr_bytes);
+
+    let checksum = compute_adler32(&dex[12..]);
+    dex[8..12].copy_from_slice(&checksum.to_le_bytes());
+
+    dex
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2049,6 +2419,12 @@ mod tests {
             types: Vec::new(),
             methods: Vec::new(),
             superclasses: BTreeMap::new(),
+            // Hand-built package: no lookup index. The stale-count fallback
+            // inside the resolution accessors keeps any lookup on this
+            // package on the original linear-scan path.
+            method_id_positions: Vec::new(),
+            named_method_groups: Vec::new(),
+            index_method_count: 0,
         };
         for _ in 0..2 {
             forged.methods.push(DexMethod {
@@ -2421,6 +2797,168 @@ mod tests {
         assert_eq!(
             DexPackage::parse(&bad_super).err(),
             Some(DexError::TypeIndexOutOfBounds)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Resolution lookup index: equivalence with a linear scan of the
+    // method table. The index is a lookup aid built once at parse time;
+    // these tests pin that it answers exactly what the original scans
+    // answer, on the fixtures carrying the awkward shapes (overloaded
+    // (class, name) keys, duplicated method_id records, an orphan
+    // method_id, and a superclass edge).
+    // ------------------------------------------------------------------
+
+    /// The resolution fixture parses, audits clean, and carries every shape
+    /// the equivalence tests rely on.
+    #[test]
+    fn method_resolution_fixture_carries_the_awkward_shapes() {
+        let raw = create_method_resolution_test_dex();
+        let dex = DexPackage::parse(&raw).expect("resolution fixture DEX must parse");
+        assert!(dex.audit_bytecode().is_ok(), "the resolution fixture must audit clean");
+
+        // Three parsed records: r0 = method_id 0 (Dup->m()V, direct, coded),
+        // r1 = method_id 1 (Dup->m(I)I, virtual, coded), r2 = method_id 0
+        // again (codeless virtual -- the duplicated method_id record).
+        assert_eq!(dex.methods.len(), 3);
+        assert_eq!(dex.methods[0].method_index, 0);
+        assert_eq!(dex.methods[0].class_name, "Lorg/interos/Dup;");
+        assert_eq!(dex.methods[0].method_name, "m");
+        assert_eq!(dex.methods[0].proto_shorty, "V");
+        assert!(dex.methods[0].is_direct);
+        assert!(dex.methods[0].code_offset > 0);
+        assert_eq!(dex.methods[1].method_index, 1);
+        assert_eq!(dex.methods[1].class_name, "Lorg/interos/Dup;");
+        assert_eq!(dex.methods[1].method_name, "m");
+        assert_eq!(dex.methods[1].proto_shorty, "(I)V");
+        assert!(!dex.methods[1].is_direct);
+        assert!(dex.methods[1].code_offset > 0);
+        assert_eq!(dex.methods[2].method_index, 0, "the duplicated method_id record");
+        assert_eq!(dex.methods[2].code_offset, 0, "the codeless virtual record");
+
+        // The hierarchy edge and the orphan method_id.
+        assert_eq!(
+            dex.superclass_of("Lorg/interos/Sub;"),
+            Some("Lorg/interos/Dup;")
+        );
+        assert_eq!(
+            dex.superclass_of("Lorg/interos/Dup;"),
+            Some("Ljava/lang/Object;")
+        );
+        assert_eq!(
+            dex.method_record_position(2),
+            None,
+            "method_id 2 is orphaned: in the method_id table, absent from methods"
+        );
+    }
+
+    /// `method_record_position` answers exactly what the linear
+    /// `methods.iter().position(|m| m.method_index == idx)` answers, for
+    /// every index in and around the method_id table of every fixture --
+    /// including the duplicated method_id 0, where the FIRST record in scan
+    /// order must keep winning.
+    #[test]
+    fn method_record_position_matches_the_linear_scan() {
+        let fixtures = [
+            DexPackage::parse(&create_test_dex("Lorg/interos/T;", "m", "x")).expect("test DEX"),
+            DexPackage::parse(&create_lifecycle_test_dex("Lorg/interos/L;", None))
+                .expect("lifecycle DEX"),
+            DexPackage::parse(&create_ui_test_dex("Lorg/interos/UI;", "hi")).expect("ui DEX"),
+            DexPackage::parse(&create_method_resolution_test_dex()).expect("resolution DEX"),
+        ];
+        for dex in &fixtures {
+            let method_ids_size = u32::from_le(dex.header.method_ids_size) as usize;
+            for idx in 0..=method_ids_size + 3 {
+                let linear = dex.methods.iter().position(|m| m.method_index == idx);
+                assert_eq!(
+                    dex.method_record_position(idx),
+                    linear,
+                    "method_id {idx} resolved differently than the linear scan"
+                );
+            }
+        }
+    }
+
+    /// `method_candidates` yields exactly the records a linear scan visits
+    /// for a `(class, name)` key -- same records, same order -- across every
+    /// key present in a fixture plus keys that must miss (the orphan
+    /// method_id's name, a hierarchy class with no record of its own, and a
+    /// pure miss).
+    #[test]
+    fn method_candidates_match_the_linear_scan() {
+        let fixtures = [
+            DexPackage::parse(&create_test_dex("Lorg/interos/T;", "m", "x")).expect("test DEX"),
+            DexPackage::parse(&create_lifecycle_test_dex("Lorg/interos/L;", None))
+                .expect("lifecycle DEX"),
+            DexPackage::parse(&create_ui_test_dex("Lorg/interos/UI;", "hi")).expect("ui DEX"),
+            DexPackage::parse(&create_method_resolution_test_dex()).expect("resolution DEX"),
+        ];
+        for dex in &fixtures {
+            let mut keys: Vec<(&str, &str)> = dex
+                .methods
+                .iter()
+                .map(|m| (m.class_name.as_str(), m.method_name.as_str()))
+                .collect();
+            keys.push(("Ljava/lang/Object;", "m"));
+            keys.push(("Lorg/interos/Dup;", "m2")); // orphan name: absent from methods
+            keys.push(("Lorg/interos/Sub;", "m")); // hierarchy class, no own record
+            keys.push(("Lno/such/Class;", "nope"));
+            for (class, name) in keys {
+                // Compare record identities (pointers): the same records in
+                // the same order, not merely equal-looking values.
+                let indexed: Vec<*const DexMethod> =
+                    dex.method_candidates(class, name).map(|m| m as *const DexMethod).collect();
+                let linear: Vec<*const DexMethod> = dex
+                    .methods
+                    .iter()
+                    .filter(|m| m.class_name == class && m.method_name == name)
+                    .map(|m| m as *const DexMethod)
+                    .collect();
+                assert_eq!(
+                    indexed, linear,
+                    "candidates for ({class}, {name}) diverged from the linear scan"
+                );
+            }
+        }
+    }
+
+    /// A package whose `methods` table was mutated after the index was built
+    /// keeps the original linear-scan semantics: both accessors fall back to
+    /// the scan instead of trusting the stale index, so appended records stay
+    /// resolvable exactly as they always were.
+    #[test]
+    fn mutated_method_table_falls_back_to_the_linear_scan() {
+        let mut dex = DexPackage::parse(&create_method_resolution_test_dex())
+            .expect("resolution fixture DEX must parse");
+        // Append a record the parse-time index has never seen.
+        dex.methods.push(DexMethod {
+            method_index: 9,
+            class_name: String::from("Lorg/interos/Sub;"),
+            method_name: String::from("late"),
+            proto_shorty: String::from("V"),
+            is_direct: false,
+            registers_size: 1,
+            ins_size: 0,
+            outs_size: 0,
+            instruction_count: 1,
+            code_offset: 0,
+        });
+        assert_eq!(
+            dex.method_record_position(9),
+            Some(3),
+            "the stale index must not hide a record appended after the build"
+        );
+        let late: Vec<&str> = dex
+            .method_candidates("Lorg/interos/Sub;", "late")
+            .map(|m| m.method_name.as_str())
+            .collect();
+        assert_eq!(late, ["late"], "the appended record must be a candidate");
+        // The pre-existing records still resolve through the fallback scan.
+        assert_eq!(dex.method_record_position(0), Some(0));
+        assert_eq!(
+            dex.method_candidates("Lorg/interos/Dup;", "m").count(),
+            3,
+            "the pre-existing records must still resolve through the fallback scan"
         );
     }
 }

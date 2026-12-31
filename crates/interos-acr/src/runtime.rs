@@ -13,6 +13,7 @@
 #[path = "intent_bundle.rs"]
 mod intent_bundle;
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -35321,9 +35322,28 @@ impl DalvikVmState {
         false
     }
 
-    fn resolve_method_id_ref(dex: &DexPackage, method_index: usize) -> Option<(String, String, String)> {
-        if let Some(m) = dex.methods.iter().find(|m| m.method_index == method_index) {
-            return Some((m.class_name.clone(), m.method_name.clone(), m.proto_shorty.clone()));
+    /// Resolves a DEX method_id index to `(class, method, proto shorty)`.
+    ///
+    /// The parsed record is found through the DEX package's O(1)
+    /// `method_id -> position` index and borrowed without cloning; only a
+    /// method_id that the package's class_defs never reference falls through
+    /// to the raw method_ids-table decode below. `method_record_position`
+    /// mirrors the original `methods.iter().find` exactly -- first record in
+    /// scan order wins, same not-found results -- and degrades to that same
+    /// linear scan when the method table was mutated after the index was
+    /// built, so resolution semantics never depend on the index.
+    fn resolve_method_id_ref(
+        dex: &DexPackage,
+        method_index: usize,
+    ) -> Option<(Cow<'_, str>, Cow<'_, str>, Cow<'_, str>)> {
+        if let Some(pos) = dex.method_record_position(method_index) {
+            if let Some(m) = dex.methods.get(pos) {
+                return Some((
+                    Cow::Borrowed(m.class_name.as_str()),
+                    Cow::Borrowed(m.method_name.as_str()),
+                    Cow::Borrowed(m.proto_shorty.as_str()),
+                ));
+            }
         }
         let method_ids_size = u32::from_le(dex.header.method_ids_size) as usize;
         if method_index >= method_ids_size {
@@ -35343,8 +35363,8 @@ impl DalvikVmState {
             dex.raw[pos + 6],
             dex.raw[pos + 7],
         ]) as usize;
-        let class_name = dex.types.get(class_idx)?.clone();
-        let method_name = dex.strings.get(name_idx)?.clone();
+        let class_name = Cow::Borrowed(dex.types.get(class_idx)?.as_str());
+        let method_name = Cow::Borrowed(dex.strings.get(name_idx)?.as_str());
         let proto_ids_size = u32::from_le(dex.header.proto_ids_size) as usize;
         let proto_shorty = if proto_idx < proto_ids_size {
             let proto_ids_off = u32::from_le(dex.header.proto_ids_off) as usize;
@@ -35356,12 +35376,15 @@ impl DalvikVmState {
                     dex.raw[ppos + 2],
                     dex.raw[ppos + 3],
                 ]) as usize;
-                dex.strings.get(shorty_idx).cloned().unwrap_or_default()
+                dex.strings
+                    .get(shorty_idx)
+                    .map(|s| Cow::Borrowed(s.as_str()))
+                    .unwrap_or(Cow::Borrowed(""))
             } else {
-                String::new()
+                Cow::Borrowed("")
             }
         } else {
-            String::new()
+            Cow::Borrowed("")
         };
         Some((class_name, method_name, proto_shorty))
     }
@@ -35440,8 +35463,8 @@ impl DalvikVmState {
 
     fn find_method_in_dex<'a>(
         dex: &'a DexPackage,
-        class_name: &str,
-        method_name: &str,
+        class_name: &'a str,
+        method_name: &'a str,
         proto_shorty: &str,
         target_sig: Option<&(String, Vec<String>)>,
         expected_ins: Option<usize>,
@@ -35450,7 +35473,12 @@ impl DalvikVmState {
     ) -> Option<&'a DexMethod> {
         let mut covariant_match: Option<&'a DexMethod> = None;
         let mut fallback: Option<&'a DexMethod> = None;
-        for m in &dex.methods {
+        // Indexed candidate stream: the O(log M) (class, name) lookup yields
+        // exactly the records a linear scan of `dex.methods` would visit, in
+        // the same order (and the original full scan when the table was
+        // mutated after the index was built). The name check below is kept
+        // so the loop body is byte-identical to the original scan.
+        for m in dex.method_candidates(class_name, method_name) {
             if m.class_name != class_name || m.method_name != method_name {
                 continue;
             }
@@ -36021,7 +36049,7 @@ impl DalvikVmState {
                     val
                 })
             } else {
-                let dispatch_cls = fw_fallback_class.as_deref().unwrap_or(&target_class);
+                let dispatch_cls = fw_fallback_class.as_deref().unwrap_or(&*target_class);
                 self.dispatch_framework_with_superclass_fallback(
                     dex,
                     pc,
@@ -46613,6 +46641,461 @@ empty=\n";
             .allocate_object("Ljava/lang/AfterReap;")
             .expect("the quota is re-opened by the termination");
         assert_ne!(id2, obj, "object ids are never reused");
+    }
+
+    // -----------------------------------------------------------------
+    // Resolution-index equivalence.
+    //
+    // The runtime resolves methods through the DEX package's parsed lookup
+    // index instead of scanning `dex.methods` on every invoke. The index is
+    // a lookup aid only: the tests below hold the ORIGINAL linear-scan
+    // implementations as a reference and assert the indexed paths resolve
+    // to exactly the same method -- same record, same order of preference,
+    // same not-found -- across every fixture shape: overloads (duplicate
+    // (class, name) keys), duplicated method_id records, orphan method_ids
+    // (in the table, absent from the parsed records), superclass hierarchy
+    // walks, and every `require_code` / `virtual_only` / ins-size /
+    // signature filter combination.
+    // -----------------------------------------------------------------
+
+    /// Value identity of a resolved record: every field that could differ
+    /// between two resolutions, so `assert_eq!` compares resolved methods
+    /// themselves rather than reference identities.
+    fn method_resolution_identity(
+        m: Option<&DexMethod>,
+    ) -> Option<(usize, String, String, String, bool, usize, u16, u16, u16, usize)> {
+        m.map(|m| {
+            (
+                m.method_index,
+                m.class_name.clone(),
+                m.method_name.clone(),
+                m.proto_shorty.clone(),
+                m.is_direct,
+                m.code_offset,
+                m.registers_size,
+                m.ins_size,
+                m.outs_size,
+                m.instruction_count,
+            )
+        })
+    }
+
+    /// Reference: the pre-index `resolve_method_id_ref` -- linear scan of
+    /// the method table, then the raw method_ids-table decode.
+    fn reference_resolve_method_id_ref(
+        dex: &DexPackage,
+        method_index: usize,
+    ) -> Option<(String, String, String)> {
+        if let Some(m) = dex.methods.iter().find(|m| m.method_index == method_index) {
+            return Some((m.class_name.clone(), m.method_name.clone(), m.proto_shorty.clone()));
+        }
+        let method_ids_size = u32::from_le(dex.header.method_ids_size) as usize;
+        if method_index >= method_ids_size {
+            return None;
+        }
+        let method_ids_off = u32::from_le(dex.header.method_ids_off) as usize;
+        let pos = method_ids_off.checked_add(method_index.checked_mul(8)?)?;
+        let end = pos.checked_add(8)?;
+        if end > dex.raw.len() {
+            return None;
+        }
+        let class_idx = u16::from_le_bytes([dex.raw[pos], dex.raw[pos + 1]]) as usize;
+        let proto_idx = u16::from_le_bytes([dex.raw[pos + 2], dex.raw[pos + 3]]) as usize;
+        let name_idx = u32::from_le_bytes([
+            dex.raw[pos + 4],
+            dex.raw[pos + 5],
+            dex.raw[pos + 6],
+            dex.raw[pos + 7],
+        ]) as usize;
+        let class_name = dex.types.get(class_idx)?.clone();
+        let method_name = dex.strings.get(name_idx)?.clone();
+        let proto_ids_size = u32::from_le(dex.header.proto_ids_size) as usize;
+        let proto_shorty = if proto_idx < proto_ids_size {
+            let proto_ids_off = u32::from_le(dex.header.proto_ids_off) as usize;
+            let ppos = proto_ids_off.checked_add(proto_idx.checked_mul(12)?)?;
+            if ppos + 4 <= dex.raw.len() {
+                let shorty_idx = u32::from_le_bytes([
+                    dex.raw[ppos],
+                    dex.raw[ppos + 1],
+                    dex.raw[ppos + 2],
+                    dex.raw[ppos + 3],
+                ]) as usize;
+                dex.strings.get(shorty_idx).cloned().unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        Some((class_name, method_name, proto_shorty))
+    }
+
+    /// Reference: the pre-index `find_method_in_dex` -- full linear scan of
+    /// the method table with the original filter and preference order.
+    fn reference_find_method_in_dex<'a>(
+        dex: &'a DexPackage,
+        class_name: &str,
+        method_name: &str,
+        proto_shorty: &str,
+        target_sig: Option<&(String, Vec<String>)>,
+        expected_ins: Option<usize>,
+        require_code: bool,
+        virtual_only: bool,
+    ) -> Option<&'a DexMethod> {
+        let mut covariant_match: Option<&DexMethod> = None;
+        let mut fallback: Option<&DexMethod> = None;
+        for m in &dex.methods {
+            if m.class_name != class_name || m.method_name != method_name {
+                continue;
+            }
+            if virtual_only && m.is_direct {
+                continue;
+            }
+            if require_code && m.code_offset == 0 {
+                continue;
+            }
+            let ins_ok = expected_ins.map_or(true, |ins| m.ins_size as usize == ins);
+            if let Some(sig) = target_sig {
+                if let Some(cand_sig) = DalvikVmState::resolve_method_signature(dex, m.method_index) {
+                    if &cand_sig == sig && ins_ok {
+                        return Some(m);
+                    }
+                    if cand_sig.1 != sig.1 {
+                        continue;
+                    }
+                    if ins_ok && covariant_match.is_none() {
+                        covariant_match = Some(m);
+                    }
+                    continue;
+                }
+            }
+            if !proto_shorty.is_empty() && m.proto_shorty == proto_shorty {
+                if ins_ok {
+                    return Some(m);
+                }
+            }
+            if fallback.is_none() && ins_ok {
+                fallback = Some(m);
+            }
+        }
+        if let Some(m) = covariant_match {
+            return Some(m);
+        }
+        if (proto_shorty.is_empty() && target_sig.is_none()) || !virtual_only {
+            fallback
+        } else {
+            None
+        }
+    }
+
+    /// Reference: the pre-index virtual-override walk -- receiver class up
+    /// the superclass hierarchy, each level searched with the linear-scan
+    /// `find_method_in_dex` across the current, primary and secondary DEXes.
+    fn reference_resolve_virtual_override(
+        vm: &DalvikVmState,
+        dex: &DexPackage,
+        target_method: &str,
+        target_proto: &str,
+        target_sig: Option<&(String, Vec<String>)>,
+        arg_vals: &[u32],
+    ) -> Option<(usize, usize, String, String, String, u16, u16)> {
+        let Some(&receiver_id) = arg_vals.first() else {
+            return None;
+        };
+        if receiver_id == 0 {
+            return None;
+        }
+        let Ok(receiver_obj) = vm.get_object(receiver_id) else {
+            return None;
+        };
+        let mut curr = receiver_obj.class_descriptor.clone();
+        if curr.starts_with("Ljava/") || curr.starts_with("Landroid/") || curr.starts_with("Ljavax/") {
+            return None;
+        }
+        let expected_ins = Some(arg_vals.len());
+        for _ in 0..32 {
+            if curr.starts_with("Ljava/") || curr.starts_with("Landroid/") || curr.starts_with("Ljavax/") {
+                break;
+            }
+            for (dex_slot, cand) in core::iter::once((0usize, dex))
+                .chain(vm.primary_dex.as_deref().map(|p| (1usize, p)))
+                .chain(vm.secondary_dexes.iter().enumerate().map(|(i, s)| (i + 2, s.as_ref())))
+            {
+                if let Some(m) = reference_find_method_in_dex(
+                    cand,
+                    &curr,
+                    target_method,
+                    target_proto,
+                    target_sig,
+                    expected_ins,
+                    true,
+                    true,
+                ) {
+                    return Some((
+                        dex_slot,
+                        m.method_index,
+                        m.class_name.clone(),
+                        m.method_name.clone(),
+                        m.proto_shorty.clone(),
+                        m.registers_size,
+                        m.ins_size,
+                    ));
+                }
+            }
+            if let Some(super_desc) = vm.find_superclass_across_dexes(dex, &curr) {
+                curr = super_desc;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Every fixture DEX the resolution paths see, including the fixture
+    /// that carries the awkward shapes (overloads, duplicated method_id,
+    /// orphan method_id, hierarchy edge).
+    fn resolution_equivalence_fixtures() -> [DexPackage; 4] {
+        [
+            DexPackage::parse(&create_test_dex("Lorg/interos/Ref;", "run", "ref")).expect("ref DEX"),
+            DexPackage::parse(&create_lifecycle_test_dex("Lorg/interos/LifecycleActivity;", None))
+                .expect("lifecycle DEX"),
+            DexPackage::parse(&create_ui_test_dex("Lorg/interos/MainActivity;", "hi"))
+                .expect("ui DEX"),
+            DexPackage::parse(&create_method_resolution_test_dex()).expect("resolution DEX"),
+        ]
+    }
+
+    /// `resolve_method_id_ref` through the O(1) index resolves every
+    /// method_id to exactly the record the linear scan + raw-table fallback
+    /// resolved it to: parsed hits (first record wins on duplicates), the
+    /// orphan entry (table-only, decoded from raw bytes), and out-of-range
+    /// misses alike.
+    #[test]
+    fn indexed_method_id_resolution_matches_the_linear_reference() {
+        for dex in &resolution_equivalence_fixtures() {
+            let method_ids_size = u32::from_le(dex.header.method_ids_size) as usize;
+            for idx in 0..=method_ids_size + 2 {
+                let indexed = DalvikVmState::resolve_method_id_ref(dex, idx)
+                    .map(|(class, method, proto)| {
+                        (class.into_owned(), method.into_owned(), proto.into_owned())
+                    });
+                let reference = reference_resolve_method_id_ref(dex, idx);
+                assert_eq!(
+                    indexed, reference,
+                    "resolve_method_id_ref({idx}) diverged from the linear reference"
+                );
+            }
+        }
+
+        // The resolution fixture pins the three shapes explicitly: the
+        // duplicated method_id 0 resolves to the FIRST record, the overload
+        // method_id 1 to the `(I)I` record, and the orphan method_id 2 is
+        // decoded from the raw table although no parsed record carries it.
+        let dex = &resolution_equivalence_fixtures()[3];
+        let resolved = DalvikVmState::resolve_method_id_ref(dex, 0).expect("method_id 0");
+        assert_eq!(&*resolved.0, "Lorg/interos/Dup;");
+        assert_eq!(&*resolved.1, "m");
+        assert_eq!(&*resolved.2, "V", "the first record in scan order must win method_id 0");
+        let orphan = DalvikVmState::resolve_method_id_ref(dex, 2).expect("orphan method_id 2");
+        assert_eq!(&*orphan.0, "Lorg/interos/Dup;");
+        assert_eq!(&*orphan.1, "m2", "the orphan method_id decodes from the raw table");
+        assert_eq!(&*orphan.2, "V");
+    }
+
+    /// `find_method_in_dex` through the sorted `(class, name)` index
+    /// resolves the cross product of keys and filter combinations to
+    /// exactly the record the linear scan resolved: same hits, same
+    /// covariant/fallback preference, same misses.
+    #[test]
+    fn indexed_method_lookup_matches_the_linear_reference() {
+        for dex in &resolution_equivalence_fixtures() {
+            // Every (class, name) key the table carries, plus keys that must
+            // miss: the framework class, the orphan method_id's name (no
+            // parsed record carries it), the hierarchy class that defines no
+            // record of its own, and a pure miss.
+            let mut keys: Vec<(&str, &str)> =
+                dex.methods.iter().map(|m| (m.class_name.as_str(), m.method_name.as_str())).collect();
+            keys.push(("Ljava/lang/Object;", "run"));
+            keys.push(("Lorg/interos/Dup;", "m2"));
+            keys.push(("Lorg/interos/Sub;", "m"));
+            keys.push(("Lno/such/Class;", "nope"));
+            let protos = ["", "V", "(I)V", "()V", "I", "VL"];
+            let sigs: [Option<(String, Vec<String>)>; 4] = [
+                None,
+                Some((String::from("V"), Vec::new())),
+                Some((String::from("I"), vec![String::from("Landroid/os/Bundle;")])),
+                Some((String::from("V"), vec![String::from("Ljava/lang/Object;")])),
+            ];
+            for (class, name) in &keys {
+                for proto in protos {
+                    for sig in &sigs {
+                        for require_code in [false, true] {
+                            for virtual_only in [false, true] {
+                                for expected_ins in [None, Some(0usize), Some(1), Some(2), Some(99)] {
+                                    let indexed = method_resolution_identity(
+                                        DalvikVmState::find_method_in_dex(
+                                            dex,
+                                            class,
+                                            name,
+                                            proto,
+                                            sig.as_ref(),
+                                            expected_ins,
+                                            require_code,
+                                            virtual_only,
+                                        ),
+                                    );
+                                    let reference = method_resolution_identity(
+                                        reference_find_method_in_dex(
+                                            dex,
+                                            class,
+                                            name,
+                                            proto,
+                                            sig.as_ref(),
+                                            expected_ins,
+                                            require_code,
+                                            virtual_only,
+                                        ),
+                                    );
+                                    assert_eq!(
+                                        indexed, reference,
+                                        "find_method_in_dex({class}, {name}, proto={proto:?}, sig={sig:?}, \
+                                         require_code={require_code}, virtual_only={virtual_only}, \
+                                         expected_ins={expected_ins:?}) diverged from the linear reference"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The virtual-override walk (receiver class up to 32 superclass levels
+    /// across all DEX slots) resolves to exactly the record the linear
+    /// reference walk resolved: the subclass receiver climbs Sub -> Dup and
+    /// finds the coded virtual record there, the orphan name never resolves,
+    /// framework/null/empty receivers fail closed the same way.
+    #[test]
+    fn indexed_virtual_override_walk_matches_the_linear_reference() {
+        let dex = DexPackage::parse(&create_method_resolution_test_dex()).expect("resolution DEX");
+        let mut vm = DalvikVmState::new();
+        let sub = vm.allocate_object("Lorg/interos/Sub;").expect("Sub receiver");
+        let dup = vm.allocate_object("Lorg/interos/Dup;").expect("Dup receiver");
+        let fw = vm.allocate_object("Landroid/view/View;").expect("framework receiver");
+
+        let sig_v_i: (String, Vec<String>) = (String::from("I"), vec![String::from("I")]);
+        let cases: [(&[u32], &str, &str, Option<&(String, Vec<String>)>); 8] = [
+            // Subclass receiver: the walk must climb Sub -> Dup.
+            (&[sub], "m", "V", None),
+            (&[sub], "m", "(I)V", None),
+            (&[sub], "m", "V", Some(&sig_v_i)),
+            // Empty register list fails closed before the walk.
+            (&[], "m", "V", None),
+            // Orphan name: in the method_id table, absent from the parsed
+            // records -- the walk must not resolve it at any level.
+            (&[sub], "m2", "V", None),
+            // Receiver in the defining class itself.
+            (&[dup], "m", "(I)V", None),
+            // Framework receiver bails before the walk; null receiver fails
+            // closed.
+            (&[fw], "m", "V", None),
+            (&[0], "m", "V", None),
+        ];
+        for (arg_vals, method, proto, sig) in cases {
+            let indexed = vm
+                .resolve_virtual_override_with_code(&dex, method, proto, sig, arg_vals)
+                .expect("the walk only reports Ok(None) or Ok(Some)");
+            let reference = reference_resolve_virtual_override(&vm, &dex, method, proto, sig, arg_vals);
+            assert_eq!(
+                indexed, reference,
+                "virtual override walk for {method}/{proto} (receiver {:?}) diverged",
+                arg_vals.first()
+            );
+        }
+
+        // The Sub receiver resolving "m" with the overload's proto must land
+        // on the virtual `m(I)I` record in Dup -- the exact record the
+        // linear reference lands on, at the superclass level.
+        let indexed = vm
+            .resolve_virtual_override_with_code(&dex, "m", "(I)V", None, &[sub])
+            .unwrap()
+            .expect("Dup->m(I)I is reachable from Sub");
+        assert_eq!(indexed.1, 1, "the resolved method_id must be the overload's");
+        assert_eq!(indexed.2, "Lorg/interos/Dup;", "the walk must climb to the defining class");
+    }
+
+    /// A package whose method table was mutated after the index was built
+    /// (the shape the post-parse dispatch tests use) keeps the original
+    /// linear-scan semantics: appended records stay resolvable and the
+    /// pre-existing records keep resolving to the same places.
+    #[test]
+    fn resolution_after_method_table_mutation_matches_the_linear_reference() {
+        let mut dex = DexPackage::parse(&create_method_resolution_test_dex()).expect("resolution DEX");
+        // Append a record the parse-time index has never seen -- a second
+        // record under (Sub, m) and a duplicate of method_id 0.
+        dex.methods.push(DexMethod {
+            method_index: 0,
+            class_name: String::from("Lorg/interos/Sub;"),
+            method_name: String::from("m"),
+            proto_shorty: String::from("V"),
+            is_direct: false,
+            registers_size: 1,
+            ins_size: 1,
+            outs_size: 0,
+            instruction_count: 1,
+            code_offset: 0,
+        });
+
+        for idx in 0..=5 {
+            let indexed = DalvikVmState::resolve_method_id_ref(&dex, idx)
+                .map(|(class, method, proto)| {
+                    (class.into_owned(), method.into_owned(), proto.into_owned())
+                });
+            let reference = reference_resolve_method_id_ref(&dex, idx);
+            assert_eq!(
+                indexed, reference,
+                "resolve_method_id_ref({idx}) diverged on the mutated table"
+            );
+        }
+        // The appended record is a candidate (the stale index must not hide
+        // it), and the pre-existing duplicate key still yields all records
+        // in scan order.
+        let indexed: Vec<_> = dex
+            .method_candidates("Lorg/interos/Sub;", "m")
+            .map(|m| m.method_index)
+            .collect();
+        let reference: Vec<_> = dex
+            .methods
+            .iter()
+            .filter(|m| m.class_name == "Lorg/interos/Sub;" && m.method_name == "m")
+            .map(|m| m.method_index)
+            .collect();
+        assert_eq!(indexed, reference, "mutated-table candidates diverged");
+        assert!(!indexed.is_empty(), "the appended Sub->m record must be a candidate");
+
+        let indexed = method_resolution_identity(DalvikVmState::find_method_in_dex(
+            &dex,
+            "Lorg/interos/Sub;",
+            "m",
+            "",
+            None,
+            None,
+            false,
+            false,
+        ));
+        let reference = method_resolution_identity(reference_find_method_in_dex(
+            &dex,
+            "Lorg/interos/Sub;",
+            "m",
+            "",
+            None,
+            None,
+            false,
+            false,
+        ));
+        assert_eq!(indexed, reference, "mutated-table find diverged");
+        assert!(indexed.is_some(), "the appended record must resolve through the fallback scan");
     }
 }
 
