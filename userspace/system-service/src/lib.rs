@@ -8305,7 +8305,36 @@ pub fn is_model_trusted(source: &str) -> bool {
 // [`open_descriptor_matches_expected`]). A record whose model changed -- a
 // different digest, a different generation, a write bit -- or whose model is
 // missing fails that check and refuses exactly as an untrusted model does.
+//
+// WHY every report this section prints from the storage service's side goes
+// through [`log_storaged_trust`] and not `format!`: the storage service holds
+// no heap capability (see the crate root's global-allocator comment), so an
+// allocating log line in its context does not fail quietly -- it aborts the
+// daemon. The first device run of this ledger proved it: the record was
+// written, and the `format!` line reporting it killed storaged before the
+// line could be logged.
 // ---------------------------------------------------------------------------
+
+/// Logs one line of the storage service's trust-ledger reports without
+/// allocating.
+///
+/// WHY a macro and not a function: the report's parts are a fixed prose shell
+/// around a path and sometimes a generation, and the shell is a literal at
+/// each site; this keeps every such line in a fixed stack window with the
+/// arguments formatted into it, allocating nothing.
+///
+/// WHY the window is 320 bytes: the widest legal line states a 128-byte path,
+/// two generations of up to 20 digits each, and this section's longest fixed
+/// prose -- about 288 bytes in total. A line wider than the window is cut at
+/// the window, and a cut line is the honest answer for a report this service
+/// cannot state whole; the report is never the reason the daemon dies.
+macro_rules! log_storaged_trust {
+    ($($arg:tt)*) => {{
+        let mut line = LogLine::<320>::new();
+        let _ = core::fmt::write(&mut line, format_args!($($arg)*));
+        let _ = std::log(line.as_str());
+    }};
+}
 
 /// The device's durable trust ledger: the trust decisions recorded across
 /// restarts, in the form this service restores at startup.
@@ -8661,28 +8690,28 @@ fn record_model_trust_request(payload: &[u8]) {
             Some(resolved) => {
                 let bytes = resolved.as_bytes();
                 if bytes.len() > path_window.len() {
-                    let _ = std::log(&alloc::format!(
+                    log_storaged_trust!(
                         "[storaged] the catalogue's path for {} is wider than the ledger's record; nothing was recorded.",
                         name
-                    ));
+                    );
                     return;
                 }
                 path_window[..bytes.len()].copy_from_slice(bytes);
                 match core::str::from_utf8(&path_window[..bytes.len()]) {
                     Ok(text) => text,
                     Err(_) => {
-                        let _ = std::log(&alloc::format!(
+                        log_storaged_trust!(
                             "[storaged] the catalogue's path for {} is not text; nothing was recorded.",
                             name
-                        ));
+                        );
                         return;
                     }
                 }
             }
             None => {
-                let _ = std::log(&alloc::format!(
-                    "[storaged] a trust-record request named a model the catalogue does not hold; nothing was recorded."
-                ));
+                let _ = std::log(
+                    "[storaged] a trust-record request named a model the catalogue does not hold; nothing was recorded.",
+                );
                 return;
             }
         }
@@ -8694,23 +8723,23 @@ fn record_model_trust_request(payload: &[u8]) {
         name
     };
     if !artifact_lifecycle::is_model_artifact_target(path) {
-        let _ = std::log(&alloc::format!(
-            "[storaged] a trust-record request named a path outside the model trees; nothing was recorded."
-        ));
+        let _ = std::log(
+            "[storaged] a trust-record request named a path outside the model trees; nothing was recorded.",
+        );
         return;
     }
     let Some(observed) = artifact_lifecycle::observe_published(path) else {
-        let _ = std::log(&alloc::format!(
+        log_storaged_trust!(
             "[storaged] the trust decision for {} named generation {}, but the device publishes nothing at that path; nothing was recorded.",
             path, generation
-        ));
+        );
         return;
     };
     if observed.generation != generation {
-        let _ = std::log(&alloc::format!(
+        log_storaged_trust!(
             "[storaged] the trust decision for {} named generation {}, but the device publishes generation {} there; nothing was recorded.",
             path, generation, observed.generation
-        ));
+        );
         return;
     }
     // WHY the record quotes the observed identity: for one immutable
@@ -8723,10 +8752,10 @@ fn record_model_trust_request(payload: &[u8]) {
         observed.size,
         observed.generation,
     ) else {
-        let _ = std::log(&alloc::format!(
+        log_storaged_trust!(
             "[storaged] the trust decision for {} could not be stated as a ledger record; nothing was recorded.",
             path
-        ));
+        );
         return;
     };
     let mut existing = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
@@ -8742,23 +8771,23 @@ fn record_model_trust_request(payload: &[u8]) {
     };
     let mut buf = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
     let Some(len) = ledger_after_trust_record(&existing[..old_len], record, &mut buf) else {
-        let _ = std::log(&alloc::format!(
+        log_storaged_trust!(
             "[storaged] the trust decision for {} could not be recorded: the durable trust ledger is full or the record does not fit; nothing was recorded.",
             path
-        ));
+        );
         return;
     };
     let total = pad_trust_ledger_write(&mut buf, len, old_len);
     if write_trust_ledger_file(&buf[..total]) {
-        let _ = std::log(&alloc::format!(
+        log_storaged_trust!(
             "[storaged] recorded the trust decision for {} in the durable trust ledger.",
             path
-        ));
+        );
     } else {
-        let _ = std::log(&alloc::format!(
+        log_storaged_trust!(
             "[storaged] the durable trust ledger could not be written for {}; the decision will not survive a restart.",
             path
-        ));
+        );
     }
 }
 
@@ -8785,15 +8814,15 @@ fn forget_model_trust_record(path: &str) {
     };
     let total = pad_trust_ledger_write(&mut buf, len, old_len);
     if write_trust_ledger_file(&buf[..total]) {
-        let _ = std::log(&alloc::format!(
+        log_storaged_trust!(
             "[storaged] removed the durable trust record for {} from the durable trust ledger.",
             path
-        ));
+        );
     } else {
-        let _ = std::log(&alloc::format!(
+        log_storaged_trust!(
             "[storaged] the durable trust record for {} could not be removed; the next boot will re-validate it against a device that no longer holds the model.",
             path
-        ));
+        );
     }
 }
 
@@ -18415,6 +18444,112 @@ mod trust_persistence_tests {
         assert_eq!(kind, TRUST_REQUEST_KIND_PATH);
         assert_eq!(name, "/data/models/local_model.gguf");
         assert_eq!(generation, 5);
+    }
+
+    /// WHY these three cases exist: the storage service holds no heap
+    /// capability -- the kernel grants `MemoryHeap` to the inference and search
+    /// services alone -- so every report it states must be rendered in a fixed
+    /// stack window. An allocating report line in its context does not fail
+    /// quietly: the allocator asks the kernel for a mapping this service does
+    /// not hold, the kernel refuses, and the daemon aborts on the line it was
+    /// trying to state. The device's first recorded trust decision proved it --
+    /// the ledger line was written, and the `format!` line reporting it killed
+    /// storaged before the line could be logged, so the record survived on the
+    /// disk while the report and the service did not.
+    ///
+    /// `log_storaged_trust!` renders through `LogLine` and `core::fmt` and
+    /// allocates nothing; these cases pin the rendering contract the macro
+    /// provides: the exact lines the device states and the reboot journey
+    /// waits for, the window's sizing claim, and the cut-at-the-window
+    /// semantics. WHY the cases render directly instead of invoking the macro:
+    /// the macro's last step is the Log syscall, which the host must never
+    /// execute; the source audit in
+    /// `tests/test_model_artifact_lifecycle_integration_contract.py` pins that
+    /// the storage service's functions use the macro, and these cases pin what
+    /// the macro renders.
+    #[test]
+    fn the_trust_reports_state_the_path_and_generation_the_device_names() {
+        // The record line, exactly as `record_model_trust_request` states it
+        // and the reboot journey waits for.
+        let mut line = LogLine::<320>::new();
+        let _ = core::fmt::write(
+            &mut line,
+            format_args!(
+                "[storaged] recorded the trust decision for {} in the durable trust ledger.",
+                "/storage/models/kokoro-82m.gguf"
+            ),
+        );
+        assert_eq!(
+            line.as_str(),
+            "[storaged] recorded the trust decision for /storage/models/kokoro-82m.gguf in the durable trust ledger."
+        );
+
+        // The withdrawal line, exactly as `forget_model_trust_record` states
+        // it and the uninstall half of the journey waits for.
+        let mut line = LogLine::<320>::new();
+        let _ = core::fmt::write(
+            &mut line,
+            format_args!(
+                "[storaged] removed the durable trust record for {} from the durable trust ledger.",
+                "/storage/models/kokoro-82m.gguf"
+            ),
+        );
+        assert_eq!(
+            line.as_str(),
+            "[storaged] removed the durable trust record for /storage/models/kokoro-82m.gguf from the durable trust ledger."
+        );
+    }
+
+    /// WHY the window's size is a contract: the macro's comment claims the
+    /// widest legal line -- a 128-byte path (the ledger record's own width),
+    /// two generations of twenty digits each (`u64::MAX`), behind this
+    /// section's longest prose -- fits the 320-byte window whole. A claim that
+    /// drifted would cut a report mid-sentence on the device, and the cut
+    /// would be invisible anywhere else.
+    #[test]
+    fn the_widest_legal_trust_report_fits_its_window_whole() {
+        let path = alloc::string::String::from_iter(core::iter::repeat('x').take(128));
+        let mut line = LogLine::<320>::new();
+        let _ = core::fmt::write(
+            &mut line,
+            format_args!(
+                "[storaged] the trust decision for {} named generation {}, but the device publishes generation {} there; nothing was recorded.",
+                path,
+                u64::MAX,
+                u64::MAX,
+            ),
+        );
+        // The prose is 119 bytes (34 + 18 + 38 + 29); the values are 128 + 20
+        // + 20, so the whole line is 287 -- inside the 320-byte window.
+        assert_eq!(line.as_str().len(), 119 + 128 + 20 + 20);
+        assert!(line.as_str().starts_with("[storaged] the trust decision for "));
+        assert!(line.as_str().contains("named generation 18446744073709551615,"));
+        assert!(line.as_str().ends_with(" there; nothing was recorded."));
+    }
+
+    /// WHY the cut semantics are pinned: a value wider than any bound the
+    /// service itself checks cannot reach a report -- the request parser bounds
+    /// the name, the path window bounds the resolved path, and the ledger
+    /// record bounds what the file may state -- but the window is the last line
+    /// of defence, and its answer must be a cut at the window: never a panic,
+    /// never an invalid line, and never a report that dies with the daemon.
+    #[test]
+    fn an_out_of_window_value_cuts_the_report_and_never_panics() {
+        let wide = alloc::string::String::from_iter(core::iter::repeat('y').take(400));
+        let mut line = LogLine::<320>::new();
+        let _ = core::fmt::write(
+            &mut line,
+            format_args!(
+                "[storaged] recorded the trust decision for {} in the durable trust ledger.",
+                wide
+            ),
+        );
+        assert_eq!(
+            line.as_str().len(),
+            320,
+            "the report is cut at the window, never past it"
+        );
+        assert!(line.as_str().starts_with("[storaged] recorded the trust decision for "));
     }
 }
 

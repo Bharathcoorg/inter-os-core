@@ -103,6 +103,17 @@ def test_storage_handles_named_publication_and_revocation_requests():
 
 
 def test_inference_trust_names_one_kernel_publication_generation():
+    """WHY the pins follow the code's shape: the device-side identity check
+    was extracted from `verified_open_model` into
+    `open_descriptor_matches_expected` so the run gate and the restart-restore
+    path share one verification of the same facts. Every property the pins
+    guarded -- the descriptor's identity measurement, the generation binding,
+    the digest and size comparisons, the stat comparison and the write-bit
+    refusal -- is pinned at its new home in the helper, and the caller is
+    pinned to delegate to it and to re-validate the registry after the device
+    check, so the extraction can neither drop a check nor be re-inlined with
+    a weaker copy.
+    """
     lib = read(LIB)
     trust = function_body(lib, "fn trust_current_published_artifact(")
     assert "std::fs_artifact_identity(fd)" in trust
@@ -112,11 +123,95 @@ def test_inference_trust_names_one_kernel_publication_generation():
     assert "identity.generation != generation" in trust
     assert "registry.mark_trusted(path)" in trust
 
+    # The device check the run gate and the restore path share. WHY each
+    # comparison is pinned: together they are the whole claim that trust
+    # names one immutable kernel publication -- status, generation, size and
+    # digest bound to the descriptor, the stat agreeing with the kernel's
+    # record, and a writable file refused.
+    helper = function_body(lib, "fn open_descriptor_matches_expected(")
+    assert "std::fs_artifact_identity(fd)" in helper
+    assert "identity.status != std::ARTIFACT_STATUS_PUBLISHED" in helper
+    assert "identity.generation != expected_generation" in helper
+    assert "identity.generation == 0" in helper
+    assert "identity.size != expected_size" in helper
+    assert "identity.payload_id != expected_digest" in helper
+    assert "stat.inode != identity.inode" in helper
+    assert "stat.size != identity.size" in helper
+    assert "(stat.mode & 0o222) != 0" in helper
+    assert "stat.sha256 != [0; 32] && stat.sha256 != identity.payload_id" in helper
+    # WHY the legacy path is pinned too: a generation-zero record still has
+    # to match the bytes it reads through the descriptor.
+    assert "measure_open_model_file(path, fd)?" in helper
+    assert "observed != (expected_size, expected_digest)" in helper
+    # WHY the helper is registry-free: the restore path holds its expected
+    # identity in the ledger, not the registry; a helper that consulted the
+    # registry could not serve both callers.
+    assert "PROVISIONED_MODELS" not in helper
+
+    # The caller keeps the registry lifecycle: lookup before the device
+    # check, delegation to the shared helper, and re-validation after it so
+    # a revocation landing mid-check withdraws the decision.
     verified = function_body(lib, "fn verified_open_model(")
-    assert "std::fs_artifact_identity(fd)" in verified
-    assert "identity.generation != expected_generation" in verified
-    assert "identity.payload_id != expected_digest" in verified
-    assert "identity.size != expected_size" in verified
+    assert "registry.is_trusted(path)" in verified
+    assert "registry.expected_identity_for(path)?" in verified
+    assert "open_descriptor_matches_expected(path, fd, expected)?" in verified
+    assert (
+        "!registry.is_trusted(path) || registry.expected_identity_for(path) != Some(expected)"
+        in verified
+    )
+
+    # WHY the restore path is pinned here: it passes the same device check a
+    # fresh grant passes -- that sharing is the reason the extraction exists,
+    # and a restore that grew its own weaker copy would silently reopen the
+    # gate.
+    restore = function_body(lib, "fn revalidate_trust_record(")
+    assert "open_descriptor_matches_expected(path, fd, record.expected_identity())" in restore
+
+
+def test_the_storage_services_trust_reports_never_allocate():
+    """WHY this case: the storage service holds no heap capability.
+
+    The kernel grants `MemoryHeap` to the inference and search services alone
+    (the crate root's global-allocator comment names every daemon that holds
+    no heap), and a daemon with no mapping hands the allocator a null block:
+    an allocating log line in the storage service's context does not fail
+    quietly, it aborts the daemon. That is what killed storaged on the
+    device's first recorded trust decision -- the ledger line was written,
+    and the `format!` line reporting it took the daemon down before the line
+    could be logged, so the record survived on the disk while the report and
+    the service did not. The two trust-ledger functions that run in the
+    storage service's context may therefore format nothing; their reports go
+    through the stack-buffer logger the ledger section defines. The restore
+    path runs in the inference service, which does hold a heap, and is not
+    bound by this case.
+    """
+    lib = read(LIB)
+    for signature in ("fn record_model_trust_request(", "fn forget_model_trust_record("):
+        body = function_body(lib, signature)
+        assert "format!" not in body, (
+            f"{signature} formats a log line; the storage service holds no heap "
+            "capability, so an allocation in its context aborts the daemon"
+        )
+        assert "alloc::" not in body, (
+            f"{signature} reaches for the allocating crate; the storage service "
+            "holds no heap capability"
+        )
+
+    # WHY the macro itself is pinned: the functions above are only as
+    # allocation-free as the reporter they route through. The macro must render
+    # through the fixed stack window (`LogLine` + `core::fmt`) and hand the
+    # result to the console -- it may not format into the heap itself, nor
+    # reach for the allocating crate, or the guarantee above is an illusion.
+    # WHY `format_args!` does not trip the `format!` pin: `format_args!` builds
+    # its argument list on the stack and never allocates; the substring
+    # "format!(" does not occur within "format_args!(".
+    macro_start = lib.index("macro_rules! log_storaged_trust")
+    macro = function_body(lib[macro_start:], "macro_rules! log_storaged_trust")
+    assert "LogLine::<320>::new()" in macro
+    assert "core::fmt::write" in macro
+    assert "std::log(line.as_str())" in macro
+    assert "format!(" not in macro
+    assert "alloc::" not in macro
 
 
 def test_embedding_runs_use_the_verified_descriptor():

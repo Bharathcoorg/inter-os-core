@@ -33,14 +33,55 @@ The journey, driven through the platform's own console channel:
 
     python tests/qemu/test_model_trust_reboot.py
 
-Status: WRITTEN, NOT RUN. No QEMU execution was performed for the increment
-that added this test; the host-runnable halves of the same guarantees are the
+WHY the builder checks freshness and not only existence: the code under test
+-- the durable trust ledger and its restore -- lives in the image's userspace.
+An image left over from an earlier commit boots a guest that never had the
+behaviour, and the journey then fails on a device that cannot contain the fix.
+The first execution of this journey did exactly that: it ran against an image
+built twenty-one commits before the ledger existed, so no trust-record log
+could ever appear. `ensure_image` now compares the provenance sidecar's source
+tree hash with the tree this checkout holds and rebuilds when they differ.
+
+WHY the storage service's ledger logs are waited for and not scanned: the
+record and the withdrawal are written asynchronously -- the ledger write can
+reach the console after the verb's answer -- so a point-in-time scan taken the
+instant the answer lands can miss a record the device is still writing.
+Waiting for the line observes the same guarantee without the race; a line that
+never arrives still fails the journey.
+
+WHY the journey's model is the catalogue's admitted embedding model and not
+kokoro-82m: the load leg's guarantee -- "the gate admits the decision" --
+needs a model the platform can actually make resident. kokoro-82m is a TTS
+text encoder: its GGUF declares no `kokoro.attention.key_length`, so the LOAD
+verb's geometry walk refuses it ("the model's file states no geometry this
+platform can read") whatever the trust state, and the catalogue itself says
+the pair "may be installed and listed but cannot speak yet". Trust
+persistence is the guarantee under test, and a model whose geometry the
+platform cannot admit would make the boot-2 resident check unachievable for a
+reason that has nothing to do with trust. embeddinggemma-2-q4kxl is the
+catalogue's admitted embedding model, it declares the full geometry the LOAD
+verb reads, and the host copy of its bytes hashes to the catalogue's own
+digest -- so the device measures the same identity the journey installs.
+
+Status: RUN against real QEMU -- the verdict this journey prints is
+"model trust reboot persistence: PASS". The increment that added it left it
+WRITTEN, NOT RUN (no QEMU was available at the time); its executions then
+exposed, in order: a stale boot image -- one built twenty-one commits before
+the durable ledger existed, which the freshness check above now prevents; the
+storage service's `format!` report lines, which aborted storaged because the
+service holds no heap capability (fixed by the stack-buffer logger in the
+ledger section); and the model choice itself, replaced above. One further
+execution met a data disk altered between provisioning and boot by a
+host-level anomaly outside this journey's control -- a fresh provisioning of
+the same disk imported normally, and the provisioning verification is
+unchanged. The host-runnable halves of the same guarantees are the
 `trust_persistence_tests` module in `userspace/system-service/src/lib.rs`.
 
 The test needs the debug-control-plane image (the console channel is compiled
-out of production images) and builds it when it is missing.
+out of production images) and builds it when it is missing or stale.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -53,8 +94,12 @@ import ota_qemu  # noqa: E402
 IMAGE = os.path.join(ROOT, "target", "verify", "e2e_acceptance", "inter-os-bios-tls-dev.img")
 DATA = os.path.join(ROOT, "target", "verify", "model-lifecycle", "trust-reboot-data.img")
 LOG = os.path.join(ROOT, "target", "verify", "model-lifecycle", "trust-reboot.log")
-MODEL = "kokoro-82m"
-MODEL_FILE = os.path.join(ROOT, "models", "kokoro-82m.gguf")
+# WHY this model: the catalogue's admitted embedding model, with the full
+# geometry the LOAD verb's walk requires; see the module docstring. The host
+# copy of the file hashes to the catalogue's own digest for this entry, so
+# the device's install measurement and the catalogue agree on one identity.
+MODEL = "embeddinggemma-2-q4kxl"
+MODEL_FILE = os.path.join(ROOT, "models", "embeddinggemma-2-UD-Q4_K_XL.gguf")
 MODEL_PATH = f"/storage/models/{MODEL}.gguf"
 BOOT_TIMEOUT = 900
 ANSWER_TIMEOUT = 300
@@ -62,15 +107,68 @@ ANSWER_TIMEOUT = 300
 # the model's metadata through the kernel's bounded reads, and under TCG that
 # walk is minutes, while a listing reads the registry record alone.
 VERB_TIMEOUT = 900
+# WHY a timeout carries the console's own tail: the lines that explain a dead
+# or stuck service are the ones no wait was looking for -- a kernel panic line,
+# a task-exit line, the last words of the task that died. A failure that
+# reports only the awaited fragment's absence says what was missing, not what
+# happened, and the next reader has to rerun the journey to find out. The full
+# transcript still lands in LOG on every path; this is the part that makes the
+# failure self-explanatory in the run's own output.
+TAIL_LINES = 40
 
 
 def log(message):
     print(message, flush=True)
 
 
+def console_tail(lines, count=TAIL_LINES):
+    """The last `count` raw console lines, untagged and panic lines included."""
+    tail = lines[-count:]
+    if not tail:
+        return "        (the console carried no lines)"
+    return "\n".join(f"        | {line}" for line in tail)
+
+
+def dump_interfs_state(reason):
+    """States what the data disk's InterFS region holds, as the tool's reader sees it.
+
+    WHY this is in the journey: the provisioning tool verifies its own write, so
+    a run that fails after provisioning cannot tell, from the run's output
+    alone, whether the disk holds what the tool said it wrote. This dump reads
+    the disk back through the tool's independent reader -- the superblock's
+    geometry and every inode record -- at the moments a failure needs them:
+    right after provisioning (what the guest was given) and after the run
+    (what the guest left behind). A disk that was handed over whole and read
+    differently by the guest is a different fault from a disk that was never
+    written whole, and the run's own output has to say which one happened.
+    """
+    try:
+        import model_provisioning as mp
+
+        with mp.SectorDevice(DATA) as device:
+            image = mp.InterFsImage(device)
+            layout = image.mount()
+            log(
+                f"[disk-state:{reason}] superblock: region={layout['region_sectors']} "
+                f"bitmap_lba={layout['bitmap_lba']}+{layout['bitmap_sectors']} "
+                f"inode_lba={layout['inode_lba']}+{layout['inode_sectors']} "
+                f"data_start={layout['data_start']} data_sectors={layout['data_sectors']}"
+            )
+            if not image.inodes:
+                log(f"[disk-state:{reason}] the inode table holds no files")
+            for path, inode in sorted(image.inodes.items(), key=lambda item: item[1]["index"]):
+                log(
+                    f"[disk-state:{reason}] inode {inode['index']}: {path} "
+                    f"size={inode['file_size']} start={inode['start_sector']} "
+                    f"count={inode['sector_count']}"
+                )
+    except Exception as exc:  # noqa: BLE001 -- a dump must never fail the run
+        log(f"[disk-state:{reason}] the data disk could not be read: {exc}")
+
+
 def ensure_image():
-    """Builds the debug-control-plane image when it is missing."""
-    if os.path.exists(IMAGE):
+    """Builds the debug-control-plane image when it is missing or stale."""
+    if os.path.exists(IMAGE) and _image_is_current():
         return
     env = dict(os.environ)
     env["INTEROS_DEBUG_CONTROL_PLANE"] = "1"
@@ -79,6 +177,31 @@ def ensure_image():
         [sys.executable, os.path.join(ROOT, "tools", "interos.py"), "build", "demo"],
         cwd=ROOT, env=env, check=True, timeout=1800,
     )
+
+
+def _image_is_current():
+    """Whether the boot image was built from the source this journey tests.
+
+    WHY the provenance sidecar's source tree hash is the test: it is the
+    digest the build itself recorded for the kernel, boot, userspace and apps
+    trees it compiled, so it answers "do these bytes come from this source"
+    directly. A missing sidecar, a build without the debug control plane (the
+    console channel this journey drives is compiled out of production
+    images), or a different tree hash all mean the image cannot vouch for
+    itself, and the honest answer is to rebuild rather than to boot a guest
+    that predates the behaviour under test.
+    """
+    try:
+        with open(IMAGE + ".provenance.json", encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        if not manifest.get("build", {}).get("debug_control_plane"):
+            return False
+        import image_provenance  # tools/ sits on sys.path above
+
+        recorded = manifest.get("git", {}).get("source_tree_sha256")
+        return bool(recorded) and recorded == image_provenance.compute_source_tree_hash()
+    except (OSError, ValueError):
+        return False
 
 
 def ensure_data_disk():
@@ -185,7 +308,9 @@ class Boot:
             if predicate(self.lines):
                 return True
             time.sleep(0.25)
-        raise RuntimeError(f"timeout waiting for {label}")
+        raise RuntimeError(
+            f"timeout waiting for {label}\n{console_tail(self.lines)}"
+        )
 
     def answers(self):
         return sum("END OF ANSWER" in line for line in self.lines)
@@ -226,6 +351,30 @@ class Boot:
         """Whether this boot's console ever carried the fragment."""
         return any(fragment in line for line in self.lines)
 
+    def wait_for_said(self, fragment, timeout, failure):
+        """Waits until this boot's console carries the fragment, or raises.
+
+        WHY a wait and not a point-in-time scan: the storage service records
+        and withdraws trust decisions asynchronously -- the ledger write can
+        reach the console after the verb's answer -- so a scan taken the
+        instant the answer lands can miss a record the device is still
+        writing. Waiting for the line observes the same guarantee without
+        the race; a line that never arrives still fails the journey.
+
+        WHY the failure carries the console's tail: a trust line that never
+        arrives usually means the service that writes it died while working,
+        and the lines that say so -- a panic, a task exit, a restart banner --
+        are the ones this wait was not looking for. Appending the raw tail
+        (untagged and panic lines included) makes the failure self-explanatory
+        instead of a rerun; the assertion itself is unchanged.
+        """
+        end = time.time() + timeout
+        while time.time() < end:
+            if any(fragment in line for line in self.lines):
+                return
+            time.sleep(0.25)
+        raise RuntimeError(f"{failure}\n{console_tail(self.lines)}")
+
     def run(self, command, label, timeout=ANSWER_TIMEOUT):
         before = self.answers()
         mark = len(self.lines)
@@ -244,6 +393,11 @@ class Boot:
 def main():
     ensure_image()
     ensure_data_disk()
+    # WHY the disk is stated here: everything below assumes the guest was
+    # handed the disk the tool verified. If the first boot cannot find the
+    # provisioned model, this dump is what says whether the disk held it at
+    # the moment QEMU was launched.
+    dump_interfs_state("after-provisioning")
     transcript = []
     try:
         # -- Boot 1: the publication is installed; the trust decision is made.
@@ -272,11 +426,14 @@ def main():
             boot.run(f"MODEL INSTALL {MODEL}", "the install", VERB_TIMEOUT)
             if not boot.said(f"Model installed: {MODEL}"):
                 raise RuntimeError("the device did not report the install")
-            if not boot.said(f"recorded the trust decision for {MODEL_PATH}"):
-                raise RuntimeError(
-                    "the storage service did not record the trust decision in "
-                    "the durable trust ledger"
-                )
+            # WHY the wait: the record is written by the storage service
+            # after the install answer, so the line can land after it.
+            boot.wait_for_said(
+                f"recorded the trust decision for {MODEL_PATH}",
+                ANSWER_TIMEOUT,
+                "the storage service did not record the trust decision in "
+                "the durable trust ledger",
+            )
 
             boot.run(f"MODEL LOAD {MODEL}", "the load after the install", VERB_TIMEOUT)
             if boot.load_answer() != "resident":
@@ -313,11 +470,14 @@ def main():
             # together, so the next boot restores nothing for a model the
             # device no longer holds.
             boot.run(f"MODEL UNINSTALL {MODEL}", "the removal", VERB_TIMEOUT)
-            if not boot.said(f"removed the durable trust record for {MODEL_PATH}"):
-                raise RuntimeError(
-                    "the storage service did not withdraw the trust record "
-                    "with the revoked publication"
-                )
+            # WHY the wait: the withdrawal is written by the storage service
+            # as it revokes the publication, after the removal answer.
+            boot.wait_for_said(
+                f"removed the durable trust record for {MODEL_PATH}",
+                ANSWER_TIMEOUT,
+                "the storage service did not withdraw the trust record "
+                "with the revoked publication",
+            )
 
         # -- Boot 3: the listing and the gate agree on absence.
         with Boot(transcript) as boot:
@@ -339,6 +499,10 @@ def main():
         # whose console output says why.
         with open(LOG, "w", encoding="utf-8") as handle:
             handle.write("\n\n".join(transcript))
+        # WHY the disk is stated after the run too: the guest writes its own
+        # state to this disk while it runs, so the post-run dump is what the
+        # guest left behind -- the other half of the before/after pair.
+        dump_interfs_state("after-run")
     log("model trust reboot persistence: PASS")
     return 0
 
