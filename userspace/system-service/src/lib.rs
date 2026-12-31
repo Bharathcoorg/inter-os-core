@@ -697,6 +697,13 @@ pub fn remove_local_model() -> bool {
     match artifact_lifecycle::remove_target(gguf::PATH_LOCAL_MODEL_DATA) {
         Ok(()) => {
             let _ = std::log("[storaged] revoked the local model slot's publication.");
+            // WHY the durable trust record goes with the publication: the
+            // decision named a publication the kernel has just revoked, so a
+            // record that survived the revocation would state a decision about
+            // bytes the device no longer holds. The next boot re-validates
+            // every record; withdrawing it here is what keeps the ledger from
+            // carrying a line the restore path could only refuse.
+            forget_model_trust_record(gguf::PATH_LOCAL_MODEL_DATA);
             true
         }
         Err(artifact_lifecycle::ArtifactError::NotPublished) => {
@@ -742,6 +749,10 @@ pub fn remove_catalogue_model(model_id: &[u8]) -> bool {
     match artifact_lifecycle::remove_target(path) {
         Ok(()) => {
             let _ = std::log("[storaged] revoked the model publication the catalogue named.");
+            // WHY the durable trust record goes with the publication: see
+            // `remove_local_model`. The decision named a generation the kernel
+            // has just revoked, and the ledger must not outlive it.
+            forget_model_trust_record(path);
             true
         }
         Err(artifact_lifecycle::ArtifactError::NotPublished) => true,
@@ -1099,6 +1110,19 @@ pub fn run_storage() -> ! {
                         // that no longer exists.
                         publish_model_registry();
                     }
+                }
+                if msg_type == MSG_TYPE_MODEL_TRUST_RECORD
+                    && std::service_peer_matches(std::ai::SERVICE_INFERENCE, sender)
+                {
+                    // WHY this service records the decision and not the one
+                    // that made it: the inference service holds no filesystem
+                    // write, and the ledger is written against the kernel's own
+                    // measured identity for the generation the decision named.
+                    // The sender is authenticated like every sibling arm: only
+                    // the inference service may ask for a decision to be
+                    // recorded, and a request that cannot be read states no
+                    // decision.
+                    record_model_trust_request(&request[..len]);
                 }
             }
         }
@@ -3865,6 +3889,45 @@ fn verified_open_model(path: &str, fd: u32) -> Option<(u64, [u8; 32], u64)> {
         }
         registry.expected_identity_for(path)?
     };
+    let observed = open_descriptor_matches_expected(path, fd, expected)?;
+    // WHY the registry is consulted again after the device check: the check
+    // reads the device, and a revocation landing between the lookup above and
+    // the end of the check must not leave the run admitted on a decision that
+    // was withdrawn mid-check.
+    let registry = PROVISIONED_MODELS.lock();
+    if !registry.is_trusted(path) || registry.expected_identity_for(path) != Some(expected) {
+        return None;
+    }
+    drop(registry);
+    Some(observed)
+}
+
+/// Checks that the opened descriptor names exactly `expected`, with no
+/// reference to the trust registry.
+///
+/// WHY this is separate from [`verified_open_model`]: the run gate and the
+/// restart-restore path verify against the same device facts -- generation
+/// binding, digest and size re-measure, and the write-bit refusal -- but they
+/// hold their expected identity in different places (the registry for a fresh
+/// decision, the durable ledger's record for a restored one). Splitting the
+/// device check from the registry lookup is what lets a restored record pass
+/// the *same* verification a fresh one does, instead of a weaker copy of it.
+///
+/// WHY the kernel identity is checked first: a published generation is
+/// immutable and the kernel measured its digest in the same durable commit
+/// that published it. The expected identity names that exact generation, so a
+/// later publication cannot inherit the earlier decision merely because its
+/// bytes happen to match.
+///
+/// WHY the legacy hash path remains: a record may name generation zero (a
+/// signed manifest provisioning a model outside the lifecycle namespaces).
+/// Such a record is still checked against the bytes read through this
+/// descriptor.
+fn open_descriptor_matches_expected(
+    path: &str,
+    fd: u32,
+    expected: ([u8; 32], u64, u64),
+) -> Option<(u64, [u8; 32], u64)> {
     let (expected_digest, expected_size, expected_generation) = expected;
 
     match std::fs_artifact_identity(fd) {
@@ -3888,25 +3951,13 @@ fn verified_open_model(path: &str, fd: u32) -> Option<(u64, [u8; 32], u64)> {
             } else {
                 return None;
             }
-            let registry = PROVISIONED_MODELS.lock();
-            if !registry.is_trusted(path)
-                || registry.expected_identity_for(path) != Some(expected)
-            {
-                return None;
-            }
-            drop(registry);
             Some((identity.size, identity.payload_id, identity.generation))
         }
         Err(_) if expected_generation == 0 => {
             let observed = measure_open_model_file(path, fd)?;
-            let registry = PROVISIONED_MODELS.lock();
-            if !registry.is_trusted(path)
-                || registry.expected_identity_for(path) != Some(expected)
-                || observed != (expected_size, expected_digest)
-            {
+            if observed != (expected_size, expected_digest) {
                 return None;
             }
-            drop(registry);
             Some((observed.0, observed.1, 0))
         }
         Err(_) => None,
@@ -6703,6 +6754,17 @@ pub fn run_ai() -> ! {
         let _ = std::log("[aid] authoritative BrokerLedger initialized from system memory telemetry.");
     }
 
+    // WHY the trust registry is restored here and not on the first request:
+    // the first answer must already agree with the device's durable records.
+    // A listing taken before a restore reports a model installed -- which the
+    // kernel's durable publications say -- while the run gate would still
+    // refuse it, and the surface would contradict the gate in every boot until
+    // the person re-made the decision. Every restored decision is re-validated
+    // against the device before it is admitted (see `restore_model_trust`), so
+    // a model whose bytes changed or went missing refuses exactly as an
+    // untrusted model does.
+    restore_model_trust();
+
     // Probe storage for real physical GGUF model weights on startup.
     //
     // WHY only the header probe runs here: a probe reads the file's first
@@ -8179,6 +8241,13 @@ pub(crate) fn trust_current_published_artifact(
         return None;
     }
     drop(registry);
+    // WHY the decision is handed to the storage service here and not at each
+    // install site: this function is the one place every production trust
+    // decision passes through, so recording it here is what makes the record
+    // complete. The decision is already made and granted in this boot; the
+    // hand-off is what lets the *next* boot restore it (see
+    // `request_durable_trust_record`).
+    request_durable_trust_record(path, identity.generation);
     Some(published)
 }
 
@@ -8209,6 +8278,655 @@ pub fn revoke_model_trust(source: &str) -> bool {
 /// Whether a model source is currently cryptographically trusted.
 pub fn is_model_trusted(source: &str) -> bool {
     PROVISIONED_MODELS.lock().is_trusted(source)
+}
+
+// ---------------------------------------------------------------------------
+// The durable trust ledger: trust decisions that survive a restart.
+//
+// WHY this section exists: the trust registry above is a record of this
+// process, and the process does not outlive a restart. The kernel
+// publications, the catalogue and the registry state do outlive one, so a
+// device that kept trust only in memory answered "installed" from its durable
+// records and "not installed" from its run gate in the same breath after
+// every restart -- the listing and the gate contradicting each other until
+// the person re-made the decision by hand.
+//
+// WHY the ledger is written by the storage service and read by this one: the
+// ledger sits in the model namespace, and the platform grants filesystem write
+// over that namespace to the storage service alone. This service holds
+// `FileSystemRead`, so it reads the ledger at startup; a decision is handed to
+// the storage service to be recorded against the kernel's own measured
+// identity for the generation the decision named. Neither service can grant
+// trust to bytes the other did not verify: the writer records only what the
+// kernel publishes, and the reader admits only what re-validates.
+//
+// WHY a restored decision is never trusted on its own: restore re-validates
+// every record through the same verification a fresh decision passes (see
+// [`open_descriptor_matches_expected`]). A record whose model changed -- a
+// different digest, a different generation, a write bit -- or whose model is
+// missing fails that check and refuses exactly as an untrusted model does.
+// ---------------------------------------------------------------------------
+
+/// The device's durable trust ledger: the trust decisions recorded across
+/// restarts, in the form this service restores at startup.
+///
+/// WHY this path: it sits beside the model registry state the storage service
+/// already writes in the same namespace, and it is not a model-artifact
+/// target (the name carries no model extension), so the publication lifecycle
+/// never touches it and ordinary filesystem write authority governs it -- the
+/// same authority that writes the registry state beside it.
+pub const PATH_MODEL_TRUST_LEDGER: &str = "/data/models/trust.state";
+
+/// The IPC verb asking the storage service to record a trust decision in the
+/// durable ledger: `0x5452_5354` (ASCII `b"TRST"`).
+///
+/// WHY a local constant and not an SDK one: the SDK's message table is the
+/// platform's published ABI for callers outside the kernel image, and this
+/// verb is spoken only between the two daemons of this crate -- the inference
+/// service asks, the storage service records. It follows the table's own
+/// four-ASCII-letter shape, and no other message in the tree carries it.
+pub(crate) const MSG_TYPE_MODEL_TRUST_RECORD: u32 = 0x5452_5354;
+
+/// The two kinds of name a trust-record request may carry.
+///
+/// WHY a catalogue identifier is one kind: the identifier is bounded by the
+/// catalogue's own field width and resolves to the path the platform acts on,
+/// so a request naming a model travels as the model's name and not as a path
+/// -- the same rule the install and removal verbs follow. The raw-path kind
+/// exists for the models the catalogue does not name (the platform's local
+/// slot, the generative slot the probe found), whose paths the platform's own
+/// constants bound.
+pub(crate) const TRUST_REQUEST_KIND_CATALOGUE: u8 = 0;
+pub(crate) const TRUST_REQUEST_KIND_PATH: u8 = 1;
+
+/// The largest name (catalogue identifier or path) a trust-record request
+/// carries: the kernel's 64-byte IPC payload less one kind byte and the
+/// eight-byte generation.
+const TRUST_REQUEST_MAX_NAME_BYTES: usize = 64 - 1 - 8;
+
+/// Builds the payload asking the storage service to record one trust decision.
+///
+/// The shape is `[kind(1)][name bytes][generation(8, little endian)]`. WHY the
+/// generation travels in the request: the decision names one immutable
+/// publication, and the writer must record that generation and no other -- a
+/// decision whose generation the device no longer holds is refused, not
+/// re-bound to whatever now sits at the path.
+pub(crate) fn build_trust_record_request(
+    kind: u8,
+    name: &str,
+    generation: u64,
+    out: &mut [u8; 64],
+) -> Option<usize> {
+    if kind != TRUST_REQUEST_KIND_CATALOGUE && kind != TRUST_REQUEST_KIND_PATH {
+        return None;
+    }
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > TRUST_REQUEST_MAX_NAME_BYTES
+        || bytes.contains(&0)
+        || bytes.contains(&b'\n')
+        || bytes.contains(&b'\t')
+    {
+        return None;
+    }
+    if out.len() < 1 + bytes.len() + 8 {
+        return None;
+    }
+    out[0] = kind;
+    out[1..1 + bytes.len()].copy_from_slice(bytes);
+    out[1 + bytes.len()..1 + bytes.len() + 8].copy_from_slice(&generation.to_le_bytes());
+    Some(1 + bytes.len() + 8)
+}
+
+/// Parses a trust-record request, or `None` when the payload is not one.
+///
+/// WHY the receiver re-checks every bound: the payload arrives from another
+/// task's message, and a message is checked, not trusted -- a name wider than
+/// the request format, an unknown kind, a non-text name or a missing
+/// generation states no decision this service could record honestly.
+pub(crate) fn parse_trust_record_request(payload: &[u8]) -> Option<(u8, &str, u64)> {
+    if payload.len() < 9 {
+        return None;
+    }
+    let kind = payload[0];
+    if kind != TRUST_REQUEST_KIND_CATALOGUE && kind != TRUST_REQUEST_KIND_PATH {
+        return None;
+    }
+    let name = &payload[1..payload.len() - 8];
+    if name.is_empty() || name.len() > TRUST_REQUEST_MAX_NAME_BYTES {
+        return None;
+    }
+    let name = core::str::from_utf8(name).ok()?;
+    let mut generation = [0u8; 8];
+    generation.copy_from_slice(&payload[payload.len() - 8..]);
+    Some((kind, name, u64::from_le_bytes(generation)))
+}
+
+/// Hands one trust decision to the storage service to be recorded durably.
+///
+/// WHY the decision travels as a request and not as a write: this service
+/// holds no filesystem write, and the ledger is the storage service's to
+/// write. The request names the model and the generation the decision was
+/// made about; the storage service records the kernel's own measured identity
+/// for that generation, refusing a decision whose generation the device no
+/// longer publishes.
+///
+/// WHY the hand-off is best-effort: the trust decision itself has already been
+/// made and granted in this boot, and the install's answer reports that fact.
+/// A decision that could not be handed over is logged as what it is -- one
+/// that will not survive a restart -- and the device's next install of the
+/// model makes the decision again. Failing the whole install for the ledger
+/// would report a failed install for bytes the kernel already published.
+fn request_durable_trust_record(path: &str, generation: u64) {
+    let mut payload = [0u8; 64];
+    let Some(len) = durable_trust_request_for(path, generation, &mut payload) else {
+        let _ = std::log(&alloc::format!(
+            "[aid] the trust decision for {} could not be framed for the durable trust ledger; it will not survive a restart.",
+            path
+        ));
+        return;
+    };
+    if std::ipc_send(
+        std::ai::SERVICE_STORAGE_TASK_ID,
+        MSG_TYPE_MODEL_TRUST_RECORD,
+        &payload[..len],
+    )
+    .is_err()
+    {
+        let _ = std::log(&alloc::format!(
+            "[aid] the trust decision for {} could not be handed to the storage service; it will not survive a restart.",
+            path
+        ));
+    }
+}
+
+/// Frames the request for one path: the catalogue's identifier when the
+/// catalogue names this path, the raw path otherwise.
+fn durable_trust_request_for(path: &str, generation: u64, out: &mut [u8; 64]) -> Option<usize> {
+    let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
+    let count = catalogue::load(&mut entries);
+    if let Some(entry) = entries[..count]
+        .iter()
+        .find(|entry| entry.device_path_str() == path)
+    {
+        if let Some(len) =
+            build_trust_record_request(TRUST_REQUEST_KIND_CATALOGUE, entry.id_str(), generation, out)
+        {
+            return Some(len);
+        }
+    }
+    build_trust_record_request(TRUST_REQUEST_KIND_PATH, path, generation, out)
+}
+
+/// What reading the durable trust ledger found.
+pub(crate) enum TrustLedgerRead {
+    /// The ledger file does not exist: the device has never recorded a
+    /// decision. This is not an error -- a device that has trusted nothing
+    /// holds nothing to restore.
+    Absent,
+    /// The ledger exists but could not be read as a whole: a short read, a
+    /// size wider than the window, or a read the device refused. A partial
+    /// read is refused because the tail of a truncated ledger is a decision
+    /// nobody can vouch for.
+    Unreadable,
+    /// The ledger's bytes, `usize` of them.
+    Read(usize),
+}
+
+/// Whether a filesystem error means the named path does not exist.
+///
+/// WHY this is restated here: the check is architecture-conditional (the
+/// sovereign syscall vocabulary on x86, errno elsewhere), and the ledger is
+/// read by one service and written by another, each stating its own findings.
+fn ledger_file_absent(error: i64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        error == -8
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        error == -2
+    }
+}
+
+/// Reads the durable trust ledger whole, or says why it could not be.
+fn read_trust_ledger_bytes(out: &mut [u8]) -> TrustLedgerRead {
+    let mut stat_buf = [0u8; std::FILE_STAT_BYTES];
+    let size = match std::fs_stat(PATH_MODEL_TRUST_LEDGER, &mut stat_buf) {
+        Ok(_) => match std::FileStatRecord::parse(&stat_buf) {
+            Some(record) => record.size,
+            None => return TrustLedgerRead::Unreadable,
+        },
+        Err(error) if ledger_file_absent(error) => return TrustLedgerRead::Absent,
+        Err(_) => return TrustLedgerRead::Unreadable,
+    };
+    if size == 0 {
+        return TrustLedgerRead::Absent;
+    }
+    if size > out.len() as u64 {
+        return TrustLedgerRead::Unreadable;
+    }
+    let fd = match std::fs_open(PATH_MODEL_TRUST_LEDGER, std::FS_READ) {
+        Ok(fd) => fd,
+        Err(_) => return TrustLedgerRead::Unreadable,
+    };
+    let read = std::fs_read(fd, out).unwrap_or(0);
+    let _ = std::fs_close(fd);
+    if read == 0 || read as u64 != size {
+        return TrustLedgerRead::Unreadable;
+    }
+    TrustLedgerRead::Read(read)
+}
+
+/// Extends a rendered ledger with newlines up to the length of the file it
+/// replaces, and returns the length to write.
+///
+/// WHY padding exists: the platform's filesystem has no truncate on write
+/// open -- a write overwrites at the cursor and grows the file, never shrinks
+/// it. A ledger rewritten shorter than its former self would therefore keep
+/// the old tail at the end, and an old tail line for a removed decision would
+/// parse as a decision that was never withdrawn. Padding the tail with
+/// newlines overwrites the old bytes with empty lines, which the parser skips
+/// and which state no decision.
+///
+/// WHY this is crate-visible: the padding is the one step of the ledger
+/// rewrite the host suite can drive without a device -- the parser's half of
+/// the guarantee (a padded tail states no decision) is pinned in the tests.
+pub(crate) fn pad_trust_ledger_write(rendered: &mut [u8], len: usize, old_len: usize) -> usize {
+    let total = len.max(old_len).min(rendered.len());
+    for slot in rendered[len..total].iter_mut() {
+        *slot = b'\n';
+    }
+    total
+}
+
+/// Writes the ledger file whole, reporting whether every byte landed.
+fn write_trust_ledger_file(bytes: &[u8]) -> bool {
+    let fd = match std::fs_open(PATH_MODEL_TRUST_LEDGER, std::FS_WRITE) {
+        Ok(fd) => fd,
+        Err(_) => return false,
+    };
+    let written = std::fs_write(fd, bytes).unwrap_or(0);
+    let _ = std::fs_fsync(fd);
+    let _ = std::fs_close(fd);
+    written == bytes.len()
+}
+
+/// The ledger bytes after recording one decision into `existing`.
+///
+/// WHY a malformed existing ledger is healed rather than refused: a line this
+/// reader cannot parse states no decision anyone made, and refusing every
+/// later recording because of one corrupt line would mean trust stops
+/// surviving restarts for good. The valid decisions are kept, the unreadable
+/// line is dropped, and the next rewrite states only what can be honoured.
+/// A file that is not this ledger at all (no readable header) is likewise
+/// replaced: it states nothing this service could restore.
+///
+/// Returns the new length, or `None` when the decision cannot be recorded:
+/// the ledger already holds as many decisions as the registry can admit, or
+/// the window cannot hold the result.
+pub(crate) fn ledger_after_trust_record(
+    existing: &[u8],
+    record: backend::TrustLedgerRecord,
+    buf: &mut [u8],
+) -> Option<usize> {
+    let mut records = [backend::TrustLedgerRecord::empty(); backend::TRUST_LEDGER_MAX_RECORDS];
+    let mut count = match backend::parse_trust_ledger(existing, &mut records) {
+        Some((count, _refused)) => count,
+        None => 0,
+    };
+    // WHY keyed by path: one model holds one decision. A later decision for
+    // the same path replaces the earlier line -- the earlier decision named a
+    // publication the device no longer holds, and a ledger that kept both
+    // would state a decision the run gate would refuse anyway.
+    match records[..count]
+        .iter()
+        .position(|entry| entry.source_str() == record.source_str())
+    {
+        Some(at) => records[at] = record,
+        None => {
+            if count == backend::TRUST_LEDGER_MAX_RECORDS {
+                return None;
+            }
+            records[count] = record;
+            count += 1;
+        }
+    }
+    backend::render_trust_ledger(&records, count, buf)
+}
+
+/// The ledger bytes after removing one path's decision.
+///
+/// Returns `None` when the ledger holds no line for the path (nothing to
+/// rewrite) or when the rewrite does not fit. WHY the removal happens at all:
+/// a revoked publication's decision must not wait for a re-validation refusal
+/// to stop being restorable -- uninstall withdraws the decision and the record
+/// of it together, so the next boot restores nothing for a model the device
+/// no longer holds.
+pub(crate) fn ledger_after_trust_removal(
+    existing: &[u8],
+    path: &str,
+    buf: &mut [u8],
+) -> Option<usize> {
+    let mut records = [backend::TrustLedgerRecord::empty(); backend::TRUST_LEDGER_MAX_RECORDS];
+    let (count, _) = backend::parse_trust_ledger(existing, &mut records)?;
+    // WHY index-based compaction: the records are `Copy`, so each is read out
+    // before its slot is written, and no borrow outlives the assignment.
+    let mut kept = 0usize;
+    let mut removed = false;
+    for index in 0..count {
+        let record = records[index];
+        if record.source_str() == path {
+            removed = true;
+            continue;
+        }
+        records[kept] = record;
+        kept += 1;
+    }
+    if !removed {
+        return None;
+    }
+    backend::render_trust_ledger(&records, kept, buf)
+}
+
+/// Records one trust decision the inference service handed over.
+///
+/// WHY the writer observes the publication before recording: the decision the
+/// requester made named one generation, and the ledger must state the identity
+/// the kernel measured for that generation -- not a digest carried in the
+/// message, and not whatever happens to sit at the path now. A request whose
+/// generation the device no longer publishes is refused: the decision it
+/// names is a decision about bytes this device does not hold.
+fn record_model_trust_request(payload: &[u8]) {
+    let Some((kind, name, generation)) = parse_trust_record_request(payload) else {
+        let _ = std::log(
+            "[storaged] a trust-record request could not be read; nothing was recorded in the durable trust ledger.",
+        );
+        return;
+    };
+    // Resolve the name to the model path the platform acts on. WHY the
+    // resolved path is copied into a fixed window: a catalogue entry's path
+    // borrows the catalogue this call loaded, and the loaded catalogue must
+    // not outlive the decision it resolved -- the window is the record's own
+    // path width, which every platform path fits.
+    let mut path_window = [0u8; 128];
+    let path: &str = if kind == TRUST_REQUEST_KIND_CATALOGUE {
+        let mut entries = [catalogue::ModelEntry::EMPTY; catalogue::MAX_MODELS];
+        let count = catalogue::load(&mut entries);
+        let resolved = entries[..count]
+            .iter()
+            .find(|entry| entry.id_str() == name)
+            .map(|entry| entry.device_path_str());
+        match resolved {
+            Some(resolved) => {
+                let bytes = resolved.as_bytes();
+                if bytes.len() > path_window.len() {
+                    let _ = std::log(&alloc::format!(
+                        "[storaged] the catalogue's path for {} is wider than the ledger's record; nothing was recorded.",
+                        name
+                    ));
+                    return;
+                }
+                path_window[..bytes.len()].copy_from_slice(bytes);
+                match core::str::from_utf8(&path_window[..bytes.len()]) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        let _ = std::log(&alloc::format!(
+                            "[storaged] the catalogue's path for {} is not text; nothing was recorded.",
+                            name
+                        ));
+                        return;
+                    }
+                }
+            }
+            None => {
+                let _ = std::log(&alloc::format!(
+                    "[storaged] a trust-record request named a model the catalogue does not hold; nothing was recorded."
+                ));
+                return;
+            }
+        }
+    } else {
+        // WHY the name is used as it arrived: the request's own parser has
+        // already bounded it to the request format's width and checked it is
+        // text, and a path is the payload's own content -- there is no
+        // catalogue to resolve it against.
+        name
+    };
+    if !artifact_lifecycle::is_model_artifact_target(path) {
+        let _ = std::log(&alloc::format!(
+            "[storaged] a trust-record request named a path outside the model trees; nothing was recorded."
+        ));
+        return;
+    }
+    let Some(observed) = artifact_lifecycle::observe_published(path) else {
+        let _ = std::log(&alloc::format!(
+            "[storaged] the trust decision for {} named generation {}, but the device publishes nothing at that path; nothing was recorded.",
+            path, generation
+        ));
+        return;
+    };
+    if observed.generation != generation {
+        let _ = std::log(&alloc::format!(
+            "[storaged] the trust decision for {} named generation {}, but the device publishes generation {} there; nothing was recorded.",
+            path, generation, observed.generation
+        ));
+        return;
+    }
+    // WHY the record quotes the observed identity: for one immutable
+    // generation the kernel's record is the identity every descriptor-bound
+    // check compares against, so the ledger states exactly what the requester
+    // verified -- no digest travels in the message to be trusted on arrival.
+    let Some(record) = backend::TrustLedgerRecord::new(
+        path,
+        observed.payload_id,
+        observed.size,
+        observed.generation,
+    ) else {
+        let _ = std::log(&alloc::format!(
+            "[storaged] the trust decision for {} could not be stated as a ledger record; nothing was recorded.",
+            path
+        ));
+        return;
+    };
+    let mut existing = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+    let old_len = match read_trust_ledger_bytes(&mut existing) {
+        TrustLedgerRead::Absent => 0,
+        TrustLedgerRead::Unreadable => {
+            let _ = std::log(
+                "[storaged] the durable trust ledger could not be read; it was not rewritten, because a rewrite would state a ledger this service cannot vouch for.",
+            );
+            return;
+        }
+        TrustLedgerRead::Read(len) => len,
+    };
+    let mut buf = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+    let Some(len) = ledger_after_trust_record(&existing[..old_len], record, &mut buf) else {
+        let _ = std::log(&alloc::format!(
+            "[storaged] the trust decision for {} could not be recorded: the durable trust ledger is full or the record does not fit; nothing was recorded.",
+            path
+        ));
+        return;
+    };
+    let total = pad_trust_ledger_write(&mut buf, len, old_len);
+    if write_trust_ledger_file(&buf[..total]) {
+        let _ = std::log(&alloc::format!(
+            "[storaged] recorded the trust decision for {} in the durable trust ledger.",
+            path
+        ));
+    } else {
+        let _ = std::log(&alloc::format!(
+            "[storaged] the durable trust ledger could not be written for {}; the decision will not survive a restart.",
+            path
+        ));
+    }
+}
+
+/// Removes one model's line from the durable trust ledger after its
+/// publication was revoked.
+fn forget_model_trust_record(path: &str) {
+    let mut existing = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+    let old_len = match read_trust_ledger_bytes(&mut existing) {
+        // A device that never recorded this model holds no line to forget.
+        TrustLedgerRead::Absent => return,
+        TrustLedgerRead::Unreadable => {
+            let _ = std::log(
+                "[storaged] the durable trust ledger could not be read; no trust record was removed from it.",
+            );
+            return;
+        }
+        TrustLedgerRead::Read(len) => len,
+    };
+    let mut buf = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+    // `None` is the normal answer for a model whose decision was never
+    // recorded, so it is silent; a removal that happened is stated.
+    let Some(len) = ledger_after_trust_removal(&existing[..old_len], path, &mut buf) else {
+        return;
+    };
+    let total = pad_trust_ledger_write(&mut buf, len, old_len);
+    if write_trust_ledger_file(&buf[..total]) {
+        let _ = std::log(&alloc::format!(
+            "[storaged] removed the durable trust record for {} from the durable trust ledger.",
+            path
+        ));
+    } else {
+        let _ = std::log(&alloc::format!(
+            "[storaged] the durable trust record for {} could not be removed; the next boot will re-validate it against a device that no longer holds the model.",
+            path
+        ));
+    }
+}
+
+/// Re-validates one persisted decision against the device.
+///
+/// WHY this is the same verification a fresh decision passes: the record's
+/// identity is checked through an opened descriptor exactly as
+/// [`verified_open_model`] checks a registry entry -- generation binding,
+/// digest and size, the stat comparison and the write-bit refusal -- through
+/// [`open_descriptor_matches_expected`]. A record whose model changed (a
+/// different digest or generation) or is missing fails here, and its model
+/// refuses exactly as an untrusted model does.
+fn revalidate_trust_record(record: &backend::TrustLedgerRecord) -> bool {
+    let path = record.source_str();
+    let fd = match std::fs_open(path, std::FS_READ) {
+        Ok(fd) => fd,
+        Err(_) => return false,
+    };
+    let verified = open_descriptor_matches_expected(path, fd, record.expected_identity()).is_some();
+    let _ = std::fs_close(fd);
+    verified
+}
+
+/// Admits persisted decisions into the registry after re-validation.
+///
+/// WHY validation runs before the registry is locked: the validator opens and
+/// reads model files, and holding the registry's lock across a file read would
+/// spin every other requester of the trust registry for as long as the read
+/// takes.
+///
+/// WHY a record whose path is outside the model namespaces is refused without
+/// consulting the validator: the ledger only ever holds decisions about model
+/// publications, and a line naming another path states no decision the run
+/// gate would honour. The refusal is the defense in depth for a ledger this
+/// service did not write.
+///
+/// Returns `(admitted, refused)`. The summary is the caller's to log: this
+/// function is the restore path boot uses and the host suite's seam into the
+/// same logic with a simulated device.
+pub(crate) fn restore_model_trust_records<F>(
+    records: &[backend::TrustLedgerRecord],
+    mut validate: F,
+) -> (usize, usize)
+where
+    F: FnMut(&backend::TrustLedgerRecord) -> bool,
+{
+    let mut admitted = 0usize;
+    let mut refused = 0usize;
+    for record in records {
+        let path = record.source_str();
+        if path.is_empty() || !artifact_lifecycle::is_model_artifact_target(path) {
+            refused += 1;
+            let _ = std::log(&alloc::format!(
+                "[aid] a persisted trust decision for {} was not admitted after restart: its path names no model artifact.",
+                path
+            ));
+            continue;
+        }
+        if !validate(record) {
+            refused += 1;
+            let _ = std::log(&alloc::format!(
+                "[aid] a persisted trust decision for {} was not admitted after restart: the model did not pass re-validation.",
+                path
+            ));
+            continue;
+        }
+        let mut registry = PROVISIONED_MODELS.lock();
+        if registry.provision_artifact(path, record.sha256, record.artifact_bytes, record.generation)
+            && registry.mark_trusted(path)
+        {
+            admitted += 1;
+        } else {
+            refused += 1;
+        }
+    }
+    (admitted, refused)
+}
+
+/// Restores trust decisions from the durable ledger at service start.
+///
+/// WHY this runs at startup and not on the first request: the first answer
+/// must already agree with the device's durable records. A listing taken
+/// before a restore would report a model installed -- which the kernel's
+/// durable publications say -- while the run gate would still refuse it, and
+/// the surface would contradict the gate in every boot until the person
+/// re-made the decision.
+///
+/// WHY every restored decision is re-validated: a restored record is a claim
+/// about bytes, and bytes change. Restore admits a record only when the
+/// device still holds exactly the publication the decision named
+/// ([`revalidate_trust_record`]); a changed or missing model refuses exactly
+/// as an untrusted one does, and never inherits trust.
+fn restore_model_trust() {
+    let mut bytes = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+    match read_trust_ledger_bytes(&mut bytes) {
+        // A device that never recorded a decision holds nothing to restore,
+        // and silence is the honest report of that.
+        TrustLedgerRead::Absent => return,
+        TrustLedgerRead::Unreadable => {
+            let _ = std::log(
+                "[aid] the durable trust ledger could not be read; no trust decision was restored.",
+            );
+            return;
+        }
+        TrustLedgerRead::Read(len) => {
+            let mut records =
+                [backend::TrustLedgerRecord::empty(); backend::TRUST_LEDGER_MAX_RECORDS];
+            match backend::parse_trust_ledger(&bytes[..len], &mut records) {
+                Some((0, 0)) => return,
+                Some((count, refused_lines)) => {
+                    if refused_lines > 0 {
+                        let _ = std::log(&alloc::format!(
+                            "[aid] the durable trust ledger held {} line(s) this reader refused; they state no decision and were not restored.",
+                            refused_lines
+                        ));
+                    }
+                    let (admitted, refused) =
+                        restore_model_trust_records(&records[..count], revalidate_trust_record);
+                    if admitted + refused > 0 {
+                        let _ = std::log(&alloc::format!(
+                            "[aid] restored {} trust decision(s) from the durable trust ledger; {} record(s) failed re-validation and were not admitted.",
+                            admitted, refused
+                        ));
+                    }
+                }
+                None => {
+                    let _ = std::log(
+                        "[aid] the durable trust ledger is not a trust ledger this service reads; no trust decision was restored.",
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Reclaims a loaded model's resource reservations from the broker ledger: its
@@ -17274,6 +17992,429 @@ mod tests {
         // The trust this test granted is this test's own: it does not stand for
         // the tests that run after it.
         reset_provisioned_models();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The durable trust ledger's host cases.
+//
+// WHY these run on the host: the ledger's format, its rewrite rules and the
+// restore path's admission logic are pure decisions over bytes, and the host
+// suite can drive all three without a device. The one leg the host cannot
+// drive is the real re-validation (it opens model files and asks the kernel
+// which generation a descriptor names), so the cases below inject the device
+// answer as a closure -- the same seam the platform's own admission
+// reconciler uses. The real device leg is the QEMU reboot journey
+// (`tests/qemu/test_model_trust_reboot.py`).
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod trust_persistence_tests {
+    extern crate std as rust_std;
+
+    use super::*;
+    use crate::backend::TrustLedgerRecord;
+
+    /// Serializes every case that touches the process-wide trust registry, so
+    /// one case's decision never stands for another's.
+    fn registry_lock() -> rust_std::sync::MutexGuard<'static, ()> {
+        crate::tests::TEST_CANCEL_LOCK.lock().unwrap()
+    }
+
+    fn record(path: &str, digest: u8, size: u64, generation: u64) -> TrustLedgerRecord {
+        TrustLedgerRecord::new(path, [digest; 32], size, generation).expect("the record fits")
+    }
+
+    /// The journey F-2 is about: a trust decision made in one boot, the
+    /// service restarted, and the run gate -- not only the listing -- now
+    /// admits the model, because the decision was restored and re-validated.
+    #[test]
+    fn a_restart_restores_the_trust_decision_and_the_run_gate_admits() {
+        let _lock = registry_lock();
+        reset_provisioned_models();
+        let path = "/storage/models/kokoro-82m.gguf";
+        let (digest, size, generation) = ([7u8; 32], 433_590_944u64, 3u64);
+
+        // The install decision exactly as the production flow makes it: the
+        // registry holds the identity (what `trust_current_published_artifact`
+        // grants), and the storage service holds the same decision in its
+        // durable form (what `ledger_after_trust_record` writes).
+        {
+            let mut registry = PROVISIONED_MODELS.lock();
+            assert!(registry.provision_artifact(path, digest, size, generation));
+            assert!(registry.mark_trusted(path));
+        }
+        let mut ledger = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        let ledger_len =
+            ledger_after_trust_record(&[], record(path, 7, size, generation), &mut ledger)
+                .expect("the decision is recorded");
+
+        // The restart: the process's registry is gone -- a fresh boot holds an
+        // empty one -- and the restore path boot uses runs against the durable
+        // ledger. The simulated device still holds exactly the publication the
+        // decision named.
+        reset_provisioned_models();
+        assert!(
+            !crate::is_model_trusted(path),
+            "a fresh boot holds no trust decision of its own"
+        );
+        assert_eq!(
+            model_trust_refusal(path),
+            Some(backend::TrustRefusal::NotProvisioned),
+            "before the restore the run gate refuses, which is the contradiction F-2 reports"
+        );
+        let mut parsed = [TrustLedgerRecord::empty(); backend::TRUST_LEDGER_MAX_RECORDS];
+        let (count, refused) =
+            backend::parse_trust_ledger(&ledger[..ledger_len], &mut parsed)
+                .expect("the ledger is this service's own");
+        assert_eq!((count, refused), (1, 0));
+        let device_still_holds = |entry: &TrustLedgerRecord| {
+            entry.source_str() == path && entry.expected_identity() == (digest, size, generation)
+        };
+        let (admitted, refused_records) =
+            restore_model_trust_records(&parsed[..count], device_still_holds);
+        assert_eq!((admitted, refused_records), (1, 0));
+
+        // The run gate and the MODEL LOAD gate now agree with the device's
+        // durable state: both admit the model, on the re-validated decision.
+        // (The listing's "installed" state is the kernel publication's own
+        // durable fact -- `tests/qemu/test_model_publication_reboot.py` proves
+        // it survives a reboot -- so gate and listing no longer contradict.)
+        assert!(crate::is_model_trusted(path));
+        assert_eq!(model_trust_refusal(path), None);
+        {
+            let registry = PROVISIONED_MODELS.lock();
+            assert_eq!(
+                registry.expected_identity_for(path),
+                Some((digest, size, generation)),
+                "the restored decision does not name the identity that was made"
+            );
+            assert_eq!(
+                registry.trust_state(path),
+                Some(backend::TrustState::Trusted)
+            );
+        }
+        // The trust this case made is this case's own.
+        reset_provisioned_models();
+    }
+
+    /// A restored decision admits exactly the trust a fresh grant would: the
+    /// registry state after a restore is the registry state after the install
+    /// flow, field for field. WHY this matters: a restore that admitted a
+    /// weaker record -- a record the run gate would later refuse, or one that
+    /// skipped the registry's own binding -- would reintroduce the contradiction
+    /// through the back door.
+    #[test]
+    fn a_restored_decision_admits_exactly_what_a_fresh_grant_admits() {
+        let _lock = registry_lock();
+        let path = "/data/models/gemma4-2b.gguf";
+        let (digest, size, generation) = ([2u8; 32], 1024u64, 9u64);
+
+        // The fresh grant, read as the registry states it.
+        reset_provisioned_models();
+        {
+            let mut registry = PROVISIONED_MODELS.lock();
+            assert!(registry.provision_artifact(path, digest, size, generation));
+            assert!(registry.mark_trusted(path));
+        }
+        let fresh = {
+            let registry = PROVISIONED_MODELS.lock();
+            (
+                registry.is_trusted(path),
+                registry.expected_identity_for(path),
+                registry.trust_state(path),
+            )
+        };
+
+        // The same decision, restored from the ledger with a device that still
+        // holds the publication.
+        reset_provisioned_models();
+        let mut ledger = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        let ledger_len =
+            ledger_after_trust_record(&[], record(path, 2, size, generation), &mut ledger)
+                .expect("recorded");
+        let mut parsed = [TrustLedgerRecord::empty(); backend::TRUST_LEDGER_MAX_RECORDS];
+        let (count, _) = backend::parse_trust_ledger(&ledger[..ledger_len], &mut parsed).expect("ledger");
+        let (admitted, refused) = restore_model_trust_records(&parsed[..count], |_| true);
+        assert_eq!((admitted, refused), (1, 0));
+        let restored = {
+            let registry = PROVISIONED_MODELS.lock();
+            (
+                registry.is_trusted(path),
+                registry.expected_identity_for(path),
+                registry.trust_state(path),
+            )
+        };
+        assert_eq!(
+            fresh, restored,
+            "a restored decision is not the decision that was made"
+        );
+        reset_provisioned_models();
+    }
+
+    /// A model whose bytes changed does not inherit trust: the persisted
+    /// decision names one identity, and the device now holds another.
+    #[test]
+    fn a_changed_model_does_not_inherit_trust_after_restore() {
+        let _lock = registry_lock();
+        reset_provisioned_models();
+        let path = "/storage/models/kokoro-82m.gguf";
+        let (size, generation) = (433_590_944u64, 3u64);
+        let mut ledger = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        let ledger_len =
+            ledger_after_trust_record(&[], record(path, 7, size, generation), &mut ledger)
+                .expect("recorded");
+
+        // The device now holds different bytes at the path: a different digest.
+        let replaced = |entry: &TrustLedgerRecord| {
+            entry.source_str() == path
+                && entry.expected_identity() == ([9u8; 32], size, generation)
+        };
+        let mut parsed = [TrustLedgerRecord::empty(); backend::TRUST_LEDGER_MAX_RECORDS];
+        let (count, _) = backend::parse_trust_ledger(&ledger[..ledger_len], &mut parsed).expect("ledger");
+        let (admitted, refused) = restore_model_trust_records(&parsed[..count], replaced);
+        assert_eq!((admitted, refused), (0, 1));
+        assert!(!crate::is_model_trusted(path));
+        assert_eq!(
+            model_trust_refusal(path),
+            Some(backend::TrustRefusal::NotProvisioned),
+            "a changed model must refuse exactly as an untrusted model does"
+        );
+        reset_provisioned_models();
+    }
+
+    /// A model that is missing does not inherit trust either.
+    #[test]
+    fn a_missing_model_does_not_inherit_trust_after_restore() {
+        let _lock = registry_lock();
+        reset_provisioned_models();
+        let path = "/storage/models/kokoro-82m.gguf";
+        let mut ledger = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        let ledger_len =
+            ledger_after_trust_record(&[], record(path, 7, 4096, 3), &mut ledger).expect("recorded");
+        // The device holds nothing at the path: every re-validation answer is
+        // "no", which is what the real validator answers for a missing file.
+        let mut parsed = [TrustLedgerRecord::empty(); backend::TRUST_LEDGER_MAX_RECORDS];
+        let (count, _) = backend::parse_trust_ledger(&ledger[..ledger_len], &mut parsed).expect("ledger");
+        let (admitted, refused) = restore_model_trust_records(&parsed[..count], |_| false);
+        assert_eq!((admitted, refused), (0, 1));
+        assert!(!crate::is_model_trusted(path));
+        assert_eq!(model_trust_refusal(path), Some(backend::TrustRefusal::NotProvisioned));
+        reset_provisioned_models();
+    }
+
+    /// The same bytes at a later generation are a different publication, and
+    /// the earlier decision does not carry over: the generation binding holds
+    /// across the restart exactly as it holds within one boot.
+    #[test]
+    fn a_new_generation_does_not_inherit_the_earlier_decision_after_restore() {
+        let _lock = registry_lock();
+        reset_provisioned_models();
+        let path = "/data/models/gemma4-2b.gguf";
+        let (digest, size) = ([5u8; 32], 2048u64);
+        let mut ledger = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        let ledger_len =
+            ledger_after_trust_record(&[], record(path, 5, size, 4), &mut ledger).expect("recorded");
+        // The device republished the same bytes at generation 5: a decision
+        // about generation 4 must not admit it.
+        let republished = |entry: &TrustLedgerRecord| {
+            entry.source_str() == path && entry.expected_identity() == (digest, size, 5)
+        };
+        let mut parsed = [TrustLedgerRecord::empty(); backend::TRUST_LEDGER_MAX_RECORDS];
+        let (count, _) = backend::parse_trust_ledger(&ledger[..ledger_len], &mut parsed).expect("ledger");
+        let (admitted, refused) = restore_model_trust_records(&parsed[..count], republished);
+        assert_eq!((admitted, refused), (0, 1));
+        assert!(!crate::is_model_trusted(path));
+        reset_provisioned_models();
+    }
+
+    /// A ledger line naming a path outside the model namespaces states no
+    /// decision the run gate would honour, and is refused before the device is
+    /// even asked -- the defense in depth for a ledger this service did not
+    /// write.
+    #[test]
+    fn a_decision_for_a_path_outside_the_model_namespaces_is_not_admitted() {
+        let _lock = registry_lock();
+        reset_provisioned_models();
+        let outside = record("/data/notes/not-a-model.gguf", 1, 64, 1);
+        let empty = TrustLedgerRecord::empty();
+        let (admitted, refused) = restore_model_trust_records(&[outside, empty], |_| true);
+        assert_eq!((admitted, refused), (0, 2), "an unfit path is refused even when the device answer is yes");
+        assert!(!crate::is_model_trusted("/data/notes/not-a-model.gguf"));
+        reset_provisioned_models();
+    }
+
+    /// The request the inference service hands the storage service round-trips
+    /// inside the kernel's 64-byte mailbox, and every bound the receiver
+    /// re-checks is a bound a request must actually meet.
+    #[test]
+    fn the_trust_record_request_round_trips_and_refuses_what_wont_fit() {
+        let mut payload = [0u8; 64];
+        // The catalogue kind: a model's identifier and the generation.
+        let len = build_trust_record_request(TRUST_REQUEST_KIND_CATALOGUE, "kokoro-82m", 7, &mut payload)
+            .expect("the identifier fits");
+        let (kind, name, generation) = parse_trust_record_request(&payload[..len]).expect("parses");
+        assert_eq!(kind, TRUST_REQUEST_KIND_CATALOGUE);
+        assert_eq!(name, "kokoro-82m");
+        assert_eq!(generation, 7);
+        // The path kind: the platform's local slot and the widest generation.
+        let len = build_trust_record_request(
+            TRUST_REQUEST_KIND_PATH,
+            "/data/models/local_model.gguf",
+            u64::MAX,
+            &mut payload,
+        )
+        .expect("the path fits");
+        let (kind, name, generation) = parse_trust_record_request(&payload[..len]).expect("parses");
+        assert_eq!(kind, TRUST_REQUEST_KIND_PATH);
+        assert_eq!(name, "/data/models/local_model.gguf");
+        assert_eq!(generation, u64::MAX);
+        // A name wider than the request's own bound is refused, not cut.
+        let wide = alloc::vec![b'x'; TRUST_REQUEST_MAX_NAME_BYTES + 1];
+        let wide = core::str::from_utf8(&wide).expect("text");
+        assert!(build_trust_record_request(TRUST_REQUEST_KIND_PATH, wide, 1, &mut payload).is_none());
+        // An empty name, a NUL, a newline and a tab are all refused.
+        assert!(build_trust_record_request(TRUST_REQUEST_KIND_PATH, "", 1, &mut payload).is_none());
+        assert!(build_trust_record_request(TRUST_REQUEST_KIND_PATH, "a\0b", 1, &mut payload).is_none());
+        assert!(build_trust_record_request(TRUST_REQUEST_KIND_PATH, "a\nb", 1, &mut payload).is_none());
+        assert!(build_trust_record_request(TRUST_REQUEST_KIND_PATH, "a\tb", 1, &mut payload).is_none());
+        // An unknown kind is refused.
+        assert!(build_trust_record_request(9, "a.gguf", 1, &mut payload).is_none());
+        // The receiver re-checks: a truncated payload and an unknown kind each
+        // state no request.
+        assert!(parse_trust_record_request(&payload[..8]).is_none());
+        payload[0] = 9;
+        assert!(parse_trust_record_request(&payload).is_none());
+    }
+
+    /// The storage side's ledger rewrite: a later decision for a path replaces
+    /// that path's line, other paths' decisions are kept, a ledger wider than
+    /// the registry refuses the extra decision, and a corrupt existing line is
+    /// healed rather than propagated.
+    #[test]
+    fn the_ledger_rewrite_replaces_a_paths_line_and_keeps_the_others() {
+        let mut buf_a = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        let mut buf_b = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        // Two decisions recorded in order.
+        let len = ledger_after_trust_record(&[], record("/data/models/a.gguf", 1, 100, 1), &mut buf_a)
+            .expect("a fits");
+        let len = ledger_after_trust_record(&buf_a[..len], record("/data/models/b.gguf", 2, 200, 2), &mut buf_b)
+            .expect("b fits");
+        // A later decision for `a` replaces `a`'s line; `b` survives.
+        let len = ledger_after_trust_record(&buf_b[..len], record("/data/models/a.gguf", 4, 400, 9), &mut buf_a)
+            .expect("a again fits");
+        let mut parsed = [TrustLedgerRecord::empty(); backend::TRUST_LEDGER_MAX_RECORDS];
+        let (count, refused) = backend::parse_trust_ledger(&buf_a[..len], &mut parsed).expect("ledger");
+        assert_eq!((count, refused), (2, 0));
+        let a = parsed.iter().find(|entry| entry.source_str() == "/data/models/a.gguf").expect("a");
+        let b = parsed.iter().find(|entry| entry.source_str() == "/data/models/b.gguf").expect("b");
+        assert_eq!(a.expected_identity(), ([4u8; 32], 400, 9));
+        assert_eq!(b.expected_identity(), ([2u8; 32], 200, 2));
+
+        // WHY a full ledger refuses the next decision: the registry admits four
+        // models, and a fifth decision would be a decision no run gate could
+        // act on. The refusal is stated, not silently dropped.
+        let mut full = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        let mut scratch = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        let mut len = 0usize;
+        for (index, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            let full_name = alloc::format!("/data/models/{}.gguf", name);
+            let entry = record(&full_name, index as u8 + 10, 100, 1);
+            let next = ledger_after_trust_record(&full[..len], entry, &mut scratch).expect("fits");
+            full[..next].copy_from_slice(&scratch[..next]);
+            len = next;
+        }
+        let overflow = record("/data/models/e.gguf", 99, 100, 1);
+        assert!(
+            ledger_after_trust_record(&full[..len], overflow, &mut buf_b).is_none(),
+            "a ledger the registry cannot hold refuses the next decision"
+        );
+
+        // A corrupt existing line is healed: the valid decisions survive the
+        // rewrite, the unreadable line does not.
+        use alloc::format;
+        let corrupt = format!(
+            "{header}\n/data/models/broken.gguf\tzz\t1\t1\n",
+            header = backend::TRUST_LEDGER_HEADER,
+        );
+        let len = ledger_after_trust_record(corrupt.as_bytes(), record("/data/models/c.gguf", 3, 300, 3), &mut buf_b)
+            .expect("the rewrite fits");
+        let mut parsed = [TrustLedgerRecord::empty(); backend::TRUST_LEDGER_MAX_RECORDS];
+        let (count, refused) = backend::parse_trust_ledger(&buf_b[..len], &mut parsed).expect("ledger");
+        assert_eq!((count, refused), (1, 0));
+        assert_eq!(parsed[0].source_str(), "/data/models/c.gguf");
+    }
+
+    /// The removal half: a revoked model's line leaves the ledger, every other
+    /// decision survives, and a path the ledger never named rewrites nothing.
+    #[test]
+    fn the_ledger_removal_drops_only_the_named_paths_line() {
+        let mut buf = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        let mut scratch = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        let len = ledger_after_trust_record(&[], record("/data/models/a.gguf", 1, 100, 1), &mut buf)
+            .expect("a fits");
+        let len = ledger_after_trust_record(&buf[..len], record("/data/models/b.gguf", 2, 200, 2), &mut scratch)
+            .expect("b fits");
+        buf[..len].copy_from_slice(&scratch[..len]);
+        // A path the ledger never named: nothing to rewrite.
+        assert!(ledger_after_trust_removal(&buf[..len], "/data/models/zz.gguf", &mut [0u8; 8]).is_none());
+        // Removing `a` keeps `b`.
+        let mut out = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        let len = ledger_after_trust_removal(&buf[..len], "/data/models/a.gguf", &mut out).expect("removal fits");
+        let mut parsed = [TrustLedgerRecord::empty(); backend::TRUST_LEDGER_MAX_RECORDS];
+        let (count, refused) = backend::parse_trust_ledger(&out[..len], &mut parsed).expect("ledger");
+        assert_eq!((count, refused), (1, 0));
+        assert_eq!(parsed[0].source_str(), "/data/models/b.gguf");
+        assert_eq!(parsed[0].expected_identity(), ([2u8; 32], 200, 2));
+    }
+
+    /// The padded rewrite: a ledger rewritten shorter than its former self is
+    /// padded with newlines so no stale line survives, and a padded tail parses
+    /// as no decision at all.
+    #[test]
+    fn a_padded_short_rewrite_leaves_no_stale_record() {
+        let mut buf = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        let mut scratch = [0u8; backend::TRUST_LEDGER_WINDOW_BYTES];
+        // The former self: two decisions.
+        let old_len = ledger_after_trust_record(&[], record("/data/models/a.gguf", 1, 100, 1), &mut buf)
+            .expect("a fits");
+        let old_len = ledger_after_trust_record(&buf[..old_len], record("/data/models/b.gguf", 2, 200, 2), &mut scratch)
+            .expect("b fits");
+        buf[..old_len].copy_from_slice(&scratch[..old_len]);
+        // The rewrite: one decision, over the same window, padded to the old
+        // length -- what `pad_trust_ledger_write` does for the file rewrite.
+        let new_len = ledger_after_trust_record(&[], record("/data/models/a.gguf", 1, 100, 1), &mut buf)
+            .expect("the rewrite fits");
+        assert!(new_len < old_len);
+        let total = pad_trust_ledger_write(&mut buf, new_len, old_len);
+        assert_eq!(total, old_len);
+        let mut parsed = [TrustLedgerRecord::empty(); backend::TRUST_LEDGER_MAX_RECORDS];
+        let (count, refused) = backend::parse_trust_ledger(&buf[..total], &mut parsed).expect("ledger");
+        assert_eq!(
+            (count, refused),
+            (1, 0),
+            "the padded tail states no decision and the stale line is gone"
+        );
+        assert_eq!(parsed[0].source_str(), "/data/models/a.gguf");
+    }
+
+    /// The framing helper the trust chokepoint consult: the request names the
+    /// catalogue's identifier when the catalogue names the path, and the raw
+    /// path otherwise.
+    ///
+    /// WHY the host case pins the fallback: the host reads no catalogue, so
+    /// every path frames as the raw path -- which is the honest answer for a
+    /// model the catalogue on this machine does not name. The identifier kind
+    /// itself is pinned by the round-trip case above, and the device's own
+    /// catalogue resolution is the QEMU journey's.
+    #[test]
+    fn the_request_framer_falls_back_to_the_raw_path_when_no_catalogue_names_it() {
+        let mut payload = [0u8; 64];
+        let len = durable_trust_request_for("/data/models/local_model.gguf", 5, &mut payload)
+            .expect("the path frames");
+        let (kind, name, generation) = parse_trust_record_request(&payload[..len]).expect("parses");
+        assert_eq!(kind, TRUST_REQUEST_KIND_PATH);
+        assert_eq!(name, "/data/models/local_model.gguf");
+        assert_eq!(generation, 5);
     }
 }
 

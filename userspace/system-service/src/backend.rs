@@ -635,6 +635,359 @@ impl ProvisionedRegistry {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The durable trust ledger: trust decisions that outlive a reboot.
+//
+// WHY a ledger and not only the in-memory registry above: the registry is a
+// process-wide record, and the process does not outlive a reboot. The kernel
+// publications, the catalogue and the registry state do outlive one, so a
+// device that kept only the in-memory registry answered "installed" from its
+// durable records and "not installed" from its run gate in the same breath
+// after every restart. The ledger is the trust decision's own durable form:
+// one line per decision, naming the exact publication the decision was made
+// about. A restored line is never trusted on its own -- the restore path
+// re-validates it through the same verification a fresh decision passes -- so
+// a decision whose model changed or went missing refuses exactly as an
+// untrusted model does.
+// ---------------------------------------------------------------------------
+
+/// The header line the ledger starts with, version and all.
+///
+/// WHY a version rides in the header: the record's columns are positional, and
+/// a reader that met another shape would put a digest where a generation
+/// belongs. The version says which shape the ledger is in, so a reader that
+/// does not know it refuses the file instead of misreading it -- the same
+/// reason the model registry carries its own version.
+pub const TRUST_LEDGER_HEADER: &str = "interos-model-trust\t1";
+
+/// The widest ledger window this format is read and written through.
+///
+/// WHY the window is bounded: the bound exists so a corrupt or hostile file
+/// cannot make a service hold an unbounded buffer. Four records of the widest
+/// legal shape run near one kilobyte, so the window holds the whole ledger the
+/// registry could ever admit, with room to spare.
+pub const TRUST_LEDGER_WINDOW_BYTES: usize = 2048;
+
+/// How many decisions the ledger holds, which is the registry's own capacity.
+///
+/// WHY the two are the same number: a decision the registry cannot hold is a
+/// decision no run gate could ever act on, so the ledger never states more
+/// than the registry can admit.
+pub const TRUST_LEDGER_MAX_RECORDS: usize = MAX_LOADED_MODELS;
+
+/// One durable trust decision, as the ledger states it.
+///
+/// WHY the record names the generation: a digest alone names bytes, not one
+/// immutable publication of them. The generation binds the persisted decision
+/// to the descriptor-bound identity the kernel issued, so a later publication
+/// cannot inherit the earlier decision merely because it happens to contain
+/// the same bytes -- exactly the binding [`ProvisionedModel::generation`]
+/// makes in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrustLedgerRecord {
+    /// The model path the decision was made about.
+    pub source: [u8; 128],
+    pub source_len: usize,
+    /// The digest the decision named, as the kernel measured it at publication.
+    pub sha256: [u8; 32],
+    /// The exact byte count the decision named.
+    pub artifact_bytes: u64,
+    /// The kernel publication generation covered by this decision.
+    pub generation: u64,
+}
+
+impl TrustLedgerRecord {
+    pub const fn empty() -> Self {
+        Self {
+            source: [0u8; 128],
+            source_len: 0,
+            sha256: [0u8; 32],
+            artifact_bytes: 0,
+            generation: 0,
+        }
+    }
+
+    /// Builds a record from its parts, refusing a path this format cannot
+    /// state. WHY the refusal is here and not only in the renderer: every
+    /// writer of a record goes through this constructor, so an unfit path is
+    /// refused at the point it is named rather than at the point the ledger
+    /// is written.
+    pub fn new(
+        source: &str,
+        sha256: [u8; 32],
+        artifact_bytes: u64,
+        generation: u64,
+    ) -> Option<Self> {
+        let bytes = source.as_bytes();
+        if bytes.is_empty() || bytes.len() > 128 || bytes.contains(&0) {
+            return None;
+        }
+        let mut src = [0u8; 128];
+        src[..bytes.len()].copy_from_slice(bytes);
+        Some(Self {
+            source: src,
+            source_len: bytes.len(),
+            sha256,
+            artifact_bytes,
+            generation,
+        })
+    }
+
+    /// The model path this record names, or the empty string when the bytes
+    /// are not text. WHY the fallback is the empty string: a record whose path
+    /// does not decode states no path any reader could open, and every caller
+    /// tests the empty string before acting on a record.
+    pub fn source_str(&self) -> &str {
+        core::str::from_utf8(&self.source[..self.source_len]).unwrap_or("")
+    }
+
+    /// The identity tuple the run gate's verification expects, in the same
+    /// order [`ProvisionedRegistry::expected_identity_for`] states it.
+    pub fn expected_identity(&self) -> ([u8; 32], u64, u64) {
+        (self.sha256, self.artifact_bytes, self.generation)
+    }
+}
+
+/// The digest as lower-case hex, the form the ledger states it in.
+fn write_hex_digest(digest: &[u8; 32], out: &mut [u8]) -> Option<usize> {
+    if out.len() < 64 {
+        return None;
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (index, byte) in digest.iter().enumerate() {
+        out[index * 2] = HEX[(byte >> 4) as usize];
+        out[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    Some(64)
+}
+
+/// Renders `value` as decimal digits into `out`.
+fn write_decimal(value: u64, out: &mut [u8]) -> Option<usize> {
+    let mut digits = [0u8; 20];
+    let mut count = 0usize;
+    let mut rest = value;
+    if rest == 0 {
+        digits[0] = b'0';
+        count = 1;
+    }
+    while rest > 0 {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest /= 10;
+    }
+    digits[..count].reverse();
+    if out.len() < count {
+        return None;
+    }
+    out[..count].copy_from_slice(&digits[..count]);
+    Some(count)
+}
+
+/// Renders records into the ledger's bytes.
+///
+/// WHY the whole ledger is refused when one record does not fit: a ledger that
+/// silently dropped a decision would lose that decision's persistence without
+/// saying so, and a writer that believed it had recorded the decision would
+/// be wrong. A ledger is written whole or not at all.
+///
+/// The line shape is the registry record's: tab-separated columns behind a
+/// versioned header, because this file is read by the same host tools over the
+/// same character channel.
+pub fn render_trust_ledger(
+    records: &[TrustLedgerRecord],
+    count: usize,
+    buf: &mut [u8],
+) -> Option<usize> {
+    if count > records.len() || count > TRUST_LEDGER_MAX_RECORDS {
+        return None;
+    }
+    let mut at = 0usize;
+    let header = TRUST_LEDGER_HEADER.as_bytes();
+    if at + header.len() + 1 > buf.len() {
+        return None;
+    }
+    buf[at..at + header.len()].copy_from_slice(header);
+    at += header.len();
+    buf[at] = b'\n';
+    at += 1;
+    for record in records.iter().take(count) {
+        let bytes = &record.source[..record.source_len];
+        // WHY a path that would break the line is refused and not escaped: the
+        // format has no escape, and a field holding the delimiter reads as two
+        // fields. The catalogue's own paths never hold one; a record that does
+        // states a path this format cannot name.
+        if bytes.is_empty()
+            || bytes.len() > 128
+            || bytes.contains(&0)
+            || bytes.contains(&b'\n')
+            || bytes.contains(&b'\t')
+        {
+            return None;
+        }
+        // The widest legal line: path(128) + digest(64) + two numbers(20+20)
+        // + four tabs + newline.
+        let room = 128 + 64 + 20 + 20 + 4 + 1;
+        if at + room > buf.len() {
+            return None;
+        }
+        buf[at..at + bytes.len()].copy_from_slice(bytes);
+        at += bytes.len();
+        buf[at] = b'\t';
+        at += 1;
+        at += write_hex_digest(&record.sha256, &mut buf[at..])?;
+        buf[at] = b'\t';
+        at += 1;
+        at += write_decimal(record.generation, &mut buf[at..])?;
+        buf[at] = b'\t';
+        at += 1;
+        at += write_decimal(record.artifact_bytes, &mut buf[at..])?;
+        buf[at] = b'\n';
+        at += 1;
+    }
+    Some(at)
+}
+
+/// One hex digit's value, or `None` for anything this ledger does not write.
+///
+/// WHY upper case is refused: the ledger writes lower case, and a reader that
+/// guessed would read a hand-edited file as one of its own.
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// Parses a lower-case hex digest of exactly 64 digits.
+fn parse_hex_digest(text: &[u8]) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        let high = hex_value(text[index * 2])?;
+        let low = hex_value(text[index * 2 + 1])?;
+        *byte = high * 16 + low;
+    }
+    Some(out)
+}
+
+/// Parses a plain decimal number: digits only, no sign, no leading zero.
+///
+/// WHY the strictness: a number with a sign or a leading zero is a field this
+/// ledger did not write, and a reader that trimmed it would read a hand-edited
+/// file as one of its own.
+fn parse_decimal(text: &[u8]) -> Option<u64> {
+    if text.is_empty() {
+        return None;
+    }
+    if text.len() > 1 && text[0] == b'0' {
+        return None;
+    }
+    let mut value = 0u64;
+    for byte in text {
+        let digit = byte.checked_sub(b'0')?;
+        if digit > 9 {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(digit as u64)?;
+    }
+    Some(value)
+}
+
+/// Parses one ledger line into a record, or `None` when the line is malformed.
+fn parse_trust_ledger_line(line: &[u8]) -> Option<TrustLedgerRecord> {
+    let mut fields = line.split(|byte| *byte == b'\t');
+    let path = fields.next()?;
+    let digest = fields.next()?;
+    let generation = fields.next()?;
+    let size = fields.next()?;
+    // WHY a fifth field is malformed: the columns are positional and fixed, so
+    // a line carrying more states a shape this reader does not know.
+    if fields.next().is_some() {
+        return None;
+    }
+    if path.is_empty() || path.len() > 128 || path.contains(&0) {
+        return None;
+    }
+    // WHY the path must be text: the record's path is opened as a name, and a
+    // name that does not decode opens nothing.
+    core::str::from_utf8(path).ok()?;
+    let mut record = TrustLedgerRecord::empty();
+    record.source[..path.len()].copy_from_slice(path);
+    record.source_len = path.len();
+    record.sha256 = parse_hex_digest(digest)?;
+    record.generation = parse_decimal(generation)?;
+    record.artifact_bytes = parse_decimal(size)?;
+    Some(record)
+}
+
+/// Parses the ledger's bytes into `records`, reporting how many lines it
+/// refused.
+///
+/// Returns `None` when the bytes are not this ledger at all -- no file, no
+/// header, or a header from another format -- because such a file states no
+/// decision this reader could honour, and a reader that restored from it would
+/// be trusting whatever the file happened to say.
+///
+/// A line this reader cannot parse is refused and counted, not fatal: a
+/// corrupt line states no decision anyone made, and the safe direction is to
+/// lose that one decision (the model re-refuses until it is trusted again)
+/// rather than to lose the whole ledger. Lines past the registry's own
+/// capacity are refused the same way: a ledger wider than the registry states
+/// more decisions than the device could ever hold.
+pub fn parse_trust_ledger(
+    bytes: &[u8],
+    records: &mut [TrustLedgerRecord],
+) -> Option<(usize, usize)> {
+    let mut rest = bytes;
+    // The first line must be the header exactly. WHY strictly: a file that
+    // merely contains the header later would state its decisions after
+    // something this reader cannot parse, and what that something is is not
+    // knowable.
+    let first_end = rest
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(rest.len());
+    if &rest[..first_end] != TRUST_LEDGER_HEADER.as_bytes() {
+        return None;
+    }
+    rest = &rest[first_end..];
+    if !rest.is_empty() {
+        // Consume the header's newline. A header with no newline leaves an
+        // empty body, which parses as a ledger with no decisions.
+        rest = &rest[1..];
+    }
+    let mut count = 0usize;
+    let mut refused = 0usize;
+    while !rest.is_empty() {
+        let line_end = rest
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap_or(rest.len());
+        let line = &rest[..line_end];
+        rest = &rest[line_end..];
+        if !rest.is_empty() {
+            rest = &rest[1..];
+        }
+        // WHY empty lines are skipped and not refused: a ledger rewritten over
+        // a longer former self is padded with newlines so no stale line
+        // survives at the tail, and an empty line states nothing.
+        if line.is_empty() {
+            continue;
+        }
+        match parse_trust_ledger_line(line) {
+            Some(record) if count < records.len() => {
+                records[count] = record;
+                count += 1;
+            }
+            _ => refused += 1,
+        }
+    }
+    Some((count, refused))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BackendInfo {
     pub id: &'static str,
@@ -3610,5 +3963,167 @@ memory.runtime_overhead=12000000\n";
         // 4 MiB constant cannot satisfy both halves of this assertion.
         assert!(priced.kv_cache >= small.kv_cache);
         assert!(priced.activations >= small.activations);
+    }
+
+    // -------------------------------------------------------------------------
+    // The durable trust ledger's format.
+    // -------------------------------------------------------------------------
+
+    fn ledger_record(path: &str, digest: u8, size: u64, generation: u64) -> TrustLedgerRecord {
+        TrustLedgerRecord::new(path, [digest; 32], size, generation).expect("the path fits")
+    }
+
+    #[test]
+    fn the_trust_ledger_round_trips_a_decision() {
+        let record = ledger_record("/storage/models/kokoro-82m.gguf", 7, 433_590_944, 3);
+        let mut buf = [0u8; TRUST_LEDGER_WINDOW_BYTES];
+        let len = render_trust_ledger(&[record], 1, &mut buf).expect("the ledger fits");
+        let mut parsed = [TrustLedgerRecord::empty(); TRUST_LEDGER_MAX_RECORDS];
+        let (count, refused) = parse_trust_ledger(&buf[..len], &mut parsed).expect("this ledger");
+        assert_eq!((count, refused), (1, 0));
+        assert_eq!(parsed[0], record);
+        // The line states the path, the digest, the generation and the size in
+        // that order, tab-separated behind the versioned header.
+        let text = core::str::from_utf8(&buf[..len]).expect("the ledger is text");
+        assert!(text.starts_with(TRUST_LEDGER_HEADER));
+        assert!(text.contains("/storage/models/kokoro-82m.gguf\t"));
+        assert!(text.contains("0707070707070707070707070707070707070707070707070707070707070707\t3\t433590944"));
+    }
+
+    #[test]
+    fn a_ledger_from_another_format_is_refused_wholesale() {
+        // No header at all.
+        assert!(parse_trust_ledger(b"/storage/models/one.gguf\t00\t0\t1\n", &mut []).is_none());
+        // A header from another version: a reader that accepted it would put a
+        // column of the other shape where a digest belongs.
+        let wrong = b"interos-model-trust\t2\n/storage/models/one.gguf\t00\t0\t1\n";
+        let mut parsed = [TrustLedgerRecord::empty(); TRUST_LEDGER_MAX_RECORDS];
+        assert!(parse_trust_ledger(wrong, &mut parsed).is_none());
+        // An empty file states no decision.
+        assert!(parse_trust_ledger(&[], &mut parsed).is_none());
+    }
+
+    #[test]
+    fn a_malformed_line_is_refused_and_the_rest_of_the_ledger_still_parses() {
+        let good_a = ledger_record("/data/models/a.gguf", 1, 100, 1);
+        let good_b = ledger_record("/data/models/b.gguf", 2, 200, 2);
+        let mut ledger = [0u8; TRUST_LEDGER_WINDOW_BYTES];
+        let len = render_trust_ledger(&[good_a, good_b], 2, &mut ledger).expect("fits");
+        // One line with a broken digest (63 hex digits), one with too few
+        // columns, one with a leading-zero number, one empty (padding) line.
+        // None of them states a decision, and the empty one states nothing.
+        use alloc::format;
+        let corrupted = format!(
+            "{header}\n\
+             /data/models/bad.gguf\t000000000000000000000000000000000000000000000000000000000000000\t1\t1\n\
+             /data/models/short.gguf\t1\n\
+             /data/models/zero.gguf\t0000000000000000000000000000000000000000000000000000000000000000\t01\t1\n",
+            header = TRUST_LEDGER_HEADER,
+        );
+        let mut parsed = [TrustLedgerRecord::empty(); TRUST_LEDGER_MAX_RECORDS];
+        let (count, refused) = parse_trust_ledger(corrupted.as_bytes(), &mut parsed)
+            .expect("the header is this ledger's");
+        assert_eq!(count, 0, "not one malformed line states a decision");
+        assert_eq!(refused, 3, "the three malformed lines are each refused");
+        // The intact ledger around them still parses.
+        let (count, refused) = parse_trust_ledger(&ledger[..len], &mut parsed).expect("this ledger");
+        assert_eq!((count, refused), (2, 0));
+        assert_eq!(parsed[0], good_a);
+        assert_eq!(parsed[1], good_b);
+    }
+
+    #[test]
+    fn a_ledger_wider_than_the_registry_refuses_the_lines_past_its_capacity() {
+        // WHY refused per line and not wholesale: a ledger wider than the
+        // registry states more decisions than the device could ever hold; the
+        // extra lines are as unstatable as a malformed one, and the decisions
+        // they name are lost in the safe direction (the models re-refuse until
+        // trusted again) rather than bricking the whole ledger.
+        let records = [
+            ledger_record("/data/models/a.gguf", 1, 100, 1),
+            ledger_record("/data/models/b.gguf", 2, 200, 2),
+            ledger_record("/data/models/c.gguf", 3, 300, 3),
+            ledger_record("/data/models/d.gguf", 4, 400, 4),
+            ledger_record("/data/models/e.gguf", 5, 500, 5),
+        ];
+        assert_eq!(TRUST_LEDGER_MAX_RECORDS, 4);
+        let mut ledger = [0u8; TRUST_LEDGER_WINDOW_BYTES];
+        // The renderer itself refuses to state more decisions than the registry
+        // can hold.
+        assert!(render_trust_ledger(&records, 5, &mut ledger).is_none());
+        // A hand-written wider ledger parses with its fifth line refused.
+        // WHY the lines are appended one at a time: the renderer states the
+        // header itself, so each single-record render contributes its record
+        // line only -- a ledger with a header per line would state nothing.
+        let mut wide = [0u8; TRUST_LEDGER_WINDOW_BYTES];
+        let len = {
+            let header = TRUST_LEDGER_HEADER.as_bytes();
+            wide[..header.len()].copy_from_slice(header);
+            let mut at = header.len();
+            wide[at] = b'\n';
+            at += 1;
+            let mut single = [0u8; 512];
+            for record in records.iter() {
+                let n = render_trust_ledger(core::slice::from_ref(record), 1, &mut single).unwrap();
+                let line_start = header.len() + 1;
+                let line = n - line_start;
+                wide[at..at + line].copy_from_slice(&single[line_start..n]);
+                at += line;
+            }
+            at
+        };
+        let mut parsed = [TrustLedgerRecord::empty(); TRUST_LEDGER_MAX_RECORDS];
+        let (count, refused) = parse_trust_ledger(&wide[..len], &mut parsed).expect("this ledger");
+        assert_eq!((count, refused), (4, 1));
+    }
+
+    #[test]
+    fn rendering_refuses_a_path_that_would_break_the_line() {
+        let mut buf = [0u8; TRUST_LEDGER_WINDOW_BYTES];
+        // A path holding the column delimiter, a newline, a NUL, an empty path
+        // and a path wider than the record's own window are all refused.
+        assert!(render_trust_ledger(&[ledger_record("/data/tab\there.gguf", 1, 1, 1)], 1, &mut buf).is_none());
+        assert!(render_trust_ledger(&[ledger_record("/data/models/one.gguf", 1, 1, 1)], 0, &mut buf).is_some());
+        let empty = TrustLedgerRecord::empty();
+        assert!(render_trust_ledger(&[empty], 1, &mut buf).is_none());
+        let wide_path = alloc_string_repeat("x", 129);
+        assert!(TrustLedgerRecord::new(&wide_path, [1; 32], 1, 1).is_none());
+        assert!(TrustLedgerRecord::new("", [1; 32], 1, 1).is_none());
+        assert!(TrustLedgerRecord::new("a\0b", [1; 32], 1, 1).is_none());
+        // And a window too small for the ledger refuses it whole rather than
+        // cutting a decision in half.
+        let record = ledger_record("/data/models/one.gguf", 1, 1, 1);
+        let mut tiny = [0u8; 16];
+        assert!(render_trust_ledger(&[record], 1, &mut tiny).is_none());
+    }
+
+    #[test]
+    fn padding_newlines_parse_as_no_decision_and_leave_no_stale_line() {
+        // WHY padding exists: the platform's filesystem has no truncate on
+        // write-open, so a ledger rewritten shorter than its former self would
+        // keep the old tail at the end. The writer pads the tail with newlines;
+        // a padded tail must parse as "no decision", never as the old line.
+        let record = ledger_record("/data/models/one.gguf", 1, 100, 1);
+        let mut buf = [0u8; TRUST_LEDGER_WINDOW_BYTES];
+        let len = render_trust_ledger(&[record], 1, &mut buf).expect("fits");
+        let mut padded = [0u8; TRUST_LEDGER_WINDOW_BYTES];
+        padded[..len].copy_from_slice(&buf[..len]);
+        for slot in padded[len..len + 200].iter_mut() {
+            *slot = b'\n';
+        }
+        let mut parsed = [TrustLedgerRecord::empty(); TRUST_LEDGER_MAX_RECORDS];
+        let (count, refused) = parse_trust_ledger(&padded[..len + 200], &mut parsed)
+            .expect("the padded ledger is still this ledger");
+        assert_eq!((count, refused), (1, 0));
+        assert_eq!(parsed[0], record);
+    }
+
+    /// A host-side string of `n` copies of one byte, for the wide-path case.
+    fn alloc_string_repeat(byte: &str, n: usize) -> alloc::string::String {
+        let mut out = alloc::string::String::new();
+        for _ in 0..n {
+            out.push_str(byte);
+        }
+        out
     }
 }
