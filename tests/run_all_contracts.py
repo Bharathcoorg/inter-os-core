@@ -123,8 +123,19 @@ SUITE_TIMEOUT_OVERRIDES = {
 # slow) without raising the default for every other script: a default that long
 # would let an ordinary script hang that long before it is reported, which is
 # the same reasoning that keeps the framework overrides above per-suite.
+# WHY the trust-reboot journey carries a budget of its own: it is a full
+# three-boot QEMU journey whose provenance-fresh ensure_image() rebuilds the
+# guest image whenever the source tree moved since the last build, so its
+# worst case is an image rebuild plus a 175 MB provisioning plus three TCG
+# boots -- observed standalone at ~25 minutes with a warm image, bounded
+# above by the rebuild cost. The 90 s default is a guaranteed kill for it,
+# and on Windows the kill orphans the guest (measured: a VM at 146 s of CPU
+# left behind by exactly that kill, which this table's own note above warns
+# about). 5400 s sits above the worst case on the same reasoning as the
+# battery entry: a run past it is wedged, not slow.
 SCRIPT_TIMEOUT_OVERRIDES = {
     "tests/test_interactive_lifecycle.py": 7200,
+    "tests/qemu/test_model_trust_reboot.py": 5400,
 }
 
 # WHAT THIS TABLE IS: the collected-case floor of every framework suite, per
