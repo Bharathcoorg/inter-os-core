@@ -128,6 +128,10 @@ const _: () = {
     assert!(core::mem::align_of::<FpuState>() == 16);
     assert!(core::mem::offset_of!(TaskContext, fxsave_area) == 16);
     assert!(core::mem::size_of::<TaskContext>() % 16 == 0);
+    // The saved callee-saved GPR frame is 7 pushed slots (rflags + r15..rbx),
+    // exactly the pushes `switch_context` performs before storing RSP into the
+    // context; keep the byte length tied to the slot count.
+    assert!(TaskContext::SAVED_GPR_FRAME_LEN == TaskContext::SAVED_GPR_FRAME_SLOTS * 8);
 };
 
 impl TaskContext {
@@ -143,6 +147,108 @@ impl TaskContext {
     /// Volatile-zeroizes the saved FPU/SSE/XMM register state.
     pub fn zeroize_fpu(&mut self) {
         self.fxsave_area.zeroize();
+    }
+
+    /// Number of 8-byte slots in the callee-saved register frame `switch_context`
+    /// pushes onto the task's kernel stack: rflags, r15, r14, r13, r12, rbp, rbx —
+    /// laid out low-to-high at `rsp` (rflags lowest), exactly the slots
+    /// `create_initial` preloads for a fresh task. The return-address slot above
+    /// them is switch machinery, not a register save, and stays outside the
+    /// bounded scrub.
+    pub const SAVED_GPR_FRAME_SLOTS: usize = 7;
+
+    /// Byte length of the saved callee-saved GPR frame (7 x 8 = 56 bytes).
+    pub const SAVED_GPR_FRAME_LEN: usize = 56;
+
+    /// Volatile-zeroizes the full saved general-purpose context of a task being
+    /// retired to a terminal state: the 56-byte callee-saved frame (rflags,
+    /// r15..rbx) that `switch_context` leaves on the task's kernel stack at
+    /// `rsp`, plus the saved `rsp`/`_pad` fields in this context. This is the
+    /// x86 counterpart of the aarch64/riscv64 whole-context sweeps
+    /// (`ArmContext::zeroize` / `RiscvContext::zeroize`), which zero the GPR
+    /// banks and `sp` together with the vector bank at every terminal
+    /// transition. On x86 the GPR half of the context lives on the stack, so
+    /// `zeroize_fpu` alone would leave a Zombie TCB holding kernel/user pointer
+    /// values in its saved frame until the slot and stack are reused — the same
+    /// remanence window the FPU scrub closes.
+    ///
+    /// WHY each guard fails closed (no fault, no wild write — the terminate
+    /// path runs under the scheduler lock and must stay panic-safe):
+    /// - `stack_base`/`stack_len` describe the task's OWN kernel stack. The
+    ///   frame is zeroized only when it lies entirely inside that range; a null
+    ///   `rsp` (task 0 / never-initialized context) or an out-of-range `rsp` is
+    ///   skipped, never dereferenced.
+    /// - `live_stack_start` is the lowest address of live stack frames at the
+    ///   moment of the call: the caller's RSP for the currently-running task,
+    ///   or `usize::MAX` for a quiescent task that is not executing. A task
+    ///   exiting itself runs its termination chain on that very kernel stack,
+    ///   so a saved frame the chain has descended into is live data — zeroizing
+    ///   it would corrupt the running termination path. When the frame is not
+    ///   entirely below the boundary, the chain has already overwritten the
+    ///   residue, so there is nothing left to scrub. For a quiescent target the
+    ///   boundary admits any in-bounds frame.
+    ///
+    /// The `rsp`/`_pad` fields are dead TCB data at any terminal transition (no
+    /// path reads a Zombie's saved RSP: `switch_context_discard_prev` restores
+    /// only the incoming context and reap drops the TCB), so they are always
+    /// zeroized. Returns true only when the stack frame was zeroized.
+    pub fn zeroize_saved_gprs(
+        &mut self,
+        stack_base: usize,
+        stack_len: usize,
+        live_stack_start: usize,
+    ) -> bool {
+        let saved_rsp = self.rsp as usize;
+
+        // 1. Saved rsp/_pad fields: dead at terminal transitions, scrubbed with
+        //    the same volatile-write mechanism as the FPU area.
+        crate::crypto::zeroize_slice(unsafe {
+            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(self.rsp).cast::<u8>(), 8)
+        });
+        crate::crypto::zeroize_slice(unsafe {
+            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(self._pad).cast::<u8>(), 8)
+        });
+
+        // 2. Stack-resident callee-saved frame: bounds- and liveness-checked.
+        if saved_rsp == 0 || stack_len == 0 {
+            return false;
+        }
+        let frame_len = Self::SAVED_GPR_FRAME_LEN;
+        let Some(frame_off) = saved_rsp.checked_sub(stack_base) else {
+            return false;
+        };
+        let Some(frame_end_off) = frame_off.checked_add(frame_len) else {
+            return false;
+        };
+        if frame_end_off > stack_len {
+            return false;
+        }
+        if saved_rsp
+            .checked_add(frame_len)
+            .map_or(true, |end| end > live_stack_start)
+        {
+            return false;
+        }
+        let frame = unsafe { core::slice::from_raw_parts_mut(saved_rsp as *mut u8, frame_len) };
+        crate::crypto::zeroize_slice(frame);
+        true
+    }
+
+    /// Terminal-transition scrub for the CURRENTLY RUNNING task (the
+    /// `prepare_terminate` path): captures the live RSP — the deepest live-frame
+    /// boundary on this very kernel stack — and delegates to
+    /// [`TaskContext::zeroize_saved_gprs`]. The `asm!` RSP read follows the same
+    /// pattern as the scheduler's stack high-water sampler.
+    pub fn zeroize_saved_gprs_running(&mut self, stack: &[u8]) -> bool {
+        let live_rsp: usize;
+        unsafe {
+            core::arch::asm!(
+                "mov {}, rsp",
+                out(reg) live_rsp,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        self.zeroize_saved_gprs(stack.as_ptr() as usize, stack.len(), live_rsp)
     }
 
     /// Returns true if `fxsave_area` meets the 16-byte alignment required by `FXSAVE64`/`FXRSTOR64`.
@@ -470,12 +576,13 @@ pub unsafe extern "C" fn switch_context(prev: *mut TaskContext, next: *const Tas
 /// CPU or FPU/SSE state.
 ///
 /// WHY this exists instead of calling `switch_context(prev, next)` on termination:
-/// `prepare_terminate()` volatile-zeroizes the exiting task's `fxsave_area` before
+/// `prepare_terminate()` volatile-zeroizes the exiting task's saved context —
+/// the `fxsave_area` and the stack-resident callee-saved GPR frame — before
 /// releasing the scheduler lock. Calling `switch_context` afterwards would execute
 /// `fxsave64 [prev + 16]` and write the dying task's live XMM0..XMM15 registers
 /// right back into its Zombie TCB. Discarding `prev` and immediately executing
 /// `fxrstor64 [rdi + 16]` replaces all live hardware SIMD/FPU registers with
-/// `next`'s state while leaving the Zombie TCB's `fxsave_area` scrubbed.
+/// `next`'s state while leaving the Zombie TCB's saved context scrubbed.
 #[unsafe(naked)]
 pub unsafe extern "C" fn switch_context_discard_prev(next: *const TaskContext) -> ! {
     core::arch::naked_asm!(
@@ -616,6 +723,101 @@ mod tests {
         assert!(ctx.fxsave_area.is_xmm_zeroed());
         assert_eq!(ctx.fxsave_area.fcw(), FpuState::DEFAULT_FCW);
         assert_eq!(ctx.fxsave_area.mxcsr(), FpuState::DEFAULT_MXCSR);
+    }
+
+    #[test]
+    fn test_zeroize_saved_gprs_scrubs_frame_and_respects_bounds_and_liveness() {
+        // A heap buffer standing in for the task's kernel stack (the existing
+        // test pattern above allocates stacks the same way), with the saved
+        // frame placed at a known offset inside it.
+        let mut stack = alloc::vec![0x5Au8; 256];
+        let base = stack.as_mut_ptr() as usize;
+        let frame_addr = base + 128;
+        // Poison the 7-slot callee-saved frame AND the return-address slot above
+        // it (the return slot is switch machinery, outside the bounded scrub).
+        unsafe {
+            core::slice::from_raw_parts_mut(frame_addr as *mut u8, 64).fill(0xEF);
+        }
+        let mut ctx = TaskContext {
+            rsp: frame_addr as u64,
+            _pad: 0,
+            fxsave_area: FpuState::empty(),
+        };
+
+        // Quiescent target (live_stack_start = usize::MAX): the in-bounds frame
+        // and the dead rsp/_pad fields are zeroized; the return-address slot is not.
+        assert!(ctx.zeroize_saved_gprs(base, stack.len(), usize::MAX));
+        assert!(
+            unsafe {
+                core::slice::from_raw_parts(frame_addr as *const u8, TaskContext::SAVED_GPR_FRAME_LEN)
+            }
+            .iter()
+            .all(|&b| b == 0),
+            "the saved callee-saved GPR frame must be zeroized for a quiescent task"
+        );
+        assert_eq!(ctx.rsp, 0, "the saved RSP field must be zeroized at terminal transition");
+        assert_eq!(ctx._pad, 0);
+        assert_eq!(
+            unsafe {
+                ((frame_addr + TaskContext::SAVED_GPR_FRAME_LEN) as *const u64).read_unaligned()
+            },
+            0xEFEFEFEFEFEFEFEF,
+            "the return-address slot above the GPR frame is outside the bounded scrub"
+        );
+
+        // Null rsp (task 0 / never-initialized context): fail closed, no fault.
+        let mut ctx_null = TaskContext::empty();
+        assert!(!ctx_null.zeroize_saved_gprs(base, stack.len(), usize::MAX));
+
+        // rsp outside the stack bounds: fail closed.
+        let mut ctx_outside = TaskContext {
+            rsp: (base + stack.len() + 64) as u64,
+            _pad: 0,
+            fxsave_area: FpuState::empty(),
+        };
+        assert!(!ctx_outside.zeroize_saved_gprs(base, stack.len(), usize::MAX));
+
+        // Frame NOT entirely below the live-stack boundary (the exit chain has
+        // descended into it): skipped — the bytes are live termination-path
+        // data, and the register residue beneath them is already overwritten.
+        stack.fill(0x5A);
+        unsafe {
+            core::slice::from_raw_parts_mut(frame_addr as *mut u8, TaskContext::SAVED_GPR_FRAME_LEN)
+                .fill(0xC3);
+        }
+        let mut ctx_live = TaskContext {
+            rsp: frame_addr as u64,
+            _pad: 0,
+            fxsave_area: FpuState::empty(),
+        };
+        assert!(!ctx_live.zeroize_saved_gprs(base, stack.len(), frame_addr));
+        assert!(
+            unsafe {
+                core::slice::from_raw_parts(frame_addr as *const u8, TaskContext::SAVED_GPR_FRAME_LEN)
+            }
+            .iter()
+            .all(|&b| b == 0xC3),
+            "a frame entangled with the live stack must be left untouched"
+        );
+
+        // Frame entirely below the boundary (boundary == frame end): zeroized.
+        let mut ctx_below = TaskContext {
+            rsp: frame_addr as u64,
+            _pad: 0,
+            fxsave_area: FpuState::empty(),
+        };
+        assert!(ctx_below.zeroize_saved_gprs(
+            base,
+            stack.len(),
+            frame_addr + TaskContext::SAVED_GPR_FRAME_LEN
+        ));
+        assert!(
+            unsafe {
+                core::slice::from_raw_parts(frame_addr as *const u8, TaskContext::SAVED_GPR_FRAME_LEN)
+            }
+            .iter()
+            .all(|&b| b == 0)
+        );
     }
 
     #[test]

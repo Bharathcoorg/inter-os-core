@@ -1056,6 +1056,22 @@ impl Scheduler {
 
         self.tasks[current_idx].state = TaskState::Zombie;
         self.tasks[current_idx].context.zeroize_fpu();
+        // Full-context parity scrub: `zeroize_fpu` alone left the exiting task's
+        // saved callee-saved GPR frame (rflags, r15..rbx — kernel/user pointer
+        // values) resident on its kernel stack until the slot and stack were
+        // reused, while aarch64/riscv64 sweep the entire saved context at every
+        // terminal transition. The exiting task runs its termination chain on
+        // this very stack, so the `..._running` variant captures the live RSP at
+        // the deepest point and scrubs the frame only when it lies entirely
+        // below it: a frame the chain has descended into is live data, and its
+        // register residue has already been overwritten. Happens right where the
+        // fxsave scrub happens — before `prepare_switch` and before the
+        // scheduler lock is released.
+        {
+            let task = &mut self.tasks[current_idx];
+            let stack: &[u8] = &task.stack;
+            task.context.zeroize_saved_gprs_running(stack);
+        }
         self.clear_ready(task_id);
         if task_id != TaskId(0) {
             crate::task::process::mark_zombie(task_id, self.tasks[current_idx].exit_code);
@@ -1232,6 +1248,15 @@ impl Scheduler {
         let task_name = task.name;
         task.cap_table.revoke_all();
         task.context.zeroize_fpu();
+        // Full-context parity scrub (see `prepare_terminate`): the target is
+        // quiescent — being the current task is rejected above — so no live
+        // frames exist on its kernel stack and the saved callee-saved GPR frame
+        // is dead data: scrub it unconditionally within the stack bounds
+        // (`usize::MAX` admits any in-bounds frame as the live-stack boundary).
+        {
+            let stack: &[u8] = &task.stack;
+            task.context.zeroize_saved_gprs(stack.as_ptr() as usize, stack.len(), usize::MAX);
+        }
         task.exit_code = exit_code;
         task.state = TaskState::Zombie;
         self.clear_ready(id);
@@ -3410,6 +3435,143 @@ mod tests {
         );
         assert_eq!(tcb_b.context.fxsave_area.fcw(), crate::task::FpuState::DEFAULT_FCW);
         assert_eq!(tcb_b.context.fxsave_area.mxcsr(), crate::task::FpuState::DEFAULT_MXCSR);
+    }
+
+    /// Full-context parity sibling of the XMM scrub test: terminating a task
+    /// must zeroize its saved callee-saved GPR frame (rflags, r15..rbx) on its
+    /// kernel stack — not just the FPU area — and a slot reused by a new task
+    /// must not inherit the prior task's GPR values. Fails if the GPR scrub is
+    /// removed from the terminal transition: the poisoned frame would survive.
+    #[test]
+    fn saved_gpr_frame_is_zeroized_on_terminate_and_does_not_leak_on_slot_reuse() {
+        let _process = crate::task::process::PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sched = Scheduler::new();
+        sched.init(CapabilityTable::new_for_task(TaskId(0), 16));
+
+        let parent_id = sched.spawn(
+            "gpr_parent",
+            dummy_test_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            PRIORITY_APP,
+        );
+        let victim_a = sched.spawn_with_parent(
+            "gpr_victim_a",
+            dummy_test_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            PRIORITY_APP,
+            parent_id,
+        );
+
+        // Poison the 7-slot frame exactly where `switch_context` would have left
+        // the live callee-saved registers (rflags, r15..rbx at `context.rsp`),
+        // with distinct kernel/user pointer-shaped secrets.
+        let frame_addr = {
+            let task = sched.get_task_mut(victim_a).expect("victim task");
+            let rsp = task.context.rsp as usize;
+            let stack_base = task.stack.as_ptr() as usize;
+            let stack_len = task.stack.len();
+            assert!(
+                rsp >= stack_base
+                    && rsp + TaskContext::SAVED_GPR_FRAME_LEN <= stack_base + stack_len,
+                "the saved GPR frame must lie within the task's own kernel stack"
+            );
+            unsafe {
+                core::slice::from_raw_parts_mut(
+                    rsp as *mut u64,
+                    TaskContext::SAVED_GPR_FRAME_SLOTS,
+                )
+            }
+            .copy_from_slice(&[
+                0x0000_7FF7_0000_0002u64, // rflags-shaped secret
+                0x0000_7FFF_DEAD_BEEFu64, // r15
+                0x0000_5555_C0DE_0000u64, // r14
+                0x0000_6666_1111_2222u64, // r13
+                0xFFFF_8080_3333_4444u64, // r12 (user-address shaped)
+                0x0000_7777_8888_9999u64, // rbp
+                0xDEAD_C0DE_4242_4242u64, // rbx
+            ]);
+            rsp
+        };
+
+        // Terminate victim A through the lifecycle path (the target is
+        // quiescent: not the current task) -> the saved GPR frame must be
+        // zeroized immediately even while Zombie.
+        sched.terminate_child(parent_id, victim_a, 0).expect("terminate victim A");
+        let zombie_a = sched.get_task(victim_a).expect("zombie TCB still present before reap");
+        assert_eq!(zombie_a.state, TaskState::Zombie);
+        let frame = unsafe {
+            core::slice::from_raw_parts(frame_addr as *const u8, TaskContext::SAVED_GPR_FRAME_LEN)
+        };
+        assert!(
+            frame.iter().all(|&b| b == 0),
+            "terminated Zombie task must have its saved callee-saved GPR frame (rflags, r15..rbx) zeroized immediately, not just the FPU area"
+        );
+        assert_eq!(
+            zombie_a.context.rsp, 0,
+            "the Zombie TCB's saved RSP field must not survive the terminal transition"
+        );
+
+        // Reap victim A (dropping its TCB and freeing its slot/stack) and spawn
+        // task B into the reused slot: the incoming task must not inherit any of
+        // the prior task's GPR values.
+        sched.reap_child(parent_id, victim_a).expect("reap victim A");
+        let fresh_b = sched.spawn_with_parent(
+            "gpr_fresh_b",
+            dummy_test_entry,
+            CapabilityTable::new_for_task(TaskId::new(), 16),
+            PRIORITY_APP,
+            parent_id,
+        );
+
+        let tcb_b = sched.get_task(fresh_b).expect("fresh task B");
+        let b_rsp = tcb_b.context.rsp as usize;
+        assert_ne!(b_rsp, 0);
+        let b_stack_base = tcb_b.stack.as_ptr() as usize;
+        let b_stack_len = tcb_b.stack.len();
+        assert!(
+            b_rsp >= b_stack_base
+                && b_rsp + TaskContext::SAVED_GPR_FRAME_LEN <= b_stack_base + b_stack_len,
+            "the incoming task's saved GPR frame must lie within its own kernel stack"
+        );
+        let b_frame = unsafe {
+            core::slice::from_raw_parts(b_rsp as *const u64, TaskContext::SAVED_GPR_FRAME_SLOTS)
+        };
+        // `create_initial` preloads the incoming frame: rflags=0x0202 (IF set),
+        // callee-saved GPRs zero — never the prior task's values.
+        assert_eq!(b_frame[0], 0x0202, "incoming frame rflags must be the standard IF-enabled value");
+        assert!(
+            b_frame[1..].iter().all(|&w| w == 0),
+            "a task reusing a reaped slot must start with zeroed callee-saved GPRs"
+        );
+        assert!(
+            !b_frame.iter().any(|&w| {
+                w == 0x0000_7FFF_DEAD_BEEF
+                    || w == 0xFFFF_8080_3333_4444
+                    || w == 0xDEAD_C0DE_4242_4242
+            }),
+            "no secret GPR words from terminated task A may survive into task B"
+        );
+    }
+
+    /// WHY a source pin as well as the behavioral test: the behavioral scrub
+    /// test drives `terminate_task` (a quiescent target scrubs deterministically),
+    /// while the `prepare_terminate` path guards its scrub with the live-RSP
+    /// boundary — a layout-dependent condition on the host that no host test can
+    /// steer. The pin locks both terminal transitions to the shared bounded
+    /// scrub so neither can regress to an FPU-only scrub unnoticed.
+    #[test]
+    fn the_terminal_transitions_scrub_the_saved_gpr_frame_not_only_the_fpu() {
+        let source = production_source();
+        let pt = fn_body(source, "prepare_terminate");
+        assert!(
+            pt.contains("zeroize_saved_gprs_running"),
+            "prepare_terminate must scrub the exiting task's saved callee-saved GPR frame (live-RSP bounded), not only its fxsave_area"
+        );
+        let tt = fn_body(source, "terminate_task");
+        assert!(
+            tt.contains("zeroize_saved_gprs"),
+            "terminate_task must scrub the killed task's saved callee-saved GPR frame, not only its fxsave_area"
+        );
     }
 
     #[test]
