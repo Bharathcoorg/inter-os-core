@@ -460,6 +460,64 @@ class TestSdkSyscallParityContract(unittest.TestCase):
             "the Go extension ids differ from the kernel's",
         )
 
+    # -- 7. the arch ports cover every net syscall number (G-1 step 3) --------
+    def test_arch_dispatchers_cover_every_net_syscall_number(self):
+        """G-1 step 3 of the networking arch-parity increment: on both arch
+        ports, each of the 11 SDK net syscall numbers is either a wired
+        handler or a member of the explicit documented -38 refusal set —
+        never an unnamed gap falling to the catch-all. The x86 bijection
+        above is untouched; this is the arch-side minimum that keeps the
+        shared SDK honest on every kernel it can run against. PLATFORM TRUTH:
+        the wired subset is the socket-table surface (21/23/96) only — no
+        datapath, no TCP, no DNS on the arches yet."""
+        net_numbers = {
+            21: "SYS_NET_SOCKET",
+            22: "SYS_NET_SENDTO",
+            23: "SYS_NET_RECVFROM",
+            93: "SYS_NETWORK_POLL",
+            94: "SYS_TCP_CONNECT",
+            95: "SYS_NET_SEND_SOCKET",
+            96: "SYS_NET_CLOSE_SOCKET",
+            97: "SYS_TCP_SEND",
+            98: "SYS_TCP_RECV",
+            99: "SYS_DNS_RESOLVE",
+            100: "SYS_TCP_CLOSE",
+        }
+        wired = {21, 23, 96}
+        refused = {22, 93, 94, 95, 97, 98, 99, 100}
+        self.assertEqual(wired | refused, set(net_numbers))
+        for rel in ("kernel-aarch64/src/syscall.rs", "kernel-riscv64/src/syscall.rs"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            for num, name in net_numbers.items():
+                self.assertRegex(
+                    text,
+                    rf"pub const {name}: (u64|usize) = {num};",
+                    f"{rel}: {name} = {num} is not a named constant",
+                )
+            refusal_arm = re.search(
+                r"SYS_NET_SENDTO\s*\|\s*SYS_NETWORK_POLL\s*\|\s*SYS_TCP_CONNECT\s*\|\s*"
+                r"SYS_NET_SEND_SOCKET\s*\|\s*SYS_TCP_SEND\s*\|\s*SYS_TCP_RECV\s*\|\s*"
+                r"SYS_DNS_RESOLVE\s*\|\s*SYS_TCP_CLOSE\s*=>\s*-38,",
+                text,
+            )
+            self.assertIsNotNone(
+                refusal_arm, f"{rel}: the named -38 refusal arm is missing or reshaped"
+            )
+            for num in wired:
+                name = net_numbers[num]
+                self.assertIn(
+                    f"{name} => {{",
+                    text,
+                    f"{rel}: {name} = {num} must be a wired handler arm",
+                )
+            for num in refused:
+                name = net_numbers[num]
+                self.assertIn(
+                    name,
+                    refusal_arm.group(0),
+                    f"{rel}: {name} = {num} must sit in the named refusal set",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -433,6 +433,177 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
         println!("[TEST] RISC-V inference-service IPC gate: uncredentialed send to the inference service refused (-EACCES), ai.inference admitted VERIFIED.");
     }
 
+    // 4b-4. Network socket-table surface (G-1 step 3, x86_64/AArch64 parity):
+    //       the wired subset (NetSocket 21 / NetRecvFrom 23 / NetCloseSocket
+    //       96) is capability-gated and owner-checked; the datapath (22/93/95)
+    //       and TCP/DNS (94/97/98/99/100) are named -38 refusals. The boot
+    //       context holds no task, so — exactly as the inference gate above —
+    //       the probe builds a synthetic caller, drives the dispatch through a
+    //       synthetic TrapFrame, and restores the task table, the current
+    //       index and the pid allocator exactly. WHY the foreign socket is
+    //       made through a direct table write: its owner is deliberately a pid
+    //       that exists in no task table — the smallest honest way to pin the
+    //       owner identity check, which compares owner ids and must refuse a
+    //       close from any other id.
+    {
+        // Snapshot the scheduler state the probe must restore exactly.
+        let (pre_len, pre_idx, pre_next_pid) = {
+            let sched = task::SCHEDULER.lock();
+            (sched.tasks.len(), sched.current_task_idx, sched.next_pid)
+        };
+
+        // The synthetic caller starts with an EMPTY capability table: the
+        // deny case is the zero-ambient-authority case.
+        let caller_pid = {
+            let mut sched = task::SCHEDULER.lock();
+            let caller_pid = sched.spawn_user_process(
+                99,
+                "net_socket_probe_caller",
+                0,
+                0,
+                None,
+                capability::CapabilityTable::new(),
+            );
+            assert!(caller_pid > 0, "net socket probe: synthetic caller spawn failed");
+            caller_pid
+        };
+        // Make the caller the dispatch context (the trap path would arrive
+        // here with this task running).
+        {
+            let mut sched = task::SCHEDULER.lock();
+            let pos = sched
+                .tasks
+                .iter()
+                .position(|t| t.id == caller_pid)
+                .expect("caller task present");
+            sched.current_task_idx = pos;
+        }
+
+        // Deny: SYS_NET_SOCKET with no NetworkSocket grant.
+        let mut probe = crate::trap::TrapFrame::default();
+        probe.regs[17] = crate::syscall::SYS_NET_SOCKET;
+        probe.regs[10] = 4242; // a0: local port
+        crate::syscall::dispatch_syscall(&mut probe);
+        let deny_res = probe.regs[10] as isize;
+        assert_eq!(
+            deny_res, -13,
+            "SYS_NET_SOCKET without NetworkSocket must return -EACCES (got {deny_res})"
+        );
+
+        // Allow: mint the netd-shape socket grants onto the same caller.
+        {
+            let mut sched = task::SCHEDULER.lock();
+            if let Some(pos) = sched.tasks.iter().position(|t| t.id == caller_pid) {
+                let _ = sched.tasks[pos].cap_table.mint(
+                    capability::CapabilityType::NetworkSocket,
+                    capability::Rights::WRITE,
+                    None,
+                );
+                let _ = sched.tasks[pos].cap_table.mint(
+                    capability::CapabilityType::NetworkReceive,
+                    capability::Rights::READ,
+                    None,
+                );
+            }
+        }
+        let mut allow_probe = crate::trap::TrapFrame::default();
+        allow_probe.regs[17] = crate::syscall::SYS_NET_SOCKET;
+        allow_probe.regs[10] = 4242;
+        crate::syscall::dispatch_syscall(&mut allow_probe);
+        let socket_res = allow_probe.regs[10] as isize;
+        assert!(
+            socket_res >= 1,
+            "SYS_NET_SOCKET with NetworkSocket WRITE must mint a socket id (got {socket_res})"
+        );
+        let socket_id = socket_res as u32;
+
+        // Receive gate: with NetworkReceive READ the recv passes the gate and
+        // answers -EAGAIN — the queue is empty because no datapath is bound,
+        // so nothing can ever fill it; that is the honest answer, not a
+        // denial. (a1 is never dereferenced: the copy runs only on success.)
+        let mut recv_probe = crate::trap::TrapFrame::default();
+        recv_probe.regs[17] = crate::syscall::SYS_NET_RECVFROM;
+        recv_probe.regs[10] = socket_id as usize; // a0: socket id
+        recv_probe.regs[11] = 0x1000; // a1: output buffer (unused on refusal)
+        recv_probe.regs[12] = 512; // a2: output length
+        crate::syscall::dispatch_syscall(&mut recv_probe);
+        let recv_res = recv_probe.regs[10] as isize;
+        assert_eq!(
+            recv_res, -11,
+            "SYS_NET_RECVFROM on an empty queue must answer -EAGAIN (got {recv_res})"
+        );
+
+        // Foreign close: a socket owned by another task id must not close
+        // here. Created through a direct table write with a fresh one-grant
+        // gate table; the owner is u32::MAX, a pid that exists in no table.
+        let foreign_socket = {
+            let mut foreign_caps = capability::CapabilityTable::new();
+            let _ = foreign_caps.mint(
+                capability::CapabilityType::NetworkSocket,
+                capability::Rights::WRITE,
+                None,
+            );
+            let gate = crate::syscall::NetCapabilityGate { caps: &foreign_caps };
+            crate::syscall::NET_SOCKET_TABLE
+                .lock()
+                .create_socket(
+                    u32::MAX,
+                    4243,
+                    &gate,
+                    &interos_kernel_core::net::UnlimitedSocketQuota,
+                    &crate::syscall::UnavailableNetEntropy,
+                    &crate::syscall::NoNetworkResolver,
+                )
+                .expect("foreign-owner probe socket must create")
+        };
+        let mut foreign_probe = crate::trap::TrapFrame::default();
+        foreign_probe.regs[17] = crate::syscall::SYS_NET_CLOSE_SOCKET;
+        foreign_probe.regs[10] = foreign_socket.0 as usize;
+        crate::syscall::dispatch_syscall(&mut foreign_probe);
+        let foreign_close = foreign_probe.regs[10] as isize;
+        assert_eq!(
+            foreign_close, -13,
+            "closing a foreign-owned socket must be refused (got {foreign_close})"
+        );
+
+        // Cleanup: remove the foreign socket directly (its owner is no task
+        // that could close it), close the probe's own socket through the
+        // syscall (proving the happy-path close and quota release), then
+        // restore the scheduler exactly.
+        crate::syscall::NET_SOCKET_TABLE
+            .lock()
+            .close_owned(
+                foreign_socket,
+                u32::MAX,
+                &interos_kernel_core::net::UnlimitedSocketQuota,
+            )
+            .expect("foreign probe socket must remove");
+        let mut close_probe = crate::trap::TrapFrame::default();
+        close_probe.regs[17] = crate::syscall::SYS_NET_CLOSE_SOCKET;
+        close_probe.regs[10] = socket_id as usize;
+        crate::syscall::dispatch_syscall(&mut close_probe);
+        let close_res = close_probe.regs[10] as isize;
+        assert_eq!(
+            close_res, 0,
+            "the owner must close its own socket (got {close_res})"
+        );
+        {
+            let mut sched = task::SCHEDULER.lock();
+            if let Some(pos) = sched.tasks.iter().position(|t| t.id == caller_pid) {
+                sched.remove_task_at(pos);
+            }
+            sched.current_task_idx = pre_idx;
+            sched.next_pid = pre_next_pid;
+            assert_eq!(
+                sched.tasks.len(),
+                pre_len,
+                "net socket probe must leave no task behind"
+            );
+        }
+        crate::ipc::IPC_ROUTER.lock().unregister_task(caller_pid);
+        println!("[TEST] RISC-V network socket-table surface: uncredentialed NetSocket refused (-EACCES), NetworkSocket WRITE minted a socket, foreign close refused (-EACCES), owner close admitted VERIFIED.");
+    }
+
     // 4c. Test Task Scheduler Lifecycle & Removal Consistency
     task::test_task_lifecycle();
 

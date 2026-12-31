@@ -12,6 +12,57 @@ def must(text, needle, label):
 def must_absent(text, needle, label):
     assert needle not in text, f"{label} (found {needle!r})"
 
+def check_arch():
+    # G-1 step 3 of the networking arch-parity increment: the AArch64 and
+    # RISC-V kernels bind the shared kernel-core net module
+    # (kernel-aarch64/kernel-core/src/net) for the socket-table subset only.
+    # PLATFORM TRUTH: networking is still NOT functional end-to-end on either
+    # arch — no datapath, no virtio-net device, no TCP, no DNS. What must hold
+    # on every boot: the wired handlers (21/23/96) exist over the shared
+    # SocketTable, the unported surface (22/93/95, 94/97/98/99/100) is a NAMED
+    # -38 refusal, netd is minted its grants by the supervisor alone, and the
+    # old spawn-die narrative is history. The full wiring is pinned by
+    # tests/test_arch_network_parity_contract.py; these needles are the
+    # service-level view (netd's own calls are the arch-independent needles
+    # above).
+    for rel in ("kernel-aarch64/src/syscall.rs", "kernel-riscv64/src/syscall.rs"):
+        src = (ROOT / rel).read_text(encoding="utf-8")
+        must(src, "pub const SYS_NET_SOCKET: ", "net socket syscall constant")
+        must(src, "pub const SYS_NET_RECVFROM: ", "net recv syscall constant")
+        must(src, "pub const SYS_NET_CLOSE_SOCKET: ", "net close syscall constant")
+        must(src, "SYS_NET_SOCKET =>", "wired NetSocket arm")
+        must(src, "SYS_NET_RECVFROM =>", "wired NetRecvFrom arm")
+        must(src, "SYS_NET_CLOSE_SOCKET =>", "wired NetCloseSocket arm")
+        must(src, "create_socket(", "socket-table create binding")
+        must(src, "recv_owned(", "socket-table owner-checked receive binding")
+        must(src, "close_owned(", "socket-table owner-checked close binding")
+        must(src, "NET_SOCKET_TABLE", "kernel-core socket table singleton")
+        must(src, "map_net_error", "arch-native errno mapping")
+        # The unported surface is refused BY NAME, not left to the catch-all.
+        must(src, "SYS_TCP_CLOSE => -38,", "named -38 refusal arm")
+        must(src, "socket.rs:11-16", "refusal cites the core socket boundary")
+        must(src, "net/mod.rs:36-42", "refusal cites the core module boundary")
+        must(src, "21/23/96 are live; datapath pending", "refusal states the partial surface")
+    # netd grants (supervisor-only; raws 12/13/14 never reach an application).
+    for rel in ("kernel-aarch64/src/services.rs", "kernel-riscv64/src/services.rs"):
+        svc = (ROOT / rel).read_text(encoding="utf-8")
+        must(svc, "if id == 4 {", "netd grant branch")
+        must(svc, "CapabilityType::NetworkSocket", "netd NetworkSocket grant")
+        must(svc, "CapabilityType::NetworkSend", "netd NetworkSend grant")
+        must(svc, "CapabilityType::NetworkReceive", "netd NetworkReceive grant")
+        # The rapid-exit narrative is past tense: the condition that once made
+        # netd spawn-die (no NetSocket on arch by design) is gone; the
+        # throttle itself stays — it is correct for real crash loops.
+        must_absent(svc, "no NetSocket exists on arch by design",
+                    "rapid-exit comment must be past tense")
+        must(svc, "wired the socket-table", "rapid-exit comment records the history")
+    # The raw resolution both arches answer CapLookup/CapHandleLookup through.
+    for rel in ("kernel-aarch64/src/capability.rs", "kernel-riscv64/src/capability.rs"):
+        src = (ROOT / rel).read_text(encoding="utf-8")
+        must(src, "12 => Some(CapabilityType::NetworkSocket)", "raw 12 resolution")
+        must(src, "13 => Some(CapabilityType::NetworkSend)", "raw 13 resolution")
+        must(src, "14 => Some(CapabilityType::NetworkReceive)", "raw 14 resolution")
+
 def main():
     svc = (ROOT / "userspace/system-service/src/lib.rs").read_text(encoding="utf-8")
     bin_ = (ROOT / "userspace/system-service/src/bin/netd.rs").read_text(encoding="utf-8")
@@ -163,7 +214,14 @@ def main():
     must(dns, "pub fn accept_response", "DNS response integration")
     must(dns, "pub fn poll_timeouts", "DNS timeout handling")
     must(dns, "DnsCacheEntry", "DNS TTL cache")
+    check_arch()
     print("userspace network service contract: PASS")
+
+def test_network_service_contract():
+    # pytest collection wrapper: this file is also a bare-script contract
+    # (run_all_contracts.py executes it directly); the wrapper makes the same
+    # assertions collectible under pytest without changing either path.
+    main()
 
 if __name__ == "__main__":
     main()

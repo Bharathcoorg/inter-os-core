@@ -68,6 +68,24 @@ pub enum CapabilityType {
     /// No application on this kernel is minted it by the launch path; the
     /// authority belongs to whoever is deliberately granted `ai.inference`.
     InferenceService,
+    /// Permission to create and bind UDP sockets (raw 12, x86 `NetworkSocket`).
+    ///
+    /// G-1 step 3 of the networking arch-parity increment: the wired socket-table
+    /// surface (syscalls 21/23/96) consults these three types through the
+    /// kernel-core `SocketCapabilityGate` seam. Like x86, the manifest ladder and
+    /// `requires_platform_publisher` keep raws 12/13/14 out of every application
+    /// reach — the supervisor mints them to the network service (netd, service id
+    /// 4) alone, and the launch path's manifest exclusion stands.
+    NetworkSocket,
+    /// Permission to transmit network datagrams (raw 13, x86 `NetworkSend`).
+    /// Minted to netd alongside `NetworkSocket`; no wired syscall spends it yet
+    /// (the transmit datapath — syscalls 22/95 — is a named -ENOSYS refusal
+    /// until the kernel-core datapath port lands), so the authority exists at the
+    /// canonical raw before the datapath does, matching the x86 grant shape.
+    NetworkSend,
+    /// Permission to receive network datagrams (raw 14, x86 `NetworkReceive`).
+    /// Spent by syscall 23 (`NetRecvFrom`) and consulted by the receive seam.
+    NetworkReceive,
 }
 
 impl CapabilityType {
@@ -93,6 +111,11 @@ impl CapabilityType {
     ///   F2). Like x86, no application is minted it by the launch path; the
     ///   `SYS_IPC_SEND` gate refuses every send classified as inference/AI
     ///   from a caller that does not hold it.
+    /// - raws 12/13/14 (x86_64 `NetworkSocket`/`NetworkSend`/`NetworkReceive`)
+    ///   resolve to the RISC-V types carrying the same authority: the wired
+    ///   socket-table surface (syscalls 21/23/96, G-1 step 3). Like x86, no
+    ///   application is minted them by the launch path; the supervisor mints
+    ///   them to the network service (netd) alone.
     /// - every other raw — including the x86_64 types the RISC-V enum does
     ///   not have (e.g. 32 `SearchService`, 33 `AgentTask`,
     ///   34 `VoiceService`) — returns `None` so callers (CapLookup,
@@ -110,6 +133,9 @@ impl CapabilityType {
             9 => Some(CapabilityType::FileSystemRead),
             10 => Some(CapabilityType::FileSystemWrite),
             11 => Some(CapabilityType::StorageBlockRead), // x86_64: StorageRawBlock
+            12 => Some(CapabilityType::NetworkSocket),    // x86_64: NetworkSocket
+            13 => Some(CapabilityType::NetworkSend),      // x86_64: NetworkSend
+            14 => Some(CapabilityType::NetworkReceive),   // x86_64: NetworkReceive
             17 => Some(CapabilityType::EventPoll),
             18 => Some(CapabilityType::SystemResource),    // x86_64: SystemControl
             28 => Some(CapabilityType::AudioStreamDirect), // x86_64: AudioStream
@@ -298,6 +324,15 @@ pub fn run_raw_abi_selftest() {
     // own InferenceService type at the canonical raw — without this the boot
     // would panic on the stale pin.
     assert_eq!(CapabilityType::from_raw(31), Some(CapabilityType::InferenceService));
+    // Raws 12/13/14 left the fail-closed list below the same way when the G-1
+    // step 3 socket-table surface (syscalls 21/23/96, x86_64/AArch64 parity)
+    // gave the RISC-V enum its own NetworkSocket/NetworkSend/NetworkReceive
+    // types at the canonical raws — the netd service start mints them and the
+    // wired syscalls spend them; without this the boot would panic on the
+    // stale pin.
+    assert_eq!(CapabilityType::from_raw(12), Some(CapabilityType::NetworkSocket));
+    assert_eq!(CapabilityType::from_raw(13), Some(CapabilityType::NetworkSend));
+    assert_eq!(CapabilityType::from_raw(14), Some(CapabilityType::NetworkReceive));
     assert_eq!(CapabilityType::from_raw(38), Some(CapabilityType::CryptoEntropyRead));
     assert_eq!(CapabilityType::from_raw(41), Some(CapabilityType::PackageInstall));
     assert_eq!(CapabilityType::from_raw(43), Some(CapabilityType::OtaUpdateManagement));
@@ -307,12 +342,13 @@ pub fn run_raw_abi_selftest() {
     // regression case: it used to resolve to DisplayServer here. Raw 41 left
     // this list when the package lifecycle (Step 4) gave the RISC-V enum its
     // own PackageInstall type at the canonical raw; raw 31 left it when the
-    // inference gate gave the enum its own InferenceService type. Raw 33
-    // stays here: the x86 AgentTask planning machinery does not exist on this
-    // port, so there is no authority for the type to carry yet.
+    // inference gate gave the enum its own InferenceService type; raws
+    // 12/13/14 left it when the G-1 step 3 socket-table surface gave the enum
+    // its own NetworkSocket/NetworkSend/NetworkReceive types. Raw 33 stays
+    // here: the x86 AgentTask planning machinery does not exist on this port,
+    // so there is no authority for the type to carry yet.
     for raw in [
-        4u64, 7, 8, 12, 13, 14, 15, 16, 24, 25, 26, 27, 30, 32, 33, 34, 35, 36, 37, 39, 40, 42,
-        44,
+        4u64, 7, 8, 15, 16, 24, 25, 26, 27, 30, 32, 33, 34, 35, 36, 37, 39, 40, 42, 44,
     ] {
         assert_eq!(CapabilityType::from_raw(raw), None, "raw {} must fail closed", raw);
     }

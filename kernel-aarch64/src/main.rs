@@ -1004,6 +1004,133 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         kprintln!("[TEST] AArch64 inference-service IPC gate: uncredentialed send to the inference service refused (-EACCES), ai.inference admitted VERIFIED.");
     }
 
+    // 26e. Network socket-table surface (G-1 step 3, x86_64 parity): the
+    //      wired subset (NetSocket 21 / NetRecvFrom 23 / NetCloseSocket 96)
+    //      is capability-gated and owner-checked; the datapath (22/93/95) and
+    //      TCP/DNS (94/97/98/99/100) are named -38 refusals. Deny is proven
+    //      from the boot task holding no network grant; allow is proven by
+    //      adding the netd-shape grants (NetworkSocket WRITE, NetworkReceive
+    //      READ); a foreign close is refused by the table's owner check and
+    //      the owner's own close admitted. WHY the foreign socket is made
+    //      through a direct table write: its owner is deliberately a pid that
+    //      exists in no task table — the smallest honest way to pin the owner
+    //      identity check, which compares owner ids and must refuse a close
+    //      from any other id. The probe withdraws its grants and closes every
+    //      socket it made, so the socket table and the boot task's capability
+    //      table are exactly as this probe found them.
+    {
+        // Deny: the boot task holds no NetworkSocket grant.
+        let deny_res = syscall::sys_dispatch(syscall::SYS_NET_SOCKET, 4242, 0, 0, 0, 0);
+        assert_eq!(
+            deny_res, -13,
+            "SYS_NET_SOCKET without NetworkSocket must return -EACCES (got {deny_res})"
+        );
+
+        // Allow: mint the netd-shape socket grants onto the boot task.
+        // WHY expect: the boot task's probe table is proven far below
+        // MAX_CAPS (see the SystemResource probe above); a refusal here is a
+        // kernel bug and must fail loud.
+        let (socket_cap_id, receive_cap_id) = {
+            let mut sched = task::SCHEDULER.lock();
+            let curr_idx = sched.current_task_idx;
+            let socket_cap_id = sched.tasks[curr_idx]
+                .cap_table
+                .mint(
+                    capability::CapabilityType::NetworkSocket,
+                    capability::Rights::WRITE,
+                    None,
+                )
+                .expect("boot probe table cannot reach MAX_CAPS");
+            let receive_cap_id = sched.tasks[curr_idx]
+                .cap_table
+                .mint(
+                    capability::CapabilityType::NetworkReceive,
+                    capability::Rights::READ,
+                    None,
+                )
+                .expect("boot probe table cannot reach MAX_CAPS");
+            (socket_cap_id, receive_cap_id)
+        };
+        let socket_res = syscall::sys_dispatch(syscall::SYS_NET_SOCKET, 4242, 0, 0, 0, 0);
+        assert!(
+            socket_res >= 1,
+            "SYS_NET_SOCKET with NetworkSocket WRITE must mint a socket id (got {socket_res})"
+        );
+        let socket_id = socket_res as u32;
+
+        // Receive gate: with NetworkReceive READ the recv passes the gate and
+        // answers -EAGAIN — the queue is empty because no datapath is bound,
+        // so nothing can ever fill it; that is the honest answer, not a
+        // denial. (a1 is never dereferenced: the copy runs only on success.)
+        let recv_res =
+            syscall::sys_dispatch(syscall::SYS_NET_RECVFROM, socket_id as u64, 0x1000, 512, 0, 0);
+        assert_eq!(
+            recv_res, -11,
+            "SYS_NET_RECVFROM on an empty queue must answer -EAGAIN (got {recv_res})"
+        );
+
+        // Foreign close: a socket owned by another task id must not close
+        // here. Created through a direct table write with a fresh one-grant
+        // gate table; the owner is u32::MAX, a pid that exists in no table.
+        let foreign_socket = {
+            let mut foreign_caps = capability::CapabilityTable::new();
+            // Fresh one-grant table: far below MAX_CAPS, so a refusal is a bug.
+            foreign_caps
+                .mint(
+                    capability::CapabilityType::NetworkSocket,
+                    capability::Rights::WRITE,
+                    None,
+                )
+                .expect("foreign probe table cannot reach MAX_CAPS");
+            let gate = syscall::NetCapabilityGate { caps: &foreign_caps };
+            syscall::NET_SOCKET_TABLE
+                .lock()
+                .create_socket(
+                    u32::MAX,
+                    4243,
+                    &gate,
+                    &interos_kernel_core::net::UnlimitedSocketQuota,
+                    &syscall::TrngNetEntropy,
+                    &syscall::NoNetworkResolver,
+                )
+                .expect("foreign-owner probe socket must create")
+        };
+        let foreign_close =
+            syscall::sys_dispatch(syscall::SYS_NET_CLOSE_SOCKET, foreign_socket.0 as u64, 0, 0, 0, 0);
+        assert_eq!(
+            foreign_close, -13,
+            "closing a foreign-owned socket must be refused (got {foreign_close})"
+        );
+
+        // Cleanup: remove the foreign socket directly (its owner is no task
+        // that could close it), close the probe's own socket through the
+        // syscall (proving the happy-path close and quota release), then
+        // withdraw both grants.
+        syscall::NET_SOCKET_TABLE
+            .lock()
+            .close_owned(
+                foreign_socket,
+                u32::MAX,
+                &interos_kernel_core::net::UnlimitedSocketQuota,
+            )
+            .expect("foreign probe socket must remove");
+        let close_res =
+            syscall::sys_dispatch(syscall::SYS_NET_CLOSE_SOCKET, socket_id as u64, 0, 0, 0, 0);
+        assert_eq!(
+            close_res, 0,
+            "the owner must close its own socket (got {close_res})"
+        );
+        {
+            let mut sched = task::SCHEDULER.lock();
+            let curr_idx = sched.current_task_idx;
+            sched.tasks[curr_idx]
+                .cap_table
+                .entries
+                .retain(|c| c.id != socket_cap_id && c.id != receive_cap_id);
+        }
+        kprintln!("[TEST] AArch64 network socket-table surface: uncredentialed NetSocket refused (-EACCES), NetworkSocket WRITE minted a socket, foreign close refused (-EACCES), owner close admitted VERIFIED.");
+    }
+
     // Verify SYS_EXIT_WITH_CODE records exit code
     let exit_res = syscall::sys_dispatch(syscall::SYS_EXIT_WITH_CODE, 0, 0, 0, 0, 0);
     assert_eq!(exit_res, 0);

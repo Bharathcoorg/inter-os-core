@@ -71,6 +71,24 @@ pub enum CapabilityType {
     /// authority belongs to the package/update service alone, and on AArch64
     /// that service does not exist yet, so every caller is refused fail-closed.
     PackageInstall,
+    /// Permission to create and bind UDP sockets (raw 12, x86 `NetworkSocket`).
+    ///
+    /// G-1 step 3 of the networking arch-parity increment: the wired socket-table
+    /// surface (syscalls 21/23/96) consults these three types through the
+    /// kernel-core `SocketCapabilityGate` seam. Like x86, the manifest ladder and
+    /// `requires_platform_publisher` keep raws 12/13/14 out of every application
+    /// reach — the supervisor mints them to the network service (netd, service id
+    /// 4) alone, and the launch path's `manifest_cap_mapping` exclusion stands.
+    NetworkSocket,
+    /// Permission to transmit network datagrams (raw 13, x86 `NetworkSend`).
+    /// Minted to netd alongside `NetworkSocket`; no wired syscall spends it yet
+    /// (the transmit datapath — syscalls 22/95 — is a named -ENOSYS refusal
+    /// until the kernel-core datapath port lands), so the authority exists at the
+    /// canonical raw before the datapath does, matching the x86 grant shape.
+    NetworkSend,
+    /// Permission to receive network datagrams (raw 14, x86 `NetworkReceive`).
+    /// Spent by syscall 23 (`NetRecvFrom`) and consulted by the receive seam.
+    NetworkReceive,
 }
 
 impl CapabilityType {
@@ -86,6 +104,9 @@ impl CapabilityType {
             9 => Some(CapabilityType::FileSystemRead),
             10 => Some(CapabilityType::FileSystemWrite),
             11 => Some(CapabilityType::StorageBlockRead),
+            12 => Some(CapabilityType::NetworkSocket),
+            13 => Some(CapabilityType::NetworkSend),
+            14 => Some(CapabilityType::NetworkReceive),
             17 => Some(CapabilityType::EventPoll),
             18 => Some(CapabilityType::SystemResource),
             24 => Some(CapabilityType::RealtimeClockRead),

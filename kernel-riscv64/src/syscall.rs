@@ -27,6 +27,18 @@ pub const SYS_FS_CLOSE: usize = 11;
 pub const SYS_FS_STAT: usize = 12;
 pub const SYS_BLOCK_READ: usize = 13;
 pub const SYS_VERIFY_PACKAGE: usize = 14;
+/// Socket-table syscalls of the wired networking subset (G-1 step 3 of the
+/// networking arch-parity increment). These are the SAME numbers the x86_64
+/// and AArch64 kernels dispatch and the architecture-neutral SDK binds
+/// (`sdk/rust/interos-std/src/lib.rs`): `NetSocket = 21`, `NetSendTo = 22`,
+/// `NetRecvFrom = 23`. 21 and 23 are live — they operate on the kernel-core
+/// `SocketTable` (port policy, capability seam, owner checks) bound in this
+/// file; 22 is a named -ENOSYS refusal because the transmit datapath is not
+/// ported. The rest of the net family (93-100) is declared beside
+/// `SYS_INPUT_EVENT_POLL`.
+pub const SYS_NET_SOCKET: usize = 21;
+pub const SYS_NET_SENDTO: usize = 22;
+pub const SYS_NET_RECVFROM: usize = 23;
 /// Package lifecycle syscall numbers. These are the SAME numbers the x86_64
 /// and AArch64 kernels dispatch and the architecture-neutral SDK binds
 /// (`sdk/rust/interos-std/src/lib.rs`): `PackageInstall = 27`,
@@ -66,6 +78,22 @@ pub const SYS_SERVICE_STOP: usize = 87;
 pub const SYS_SERVICE_RECOVER_FAILED: usize = 88;
 pub const SYS_SERVICE_HEARTBEAT: usize = 90;
 pub const SYS_INPUT_EVENT_POLL: usize = 92;
+/// The remainder of the networking syscall family (SDK `SyscallNumber`):
+/// `NetworkPoll = 93`, `TcpConnect = 94`, `NetSendSocket = 95`,
+/// `NetCloseSocket = 96`, `TcpSend = 97`, `TcpRecv = 98`, `DnsResolve = 99`,
+/// `TcpClose = 100`. Of these, only 96 (`NetCloseSocket`, the socket-table
+/// close) is live in this increment; the datapath numbers (93/95) and the
+/// TCP/DNS numbers (94/97/98/99/100) are named -ENOSYS refusals — see the
+/// refusal arm in `dispatch_syscall` for what is and is not ported, and the
+/// `SYS_NET_SOCKET` declaration above for the wired subset.
+pub const SYS_NETWORK_POLL: usize = 93;
+pub const SYS_TCP_CONNECT: usize = 94;
+pub const SYS_NET_SEND_SOCKET: usize = 95;
+pub const SYS_NET_CLOSE_SOCKET: usize = 96;
+pub const SYS_TCP_SEND: usize = 97;
+pub const SYS_TCP_RECV: usize = 98;
+pub const SYS_DNS_RESOLVE: usize = 99;
+pub const SYS_TCP_CLOSE: usize = 100;
 pub const SYS_APP_LAUNCH: usize = 101;
 pub const SYS_SERVICE_QUERY: usize = 102;
 pub const SYS_IPC_RECV_META: usize = 103;
@@ -396,6 +424,203 @@ fn authorize_inference_operation(caps: &CapabilityTable, msg_type: u32) -> Resul
     }
 }
 
+// --------------------------------------------------------------------------------
+// Networking socket-table surface (G-1 step 3 of the networking arch-parity
+// increment) — the binding of the architecture-neutral net core
+// (`interos_kernel_core::net`, shared with the AArch64 port at
+// kernel-aarch64/kernel-core) on RISC-V 64.
+//
+// WHAT IS BOUND: the kernel-core `SocketTable` singleton and the seams its
+// wired subset (syscalls 21/23/96) needs. WHAT IS NOT BOUND: the
+// receive/transmit datapath (`poll_network_interface`, ARP resolution, the
+// gateway logic), TCP and DNS — those remain x86-only follow-ups, and their
+// syscalls answer the named -ENOSYS refusals in `dispatch_syscall`.
+//
+// BINDING NOTES (the declared simplifications, per the seam contracts in
+// kernel-core/src/net/socket.rs):
+//
+// - `SocketCapabilityGate` / `SendCapabilityGate` wrap
+//   `CapabilityTable::check(...).is_ok()` — this architecture's
+//   `authorize_capability` IS `check().is_ok()` (capability.rs), with no
+//   invocation leases. x86 distinguishes `has_capability` (exists) from
+//   `authorize_capability` (spends one invocation of a delegated lease), and
+//   `has_authorized_or_retransmit_capability` lets a spent single-invocation
+//   lease still authorize a retransmit (kernel-core/src/net/socket.rs:69-75).
+//   Collapsing all of those to the same presence check here is a DECLARED
+//   simplification: this kernel has no lease machinery to spend, so the
+//   two-step degenerates to the one-step, and the retransmit variant is the
+//   same check again. When leases arrive, the gate must be re-decided, not
+//   left as a silent one-step.
+// - `SocketQuota` is bound to the core's `UnlimitedSocketQuota`: a declared
+//   absence of per-process socket policy (this kernel has no process table to
+//   charge — the no-process contract of kernel-core/src/net/socket.rs:85-100
+//   makes that an `Ok(())` reservation), NEVER presented as accounting that
+//   ran. `BackgroundNetworkBudget` is bound to `UnlimitedNetworkBudget` on the
+//   same terms; nothing on the wired subset consumes it (the byte budget is a
+//   datapath concern), and it is declared here so the datapath follow-up
+//   binds the same declared absence rather than inventing accounting.
+// - Entropy: RISC-V virt has NO hardware TRNG this kernel can reach — the
+//   `SYS_GET_RANDOM` arm fails closed for exactly this reason — so the
+//   resolver-port draw refuses `HardwareUnavailable`, fail-closed. This
+//   cannot block the wired UDP subset: entropy is drawn only on the resolver
+//   reserved-port band (kernel-core/src/net/socket.rs, `authorize_bind_port`),
+//   and that band is reachable only through `create_resolver_socket`, whose
+//   only caller is `sys_dns_resolve` — syscall 99, a named -ENOSYS refusal on
+//   this architecture until the resolver is ported.
+// - `ResolverState` answers `Ok(false)` truthfully: no DNS resolver exists on
+//   this architecture (syscall 99 is a named refusal), so no query is ever in
+//   flight and the resolver reserved-port band stays closed to everyone.
+// - `TickSource` is NOT bound here: no wired-subset operation takes a
+//   `now: u64`. The datapath follow-up binds it to the `rdtime` counter
+//   (services.rs already reads it that way) — never a hardcoded tick source.
+// - Logging: `interos_kernel_core::net::net_log_line` (the core's console
+//   seam) is the sanctioned channel for net log lines; no console is installed
+//   on this kernel yet, so such lines are dropped rather than printed through
+//   a hardcoded UART. The wired subset logs NOTHING per operation on purpose:
+//   netd polls 23/93 on every loop iteration, so per-op logging would be a
+//   serial-console flood.
+// --------------------------------------------------------------------------------
+
+/// The kernel-core UDP socket table this architecture's wired net syscalls
+/// operate on. One singleton per kernel, exactly as x86's `SOCKET_TABLE`;
+/// every access is a pure table operation behind the capability gate.
+pub static NET_SOCKET_TABLE: spin::Mutex<interos_kernel_core::net::SocketTable> =
+    spin::Mutex::new(interos_kernel_core::net::SocketTable::new());
+
+/// Largest user payload a wired net syscall marshals (x86 parity: the 22/23
+/// dispatch arms of kernel/src/syscall/mod.rs bound both at 2048).
+pub const NET_PAYLOAD_MAX: usize = 2048;
+
+/// The `SocketCapabilityGate` bound to this kernel's capability table.
+///
+/// Every method is the x86 check the seam names, performed as
+/// `check(...).is_ok()` — see the binding notes above for the declared
+/// has/authorize collapse (no invocation leases exist here).
+pub struct NetCapabilityGate<'a> {
+    pub caps: &'a CapabilityTable,
+}
+
+impl interos_kernel_core::net::SocketCapabilityGate for NetCapabilityGate<'_> {
+    /// x86: `caps.has_capability(NetworkSocket, WRITE)`.
+    fn has_network_socket(&self) -> bool {
+        self.caps
+            .check(CapabilityType::NetworkSocket, Rights::WRITE)
+            .is_ok()
+    }
+    /// x86: `caps.authorize_capability(NetworkSocket, WRITE)` — collapsed to
+    /// the same presence check (declared simplification, binding notes).
+    fn authorize_network_socket(&self) -> bool {
+        self.caps
+            .check(CapabilityType::NetworkSocket, Rights::WRITE)
+            .is_ok()
+    }
+    /// x86: `caps.has_capability(NetworkReceive, READ)`.
+    fn has_network_receive(&self) -> bool {
+        self.caps
+            .check(CapabilityType::NetworkReceive, Rights::READ)
+            .is_ok()
+    }
+    /// x86: `caps.authorize_capability(NetworkReceive, READ)` — collapsed as above.
+    fn authorize_network_receive(&self) -> bool {
+        self.caps
+            .check(CapabilityType::NetworkReceive, Rights::READ)
+            .is_ok()
+    }
+}
+
+/// The `SendCapabilityGate` bound to this kernel's capability table.
+///
+/// WHY this exists while no wired syscall spends it: the transmit datapath
+/// (22/95) is a named refusal until the kernel-core datapath port lands, and
+/// the seam must be declared here so the follow-up binds the same gate shape
+/// instead of inventing one. `has_authorized_or_retransmit_network_send`
+/// collapsing to the plain presence check is the DECLARED simplification of
+/// the binding notes: x86's single-invocation leases and retransmit rules
+/// (kernel-core/src/net/socket.rs:69-75) have no machinery to run here.
+#[allow(dead_code)] // datapath follow-up consumes this; the wired subset does not.
+pub struct NetSendCapabilityGate<'a> {
+    pub caps: &'a CapabilityTable,
+}
+
+#[allow(dead_code)]
+impl interos_kernel_core::net::SendCapabilityGate for NetSendCapabilityGate<'_> {
+    /// x86: `caps.has_capability(NetworkSend, WRITE)`.
+    fn has_network_send(&self) -> bool {
+        self.caps
+            .check(CapabilityType::NetworkSend, Rights::WRITE)
+            .is_ok()
+    }
+    /// x86: `caps.authorize_capability(NetworkSend, WRITE)` — collapsed as above.
+    fn authorize_network_send(&self) -> bool {
+        self.caps
+            .check(CapabilityType::NetworkSend, Rights::WRITE)
+            .is_ok()
+    }
+    /// x86: `caps.has_authorized_or_retransmit_capability(NetworkSend, WRITE)`
+    /// — collapsed to the same presence check (declared simplification).
+    fn has_authorized_or_retransmit_network_send(&self) -> bool {
+        self.caps
+            .check(CapabilityType::NetworkSend, Rights::WRITE)
+            .is_ok()
+    }
+}
+
+/// The resolver source-port entropy source: REFUSED, fail-closed.
+///
+/// WHY fail closed rather than fall back to ticks: the draw exists to add port
+/// entropy to the resolver band; a predictable fallback would restore the
+/// hole the draw exists to remove, so the refusal is the honest answer — the
+/// same one the x86 TRNG refusal produces. See the binding notes for why this
+/// cannot block the wired UDP subset.
+pub struct UnavailableNetEntropy;
+
+impl interos_kernel_core::net::NetEntropySource for UnavailableNetEntropy {
+    fn next_u64(&self) -> Result<u64, interos_kernel_core::net::NetEntropyError> {
+        Err(interos_kernel_core::net::NetEntropyError::HardwareUnavailable)
+    }
+}
+
+/// No DNS resolver exists on this architecture, so no query is ever in
+/// flight. Truthful `Ok(false)`: the resolver reserved-port band stays closed
+/// to everyone, which is the honest state of a platform with no resolver.
+pub struct NoNetworkResolver;
+
+impl interos_kernel_core::net::ResolverState for NoNetworkResolver {
+    fn has_inflight(&self) -> Result<bool, ()> {
+        Ok(false)
+    }
+}
+
+/// `NetError` → this kernel's arch-native errno.
+///
+/// WHY this mapping and not x86's: x86's `SyscallResult` codes (-1
+/// PermissionDenied, -3 InvalidArguments, -20 NetworkError, -30 NotReady) are
+/// kernel-internal, not errno. This kernel answers in the POSIX-style errno
+/// its other arms use. The SDK is sign-agnostic (sdk/rust/interos-std/src/lib.rs:900-1060:
+/// every net wrapper answers `Err(ret)` for `ret < 0`), so userspace behaviour
+/// is unchanged by the divergence — it is a deliberate, documented arch
+/// divergence, never an accidental one.
+fn map_net_error(err: interos_kernel_core::net::NetError) -> i64 {
+    use interos_kernel_core::net::NetError;
+    match err {
+        // A refused authority is a refusal, as everywhere in this kernel.
+        NetError::CapabilityDenied => -13, // -EACCES
+        // A malformed request (bad port, undersized buffer, malformed packet).
+        NetError::InvalidPort | NetError::BufferTooSmall | NetError::InvalidPacket => -22, // -EINVAL
+        // Temporarily unavailable: the table, the queue or the port is busy or
+        // empty. An empty receive queue — what every wired receive answers
+        // until the datapath port can fill one — is the classic EAGAIN.
+        NetError::PortInUse
+        | NetError::QueueFull
+        | NetError::NoPacketAvailable
+        | NetError::NotReady => -11, // -EAGAIN
+        // The device itself is absent or failed: no device is bound on this
+        // architecture yet, so these are the honest answers if the datapath
+        // ever reaches them.
+        NetError::DeviceDown | NetError::TransmitFailed => -19, // -ENODEV
+    }
+}
+
 /// Dispatches an incoming system call from the given trap frame.
 pub fn dispatch_syscall(tf: &mut TrapFrame) {
     let num = tf.regs[17]; // a7
@@ -497,6 +722,134 @@ pub fn dispatch_syscall(tf: &mut TrapFrame) {
                 }
             }
         }
+
+        // --- Networking socket-table surface (G-1 step 3): wired subset -----
+        // 21: NetSocket (SDK `net_socket`, syscall1: a0 = local port). x86
+        // parity (`sys_net_socket`): the capability gate runs before the
+        // socket table is touched, and the table's own seam re-checks the same
+        // authority (`SocketCapabilityGate`) — a capability that exists is not
+        // the same as one the caller may spend right now. The port policy
+        // (privileged band, resolver reserved band, port-in-use) is enforced
+        // inside the kernel-core `SocketTable::create_socket`. WHY the gate is
+        // `NetworkSocket/WRITE`: that is the x86 check, verbatim.
+        SYS_NET_SOCKET => {
+            match get_caller_identity_and_caps() {
+                Err(err) => err,
+                Ok((caller_pid, caps)) => {
+                    if caps
+                        .check(CapabilityType::NetworkSocket, Rights::WRITE)
+                        .is_err()
+                    {
+                        -13 // -EACCES: no net.socket creation authority
+                    } else {
+                        let port = a0 as u16;
+                        let gate = NetCapabilityGate { caps: &caps };
+                        let res = NET_SOCKET_TABLE.lock().create_socket(
+                            caller_pid,
+                            port,
+                            &gate,
+                            &interos_kernel_core::net::UnlimitedSocketQuota,
+                            &UnavailableNetEntropy,
+                            &NoNetworkResolver,
+                        );
+                        match res {
+                            Ok(id) => id.0 as i64,
+                            Err(err) => map_net_error(err),
+                        }
+                    }
+                }
+            }
+        }
+        // 23: NetRecvFrom (SDK `net_recvfrom`, syscall3: a0 = socket id,
+        // a1 = output buffer, a2 = output length). x86 parity
+        // (`sys_net_recvfrom` + the 23 dispatch arm): the receive authority is
+        // checked before the table is touched and before a single user byte is
+        // written (deny-before-copy), the socket's owner identity is enforced
+        // inside the table (`recv_owned`), and the 2048-byte bound mirrors the
+        // x86 arm's. An empty queue answers -EAGAIN — the honest "nothing
+        // received yet", which is what every wired receive answers until the
+        // datapath port can fill a queue.
+        SYS_NET_RECVFROM => {
+            match get_caller_identity_and_caps() {
+                Err(err) => err,
+                Ok((caller_pid, caps)) => {
+                    if caps
+                        .check(CapabilityType::NetworkReceive, Rights::READ)
+                        .is_err()
+                    {
+                        -13 // -EACCES: no net.receive authority
+                    } else {
+                        let len = a2 as usize;
+                        if len > NET_PAYLOAD_MAX {
+                            -22 // -EINVAL
+                        } else {
+                            let sock_id = interos_kernel_core::net::SocketId(a0 as u32);
+                            let gate = NetCapabilityGate { caps: &caps };
+                            let mut kbuf = [0u8; NET_PAYLOAD_MAX];
+                            let res = NET_SOCKET_TABLE.lock().recv_owned(
+                                sock_id,
+                                caller_pid,
+                                &mut kbuf[..len],
+                                &gate,
+                            );
+                            match res {
+                                Ok((bytes, _, _)) => match copy_to_user(a1, &kbuf[..bytes]) {
+                                    Err(err) => err,
+                                    Ok(()) => bytes as i64,
+                                },
+                                Err(err) => map_net_error(err),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 96: NetCloseSocket (SDK `net_close_socket`, syscall1: a0 = socket
+        // id). x86 parity (`sys_net_close_socket`): NO capability is consulted
+        // — ownership is the authority — and the table enforces the owner
+        // identity (`close_owned`), returning the quota reservation on success.
+        // A foreign id is -EACCES; an unknown id answers -EAGAIN (the table
+        // reports "not there" as NoPacketAvailable, mapped in `map_net_error`).
+        SYS_NET_CLOSE_SOCKET => {
+            match get_caller_identity_and_caps() {
+                Err(err) => err,
+                Ok((caller_pid, _caps)) => {
+                    let sock_id = interos_kernel_core::net::SocketId(a0 as u32);
+                    match NET_SOCKET_TABLE.lock().close_owned(
+                        sock_id,
+                        caller_pid,
+                        &interos_kernel_core::net::UnlimitedSocketQuota,
+                    ) {
+                        Ok(()) => 0,
+                        Err(err) => map_net_error(err),
+                    }
+                }
+            }
+        }
+        // --- Networking named -ENOSYS refusals ------------------------------
+        // The transmit/receive datapath (22/93/95) and the TCP/DNS surface
+        // (94/97/98/99/100) are NOT ported on this architecture. The source of
+        // truth for what is and is not in the shared core is
+        // `kernel-aarch64/kernel-core/src/net/socket.rs:11-16` (the UDP socket
+        // table only — the TCP connection table and TCP constants are
+        // deliberately not extracted; the same core serves this architecture)
+        // and `kernel-aarch64/kernel-core/src/net/mod.rs:36-42` (no datapath:
+        // `poll_network_interface`, the ARP resolution state machine and the
+        // gateway logic remain x86-only; TCP and DNS likewise). Until those
+        // land, these numbers answer -ENOSYS BY NAME rather than through the
+        // catch-all, so the partial surface is legible: socket-table syscalls
+        // 21/23/96 are live; datapath pending. WHY no capability check here: an
+        // authority that cannot be spent must not be implied — probing these
+        // numbers with or without a grant must answer identically (probe
+        // §D.4), and netd's poll of 93 must learn nothing from the refusal.
+        SYS_NET_SENDTO
+        | SYS_NETWORK_POLL
+        | SYS_TCP_CONNECT
+        | SYS_NET_SEND_SOCKET
+        | SYS_TCP_SEND
+        | SYS_TCP_RECV
+        | SYS_DNS_RESOLVE
+        | SYS_TCP_CLOSE => -38,
 
         // 4: GetTicks
         SYS_GET_TICKS => {

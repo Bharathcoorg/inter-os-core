@@ -97,8 +97,12 @@ pub const MAX_RESTART_ATTEMPTS: u32 = 5;
 /// WHY a window and not "any exit": a service that runs healthily for a long
 /// time and then crashes once must be recovered immediately, exactly as
 /// before. Only an exit that lands within this short window of its own spawn
-/// is evidence of a spawn-then-die loop (the arch `netd` shape: the socket
-/// ABI answers -ENOSYS with no NIC attached and the service exits at once).
+/// is evidence of a spawn-then-die loop. (The shape this window once guarded
+/// against is history: the arch `netd` used to exit at once because no
+/// NetSocket existed on arch by design and the socket ABI answered -ENOSYS —
+/// G-1 step 3 of the networking parity increment wired the socket-table
+/// syscalls 21/23/96 and minted netd its grants, so that condition no longer
+/// occurs. The throttle stays: it is correct for real crash loops.)
 /// Derived from the heartbeat timeout so both arches keep the same wall-clock
 /// meaning (~2s) without restating their timer frequency here.
 pub const RAPID_EXIT_WINDOW_TICKS: u64 = HEARTBEAT_TIMEOUT_TICKS / 16;
@@ -404,6 +408,24 @@ fn start_internal(id: u8) -> Result<u32, ()> {
             if id == 9 || id == 10 || id == 3 { // compositor, launcher, and storaged
                 let _ = caps.mint(crate::capability::CapabilityType::TimerTickRead, crate::capability::Rights::READ, None);
             }
+            if id == 4 {
+                // netd — the wired socket-table surface (G-1 step 3). x86
+                // parity: kernel/src/services.rs mints the Network service
+                // NetworkSocket READ|WRITE, NetworkSend WRITE and
+                // NetworkReceive READ. target_id stays None: this
+                // architecture's net checks are type-level, not object-scoped.
+                // Only the supervisor mints raws 12/13/14 — the manifest
+                // ladder and `requires_platform_publisher` keep them out of
+                // every application. netd's full set is 9 grants (6 base +
+                // these 3), far below the MAX_CAPS (32) slot bound.
+                let _ = caps.mint(
+                    crate::capability::CapabilityType::NetworkSocket,
+                    crate::capability::Rights(crate::capability::Rights::READ.0 | crate::capability::Rights::WRITE.0),
+                    None,
+                );
+                let _ = caps.mint(crate::capability::CapabilityType::NetworkSend, crate::capability::Rights::WRITE, None);
+                let _ = caps.mint(crate::capability::CapabilityType::NetworkReceive, crate::capability::Rights::READ, None);
+            }
             let tid = sched.spawn_service_process(svc.id as u8, next_gen, img.name, loaded.entry_point, loaded.stack_top, Some(loaded.address_space), caps);
             if tid == 0 {
                 drop(sched);
@@ -582,19 +604,21 @@ pub fn recover_failed(id: u8) -> Result<(), ()> {
             // WHY this accounting exists and WHY it runs before the backoff
             // window check: the spawn-failure branch below only arms
             // `backoff_ticks` when `start_internal` itself fails. A service
-            // that spawns fine and then exits at once (the arch `netd`
-            // shape: no NetSocket exists on arch by design, so the socket
-            // call is refused and the service exits immediately) re-entered
-            // recovery with `backoff_ticks` still 0 and respawned as fast as
-            // PID 1 could poll — a spin, not a recovery. Here an exit within
-            // RAPID_EXIT_WINDOW_TICKS of its own spawn counts as one rapid
-            // exit; from the second consecutive rapid exit onward the
-            // restart is throttled on the same exponential curve the
-            // spawn-failure branch uses. The FIRST rapid exit is never
-            // delayed (a one-off transient keeps today's behaviour), and the
-            // throttle is a deadline, not a budget: recovery always resumes
-            // when the window passes, so no service — critical or not — is
-            // ever permanently stopped by it.
+            // that spawns fine and then exits at once re-entered recovery
+            // with `backoff_ticks` still 0 and respawned as fast as PID 1
+            // could poll — a spin, not a recovery. (That shape used to be
+            // real: the arch `netd` exited immediately because no NetSocket
+            // existed on arch by design — G-1 step 3 wired the socket-table
+            // syscalls 21/23/96 and minted netd its grants, so the condition
+            // is gone, but the accounting stays: any real crash loop still
+            // spins without it.) Here an exit within RAPID_EXIT_WINDOW_TICKS
+            // of its own spawn counts as one rapid exit; from the second
+            // consecutive rapid exit onward the restart is throttled on the
+            // same exponential curve the spawn-failure branch uses. The FIRST
+            // rapid exit is never delayed (a one-off transient keeps today's
+            // behaviour), and the throttle is a deadline, not a budget:
+            // recovery always resumes when the window passes, so no service —
+            // critical or not — is ever permanently stopped by it.
             //
             // WHY before the window check and guarded by the generation: a
             // death blocked by an active window must still be classified at
