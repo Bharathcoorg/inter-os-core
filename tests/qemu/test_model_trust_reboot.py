@@ -218,6 +218,15 @@ def ensure_data_disk():
             f"{MODEL_FILE} is missing; the test cannot provision the model it installs"
         )
     log("provisioning the data disk")
+    # WHY the file is removed first: --overwrite rewrites in place, and an
+    # in-place rewrite leaves whatever a previous guest run committed in the
+    # disk's unused range -- the run-4 anomaly saw exactly that residue
+    # ({manifest + .vfs.commit + no payload spill}) and the kernel rightly
+    # refused it. Removing the file makes "provisioned every run" literal:
+    # the tool creates a fresh disk, and no prior-run inode, commit container,
+    # or spill can survive into the boot under test.
+    if os.path.exists(DATA):
+        os.remove(DATA)
     subprocess.run(
         [
             sys.executable, os.path.join(ROOT, "tools", "model_provisioning.py"), "provision",
