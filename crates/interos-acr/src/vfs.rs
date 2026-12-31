@@ -272,6 +272,30 @@ impl AndroidSandboxFs {
         self.create_directory(&format!("{}/cache", external_base));
     }
 
+    /// Test-isolation helper: wipes the virtual sandbox back to its pristine,
+    /// empty state -- no mount points, no per-app directories, no guest-written
+    /// files, and no recorded security violations.
+    ///
+    /// WHY this exists: `ANDROID_SANDBOX_FS` is process-global, so one test's
+    /// application lifecycle can leave state behind (files the guest created)
+    /// that a later test launching the *same* package observes as a relaunch and
+    /// therefore walks a different, state-dependent code path. That made the
+    /// OpenCalculator lifecycle test order-dependent: the corpus probe ran the
+    /// package first, then the dedicated test relaunched against the polluted
+    /// sandbox and tripped a different first unsupported API. Integration tests
+    /// reset before they provision so each one starts from a clean first-launch
+    /// sandbox and cannot be polluted by a prior test in the same process.
+    ///
+    /// This is NOT a production operation: the live sandbox is long-lived for the
+    /// life of the process and is never reset. It exists only so tests can be
+    /// isolated from one another, mirroring the `test_resolve_method_signature`
+    /// pattern of exposing a `#[doc(hidden)]` seam for integration tests.
+    #[doc(hidden)]
+    pub fn reset_for_tests(&mut self) {
+        self.inodes.clear();
+        self.security_violations = 0;
+    }
+
     /// Normalizes and canonicalizes a path, verifying it does not traverse host Inter OS boundaries.
     pub fn canonicalize_path(&mut self, path: &str) -> Result<String, AndroidFsError> {
         match normalize_path_pure(path) {

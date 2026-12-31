@@ -2924,6 +2924,7 @@ impl AcrManager {
 
         let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
         let vm = target_vm_override.unwrap_or(&mut app.vm);
+        let vm_dexes = vm.dex_arcs();
         let already_created = app
             .services
             .get(&decl.class_name)
@@ -2934,6 +2935,7 @@ impl AcrManager {
             let dex = find_component_dex(
                 &app.parsed_dex,
                 &app.secondary_dex,
+                &vm_dexes,
                 &decl.class_name,
                 Some("onCreate"),
             )?;
@@ -2947,6 +2949,7 @@ impl AcrManager {
         let dex = find_component_dex(
             &app.parsed_dex,
             &app.secondary_dex,
+            &vm_dexes,
             &decl.class_name,
             Some("onStartCommand"),
         )?;
@@ -3027,6 +3030,7 @@ impl AcrManager {
 
         let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
         let vm = target_vm_override.unwrap_or(&mut app.vm);
+        let vm_dexes = vm.dex_arcs();
         let already_created = app
             .services
             .get(&decl.class_name)
@@ -3037,6 +3041,7 @@ impl AcrManager {
             let dex = find_component_dex(
                 &app.parsed_dex,
                 &app.secondary_dex,
+                &vm_dexes,
                 &decl.class_name,
                 Some("onCreate"),
             )?;
@@ -3050,6 +3055,7 @@ impl AcrManager {
         let dex = find_component_dex(
             &app.parsed_dex,
             &app.secondary_dex,
+            &vm_dexes,
             &decl.class_name,
             Some("onBind"),
         )?;
@@ -3156,13 +3162,15 @@ impl AcrManager {
             });
         }
 
+        let vm = vm_override.unwrap_or(&mut app.vm);
+        let vm_dexes = vm.dex_arcs();
         let dex = find_component_dex(
             &app.parsed_dex,
             &app.secondary_dex,
+            &vm_dexes,
             &decl.class_name,
             Some("onDestroy"),
         )?;
-        let vm = vm_override.unwrap_or(&mut app.vm);
         let (on_destroy, _) =
             invoke_optional_component_method(vm, dex, &decl.class_name, "onDestroy")?;
         app.services.remove(&decl.class_name);
@@ -3225,13 +3233,15 @@ impl AcrManager {
 
         existing.bind_count = existing.bind_count.saturating_sub(1);
         if existing.bind_count == 0 && !existing.started {
+            let vm = vm_override.unwrap_or(&mut app.vm);
+            let vm_dexes = vm.dex_arcs();
             let dex = find_component_dex(
                 &app.parsed_dex,
                 &app.secondary_dex,
+                &vm_dexes,
                 &decl.class_name,
                 Some("onDestroy"),
             )?;
-            let vm = vm_override.unwrap_or(&mut app.vm);
             let (on_destroy, _) =
                 invoke_optional_component_method(vm, dex, &decl.class_name, "onDestroy")?;
             app.services.remove(&decl.class_name);
@@ -3356,9 +3366,11 @@ impl AcrManager {
             let app = self.apps.get_mut(&target_pid).ok_or(AcrError::AppNotFound)?;
             let target_pkg = app.package_name.clone();
             let vm = target_vm_override.as_deref_mut().unwrap_or(&mut app.vm);
+            let vm_dexes = vm.dex_arcs();
             let dex = find_component_dex(
                 &app.parsed_dex,
                 &app.secondary_dex,
+                &vm_dexes,
                 &decl.class_name,
                 Some("onReceive"),
             )?;
@@ -3516,13 +3528,15 @@ impl AcrManager {
             ProviderOperation::Update => "update",
             ProviderOperation::Delete => "delete",
         };
+        let vm = target_vm_override.unwrap_or(&mut app.vm);
+        let vm_dexes = vm.dex_arcs();
         let dex = find_component_dex(
             &app.parsed_dex,
             &app.secondary_dex,
+            &vm_dexes,
             &decl.class_name,
             Some(method_name),
         )?;
-        let vm = target_vm_override.unwrap_or(&mut app.vm);
         let (operation_outcome, return_value) =
             invoke_optional_component_method(vm, dex, &decl.class_name, method_name)?;
         let (columns, rows, row_count) = if operation == ProviderOperation::Query {
@@ -4410,12 +4424,30 @@ fn collect_app_dex_arcs(
         .collect()
 }
 
+/// Resolves the DEX file that defines `class_name` (preferring one that can
+/// actually run `preferred_method`) for a service, receiver, or provider.
+///
+/// WHY two sources: an instance carries its DEX in one of two places depending
+/// on how it was launched. The host launch path (`AcrManager::install_and_launch`)
+/// parses the DEX into the instance's own `parsed_dex`/`secondary_dex` tables, so
+/// those are consulted first and the host path resolves exactly as it always has.
+/// The production child path (system-service) moves the single validated DEX parse
+/// into the VM and deliberately leaves the instance tables empty (see the child
+/// path's "WHY the instance's own parsed tables stay empty" note), so when the
+/// tables hold nothing the VM's attached arcs are the authoritative source. The
+/// VM arcs are reused as-is (an `Arc<DexPackage>` clone out of `vm.dex_arcs()`),
+/// never re-parsed, preserving the single-parse goal of the child path. This
+/// mirrors the sibling `collect_app_dex_arcs`, which is VM-first for the same
+/// reason; the ordering here only differs in that the instance tables win when
+/// both are populated, which keeps the host path byte-for-byte unchanged.
 fn find_component_dex<'a>(
     parsed_dex: &'a Option<DexPackage>,
     secondary_dex: &'a [DexPackage],
+    vm_dexes: &'a [Arc<DexPackage>],
     class_name: &str,
     preferred_method: Option<&str>,
 ) -> Result<&'a DexPackage, AcrError> {
+    // Instance tables first: the host launch path keeps the validated DEX here.
     if let Some(method_name) = preferred_method {
         if let Some(dex) = parsed_dex.iter().chain(secondary_dex.iter()).find(|dex| {
             dex.methods.iter().any(|m| {
@@ -4425,10 +4457,28 @@ fn find_component_dex<'a>(
             return Ok(dex);
         }
     }
-    parsed_dex
+    if let Some(dex) = parsed_dex
         .iter()
         .chain(secondary_dex.iter())
         .find(|dex| dex_defines_class(dex, class_name))
+    {
+        return Ok(dex);
+    }
+    // VM-arc fallback: the production child path's validated DEX lives only in
+    // the VM. Reuse the VM's own Arc<DexPackage> (no re-parse).
+    if let Some(method_name) = preferred_method {
+        if let Some(dex) = vm_dexes.iter().find(|dex| {
+            dex.methods.iter().any(|m| {
+                m.class_name == class_name && m.method_name == method_name && m.code_offset > 0
+            })
+        }) {
+            return Ok(dex);
+        }
+    }
+    vm_dexes
+        .iter()
+        .find(|dex| dex_defines_class(dex, class_name))
+        .map(|dex| dex.as_ref())
         .ok_or(AcrError::ComponentClassNotFound)
 }
 
@@ -4473,13 +4523,19 @@ fn ensure_provider_initialized(
         return Ok(None);
     }
 
+    let vm = vm_override.unwrap_or(&mut app.vm);
+    // The VM's attached arcs are the production child path's validated DEX; the
+    // instance tables are empty there. Collecting them up front (an owned
+    // Vec<Arc<DexPackage>>) lets find_component_dex resolve against them without
+    // a second mutable borrow of the VM it is about to invoke.
+    let vm_dexes = vm.dex_arcs();
     let dex = find_component_dex(
         &app.parsed_dex,
         &app.secondary_dex,
+        &vm_dexes,
         &decl.class_name,
         Some("onCreate"),
     )?;
-    let vm = vm_override.unwrap_or(&mut app.vm);
     let (on_create, _) =
         invoke_optional_component_method(vm, dex, &decl.class_name, "onCreate")?;
     app.providers.insert(
@@ -6309,6 +6365,120 @@ mod tests {
         assert!(
             !manager.apps.get(&pid).unwrap().services.contains_key("Lorg/example/services/SyncService;")
         );
+    }
+
+    /// F1 regression: on the production child path the single validated DEX parse
+    /// is moved into the VM and the instance's `parsed_dex`/`secondary_dex` tables
+    /// are deliberately left empty (see system-service's child path and
+    /// `AcrAppInstance::new_with_uid`, which initializes `parsed_dex: None`).
+    ///
+    /// `find_component_dex` used to read ONLY those instance tables, so every
+    /// service / receiver / provider dispatch on that path resolved to
+    /// `ComponentClassNotFound` even though the VM held the exact DEX. This test
+    /// pins the fix: with the DEX living ONLY in the VM's arcs (instance tables
+    /// empty), component dispatch must succeed. It fails CLOSED-safe before the
+    /// fix (ComponentClassNotFound) and must pass after it.
+    #[test]
+    fn component_dispatch_resolves_dex_from_vm_arcs_when_instance_tables_empty() {
+        use interos_android_format::apk::FixtureComponent;
+
+        let package = "org.example.vmonly";
+        let dex = create_multi_class_test_dex(&[
+            ("Lorg/example/vmonly/MainActivity;", &["onCreate"]),
+            (
+                "Lorg/example/vmonly/SyncService;",
+                &["onCreate", "onStartCommand", "onBind", "onDestroy"],
+            ),
+            ("Lorg/example/vmonly/BootReceiver;", &["onReceive"]),
+            (
+                "Lorg/example/vmonly/AppProvider;",
+                &["onCreate", "query", "insert", "delete"],
+            ),
+        ]);
+        let apk = interos_android_format::apk::create_signed_test_apk_with_components(
+            package,
+            &[],
+            &dex,
+            &[
+                FixtureComponent::Service {
+                    name: ".SyncService",
+                    permission: None,
+                    exported: Some(true),
+                    intent_filter: true,
+                },
+                FixtureComponent::Receiver {
+                    name: ".BootReceiver",
+                    permission: None,
+                    exported: Some(true),
+                    intent_filter: true,
+                },
+                FixtureComponent::Provider {
+                    name: ".AppProvider",
+                    authorities: "org.example.vmonly.public",
+                    read_permission: None,
+                    write_permission: None,
+                    exported: Some(true),
+                },
+            ],
+        );
+
+        let mut manager = AcrManager::new();
+        let pid = manager
+            .install_and_launch(&apk, 1, 1024 * 1024)
+            .expect("vmonly APK launches");
+
+        // Simulate the production child path: the validated DEX lives ONLY in the
+        // VM's attached arcs, and the instance's own tables are empty. This is the
+        // exact state system-service's child path leaves behind (it moves the parse
+        // into the VM and never populates `parsed_dex`/`secondary_dex`).
+        {
+            let app = manager.apps.get_mut(&pid).expect("app instance");
+            app.parsed_dex = None;
+            app.secondary_dex.clear();
+            assert!(
+                app.parsed_dex.is_none() && app.secondary_dex.is_empty(),
+                "test precondition: instance tables must be empty"
+            );
+            assert!(
+                !app.vm.dex_arcs().is_empty(),
+                "test precondition: the VM must hold the DEX arcs"
+            );
+        }
+
+        // Service dispatch must resolve the class from the VM arcs, not fail with
+        // ComponentClassNotFound.
+        let start = manager
+            .start_service(ComponentCaller::App(pid), pid, ".SyncService")
+            .expect("start_service resolves DEX from VM arcs");
+        assert_eq!(start.on_create, Some(LifecycleStepOutcome::ApplicationCode));
+        assert_eq!(start.on_start_command, LifecycleStepOutcome::ApplicationCode);
+        assert_eq!(start.state, ServiceLifecycleState::Started);
+
+        // Receiver dispatch on the same child-path state.
+        let broadcast = manager
+            .send_broadcast(
+                ComponentCaller::App(pid),
+                pid,
+                "android.intent.action.BOOT_COMPLETED",
+                Some(".BootReceiver"),
+            )
+            .expect("send_broadcast resolves DEX from VM arcs");
+        assert_eq!(broadcast.delivered.len(), 1);
+        assert_eq!(
+            broadcast.delivered[0].class_name,
+            "Lorg/example/vmonly/BootReceiver;"
+        );
+
+        // Provider dispatch (onCreate init + query) on the same child-path state.
+        let query = manager
+            .query_provider(
+                ComponentCaller::App(pid),
+                pid,
+                "org.example.vmonly.public",
+            )
+            .expect("query_provider resolves DEX from VM arcs");
+        assert_eq!(query.on_create, Some(LifecycleStepOutcome::ApplicationCode));
+        assert_eq!(query.operation_outcome, LifecycleStepOutcome::ApplicationCode);
     }
 
     #[test]
