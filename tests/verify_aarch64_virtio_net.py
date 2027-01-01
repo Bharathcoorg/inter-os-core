@@ -438,7 +438,8 @@ def main() -> int:
             "application — no app sends on this platform, and the send path "
             "(22/95) is host-proven by the core's equivalence tests and "
             "QEMU-exercised only via those ARP replies. TCP/DNS remain named "
-            "refusals; RISC-V remains socket-table-only."
+            "refusals; RISC-V is bound to the same surface since increment 1e "
+            "(728cf5e8), proven by tests/verify_riscv_virtio_net.py."
         )
         print("\n[SUCCESS] AArch64 virtio-net UDP datapath verification PASSED.")
         return 0

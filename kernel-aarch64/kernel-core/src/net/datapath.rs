@@ -9,9 +9,9 @@
 //! This module is the UDP-only slice of the x86 kernel's network datapath
 //! (`kernel/src/net/mod.rs`: `send_udp_datagram`/`send_udp_datagram_authorized`,
 //! `transmit_frame`, `resolve_destination_mac`, the ARP resolution state
-//! machine, and the UDP subset of `poll_network_interface`). **It is bound on
-//! AArch64** (G-1 increment 1d, commit `e4659c4c`); **it is bound on no other
-//! architecture yet.**
+//! machine, and the UDP subset of `poll_network_interface`). **It is bound
+//! on AArch64 and RISC-V** (G-1 increment 1d, commit `e4659c4c`; increment
+//! 1e, commit `728cf5e8`); **x86 still runs its own datapath.**
 //!
 //! - The x86 kernel still runs its own `kernel/src/net` datapath untouched —
 //!   this module does not change it, and x86 does not call into it. The x86
@@ -24,16 +24,17 @@
 //!   path is QEMU-proven end-to-end by `tests/verify_aarch64_virtio_net.py`
 //!   (a host-originated datagram reached guest socket 4242 and netd drained
 //!   it); the send arms are live with no shipping app sending.
-//! - The RISC-V kernel still answers 22/93/95 with the named `-38`
-//!   (`-ENOSYS`) refusals — that binding is the follow-up increment. (The
-//!   socket-table surface around this datapath IS bound on both arches —
-//!   syscalls 21/23/96 are live since `9ad79253` — so on RISC-V a socket can
-//!   be created, bound, and closed while its mailbox stays empty: nothing
-//!   feeds it until the datapath is bound there.)
-//! - Networking therefore remains **unavailable end-to-end on RISC-V and
-//!   x86** via this path, and on AArch64 it is limited to the proven inbound
-//!   UDP receive path plus the live-but-unused send arms; TCP/DNS (94/97/98/
-//!   99/100) remain refused on both arches.
+//! - The RISC-V kernel constructs a [`UdpDatapath`] over a scanned
+//!   [`super::virtio_net::VirtioNetDevice`] station and an rdtime-derived
+//!   tick source converted through the FDT timebase-frequency
+//!   (`kernel-riscv64/src/net_bind.rs`, increment 1e, commit `728cf5e8`)
+//!   and dispatches 22/93/95 as live arms with the same check orders. The
+//!   inbound UDP receive path is QEMU-proven end-to-end by
+//!   `tests/verify_riscv_virtio_net.py`.
+//! - Networking via this path is therefore limited, on BOTH arch ports, to
+//!   the proven inbound UDP receive path plus the live-but-unused send
+//!   arms; TCP/DNS (94/97/98/99/100) remain refused on both, and x86 does
+//!   not call into this module.
 //!
 //! # What was ported, verbatim where arch-neutral
 //!
@@ -101,9 +102,9 @@
 //!   increment.
 //! - DNS, DHCP, TLS, wireless, the routing table, IPv6, and everything the
 //!   x86 `init()` self-test exercises beyond the UDP slice.
-//! - The RISC-V binding itself: no RISC-V kernel constructs a [`UdpDatapath`],
-//!   no device or tick source is installed there, and no RISC-V syscall arm
-//!   calls in (the AArch64 binding landed with 1d — `e4659c4c`).
+//! - The x86 rewiring itself: no x86 kernel constructs a [`UdpDatapath`]
+//!   and no x86 syscall arm calls in (the arch bindings landed with 1d
+//!   `e4659c4c` / 1e `728cf5e8`; the x86 rewiring is the follow-up).
 //!
 //! # Seams
 //!

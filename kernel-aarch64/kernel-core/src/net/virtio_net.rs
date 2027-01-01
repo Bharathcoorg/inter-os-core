@@ -17,20 +17,21 @@
 //! - The AArch64 DTB walk (`kernel-aarch64/src/main.rs`, the `virtio,mmio`
 //!   loop) probes the `device_id == 1` arm; `kernel-aarch64/src/net_bind.rs`
 //!   builds, moves, and activates the device at its final address and wires
-//!   it into [`super::datapath`]. The RISC-V and x86 kernels have no
-//!   virtio-net probe at all (x86 keeps its own E1000 driver; the RISC-V
-//!   binding is the follow-up increment).
-//! - The QEMU NIC journey (`tests/verify_aarch64_virtio_net.py`) presents a
-//!   NIC to this driver and proves live inbound UDP delivery end-to-end (a
+//!   it into [`super::datapath`]. RISC-V binds the same driver through
+//!   scanned discovery (increment 1e — `kernel-riscv64/src/net_bind.rs`);
+//!   x86 has no virtio-net probe (it keeps its own E1000 driver).
+//! - The QEMU NIC journeys (`tests/verify_aarch64_virtio_net.py`,
+//!   `tests/verify_riscv_virtio_net.py`) present a NIC to this driver and
+//!   prove live inbound UDP delivery end-to-end on BOTH arches (a
 //!   host-originated datagram reached guest socket 4242 and netd drained it).
 //! - The UDP datapath ([`super::datapath`], commit `41f10243`) is bound on
-//!   AArch64 only. Networking remains **unavailable end-to-end on RISC-V and
-//!   x86** via this path, and on AArch64 it is limited to the proven inbound
-//!   UDP receive path plus the live-but-unused send arms.
+//!   AArch64 and RISC-V (increments 1d/1e). Networking via this path is
+//!   limited, on both arch ports, to the proven inbound UDP receive path
+//!   plus the live-but-unused send arms; x86 does not call into this module.
 //!
 //! The honest status: source-complete, host-tested against an in-memory fake
-//! device, bound and QEMU-exercised on AArch64; unexercised on hardware and
-//! unbound on RISC-V/x86.
+//! device, bound and QEMU-exercised on AArch64 and RISC-V; unexercised on
+//! hardware and unbound on x86.
 //!
 //! # What this driver is
 //!

@@ -5,30 +5,32 @@
 //!
 //! # Platform truth — read this first
 //!
-//! **The socket-table surface is bound on AArch64 and RISC-V; the datapath is
-//! bound on AArch64** (G-1 increment 1d, commit `e4659c4c`). Since G-1 step 3
+//! **The socket-table surface is bound on AArch64 and RISC-V; the datapath
+//! is bound on both** (G-1 increment 1d, commit `e4659c4c`, for AArch64;
+//! increment 1e, commit `728cf5e8`, for RISC-V). Since G-1 step 3
 //! (commit `9ad79253`) both arch kernels dispatch syscalls 21 (`NetSocket`),
 //! 23 (`NetRecvFrom`), and 96 (`NetCloseSocket`) over this module's
 //! [`socket::SocketTable`] — 21 and 23 gated on the `NetworkSocket`/
 //! `NetworkReceive` capabilities both arches mint, 96 consulting no
-//! capability (ownership is the authority, x86 parity). Since 1d the
-//! AArch64 kernel constructs a [`datapath::UdpDatapath`] over a
-//! [`virtio_net::VirtioNetDevice`] station and a 1 kHz tick source, and
-//! dispatches syscalls 22 (`NetSendTo`), 93 (`NetworkPoll`), and 95
-//! (`NetSendSocket`) as live arms (`kernel-aarch64/src/net_bind.rs`); the
-//! inbound UDP receive path is QEMU-proven end-to-end by
-//! `tests/verify_aarch64_virtio_net.py` (a host-originated datagram reached
-//! guest socket 4242 and netd drained it). The RISC-V datapath is NOT bound:
-//! 22/93/95 still answer with the named `-38` (`-ENOSYS`) refusals in the
-//! RISC-V table (that binding is the follow-up increment). x86 is untouched
-//! and still runs its own `kernel/src/net` stack: it does not call into this
-//! module. This module is the extraction work of the networking arch-parity
-//! increment (G-1 steps 1, 1b, 1c, 1d): a host-tested, platform-neutral
+//! capability (ownership is the authority, x86 parity). Since 1d/1e both
+//! arch kernels construct a [`datapath::UdpDatapath`] over a
+//! [`virtio_net::VirtioNetDevice`] station and an arch tick source (aarch64:
+//! the 1 kHz CNTVCT counter; riscv: rdtime converted through the FDT
+//! timebase-frequency), and dispatch syscalls 22 (`NetSendTo`), 93
+//! (`NetworkPoll`), and 95 (`NetSendSocket`) as live arms
+//! (`kernel-aarch64/src/net_bind.rs`, `kernel-riscv64/src/net_bind.rs`);
+//! the inbound UDP receive path is QEMU-proven end-to-end on BOTH arches by
+//! `tests/verify_aarch64_virtio_net.py` and
+//! `tests/verify_riscv_virtio_net.py` (host-originated datagrams reached
+//! guest socket 4242 and netd drained them). x86 is untouched and still
+//! runs its own `kernel/src/net` stack: it does not call into this module.
+//! This module is the extraction work of the networking arch-parity
+//! increment (G-1 steps 1, 1b, 1c, 1d, 1e): a host-tested, platform-neutral
 //! protocol core that arch kernels bind incrementally. Networking via this
-//! path: on RISC-V a socket can be created, bound, and closed but no byte
-//! passes through it; on AArch64 inbound UDP datagrams are delivered to
+//! path: on AArch64 and RISC-V inbound UDP datagrams are delivered to
 //! sockets (QEMU-proven), the send arms are live with no shipping app
-//! sending, and TCP/DNS (94/97/98/99/100) remain refused on both arches.
+//! sending, and TCP/DNS (94/97/98/99/100) remain refused on both arches; on
+//! x86 nothing passes through this module.
 //!
 //! # What was extracted
 //!
@@ -52,8 +54,8 @@
 //!   `send_udp_datagram`/`send_udp_datagram_authorized`, `transmit_frame`,
 //!   next-hop/gateway logic, the ARP resolution state machine, and the ARP +
 //!   IPv4/UDP subset of `poll_network_interface`. Extracted in step 1b;
-//!   **bound on AArch64** since increment 1d (`e4659c4c`); the RISC-V
-//!   binding is a follow-up: see the module's own platform-truth section.
+//!   **bound on AArch64 and RISC-V** since increments 1d (`e4659c4c`) and
+//!   1e (`728cf5e8`): see the module's own platform-truth section.
 //!
 //! # What is deliberately NOT in this increment
 //!
@@ -67,10 +69,11 @@
 //! AArch64**: the DTB probe arm and `kernel-aarch64/src/net_bind.rs`
 //! construct and activate it, and the QEMU NIC journey
 //! (`tests/verify_aarch64_virtio_net.py`) proves live inbound UDP delivery
-//! through it — this driver HAS carried frames. It is not used on RISC-V
-//! (that binding is the follow-up increment) or on x86 (whose E1000 driver
-//! stays). The x86 rewiring (pointing the x86 syscall surface at this core)
-//! remains a follow-up. The socket-table syscall wiring (21/23/96) and the
+//! through it — this driver HAS carried frames. It is bound on both arch
+//! ports (RISC-V through increment 1e's scanned discovery —
+//! `kernel-riscv64/src/net_bind.rs`) and not used on x86 (whose E1000
+//! driver stays). The x86 rewiring (pointing the x86 syscall surface at
+//! this core) remains a follow-up. The socket-table syscall wiring (21/23/96) and the
 //! network capabilities live in the arch kernels' own syscall tables —
 //! bound, see the platform-truth section — and any QEMU harness is likewise
 //! outside this module.

@@ -31,11 +31,11 @@
 //! consults no capability — ownership is the authority). The x86 kernel does
 //! NOT call into this module yet — it still runs its own
 //! `kernel/src/net/socket.rs`. The datapath that feeds these sockets
-//! ([`super::datapath`]) is bound on AArch64 since increment 1d (`e4659c4c`):
-//! inbound UDP datagrams reach a socket's mailbox there (QEMU-proven by
-//! `tests/verify_aarch64_virtio_net.py`). On RISC-V the datapath is still
-//! unbound, so a socket there can be created, bound, and closed while its
-//! mailbox stays empty until that binding lands.
+//! ([`super::datapath`]) is bound on both arch ports — AArch64 since
+//! increment 1d (`e4659c4c`), RISC-V since 1e (`728cf5e8`): inbound UDP
+//! datagrams reach a socket's mailbox on both (QEMU-proven by
+//! `tests/verify_aarch64_virtio_net.py` and
+//! `tests/verify_riscv_virtio_net.py`).
 
 use super::device::NetError;
 use super::ipv4::Ipv4Address;
