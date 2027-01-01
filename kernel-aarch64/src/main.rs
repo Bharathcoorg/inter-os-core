@@ -2239,9 +2239,22 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
     // over the same disk is the persistence proof a single boot cannot give.
     // The journey is state-tolerant: on a device that already holds committed
     // state it reports what happened instead of assuming a fresh layout, and
-    // it never panics on an OTA answer.
+    // a device's OTA answer never panics this boot. WHAT STILL PANICS, AND
+    // WHY: only on a device that can hold a journal — the one case the
+    // durable arm runs on — where a refused commit, a registry that fails to
+    // re-validate after reload, or a classical package admitted under a
+    // post-quantum root is a real failure on a device that must accept it,
+    // and the section fails closed. A device that cannot hold one — absent,
+    // or bound but too small for the journal's tail reservation, which is
+    // every bare QEMU boot (the unpopulated SDHCI stub, storage.rs) — takes
+    // the RAM-only arm and the unavailable answer instead: "a device is
+    // bound" is not "the journal can accept commits", and conflating the two
+    // panicked every bare boot at the self-test's first durable commit.
     kprintln!("--- [Testing Ring-3 OTA Admission & Staging (interos-ota path)] ---");
     {
+        use interos_kernel_core::storage::persistent::{
+            journal_commit_capacity, JournalCommitCapacity,
+        };
         use interos_ota::package::{build_package, PackageManifest};
         use interos_ota::state::{Slot as DurableSlot, SlotStatus as DurableSlotStatus};
 
@@ -2327,13 +2340,29 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
             ),
         }
 
-        let journal_bound = interos_kernel_core::storage::persistent::is_block_device_bound();
-        // The self-test provisions its own publisher key. On a device with a
-        // bound journal the provisioning is durable — commit or fail, and a
-        // failure here is a real failure on a device that must accept it.
-        // Without a journal the key stays RAM-only for this boot, labeled:
-        // the self-test's answers are about this boot's arrangements, and a
-        // test key must not become a durable trust root by accident.
+        // WHY "a device is bound" is not "the journal can accept commits": on
+        // QEMU `virt` with no data disk `bind_journal_device` binds the
+        // unpopulated SDHCI stub, which reports zero sectors — the documented
+        // expected state (storage.rs) — so the bound answer is TRUE there
+        // while the journal's tail reservation (SLOT_SECTORS * TOTAL_SLOT_COUNT
+        // sectors, plus the one sector `slot_base` requires above it) cannot
+        // fit, and every commit answers `Unavailable`. Conflating the two
+        // panicked every bare QEMU boot at the self-test's first durable
+        // commit. The self-test therefore gates every durable arm on real
+        // journal capacity; a device that cannot hold a journal takes the
+        // RAM-only arm with an honest line. A device large enough to hold one
+        // still fails closed: a refused commit there is a real failure on a
+        // device that must accept it.
+        let journal_capacity = journal_commit_capacity();
+        let journal_committable = journal_capacity == JournalCommitCapacity::Committable;
+        // The self-test provisions its own publisher key. When the bound
+        // device can host the journal region the provisioning is durable —
+        // commit or fail, and a failure here is a real failure on a device
+        // that must accept it. Otherwise the key stays RAM-only for this
+        // boot, labeled: the self-test's answers are about this boot's
+        // arrangements, and a test key must not become a durable trust root
+        // by accident. A bound-but-too-small device says so with its real
+        // size rather than claiming no device at all.
         //
         // WHY THE DURABLE SELF-TEST KEY IS HONEST ABOUT ITS WINDOW: a crash
         // between this provision and the self-test's withdrawal at the end of
@@ -2342,7 +2371,7 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         // boot; the entries grant nothing to any task (the OTA syscalls are
         // capability-gated and no boot task holds the authority); and it is
         // stated here rather than hidden.
-        if journal_bound {
+        if journal_committable {
             match ota::OTA_UPDATE_TRUST.lock().provision_update_key_durable(&ring3_pubkey) {
                 Ok(true) => {
                     kprintln!("[OTA3] registry record committed (self-test key, durable)");
@@ -2353,7 +2382,9 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
                     );
                 }
                 Err(()) => {
-                    panic!("the journal refused the self-test registry commit on a bound device");
+                    panic!(
+                        "the journal refused the self-test registry commit on a device that can hold a journal"
+                    );
                 }
             }
             // The persistence proof inside one boot: the record just committed
@@ -2384,18 +2415,40 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
                 ota::OTA_UPDATE_TRUST.lock().provision_update_key(&ring3_pubkey),
                 "the self-test publisher key must provision"
             );
-            kprintln!(
-                "[OTA3] registry persist unavailable (no block device bound); self-test key is RAM-only this boot"
-            );
+            match journal_capacity {
+                JournalCommitCapacity::TooSmall { sectors, required } => kprintln!(
+                    "[OTA3] block device bound but too small to hold a journal region ({} sectors < {}); self-test key is RAM-only this boot",
+                    sectors,
+                    required
+                ),
+                JournalCommitCapacity::NoDevice => kprintln!(
+                    "[OTA3] registry persist unavailable (no block device bound); self-test key is RAM-only this boot"
+                ),
+                // Unreachable: `journal_committable` is derived from the same
+                // verdict queried above.
+                JournalCommitCapacity::Committable => unreachable!(
+                    "the RAM-only arm must not run on a device that can hold a journal"
+                ),
+            }
         }
 
-        if !journal_bound {
-            // The honest answer for a device with no block device: the path
-            // exists, the media does not, and neither admission nor staging
-            // can be answered.
-            kprintln!(
-                "[OTA3] state=unavailable reason=no_device (no block device is bound; admission and staging are unavailable on this device)"
-            );
+        if !journal_committable {
+            // The honest answer for a device with no journal the self-test can
+            // use: the path exists, the media does not — or cannot hold the
+            // journal — and neither admission nor staging can be answered.
+            match journal_capacity {
+                JournalCommitCapacity::TooSmall { sectors, required } => kprintln!(
+                    "[OTA3] state=unavailable reason=no_device (block device bound but too small to hold a journal region, {} sectors < {}; admission and staging are unavailable on this device)",
+                    sectors,
+                    required
+                ),
+                JournalCommitCapacity::NoDevice => kprintln!(
+                    "[OTA3] state=unavailable reason=no_device (no block device is bound; admission and staging are unavailable on this device)"
+                ),
+                JournalCommitCapacity::Committable => unreachable!(
+                    "the unavailable arm must not run on a device that can hold a journal"
+                ),
+            }
         } else {
             // 1. Read the durable state (OtaGetState backend).
             match ota::ring3_read_ota_state() {
@@ -2547,7 +2600,9 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
             {
                 Ok(_) => {}
                 Err(()) => {
-                    panic!("the self-test post-quantum root must provision on a bound device");
+                    panic!(
+                        "the self-test post-quantum root must provision on a device that can hold a journal"
+                    );
                 }
             }
             let pq_probe = build_ring3_pkg(0x7FFF_FFFF, b"INTEROS_RING3_SELFTEST_PQ_PROBE");
@@ -2570,9 +2625,9 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
 
         // Withdraw the self-test's own entries so the rest of the boot (and
         // any later reader) finds the device without the test key — durably
-        // when the journal is bound, so the device's shipped state holds no
-        // test key, and whatever the owner provisioned is left untouched.
-        if journal_bound {
+        // when the journal can hold one, so the device's shipped state holds
+        // no test key, and whatever the owner provisioned is left untouched.
+        if journal_committable {
             match ota::OTA_UPDATE_TRUST.lock().withdraw_update_key_durable(&ring3_pubkey) {
                 Ok(_) => {}
                 Err(()) => {
@@ -2597,9 +2652,17 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
             );
         } else {
             ota::OTA_UPDATE_TRUST.lock().clear();
-            kprintln!(
-                "[OTA3] trust registry withdrawn after self-test (RAM-only; no journal is bound on this device)"
-            );
+            match journal_capacity {
+                JournalCommitCapacity::TooSmall { .. } => kprintln!(
+                    "[OTA3] trust registry withdrawn after self-test (RAM-only; the bound device cannot host a journal; no device state was changed)"
+                ),
+                JournalCommitCapacity::NoDevice => kprintln!(
+                    "[OTA3] trust registry withdrawn after self-test (RAM-only; no journal is bound on this device)"
+                ),
+                JournalCommitCapacity::Committable => unreachable!(
+                    "the RAM-only withdrawal arm must not run on a device that can hold a journal"
+                ),
+            }
         }
 
         // The syscall arms exist and fail closed: with no credentialed caller

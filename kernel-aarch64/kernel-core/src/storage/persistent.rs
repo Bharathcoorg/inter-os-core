@@ -75,6 +75,85 @@ pub fn is_block_device_bound() -> bool {
     BOUND_DEVICE.lock().is_some()
 }
 
+/// What the bound block device can do for the journal's reserved region.
+///
+/// WHY this is a verdict and not a bool: the OTA3 boot self-test has to
+/// tell three states apart on the console — no device at all, a device
+/// bound but too small to host the journal region (the bare-QEMU case: the
+/// unpopulated SDHCI stub that `bind_journal_device` falls back to, which
+/// reports zero sectors), and a device that can host the journal — and the
+/// honest line for the middle state carries the device's real size and the
+/// size the journal needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalCommitCapacity {
+    /// No block device is bound: the journal has nothing to talk to.
+    NoDevice,
+    /// A device is bound but cannot host the reserved journal region.
+    /// `sectors` is the device's real size; `required` is the smallest
+    /// size that can host the journal.
+    TooSmall { sectors: u32, required: u32 },
+    /// The bound device can host the journal region: a commit can succeed.
+    Committable,
+}
+
+/// Whether the bound device can actually host the journal region — i.e.
+/// whether a durable commit can succeed on it.
+///
+/// WHY this exists beside `is_block_device_bound`: "a device is bound" and
+/// "the journal can accept commits" are different answers, and conflating
+/// them panics the AArch64 boot. On QEMU `virt` with no data disk the SDHCI
+/// stub is bound unpopulated and reports zero sectors — the documented
+/// expected state — so the bound answer is true there while the tail
+/// reservation (`SLOT_SECTORS * TOTAL_SLOT_COUNT` sectors, plus the one
+/// sector `slot_base` requires above it) cannot fit, and every commit
+/// answers `Unavailable`. The OTA3 self-test gates every durable arm on
+/// this predicate; a device that cannot hold a journal takes the RAM-only
+/// arm instead of panicking. A device large enough to hold one still fails
+/// closed: a refused commit there is a real failure on a device that must
+/// accept it.
+pub fn journal_committable() -> bool {
+    journal_commit_capacity() == JournalCommitCapacity::Committable
+}
+
+/// The bound device's verdict on the journal's reserved region.
+pub fn journal_commit_capacity() -> JournalCommitCapacity {
+    let guard = BOUND_DEVICE.lock();
+    match guard.as_deref() {
+        Some(drive) => journal_capacity_on(drive),
+        None => JournalCommitCapacity::NoDevice,
+    }
+}
+
+/// The capacity half of [`journal_commit_capacity`], split out so the
+/// threshold is unit-testable without binding the process-global slot.
+///
+/// WHY `required` is the reservation plus one: `slot_base` anchors the whole
+/// reserved region at `total - reserved` and refuses a device with fewer
+/// than `reserved + 1` sectors, so the smallest device that can host the
+/// journal is one sector more than the reservation itself. Derived from the
+/// pinned layout constants, never restated: restating the number here is
+/// how a bare-boot gate drifts from the layout it describes — the
+/// regression this predicate fixes.
+fn journal_capacity_on(drive: &(dyn BlockDevice + Send)) -> JournalCommitCapacity {
+    let sectors = drive.sector_count();
+    match journal_reserved() {
+        Some(reserved) => {
+            let required = reserved.saturating_add(1);
+            if sectors >= required {
+                JournalCommitCapacity::Committable
+            } else {
+                JournalCommitCapacity::TooSmall { sectors, required }
+            }
+        }
+        // The reservation cannot overflow with the pinned constants; if it
+        // ever could, nothing is committable rather than everything.
+        None => JournalCommitCapacity::TooSmall {
+            sectors,
+            required: u32::MAX,
+        },
+    }
+}
+
 /// Borrows the bound device for the duration of one journal operation.
 ///
 /// `Unavailable` is what x86 returned when `ATA_PRIMARY` held `None`, and it means
@@ -1124,5 +1203,43 @@ mod tests {
             "a payload larger than the slot must be refused, not accepted and then lost",
         );
         assert_eq!(load(&mut dev), None, "a refused commit must leave the slot empty");
+    }
+
+    /// The bound-but-empty case the OTA3 bare-boot regression turned on. On
+    /// QEMU `virt` with no data disk `bind_journal_device` binds the
+    /// unpopulated SDHCI stub, which reports zero sectors — the documented
+    /// expected state. "A device is bound" is true there; "the journal can
+    /// accept commits" must be false, or the self-test's durable arm panics
+    /// the boot on every bare QEMU boot. The verdict must name the middle
+    /// state — the device's real size and the size the journal needs — not
+    /// collapse it into either pole.
+    #[test]
+    fn a_bound_but_empty_device_is_not_journal_committable() {
+        assert_eq!(
+            journal_capacity_on(&MockDevice::new(0)),
+            JournalCommitCapacity::TooSmall {
+                sectors: 0,
+                required: SLOT_SECTORS * TOTAL_SLOT_COUNT + 1,
+            }
+        );
+    }
+
+    /// The threshold is the reservation plus one, derived: a device exactly
+    /// the reserved sector count is NOT committable (`slot_base` needs one
+    /// sector above the region), and one sector more is.
+    #[test]
+    fn the_journal_committability_threshold_is_the_reservation_plus_one() {
+        let reserved = SLOT_SECTORS * TOTAL_SLOT_COUNT;
+        assert_eq!(
+            journal_capacity_on(&MockDevice::new(reserved)),
+            JournalCommitCapacity::TooSmall {
+                sectors: reserved,
+                required: reserved + 1,
+            }
+        );
+        assert_eq!(
+            journal_capacity_on(&MockDevice::new(reserved + 1)),
+            JournalCommitCapacity::Committable
+        );
     }
 }
