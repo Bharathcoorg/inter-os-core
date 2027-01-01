@@ -2,43 +2,59 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-"""Cross-architecture networking socket-table surface (G-1 step 3).
+"""Cross-architecture networking surface (G-1 step 3 + increment 1d).
 
 The x86_64 kernel dispatches the full net family (syscalls 21/22/23 and
 93-100) over its own network stack. The AArch64 and RISC-V kernels bind the
 architecture-neutral kernel-core net module (`kernel-aarch64/kernel-core/src/
-net`, extracted in G-1 step 1) for the SOCKET-TABLE subset only: 21
-(NetSocket), 23 (NetRecvFrom) and 96 (NetCloseSocket) are live, gated on the
+net`, extracted in G-1 step 1) for the socket-table subset: 21 (NetSocket),
+23 (NetRecvFrom) and 96 (NetCloseSocket) are live on both, gated on the
 canonical raws 12/13/14 (`NetworkSocket`/`NetworkSend`/`NetworkReceive`) and
-minted to the network service (netd, service id 4) alone. The transmit/
-receive datapath (22/93/95) and the TCP/DNS surface (94/97/98/99/100) are
-NOT ported and answer -ENOSYS BY NAME.
+minted to the network service (netd, service id 4) alone.
 
-This file pins the wiring so the partial surface cannot silently regress:
+Since G-1 increment 1d, AArch64 additionally binds the UDP DATAPATH: a
+DTB-probed virtio-net station, the kernel-core `UdpDatapath`, and live arms
+for 22 (NetSendTo), 93 (NetworkPoll) and 95 (NetSendSocket) — so its named
+-38 refusal set shrank to the genuinely-unported TCP/DNS numbers
+(94/97/98/99/100). RISC-V is unchanged: no virtio-mmio DTB walk, no device,
+no datapath; its 22/93/95 stay named refusals alongside TCP/DNS.
+
+This file pins the wiring so the surface cannot silently regress:
 
   1. the capability variants and their raw-12/13/14 resolution on both arches
      (riscv64's boot self-test migration included — the fail-closed list is
      the pin, so re-opening a raw is deliberate);
   2. the named syscall constants and the wired arms' capability-gate ordering
      (gate before the socket table; gate before the user copy; the close arm
-     consults NO capability — ownership is the authority, x86 parity);
-  3. the explicit named -38 refusal set — named refusals so silent
-     catch-all coverage can never be mistaken for parity;
+     consults NO capability — ownership is the authority, x86 parity; since
+     1d, the live datapath arms gate before the bound/copy/send, and the
+     owner/bound proof precedes the user copy);
+  3. the explicit named -38 refusal sets — per arch: TCP/DNS only on
+     AArch64, the whole unported surface on RISC-V — named refusals so
+     silent catch-all coverage can never be mistaken for parity;
   4. the netd grants in both grant builders, the MAX_CAPS headroom
      arithmetic, and the negative pins that the launch path still refuses
      raws 12/13/14 to every application (`manifest_cap_mapping` exclusion +
      `requires_platform_publisher`);
   5. the seam bindings with their declared simplifications (has/authorize
      collapse, Unlimited quotas as declared absences, the entropy sources,
-     the truthful resolver state) and the arch-native errno mapping;
+     the truthful resolver state, the 1 kHz-millisecond tick source) and the
+     arch-native errno mapping;
   6. the boot self-tests that prove deny/allow/foreign-close behaviourally
      (confirmed live in QEMU by tests/verify_aarch64_boot.py /
-     tests/verify_riscv_boot.py).
+      tests/verify_riscv_boot.py);
+  7. the increment-1d binding: the DTB walk's virtio-net arm and the
+     net_bind glue's construction of the device, the datapath, the arch tick
+     source, and the explicit QEMU user-net configuration.
 
-PLATFORM TRUTH: after this increment networking is still NOT functional
-end-to-end on either arch — no datapath, no virtio-net device, no TCP, no
-DNS. What is live is the socket-table surface, the named honest refusal set,
-and netd surviving boot. Nothing here may be read as claiming more.
+PLATFORM TRUTH: after increment 1d, AArch64 has a live UDP path — device ->
+datapath -> socket table -> netd — with inbound delivery proven end-to-end
+by tests/verify_aarch64_virtio_net.py (host-originated datagram -> SLIRP
+hostfwd -> virtio-net RX -> netd's drain log). The send path (22/95) is live
+over the same device but no app sends: outbound is QEMU-exercised only via
+the guest's own ARP replies. TCP and DNS remain named refusals on both
+arches; RISC-V remains socket-table-only; x86 runs its own stack. Nothing
+here may be read as claiming more.
 """
 
 from __future__ import annotations
@@ -66,13 +82,15 @@ RISCV64_MAIN = "kernel-riscv64/src/main.rs"
 AARCH64_LAUNCH = "kernel-aarch64/src/package/launch.rs"
 AARCH64_RAPP = "kernel-aarch64/src/package/rapp.rs"
 RISCV64_RAPP = "kernel-riscv64/src/package/rapp.rs"
+AARCH64_NET_BIND = "kernel-aarch64/src/net_bind.rs"
 
 ARCH_SYSCALLS = (AARCH64_SYSCALL, RISCV64_SYSCALL)
 ARCH_CAPABILITIES = (AARCH64_CAPABILITY, RISCV64_CAPABILITY)
 
 # The full net family as the SDK names it (sdk/rust/interos-std/src/lib.rs,
-# `SyscallNumber`): name -> number. 21/23/96 are the wired subset; the rest
-# are the named -38 refusal set.
+# `SyscallNumber`): name -> number. The wired/refused split is per arch
+# (below): AArch64 since increment 1d wires 21/22/23/93/95/96 and refuses
+# only TCP/DNS; RISC-V wires 21/23/96 and refuses the rest.
 NET_SYSCALLS = {
     "SYS_NET_SOCKET": 21,
     "SYS_NET_SENDTO": 22,
@@ -86,8 +104,22 @@ NET_SYSCALLS = {
     "SYS_DNS_RESOLVE": 99,
     "SYS_TCP_CLOSE": 100,
 }
-WIRED_NET_NUMBERS = (21, 23, 96)
-REFUSED_NET_NAMES = (
+# The net family's split, per arch, since G-1 increment 1d: AArch64 binds the
+# UDP datapath (virtio-net station + kernel-core UdpDatapath), so its wired
+# set grew to 21/22/23/93/95/96 and its named -38 refusal set shrank to the
+# genuinely-unported TCP/DNS numbers. RISC-V is unchanged — socket-table
+# only: 21/23/96 wired, and 22/93/95 plus TCP/DNS all named refusals (no
+# virtio-mmio DTB walk there yet; binding it is a follow-up increment).
+AARCH64_WIRED_NET_NUMBERS = (21, 22, 23, 93, 95, 96)
+AARCH64_REFUSED_NET_NAMES = (
+    "SYS_TCP_CONNECT",
+    "SYS_TCP_SEND",
+    "SYS_TCP_RECV",
+    "SYS_DNS_RESOLVE",
+    "SYS_TCP_CLOSE",
+)
+RISCV64_WIRED_NET_NUMBERS = (21, 23, 96)
+RISCV64_REFUSED_NET_NAMES = (
     "SYS_NET_SENDTO",
     "SYS_NETWORK_POLL",
     "SYS_TCP_CONNECT",
@@ -218,53 +250,208 @@ def test_aarch64_net_recvfrom_arm_gates_before_the_copy():
 def test_both_arches_close_arm_enforces_ownership_without_a_capability_gate(path):
     """x86 parity (sys_net_close_socket): the close arm consults NO capability
     — ownership is the authority — and the table enforces the owner identity
-    (`close_owned`), returning the quota reservation on success."""
+    (`close_owned`), returning the quota reservation on success. WHY the
+    AArch64 region ends at the first arm after the close arm: since increment
+    1d the live datapath arms (22/93/95) sit between the close arm and
+    SYS_GET_TICKS, and they DO consult capabilities — the region is exactly
+    the close arm, which is the stronger and more accurate pin."""
     src = _read(path)
-    handler = _region(src, "SYS_NET_CLOSE_SOCKET => {", "SYS_GET_TICKS" if path == AARCH64_SYSCALL else "// 4: GetTicks")
+    end = "SYS_NET_SENDTO => {" if path == AARCH64_SYSCALL else "// 4: GetTicks"
+    handler = _region(src, "SYS_NET_CLOSE_SOCKET => {", end)
     assert "close_owned" in handler
     assert "CapabilityType::" not in handler, (
         "the close arm must not imply an authority it cannot spend (probe D.4)"
     )
 
 
-# --- 3. the explicit named -38 refusal set ------------------------------------
+# --- 3. the explicit named -38 refusal sets ------------------------------------
 
-REFUSAL_ARM_RE = re.compile(
+# RISC-V: the whole unported surface (datapath 22/93/95 + TCP/DNS) is one
+# named or-pattern — unchanged since step 3, because RISC-V binds no datapath.
+RISCV64_REFUSAL_ARM_RE = re.compile(
     r"SYS_NET_SENDTO\s*\|\s*SYS_NETWORK_POLL\s*\|\s*SYS_TCP_CONNECT\s*\|\s*"
     r"SYS_NET_SEND_SOCKET\s*\|\s*SYS_TCP_SEND\s*\|\s*SYS_TCP_RECV\s*\|\s*"
     r"SYS_DNS_RESOLVE\s*\|\s*SYS_TCP_CLOSE\s*=>\s*-38,"
 )
+# AArch64 since increment 1d: the datapath numbers LEFT the refusal set when
+# they went live; only the genuinely-unported TCP/DNS numbers remain refused.
+AARCH64_REFUSAL_ARM_RE = re.compile(
+    r"SYS_TCP_CONNECT\s*\|\s*SYS_TCP_SEND\s*\|\s*SYS_TCP_RECV\s*\|\s*"
+    r"SYS_DNS_RESOLVE\s*\|\s*SYS_TCP_CLOSE\s*=>\s*-38,"
+)
 
 
-@pytest.mark.parametrize("path", ARCH_SYSCALLS)
-def test_both_arches_refuse_the_unported_net_surface_by_name(path):
-    """The datapath (22/93/95) and TCP/DNS (94/97/98/99/100) are deferred,
-    not absent-by-accident: one named or-pattern arm answers -38 for exactly
-    those eight numbers. Named refusals mean silent catch-all coverage can
-    never be mistaken for parity, and the deferral stays pinned so re-opening
-    it is a deliberate edit to this arm."""
-    src = _read(path)
-    m = REFUSAL_ARM_RE.search(src)
-    assert m, f"{path}: the named -38 refusal arm is missing or reshaped"
-    arm = m.group(0)
-    # WHY no capability check in a refusal arm: an authority that cannot be
-    # spent must not be implied — probing these numbers with or without a
-    # grant must answer identically (probe D.4).
+def _assert_refusal_arm_is_bare(arm: str):
+    """WHY no capability check in a refusal arm: an authority that cannot be
+    spent must not be implied — probing these numbers with or without a
+    grant must answer identically (probe D.4)."""
     assert "check(" not in arm and "authorize" not in arm and "CapabilityType" not in arm
 
 
-@pytest.mark.parametrize("path", ARCH_SYSCALLS)
-def test_refusal_arm_states_the_partial_surface_and_its_source_of_truth(path):
+def test_aarch64_refuses_only_the_unported_tcp_dns_surface_by_name():
+    """Since increment 1d the AArch64 named -38 or-pattern answers exactly
+    the five genuinely-unported TCP/DNS numbers (94/97/98/99/100): the
+    datapath numbers (22/93/95) left the refusal set when they went live, so
+    the pin fires if either direction regresses — a datapath number sneaking
+    back into the refusal arm, or a TCP/DNS number silently dropping out of
+    it. Named refusals mean silent catch-all coverage can never be mistaken
+    for parity."""
+    src = _read(AARCH64_SYSCALL)
+    m = AARCH64_REFUSAL_ARM_RE.search(src)
+    assert m, "kernel-aarch64/src/syscall.rs: the named -38 refusal arm is missing or reshaped"
+    arm = m.group(0)
+    _assert_refusal_arm_is_bare(arm)
+    for name in ("SYS_NET_SENDTO", "SYS_NETWORK_POLL", "SYS_NET_SEND_SOCKET"):
+        assert name not in arm, (
+            f"{name} went live in increment 1d and must not return to the "
+            "refusal or-pattern"
+        )
+    # And each datapath number has a live arm now.
+    for live_arm in ("SYS_NET_SENDTO => {", "SYS_NETWORK_POLL => {", "SYS_NET_SEND_SOCKET => {"):
+        assert live_arm in src, f"{live_arm} must be a live dispatch arm"
+
+
+def test_riscv64_refuses_the_whole_unported_surface_by_name():
+    """RISC-V binds no datapath (no virtio-mmio DTB walk, no device): the
+    datapath (22/93/95) AND TCP/DNS (94/97/98/99/100) are deferred, not
+    absent-by-accident: one named or-pattern arm answers -38 for exactly
+    those eight numbers. The deferral stays pinned so re-opening it is a
+    deliberate edit to this arm."""
+    src = _read(RISCV64_SYSCALL)
+    m = RISCV64_REFUSAL_ARM_RE.search(src)
+    assert m, f"{RISCV64_SYSCALL}: the named -38 refusal arm is missing or reshaped"
+    _assert_refusal_arm_is_bare(m.group(0))
+
+
+def test_aarch64_refusal_arm_states_the_live_set_and_its_source_of_truth():
+    """The refusal comment must legibly state what IS live since increment 1d
+    (syscalls 21/22/23/93/95/96 — socket table AND datapath) and cite the
+    kernel-core modules as the source of truth for what remains unported
+    (the socket module's TCP boundary and the datapath module's
+    deliberately-NOT-extracted list) — the reader of the arm learns the
+    boundary without opening the core."""
+    src = _read(AARCH64_SYSCALL)
+    region = _region(src, "Networking named -ENOSYS refusals", "=> -38,")
+    assert "socket.rs:11-16" in region, "the arm must cite the core socket module boundary"
+    assert "datapath.rs" in region, (
+        "the arm must cite the core datapath module's NOT-extracted boundary"
+    )
+    assert "21/22/23/93/95/96 are live; TCP/DNS pending" in region, (
+        "the arm must state the live set legibly"
+    )
+
+
+def test_riscv64_refusal_arm_states_the_partial_surface_and_its_source_of_truth():
     """The refusal comment must legibly state what IS live (socket-table
     syscalls 21/23/96) and cite the kernel-core module as the source of truth
     for what is and is not ported — the reader of the arm learns the boundary
     without opening the core."""
-    src = _read(path)
+    src = _read(RISCV64_SYSCALL)
     region = _region(src, "Networking named -ENOSYS refusals", "=> -38,")
     assert "socket.rs:11-16" in region, "the arm must cite the core socket module boundary"
     assert "net/mod.rs:36-42" in region, "the arm must cite the core module boundary"
     assert "21/23/96 are live; datapath pending" in region, (
         "the arm must state the partial surface legibly"
+    )
+
+
+# --- 3b. the increment-1d live datapath arms (gate-before-work ordering) ------
+
+
+def test_aarch64_net_sendto_arm_gates_before_anything():
+    """22 NetSendTo (live since increment 1d): caller identity + the
+    NetworkSend/WRITE gate run BEFORE the bound check, the user copy and the
+    send — this kernel's deny-before-copy discipline in front of x86's
+    dispatch order, which copies first — and the single debit stays inside
+    the net layer (x86's WHY: a refused send must never consume byte
+    allowance), so the arm never authorizes or debits itself."""
+    src = _read(AARCH64_SYSCALL)
+    handler = _region(src, "SYS_NET_SENDTO => {", "SYS_NETWORK_POLL => {")
+    assert "CapabilityType::NetworkSend" in handler
+    assert "Rights::WRITE" in handler
+    assert "-13" in handler
+    gate = handler.find("CapabilityType::NetworkSend")
+    bound = handler.find("NET_PAYLOAD_MAX")
+    copy = handler.find("copy_from_user")
+    send = handler.find("send_datagram")
+    assert 0 <= gate < bound < copy < send, (
+        "the gate must run before the bound, the bound before the copy, and "
+        "the copy before the send"
+    )
+    assert "authorize_and_debit" not in handler, (
+        "the single debit belongs to the net layer, not the arm"
+    )
+    assert "49152" in handler, "the fixed source port is the x86 arm's"
+
+
+def test_aarch64_network_poll_arm_gates_before_the_device():
+    """93 NetworkPoll (live since increment 1d): the NetworkReceive/READ
+    authority is checked before the datapath is polled — x86 spends one
+    invocation of the delegated lease here; this kernel collapses the spend
+    to the presence check (the declared step-3 simplification) — and the
+    poll itself is the core's bounded-budget `poll_network_interface`."""
+    src = _read(AARCH64_SYSCALL)
+    handler = _region(src, "SYS_NETWORK_POLL => {", "SYS_NET_SEND_SOCKET => {")
+    assert "CapabilityType::NetworkReceive" in handler
+    assert "Rights::READ" in handler
+    assert "-13" in handler
+    gate = handler.find("CapabilityType::NetworkReceive")
+    poll = handler.find("poll_datapath")
+    assert 0 <= gate < poll, "the gate must run before the device is polled"
+
+
+def test_aarch64_net_send_socket_arm_gates_proves_owner_then_sends():
+    """95 NetSendSocket (live since increment 1d): the NetworkSend/WRITE
+    gate, then the socket's owner identity and bound state (the source port
+    is the socket's own bound port — x86's socket-owned-port semantics),
+    then the copy, then the send with the single debit inside the net layer.
+    The owner/bound proof precedes the user copy: no user byte is read for a
+    foreign or unbound socket."""
+    src = _read(AARCH64_SYSCALL)
+    handler = _region(src, "SYS_NET_SEND_SOCKET => {", "SYS_TCP_CONNECT")
+    assert "CapabilityType::NetworkSend" in handler
+    assert "Rights::WRITE" in handler
+    assert "-13" in handler
+    gate = handler.find("CapabilityType::NetworkSend")
+    owner = handler.find("owner_task_id")
+    bound = handler.find("is_bound")
+    copy = handler.find("copy_from_user")
+    send = handler.find("send_datagram")
+    assert 0 <= gate < owner < bound < copy < send, (
+        "the gate must run before the owner/bound proof, the proof before "
+        "the copy, and the copy before the send"
+    )
+    assert "authorize_and_debit" not in handler, (
+        "the single debit belongs to the net layer, not the arm"
+    )
+
+
+def test_aarch64_dtb_walk_binds_the_virtio_net_station_and_glue():
+    """The DTB walk carries the device_id==1 arm (the virtio-net transport
+    is probed and activated through the net_bind glue — the probe/activate
+    split with the >50 KiB struct moved to its final static address), and
+    the glue constructs the real binding: the 1c device driver, the core
+    datapath with EXPLICIT-parameter QEMU user-net configuration (the core
+    names no silent platform default), the arch timer as the tick source in
+    1 kHz-millisecond unit, and the declared-absence byte budget."""
+    main_src = _read(AARCH64_MAIN)
+    assert "VIRTIO_DEV_NET" in main_src, "the DTB walk must name the net device id"
+    assert "net_bind::bind_station" in main_src, (
+        "the DTB walk must bind the station through the net_bind glue"
+    )
+    glue = _read(AARCH64_NET_BIND)
+    assert "VirtioNetDevice" in glue, "the glue must bind the 1c device driver"
+    assert "UdpDatapath" in glue, "the glue must construct the core datapath"
+    assert "poll_network_interface" in glue, "the poll entry must reach the core"
+    assert "send_udp_datagram" in glue, "the send entry must reach the core"
+    assert "system_ticks_ms" in glue, "the tick source must be the arch timer"
+    assert "DatapathConfig::new" in glue, (
+        "the configuration must be explicit-parameter construction — the "
+        "core deliberately offers no silent platform default"
+    )
+    assert "UnlimitedNetworkBudget" in glue, (
+        "the byte-budget seam must stay the declared absence, never "
+        "presented as accounting that ran"
     )
 
 

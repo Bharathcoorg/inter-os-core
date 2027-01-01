@@ -460,16 +460,22 @@ class TestSdkSyscallParityContract(unittest.TestCase):
             "the Go extension ids differ from the kernel's",
         )
 
-    # -- 7. the arch ports cover every net syscall number (G-1 step 3) --------
+    # -- 7. the arch ports cover every net syscall number (G-1 step 3;
+    #       increment 1d grew AArch64's wired set) ----------------------------
     def test_arch_dispatchers_cover_every_net_syscall_number(self):
-        """G-1 step 3 of the networking arch-parity increment: on both arch
-        ports, each of the 11 SDK net syscall numbers is either a wired
-        handler or a member of the explicit documented -38 refusal set —
-        never an unnamed gap falling to the catch-all. The x86 bijection
-        above is untouched; this is the arch-side minimum that keeps the
-        shared SDK honest on every kernel it can run against. PLATFORM TRUTH:
-        the wired subset is the socket-table surface (21/23/96) only — no
-        datapath, no TCP, no DNS on the arches yet."""
+        """G-1 step 3 of the networking arch-parity increment (extended by
+        increment 1d): on both arch ports, each of the 11 SDK net syscall
+        numbers is either a wired handler or a member of the explicit
+        documented -38 refusal set — never an unnamed gap falling to the
+        catch-all. The x86 bijection above is untouched; this is the
+        arch-side minimum that keeps the shared SDK honest on every kernel
+        it can run against. PLATFORM TRUTH: the two arches no longer share
+        one split — since increment 1d AArch64 wires the UDP datapath over
+        its virtio-net station (22/93/95 join 21/23/96) and refuses only the
+        genuinely-unported TCP/DNS numbers (94/97-100); RISC-V still wires
+        the socket-table surface only (21/23/96) and refuses the rest (no
+        virtio-mmio DTB walk, no device, no datapath). Neither arch has TCP
+        or DNS."""
         net_numbers = {
             21: "SYS_NET_SOCKET",
             22: "SYS_NET_SENDTO",
@@ -483,10 +489,31 @@ class TestSdkSyscallParityContract(unittest.TestCase):
             99: "SYS_DNS_RESOLVE",
             100: "SYS_TCP_CLOSE",
         }
-        wired = {21, 23, 96}
-        refused = {22, 93, 94, 95, 97, 98, 99, 100}
-        self.assertEqual(wired | refused, set(net_numbers))
-        for rel in ("kernel-aarch64/src/syscall.rs", "kernel-riscv64/src/syscall.rs"):
+        # Per-arch split: (wired set, named -38 refusal set, the refusal
+        # or-pattern the port must carry). AArch64's refusal set shrank to
+        # the genuinely-unported numbers when 1d bound the datapath;
+        # RISC-V's is unchanged.
+        per_arch = {
+            "kernel-aarch64/src/syscall.rs": (
+                {21, 22, 23, 93, 95, 96},
+                {94, 97, 98, 99, 100},
+                r"SYS_TCP_CONNECT\s*\|\s*SYS_TCP_SEND\s*\|\s*SYS_TCP_RECV\s*\|\s*"
+                r"SYS_DNS_RESOLVE\s*\|\s*SYS_TCP_CLOSE\s*=>\s*-38,",
+            ),
+            "kernel-riscv64/src/syscall.rs": (
+                {21, 23, 96},
+                {22, 93, 94, 95, 97, 98, 99, 100},
+                r"SYS_NET_SENDTO\s*\|\s*SYS_NETWORK_POLL\s*\|\s*SYS_TCP_CONNECT\s*\|\s*"
+                r"SYS_NET_SEND_SOCKET\s*\|\s*SYS_TCP_SEND\s*\|\s*SYS_TCP_RECV\s*\|\s*"
+                r"SYS_DNS_RESOLVE\s*\|\s*SYS_TCP_CLOSE\s*=>\s*-38,",
+            ),
+        }
+        for rel, (wired, refused, refusal_re) in per_arch.items():
+            self.assertEqual(
+                wired | refused,
+                set(net_numbers),
+                f"{rel}: the wired/refused split must cover every net number exactly once",
+            )
             text = (ROOT / rel).read_text(encoding="utf-8")
             for num, name in net_numbers.items():
                 self.assertRegex(
@@ -494,12 +521,7 @@ class TestSdkSyscallParityContract(unittest.TestCase):
                     rf"pub const {name}: (u64|usize) = {num};",
                     f"{rel}: {name} = {num} is not a named constant",
                 )
-            refusal_arm = re.search(
-                r"SYS_NET_SENDTO\s*\|\s*SYS_NETWORK_POLL\s*\|\s*SYS_TCP_CONNECT\s*\|\s*"
-                r"SYS_NET_SEND_SOCKET\s*\|\s*SYS_TCP_SEND\s*\|\s*SYS_TCP_RECV\s*\|\s*"
-                r"SYS_DNS_RESOLVE\s*\|\s*SYS_TCP_CLOSE\s*=>\s*-38,",
-                text,
-            )
+            refusal_arm = re.search(refusal_re, text)
             self.assertIsNotNone(
                 refusal_arm, f"{rel}: the named -38 refusal arm is missing or reshaped"
             )

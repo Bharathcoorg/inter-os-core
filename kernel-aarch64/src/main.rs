@@ -41,6 +41,7 @@ pub mod ipc;
 pub mod killswitch;
 pub mod mesh;
 pub mod mmu;
+pub mod net_bind;
 pub mod nfc;
 pub mod ota;
 pub mod package;
@@ -1006,8 +1007,10 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
 
     // 26e. Network socket-table surface (G-1 step 3, x86_64 parity): the
     //      wired subset (NetSocket 21 / NetRecvFrom 23 / NetCloseSocket 96)
-    //      is capability-gated and owner-checked; the datapath (22/93/95) and
-    //      TCP/DNS (94/97/98/99/100) are named -38 refusals. Deny is proven
+    //      is capability-gated and owner-checked; TCP/DNS (94/97/98/99/100)
+    //      are named -38 refusals. (The datapath numbers 22/93/95 went live
+    //      in increment 1d; their proof is the QEMU NIC journey
+    //      tests/verify_aarch64_virtio_net.py, not this table probe.) Deny is proven
     //      from the boot task holding no network grant; allow is proven by
     //      adding the netd-shape grants (NetworkSocket WRITE, NetworkReceive
     //      READ); a foreign close is refused by the table's owner check and
@@ -1059,9 +1062,13 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
         let socket_id = socket_res as u32;
 
         // Receive gate: with NetworkReceive READ the recv passes the gate and
-        // answers -EAGAIN — the queue is empty because no datapath is bound,
-        // so nothing can ever fill it; that is the honest answer, not a
-        // denial. (a1 is never dereferenced: the copy runs only on success.)
+        // answers -EAGAIN. The queue is empty because nothing has been
+        // delivered into it yet in this boot: the datapath is bound (G-1
+        // increment 1d), but delivery is driven by polls (netd's syscall 93),
+        // and no poll runs between this socket's creation and this receive —
+        // the self-test runs before userspace. -EAGAIN is the honest
+        // "nothing received yet", not a denial. (a1 is never dereferenced: the
+        // copy runs only on success.)
         let recv_res =
             syscall::sys_dispatch(syscall::SYS_NET_RECVFROM, socket_id as u64, 0x1000, 512, 0, 0);
         assert_eq!(
@@ -1379,6 +1386,19 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
                         let _ = virtio_gpu::init_mmio_gpu(mmio_dev);
                     } else if mmio_dev.device_id == virtio::VIRTIO_MMIO_DEVICE_INPUT {
                         let _ = virtio::init_mmio_input(mmio_dev);
+                    } else if mmio_dev.device_id == interos_kernel_core::net::VIRTIO_DEV_NET {
+                        // G-1 increment 1d: bind the virtio-net station for the
+                        // kernel-core UDP datapath. The arch probe above has
+                        // already validated the transport (magic, modern
+                        // version 2, device id 1, VIRTIO_F_VERSION_1) and
+                        // mapped the register window; `bind_station` runs the
+                        // driver's own probe/activate split and moves the
+                        // >50 KiB device struct to its final static address
+                        // before programming the queues (the placement hazard
+                        // the 1c driver documents). Fail-closed: a refusal
+                        // leaves the datapath syscalls answering -ENODEV and
+                        // boot proceeds without a NIC — the log says which.
+                        let _ = net_bind::bind_station(mmio_dev.base);
                     }
                 }
             }

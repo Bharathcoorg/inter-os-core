@@ -59,11 +59,11 @@ pub const SYS_VERIFY_PACKAGE: u64 = 14;
 /// networking arch-parity increment). These are the SAME numbers the x86_64
 /// kernel dispatches and the architecture-neutral SDK binds
 /// (`sdk/rust/interos-std/src/lib.rs`): `NetSocket = 21`, `NetSendTo = 22`,
-/// `NetRecvFrom = 23`. 21 and 23 are live — they operate on the kernel-core
-/// `SocketTable` (port policy, capability seam, owner checks) bound in this
-/// file; 22 is a named -ENOSYS refusal because the transmit datapath is not
-/// ported. The rest of the net family (93-100) is declared beside
-/// `SYS_INPUT_EVENT_POLL`.
+/// `NetRecvFrom = 23`. All three are live since G-1 increment 1d: 21 and 23
+/// operate on the kernel-core `SocketTable` (port policy, capability seam,
+/// owner checks) bound in this file, and 22 transmits over the kernel-core
+/// UDP datapath bound in `crate::net_bind` (the virtio-net station). The rest
+/// of the net family (93-100) is declared beside `SYS_INPUT_EVENT_POLL`.
 pub const SYS_NET_SOCKET: u64 = 21;
 pub const SYS_NET_SENDTO: u64 = 22;
 pub const SYS_NET_RECVFROM: u64 = 23;
@@ -117,11 +117,13 @@ pub const SYS_INPUT_EVENT_POLL: u64 = 92;
 /// The remainder of the networking syscall family (SDK `SyscallNumber`):
 /// `NetworkPoll = 93`, `TcpConnect = 94`, `NetSendSocket = 95`,
 /// `NetCloseSocket = 96`, `TcpSend = 97`, `TcpRecv = 98`, `DnsResolve = 99`,
-/// `TcpClose = 100`. Of these, only 96 (`NetCloseSocket`, the socket-table
-/// close) is live in this increment; the datapath numbers (93/95) and the
-/// TCP/DNS numbers (94/97/98/99/100) are named -ENOSYS refusals — see the
-/// refusal arm in `sys_dispatch` for what is and is not ported, and the
-/// `SYS_NET_SOCKET` declaration above for the wired subset.
+/// `TcpClose = 100`. Since G-1 increment 1d, 93 (`NetworkPoll`), 95
+/// (`NetSendSocket`) and 96 (`NetCloseSocket`) are live: 93 polls the
+/// kernel-core UDP datapath over the virtio-net station, 95 sends over the
+/// same device with the socket's own bound port, and 96 closes a socket-table
+/// entry. Only the TCP/DNS numbers (94/97/98/99/100) remain named -ENOSYS
+/// refusals — see the refusal arm in `sys_dispatch` for what is and is not
+/// ported, and the `SYS_NET_SOCKET` declaration above for the wired subset.
 pub const SYS_NETWORK_POLL: u64 = 93;
 pub const SYS_TCP_CONNECT: u64 = 94;
 pub const SYS_NET_SEND_SOCKET: u64 = 95;
@@ -872,11 +874,14 @@ fn embedded_app_caps(
 // increment) — the binding of the architecture-neutral net core
 // (`interos_kernel_core::net`) on AArch64.
 //
-// WHAT IS BOUND: the kernel-core `SocketTable` singleton and the seams its
-// wired subset (syscalls 21/23/96) needs. WHAT IS NOT BOUND: the
-// receive/transmit datapath (`poll_network_interface`, ARP resolution, the
-// gateway logic), TCP and DNS — those remain x86-only follow-ups, and their
-// syscalls answer the named -ENOSYS refusals in `sys_dispatch`.
+// WHAT IS BOUND: the kernel-core `SocketTable` singleton, its seams, and —
+// since G-1 increment 1d — the UDP datapath itself: the virtio-net station,
+// the `UdpDatapath` instance, the loopback queue and the arch tick source all
+// live in `crate::net_bind`, and the datapath syscalls (22/93/95) call through
+// it. WHAT IS NOT BOUND: TCP and DNS — the core has no TCP demultiplexer and
+// no resolver (the datapath module's "deliberately NOT extracted" list cites
+// the x86 lines that keep them) — and those syscalls answer the named
+// -ENOSYS refusals in `sys_dispatch`.
 //
 // BINDING NOTES (the declared simplifications, per the seam contracts in
 // kernel-core/src/net/socket.rs):
@@ -907,9 +912,10 @@ fn embedded_app_caps(
 // - `ResolverState` answers `Ok(false)` truthfully: no DNS resolver exists on
 //   this architecture (syscall 99 is a named refusal), so no query is ever in
 //   flight and the resolver reserved-port band stays closed to everyone.
-// - `TickSource` is NOT bound here: no wired-subset operation takes a
-//   `now: u64`. The datapath follow-up binds it to `timer::system_ticks_ms()`
-//   — never a hardcoded tick source.
+// - `TickSource` is bound in `crate::net_bind` to `timer::system_ticks_ms()`
+//   — the arch timer's 1 kHz millisecond ticks, the same unit the core's ARP
+//   constants were calibrated against (the unit-match analysis lives in that
+//   module's documentation); never a hardcoded tick source.
 // - Logging: `interos_kernel_core::net::net_log_line` (the console seam this
 //   kernel installs via `console_sink`) is the sanctioned channel for net log
 //   lines. The wired subset logs NOTHING per operation on purpose: netd polls
@@ -966,19 +972,16 @@ impl interos_kernel_core::net::SocketCapabilityGate for NetCapabilityGate<'_> {
 
 /// The `SendCapabilityGate` bound to this kernel's capability table.
 ///
-/// WHY this exists while no wired syscall spends it: the transmit datapath
-/// (22/95) is a named refusal until the kernel-core datapath port lands, and
-/// the seam must be declared here so the follow-up binds the same gate shape
-/// instead of inventing one. `has_authorized_or_retransmit_network_send`
-/// collapsing to the plain presence check is the DECLARED simplification of
-/// the binding notes: x86's single-invocation leases and retransmit rules
+/// Spent by the transmit datapath syscalls (22/95, live since G-1 increment
+/// 1d) through `crate::net_bind::send_datagram`.
+/// `has_authorized_or_retransmit_network_send` collapsing to the plain
+/// presence check is the DECLARED simplification of the binding notes: x86's
+/// single-invocation leases and retransmit rules
 /// (kernel-core/src/net/socket.rs:69-75) have no machinery to run here.
-#[allow(dead_code)] // datapath follow-up consumes this; the wired subset does not.
 pub struct NetSendCapabilityGate<'a> {
     pub caps: &'a CapabilityTable,
 }
 
-#[allow(dead_code)]
 impl interos_kernel_core::net::SendCapabilityGate for NetSendCapabilityGate<'_> {
     /// x86: `caps.has_capability(NetworkSend, WRITE)`.
     fn has_network_send(&self) -> bool {
@@ -1056,9 +1059,11 @@ fn map_net_error(err: interos_kernel_core::net::NetError) -> i64 {
         | NetError::QueueFull
         | NetError::NoPacketAvailable
         | NetError::NotReady => -11, // -EAGAIN
-        // The device itself is absent or failed: no device is bound on this
-        // architecture yet, so these are the honest answers if the datapath
-        // ever reaches them.
+        // The device itself is absent or failed. Both are reachable since
+        // increment 1d: `DeviceDown` is the datapath's honest refusal while no
+        // virtio-net station is bound (no NIC answered the DTB probe, or it
+        // refused probe/activate), and `TransmitFailed` is the station
+        // refusing a frame.
         NetError::DeviceDown | NetError::TransmitFailed => -19, // -ENODEV
     }
 }
@@ -1091,12 +1096,14 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
             | SYS_MEM_UNMAP
             | SYS_MEMORY_TELEMETRY
             | SYS_NOTIFICATION_QUERY
-            // Networking family (G-1 step 3): netd polls 93 and drains 23 on
-            // every loop iteration and binds 21 once at start, so logging them
-            // per-call would flood the serial console during normal operation;
-            // 22/95/96 join the quiet list because they are named net numbers
-            // the same service family owns (a logged denial path would still
-            // answer, it would just not be audible per-call).
+            // Networking family (G-1 step 3; datapath live since increment
+            // 1d): netd polls 93 and drains 23 on every loop iteration and
+            // binds 21 once at start, so logging them per-call would flood
+            // the serial console during normal operation; 22/95/96 stay on
+            // the quiet list too — they are named net numbers the same
+            // service family owns, and since 1d they are live members of the
+            // same steady-state traffic (a per-call log would be audible
+            // noise, not signal).
             | SYS_NET_SOCKET
             | SYS_NET_SENDTO
             | SYS_NET_RECVFROM
@@ -1274,30 +1281,171 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                 Err(err) => map_net_error(err),
             }
         }
+        // --- Networking datapath surface (G-1 increment 1d): live arms ------
+        SYS_NET_SENDTO => {
+            // NetSendTo (SDK `net_sendto`, syscall4: a0 = dst_ip — the four
+            // address octets packed big-endian into a u32 by the SDK's
+            // `u32::from_be_bytes` encoding — a1 = dst_port, a2 = payload
+            // pointer, a3 = payload length). x86 parity
+            // (kernel/src/syscall/mod.rs arm 22 + `sys_net_sendto`), with
+            // this kernel's deny-before-copy discipline in front: caller
+            // identity and the NetworkSend/WRITE gate run BEFORE anything
+            // else — stricter than x86's dispatch order, which copies the
+            // payload first — so no user byte is read for a caller without
+            // the authority (the 23 arm and SYS_LOG follow the same rule).
+            // The 2048-byte bound and the fixed source port 49152 are the
+            // x86 arm's ("fixed-port" semantics: the send path never
+            // consults the socket table). The single debit happens inside
+            // the net layer — `send_udp_datagram`'s authorize-then-debit,
+            // x86's WHY: a refused send must never consume byte allowance —
+            // and this kernel has no process budget to debit, so the budget
+            // seam is the declared absence (`UnlimitedNetworkBudget`).
+            let (caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::NetworkSend, Rights::WRITE)
+                .is_err()
+            {
+                return -13; // -EACCES: no net.send authority
+            }
+            let len = a3 as usize;
+            if len > NET_PAYLOAD_MAX {
+                return -22; // -EINVAL
+            }
+            let dst_ip = interos_kernel_core::net::Ipv4Address((a0 as u32).to_be_bytes());
+            let dst_port = a1 as u16;
+            let mut payload = [0u8; NET_PAYLOAD_MAX];
+            if len > 0 {
+                if copy_from_user(&mut payload[..len], a2, len).is_err() {
+                    return -14; // -EFAULT
+                }
+            }
+            let gate = NetSendCapabilityGate { caps: &caps };
+            match crate::net_bind::send_datagram(
+                Some(caller_pid as u64),
+                49152,
+                dst_ip,
+                dst_port,
+                &payload[..len],
+                &gate,
+            ) {
+                Ok(()) => 0,
+                Err(err) => map_net_error(err),
+            }
+        }
+        SYS_NETWORK_POLL => {
+            // NetworkPoll (SDK `network_poll`, syscall0: no arguments). x86
+            // parity (`sys_network_poll`): the receive authority is checked
+            // before the device is touched. x86 spends one invocation of the
+            // delegated NetworkReceive/READ lease here; this kernel has no
+            // lease machinery, so the declared step-3 simplification
+            // collapses the spend to the presence check (the binding notes
+            // above). The poll itself is the core's `poll_network_interface`
+            // with its bounded frame budget (MAX_POLL_BUDGET = 32): the
+            // loopback-first drain, the Ethernet L2 destination filter, the
+            // ARP state machine, the IPv4 accept rules and the UDP checksum
+            // gate, delivering into NET_SOCKET_TABLE. With no station device
+            // bound (no virtio-net answered the DTB probe), the honest answer
+            // is -ENODEV: this platform has no device that can carry a frame,
+            // and `crate::net_bind` refuses instead of fabricating one.
+            let (_caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::NetworkReceive, Rights::READ)
+                .is_err()
+            {
+                return -13; // -EACCES: no net.receive authority
+            }
+            match crate::net_bind::poll_datapath() {
+                Ok(frames) => frames as i64,
+                Err(err) => map_net_error(err),
+            }
+        }
+        SYS_NET_SEND_SOCKET => {
+            // NetSendSocket (SDK `net_send_socket`, syscall5: a0 = socket id,
+            // a1 = dst_ip (big-endian-packed u32), a2 = dst_port, a3 =
+            // payload pointer, a4 = payload length). x86 parity
+            // (`sys_net_send_socket`): caller identity + the NetworkSend/WRITE
+            // gate before the socket table or the budget is touched (a
+            // refused send must not debit the background allowance — the
+            // single debit stays inside the net layer, x86's WHY). Then the
+            // socket's owner identity and bound state are proven BEFORE any
+            // user byte is read: the source port is the socket's own bound
+            // port (x86's socket-owned-port semantics, the counterpart to
+            // 22's fixed 49152). A wrong-owner or unbound socket is -EACCES;
+            // an unknown id is -EINVAL (x86's InvalidArguments in this
+            // kernel's errno dialect — map_net_error's declared mapping).
+            let (caller_pid, caps) = match get_caller_identity_and_caps() {
+                Ok(pair) => pair,
+                Err(err) => return err,
+            };
+            if caps
+                .check(CapabilityType::NetworkSend, Rights::WRITE)
+                .is_err()
+            {
+                return -13; // -EACCES: no net.send authority
+            }
+            let len = a4 as usize;
+            if len > NET_PAYLOAD_MAX {
+                return -22; // -EINVAL
+            }
+            let sock_id = interos_kernel_core::net::SocketId(a0 as u32);
+            let src_port = {
+                let table = NET_SOCKET_TABLE.lock();
+                match table.get(sock_id) {
+                    Some(sock) if sock.owner_task_id == caller_pid && sock.is_bound => {
+                        sock.local_port
+                    }
+                    Some(_) => return -13, // -EACCES: foreign or unbound socket
+                    None => return -22,    // -EINVAL: no socket by that id
+                }
+            };
+            let dst_ip = interos_kernel_core::net::Ipv4Address((a1 as u32).to_be_bytes());
+            let dst_port = a2 as u16;
+            let mut payload = [0u8; NET_PAYLOAD_MAX];
+            if len > 0 {
+                if copy_from_user(&mut payload[..len], a3, len).is_err() {
+                    return -14; // -EFAULT
+                }
+            }
+            let gate = NetSendCapabilityGate { caps: &caps };
+            match crate::net_bind::send_datagram(
+                Some(caller_pid as u64),
+                src_port,
+                dst_ip,
+                dst_port,
+                &payload[..len],
+                &gate,
+            ) {
+                Ok(()) => 0,
+                Err(err) => map_net_error(err),
+            }
+        }
         // --- Networking named -ENOSYS refusals ------------------------------
-        // The transmit/receive datapath (22/93/95) and the TCP/DNS surface
-        // (94/97/98/99/100) are NOT ported on this architecture. The source of
-        // truth for what is and is not in the shared core is
+        // The TCP/DNS surface (94/97/98/99/100) is NOT ported on this
+        // architecture. The UDP datapath (22/93/95) IS bound since G-1
+        // increment 1d — the virtio-net station, the kernel-core `UdpDatapath`
+        // in `crate::net_bind`, and the live arms above — so what remains
+        // refused is exactly the genuinely-unported numbers, and the refusal
+        // set shrinking as the port lands is the honest direction. The source
+        // of truth for what is and is not in the shared core is
         // `kernel-aarch64/kernel-core/src/net/socket.rs:11-16` (the UDP socket
         // table only — the TCP connection table and TCP constants are
-        // deliberately not extracted) and
-        // `kernel-aarch64/kernel-core/src/net/mod.rs:36-42` (no datapath:
-        // `poll_network_interface`, the ARP resolution state machine and the
-        // gateway logic remain x86-only; TCP and DNS likewise). Until those
-        // land, these numbers answer -ENOSYS BY NAME rather than through the
-        // catch-all, so the partial surface is legible: socket-table syscalls
-        // 21/23/96 are live; datapath pending. WHY no capability check here: an
-        // authority that cannot be spent must not be implied — probing these
-        // numbers with or without a grant must answer identically (probe
-        // §D.4), and netd's poll of 93 must learn nothing from the refusal.
-        SYS_NET_SENDTO
-        | SYS_NETWORK_POLL
-        | SYS_TCP_CONNECT
-        | SYS_NET_SEND_SOCKET
-        | SYS_TCP_SEND
-        | SYS_TCP_RECV
-        | SYS_DNS_RESOLVE
-        | SYS_TCP_CLOSE => -38,
+        // deliberately not extracted) and the datapath module's "What is
+        // deliberately NOT extracted" list
+        // (`kernel-aarch64/kernel-core/src/net/datapath.rs`: TCP demux,
+        // IPv6/ICMPv6, DNS, with the x86 citations). Until those land, these
+        // numbers answer -ENOSYS BY NAME rather than through the catch-all,
+        // so the partial surface is legible: syscalls
+        // 21/22/23/93/95/96 are live; TCP/DNS pending. WHY no capability
+        // check here: an authority that cannot be spent must not be implied —
+        // probing these numbers with or without a grant must answer
+        // identically (probe §D.4).
+        SYS_TCP_CONNECT | SYS_TCP_SEND | SYS_TCP_RECV | SYS_DNS_RESOLVE | SYS_TCP_CLOSE => -38,
         SYS_GET_TICKS => crate::timer::system_ticks_ms() as i64,
         SYS_IPC_SEND => {
             // Support both 5-arg interos-std (a0=RESERVED_CAP_SLOT=0, a1=dest, a2=type, a3=ptr, a4=len)
