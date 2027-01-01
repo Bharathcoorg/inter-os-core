@@ -13,22 +13,25 @@ def must_absent(text, needle, label):
     assert needle not in text, f"{label} (found {needle!r})"
 
 def check_arch():
-    # G-1 step 3 + increment 1d of the networking arch-parity increment: the
-    # AArch64 and RISC-V kernels bind the shared kernel-core net module
+    # G-1 step 3 + increments 1d/1e of the networking arch-parity increment:
+    # the AArch64 and RISC-V kernels bind the shared kernel-core net module
     # (kernel-aarch64/kernel-core/src/net) for the socket-table subset, and
     # since increment 1d AArch64 additionally binds the UDP datapath (the
-    # virtio-net station, the UdpDatapath, and live 22/93/95 arms). PLATFORM
-    # TRUTH: on AArch64 inbound UDP delivery is functional end-to-end
-    # (proven by tests/verify_aarch64_virtio_net.py); the send path is live
-    # but no app sends. RISC-V remains socket-table-only, and BOTH arches
-    # still refuse TCP/DNS (94/97-100) by name — no TCP, no DNS anywhere on
-    # the arch ports. What must hold on every boot: the wired handlers exist
-    # over the shared SocketTable, each arch's unported surface is a NAMED
-    # -38 refusal, netd is minted its grants by the supervisor alone, and the
-    # old spawn-die narrative is history. The full wiring is pinned by
-    # tests/test_arch_network_parity_contract.py; these needles are the
-    # service-level view (netd's own calls are the arch-independent needles
-    # above).
+    # virtio-net station, the UdpDatapath, and live 22/93/95 arms); since
+    # increment 1e RISC-V binds the same datapath (the station discovered by
+    # the storage.rs scan pattern, the rdtime tick source converted through
+    # the FDT timebase-frequency, and the same live 22/93/95 arms). PLATFORM
+    # TRUTH: on BOTH arches inbound UDP delivery is functional end-to-end
+    # (proven by tests/verify_aarch64_virtio_net.py and
+    # tests/verify_riscv_virtio_net.py); the send path is live but no app
+    # sends. BOTH arches still refuse TCP/DNS (94/97-100) by name — no TCP,
+    # no DNS anywhere on the arch ports. What must hold on every boot: the
+    # wired handlers exist over the shared SocketTable, each arch's unported
+    # surface is a NAMED -38 refusal, netd is minted its grants by the
+    # supervisor alone, and the old spawn-die narrative is history. The full
+    # wiring is pinned by tests/test_arch_network_parity_contract.py; these
+    # needles are the service-level view (netd's own calls are the
+    # arch-independent needles above).
     for rel in ("kernel-aarch64/src/syscall.rs", "kernel-riscv64/src/syscall.rs"):
         src = (ROOT / rel).read_text(encoding="utf-8")
         must(src, "pub const SYS_NET_SOCKET: ", "net socket syscall constant")
@@ -46,8 +49,9 @@ def check_arch():
         must(src, "SYS_TCP_CLOSE => -38,", "named -38 refusal arm")
         must(src, "socket.rs:11-16", "refusal cites the core socket boundary")
     # Per-arch boundary statements inside the refusal comment. AArch64 since
-    # increment 1d: the datapath numbers have live arms, the refusal set is
-    # TCP/DNS only, and the datapath numbers left the refusal arm.
+    # increment 1d and RISC-V since increment 1e: the datapath numbers have
+    # live arms, the refusal set is TCP/DNS only, and the datapath numbers
+    # left the refusal arm.
     aarch = (ROOT / "kernel-aarch64/src/syscall.rs").read_text(encoding="utf-8")
     must(aarch, "SYS_NET_SENDTO =>", "AArch64 live NetSendTo arm")
     must(aarch, "SYS_NETWORK_POLL =>", "AArch64 live NetworkPoll arm")
@@ -55,12 +59,13 @@ def check_arch():
     must(aarch, "datapath.rs", "AArch64 refusal cites the core datapath boundary")
     must(aarch, "21/22/23/93/95/96 are live; TCP/DNS pending",
          "AArch64 refusal states the live set")
-    # RISC-V is unchanged — socket-table only; its datapath numbers stay
-    # refused, and its refusal comment still cites the step-3 boundary.
     riscv = (ROOT / "kernel-riscv64/src/syscall.rs").read_text(encoding="utf-8")
-    must(riscv, "net/mod.rs:36-42", "RISC-V refusal cites the core module boundary")
-    must(riscv, "21/23/96 are live; datapath pending",
-         "RISC-V refusal states the partial surface")
+    must(riscv, "SYS_NET_SENDTO =>", "RISC-V live NetSendTo arm")
+    must(riscv, "SYS_NETWORK_POLL =>", "RISC-V live NetworkPoll arm")
+    must(riscv, "SYS_NET_SEND_SOCKET =>", "RISC-V live NetSendSocket arm")
+    must(riscv, "datapath.rs", "RISC-V refusal cites the core datapath boundary")
+    must(riscv, "21/22/23/93/95/96 are live; TCP/DNS pending",
+         "RISC-V refusal states the live set")
     # netd grants (supervisor-only; raws 12/13/14 never reach an application).
     for rel in ("kernel-aarch64/src/services.rs", "kernel-riscv64/src/services.rs"):
         svc = (ROOT / rel).read_text(encoding="utf-8")

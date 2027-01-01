@@ -461,21 +461,20 @@ class TestSdkSyscallParityContract(unittest.TestCase):
         )
 
     # -- 7. the arch ports cover every net syscall number (G-1 step 3;
-    #       increment 1d grew AArch64's wired set) ----------------------------
+    #       increments 1d/1e grew both arches' wired sets) ---------------------
     def test_arch_dispatchers_cover_every_net_syscall_number(self):
         """G-1 step 3 of the networking arch-parity increment (extended by
-        increment 1d): on both arch ports, each of the 11 SDK net syscall
-        numbers is either a wired handler or a member of the explicit
+        increments 1d and 1e): on both arch ports, each of the 11 SDK net
+        syscall numbers is either a wired handler or a member of the explicit
         documented -38 refusal set — never an unnamed gap falling to the
         catch-all. The x86 bijection above is untouched; this is the
         arch-side minimum that keeps the shared SDK honest on every kernel
-        it can run against. PLATFORM TRUTH: the two arches no longer share
-        one split — since increment 1d AArch64 wires the UDP datapath over
-        its virtio-net station (22/93/95 join 21/23/96) and refuses only the
-        genuinely-unported TCP/DNS numbers (94/97-100); RISC-V still wires
-        the socket-table surface only (21/23/96) and refuses the rest (no
-        virtio-mmio DTB walk, no device, no datapath). Neither arch has TCP
-        or DNS."""
+        it can run against. PLATFORM TRUTH: since increment 1d AArch64 wires
+        the UDP datapath over its DTB-probed virtio-net station, and since
+        increment 1e RISC-V wires the same datapath over its scanned
+        virtio-net station (22/93/95 join 21/23/96 on both); both refuse
+        only the genuinely-unported TCP/DNS numbers (94/97-100). Neither
+        arch has TCP or DNS."""
         net_numbers = {
             21: "SYS_NET_SOCKET",
             22: "SYS_NET_SENDTO",
@@ -491,8 +490,8 @@ class TestSdkSyscallParityContract(unittest.TestCase):
         }
         # Per-arch split: (wired set, named -38 refusal set, the refusal
         # or-pattern the port must carry). AArch64's refusal set shrank to
-        # the genuinely-unported numbers when 1d bound the datapath;
-        # RISC-V's is unchanged.
+        # the genuinely-unported numbers when 1d bound the datapath; RISC-V's
+        # shrank the same way when 1e bound it.
         per_arch = {
             "kernel-aarch64/src/syscall.rs": (
                 {21, 22, 23, 93, 95, 96},
@@ -501,10 +500,9 @@ class TestSdkSyscallParityContract(unittest.TestCase):
                 r"SYS_DNS_RESOLVE\s*\|\s*SYS_TCP_CLOSE\s*=>\s*-38,",
             ),
             "kernel-riscv64/src/syscall.rs": (
-                {21, 23, 96},
-                {22, 93, 94, 95, 97, 98, 99, 100},
-                r"SYS_NET_SENDTO\s*\|\s*SYS_NETWORK_POLL\s*\|\s*SYS_TCP_CONNECT\s*\|\s*"
-                r"SYS_NET_SEND_SOCKET\s*\|\s*SYS_TCP_SEND\s*\|\s*SYS_TCP_RECV\s*\|\s*"
+                {21, 22, 23, 93, 95, 96},
+                {94, 97, 98, 99, 100},
+                r"SYS_TCP_CONNECT\s*\|\s*SYS_TCP_SEND\s*\|\s*SYS_TCP_RECV\s*\|\s*"
                 r"SYS_DNS_RESOLVE\s*\|\s*SYS_TCP_CLOSE\s*=>\s*-38,",
             ),
         }

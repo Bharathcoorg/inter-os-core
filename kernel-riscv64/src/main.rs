@@ -22,6 +22,7 @@ pub mod sbi;
 pub mod fdt;
 pub mod plic;
 pub mod mmu;
+pub mod net_bind;
 pub mod trap;
 pub mod syscall;
 pub mod task;
@@ -254,6 +255,24 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
     }
     pcie::probe_and_init_display();
 
+    // 2d. Networking (G-1 increment 1e): bind the kernel-core UDP datapath —
+    //      the virtio-net station discovered over the same QEMU `virt`
+    //      geometry the journal's virtio-blk binding uses (FDT `virtio,mmio`
+    //      nodes first, the documented fixed 8-slot window when the DTB
+    //      enumerates none), the `UdpDatapath`, and the rdtime tick source
+    //      converted to the core's 1 kHz-millisecond unit through the FDT
+    //      timebase-frequency (kernel-riscv64/src/net_bind.rs, module docs).
+    //      Fail-closed: no NIC (or a refused probe/activate, or a legacy
+    //      transport version) logs honestly and boot proceeds NIC-less — the
+    //      datapath syscalls (22/93/95) then answer -ENODEV, which is the
+    //      truth of a platform with no station. Runs here, after the FDT is
+    //      parsed (2b-1) and the storage device bound (2c), and before the
+    //      boot self-tests and userspace: netd's first poll of 93 must meet a
+    //      bound-or-honestly-refused station, never a half-boot. The probe
+    //      frame (~60 KiB) runs on the primordial boot stack, whose
+    //      enlargement WHY (64 KiB -> 256 KiB) lives in linker.ld.
+    net_bind::bind_station_scan();
+
     // Supervisor user-memory access must be off: firmware leaves SUM set, and
     // leaving it on would let S-mode reach user pages regardless of the
     // permissions encoded in the page tables.
@@ -435,8 +454,10 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
 
     // 4b-4. Network socket-table surface (G-1 step 3, x86_64/AArch64 parity):
     //       the wired subset (NetSocket 21 / NetRecvFrom 23 / NetCloseSocket
-    //       96) is capability-gated and owner-checked; the datapath (22/93/95)
-    //       and TCP/DNS (94/97/98/99/100) are named -38 refusals. The boot
+    //       96) is capability-gated and owner-checked; TCP/DNS
+    //       (94/97/98/99/100) are named -38 refusals. (The datapath numbers
+    //       22/93/95 went live in increment 1e; their proof is the QEMU NIC
+    //       journey tests/verify_riscv_virtio_net.py, not this table probe.) The boot
     //       context holds no task, so — exactly as the inference gate above —
     //       the probe builds a synthetic caller, drives the dispatch through a
     //       synthetic TrapFrame, and restores the task table, the current
@@ -518,9 +539,13 @@ pub extern "C" fn kmain(hart_id: usize, dtb_addr: usize) -> ! {
         let socket_id = socket_res as u32;
 
         // Receive gate: with NetworkReceive READ the recv passes the gate and
-        // answers -EAGAIN — the queue is empty because no datapath is bound,
-        // so nothing can ever fill it; that is the honest answer, not a
-        // denial. (a1 is never dereferenced: the copy runs only on success.)
+        // answers -EAGAIN. The queue is empty because nothing has been
+        // delivered into it yet in this boot: the datapath is bound (G-1
+        // increment 1e), but delivery is driven by polls (netd's syscall 93),
+        // and no poll runs between this socket's creation and this receive —
+        // the self-test runs before userspace. -EAGAIN is the honest
+        // "nothing received yet", not a denial. (a1 is never dereferenced: the
+        // copy runs only on success.)
         let mut recv_probe = crate::trap::TrapFrame::default();
         recv_probe.regs[17] = crate::syscall::SYS_NET_RECVFROM;
         recv_probe.regs[10] = socket_id as usize; // a0: socket id
