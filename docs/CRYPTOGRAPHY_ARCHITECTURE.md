@@ -53,8 +53,12 @@ This document covers:
 9. the test and measurement requirements a primitive must pass before it is used,
 10. the dependency policy for post-quantum primitives,
 11. the signed boot-metadata chain per architecture, the AArch64 carrier
-    protection over it, and an explicit statement of what no architecture
-    has (no hardware root of trust).
+    protection over it, an explicit statement of what no architecture
+    has (no hardware root of trust), and the Gate A re-scope record
+    (Section 11.4): verified boot of the executed payload is not
+    implemented on any architecture, and the signed-bootloader work
+    order is the recorded — not scheduled, not implemented — path to
+    closing it.
 
 It does not claim that any of this has been independently reviewed.
 
@@ -625,7 +629,7 @@ built.
 | 6 | Kernel verification seam over the envelope | **Implemented and tested** (`kernel/src/crypto/signature_envelope.rs`; verifies Ed25519, ML-DSA-65 and ML-DSA-87 against the owner-installed roots; refuses to verify SLH-DSA-SHA2-128s and ECDSA-P256-SHA256, and fails closed for a device on which the owner installed no post-quantum root) |
 | 7 | Wire-format migration: RAPP v5, OTA v2, update record v2 | **RAPP v5 implemented and tested** (`kernel/src/package/rapp.rs`, `kernel/src/crypto/signature_envelope.rs`, `tools/interos.py`, `tests/test_rapp_hybrid_envelope_contract.py`; Section 3.5). OTA v2 and update record v2 specified, not implemented. The kernel enforces the hybrid policy on the OTA package (`kernel/src/ota.rs`) and the boot slot package (`kernel/src/boot/mod.rs`) through the **durable admission floor** (Section 5.4), consulted unconditionally: a device whose floor is ratcheted — or whose kind-11 record could not be read, which fails closed — requires a hybrid envelope even with no trusted update post-quantum root today. Only a never-provisioned device (Absent floor, nothing ratcheted, no trailing envelope) admits the classical-only path — the staged fleet behaviour — and a provisioned device keeps hybrid-required for life: the ratchet never lowers, so revoking every root does not silently downgrade the device's admission policy. The update record has **no production enforcement**: `kernel/src/update.rs` is a `#[cfg(test)]`-gated reference seam. What is still missing for the OTA package and the update record is a new versioned container format |
 | 8 | TLS 1.3 hybrid key exchange X25519MLKEM768 | **Implemented and tested in the SDK client** (`sdk/rust/interos-std/src/tls/handshake.rs`, `0x11EC` preferred with an `X25519` `0x001D` fallback still offered; see Section 8) |
-| 9 | Boot-chain post-quantum verification (requires a boot component that can be measured) | Signed boot-metadata verification is implemented for x86_64 and AArch64 (Section 11) and NOT IMPLEMENTED for RISC-V; a *measured* boot chain remains specified, not implemented, and is blocked on the absence of a repository-owned bootloader and any hardware anchor (Section 11.3) |
+| 9 | Boot-chain post-quantum verification (requires a boot component that can be measured) | Signed boot-metadata verification is implemented for x86_64 and AArch64 (Section 11) and NOT IMPLEMENTED for RISC-V; a *measured* boot chain remains specified, not implemented, and is blocked on the absence of a repository-owned bootloader and any hardware anchor (Section 11.3). The formal Gate A re-scope — verified boot of the executed payload is NOT IMPLEMENTED on every architecture, and the signed-bootloader work order is the recorded path to closing it — is Section 11.4 |
 | 10 | Independent review of the end-to-end path | Not started |
 
 The order matters. Stage 6 lands before Stage 7 on purpose: the seam and its
@@ -906,7 +910,10 @@ This section is the normative status of signed boot-integrity metadata per
 architecture. It exists because the rest of this document describes
 signature *envelopes* and *policies*, and a reader could reasonably conclude
 from Section 6's table that every architecture verifies the same things at
-boot. They do not.
+boot. They do not. Section 11.4 records the formal Gate A re-scope that sits
+on top of this section: verified boot of the executed payload is not
+implemented on any architecture, and no OTA signature may be presented or
+consumed as verified boot.
 
 ### 11.1 Status per architecture
 
@@ -1047,7 +1054,175 @@ build here. That is stated rather than papered over.
   chain.** Unkeyed digests (the OTA metadata record) detect torn writes, not
   forgery. The generation floor is a software-trusted journal record. A
   verifier exercised only by unit tests or a synthetic guest journey proves
-  the device's admission behaviour, not a production boot chain.
+  the device's admission behaviour, not a production boot chain. The formal
+  re-scope recorded over this baseline — no asymmetric signature covers the
+  payload that actually boots on any architecture — is Section 11.4.
+
+### 11.4 Gate A re-scope: verified boot of the executed payload is NOT IMPLEMENTED
+
+> **Decision record (2027-01-01).** The repository owner chose the direction
+> for O1 — the top-ranked remaining security finding, P0 in the audit backlog
+> (`docs/audit/INTEROS-AUTONOMOUS-PROGRESS.md`, "Updated backlog") — by
+> explicit choice: **formal Gate A re-scope first.** Document Gate A honestly
+> as NOT IMPLEMENTED in the release documents, stop treating any OTA
+> signature as verified boot, and record the signed-bootloader work order in
+> subsection (d) below as the path that would actually close it. This section
+> is that record and the single source of truth for boot-trust status; the
+> other living documents (`RECOVERY_AND_UPDATES.md` §4 and §6,
+> `QEMU_PHONE_PLATFORM.md` §6) point here rather than restating it.
+
+**What Gate A is.** Gate A is the architecture/security release gate of work
+order Part 14 (`docs/audit/INTEROS-COMPLETION-AUDIT.md`, a dated snapshot of
+HEAD `39df9810`): "Gate A (architecture/security): IN PROGRESS — caps/IPC
+gates committed; full memory-safety/IPC/verified-boot audit pending." The
+same document sets the rule this record obeys: "A failed gate remains failed.
+No gate is declared passed on the basis of a module existing or a test of a
+mock."
+
+**(a) Gate A's verified-boot criterion is NOT IMPLEMENTED on every
+architecture.** No asymmetric signature covers the bytes that actually
+execute at power-on:
+
+- **x86_64.** QEMU boots `target/inter-os-bios.img` — a BIOS/MBR image built
+  by `bootloader` 0.11 that embeds the packaged kernel ELF
+  (`docs/QEMU_PHONE_PLATFORM.md` §2, "Boot Mode: BIOS disk image — MBR
+  partition table with embedded kernel"). Nothing signs that image or the ELF
+  inside it. The kernel says so on every boot:
+  `[BOOT] Verified boot: NOT IMPLEMENTED. No dm-verity measurement of the
+  real system partition exists; no fixed Merkle root is provisioned and no
+  partition block is attested at boot.` (`kernel/src/main.rs:187`) and
+  `[BOOT] Hardware Secure Boot: NOT IMPLEMENTED (unmeasured BIOS/QEMU boot
+  path; software-authenticated image manifest only).`
+  (`kernel/src/main.rs:217`).
+- **AArch64.** QEMU `-kernel` / Fastboot v2 loads the kernel image
+  (`docs/ARCHITECTURE.md` §9, "Boot Chain"). No signature covers the loaded
+  kernel bytes. The boot-integrity gate
+  (`kernel-aarch64/src/main.rs:586` → `run_boot_integrity_gate`,
+  `kernel-aarch64/kernel-core/src/boot_trust.rs:1349`) verifies signed boot
+  *metadata* and halts on refusal — it attests the boot and binds the system
+  inventory; it does not sign the executed kernel image, and nothing verifies
+  that image before it executes.
+- **RISC-V64.** Nothing verifies at boot; the kernel prints its honest line
+  on every boot (`kernel-riscv64/src/main.rs:74`: "boot-integrity
+  verification NOT IMPLEMENTED on RISC-V: signed boot metadata on the data
+  disk is ignored; this boot is NOT attested").
+- **No hardware anchor on any architecture** (Section 11.3): no ROM anchor,
+  no measured boot, no secure element or TPM. There is nowhere to root trust
+  in the executed bytes.
+
+So the phrase "verified boot" must not describe any current boot path on any
+architecture. Gate A cannot honestly close: its verified-boot criterion stays
+open, and any release note, document, or commit message that treats an OTA
+signature, the boot-metadata chain, or the carrier write block as verified
+boot is wrong and must be corrected to point here.
+
+**(b) What the OTA signatures cover: the update artifact and the update
+decision — not the executed bytes.** The signed OTA path verifies the update
+*artifact* (package manifest + payload digest + publisher signature;
+Ed25519, plus ML-DSA-65 under the device's policy — Sections 4.3 and 7
+stage 7) and the update *decision* (slot selection, version floor, trial
+accounting, rollback — `kernel/src/ota.rs::report_durable_ota_state`). It
+does not cover the BIOS/MBR image or the executed kernel image:
+
+- On x86_64 the executed kernel is always the ELF embedded in the BIOS
+  image; "pre-kernel BIOS chainload not implemented"
+  (`kernel/src/ota.rs:591` telemetry; `docs/RECOVERY_AND_UPDATES.md` §6).
+  The slot's bytes are never executed by the running system's boot path.
+- `running_image_matches` (`kernel/src/ota.rs:560-581`) is a read-back
+  comparison — the selected slot's image digest against the running boot
+  drive's digest — logged as `true`/`false`/`unreadable`; a mismatch halts
+  nothing. It is attestation, not enforcement.
+- The finding, as recorded in the audits (provenance: dated snapshots of
+  HEAD `39df9810` with verify-every-claim banners; every cited line was
+  re-verified against current source for this record): "no asymmetric
+  signature on the payload that actually boots (BIOS/MBR `bootloader` 0.11);
+  the signed OTA slot is a decision, not the executed image"
+  (`docs/audit/INTEROS-KNOWN-LIMITATIONS.md:66-69`;
+  `docs/audit/INTEROS-AUTONOMOUS-PROGRESS.md:173-178,218-219`;
+  `docs/audit/INTEROS-SECURITY-AUDIT.md:72-73`).
+- Where a journey says the guest "boots the new slot" (Section 4.3's hybrid
+  OTA description; `docs/QEMU_PHONE_PLATFORM.md` §6), "boots" means the
+  guest's OTA boot stage selects, verifies, accounts and attests the staged
+  slot on the next boot; the executed bytes still come from the BIOS image.
+  `tests/verify_hybrid_ota_qemu.py` journey 1 reboots the same development
+  image and asserts the OTA telemetry — its staged payload is a synthetic
+  image that never executes.
+
+An OTA signature must never be presented or consumed as verified boot. It is
+update-artifact authentication plus update-decision attestation.
+
+**(c) What exists and is committed — the re-scope erases none of it.**
+
+- **The signed boot-metadata chain** (Section 11.1) — x86_64
+  (`kernel/src/storage/verified.rs:670,767`) and AArch64
+  (`kernel-aarch64/kernel-core/src/boot_trust.rs:1349`, called from
+  `kernel-aarch64/src/main.rs:586`): both refuse invalid metadata fail-closed,
+  refuse replayed generations, and bind the inventory digest. What they sign
+  is the metadata record, not the executed image bytes, and an absent pair
+  stands down to self-provisioning (x86: "absence is the only state that
+  stands down to self-provisioning", `kernel/src/storage/verified.rs:714-719`;
+  AArch64: the boot says "this boot is NOT attested").
+- **Boot-carrier write protection (AArch64)** — commit `59e34dfb`:
+  `app_write_protected()` blocks app-shaped writes to the `/data/provision/`
+  carrier (`kernel-aarch64/src/vfs.rs`; pinned by
+  `tests/test_boot_carrier_protection.py`). This is write protection of the
+  carrier, not payload signing: it raises the bar for an app-shaped attacker
+  holding a filesystem capability, and it is no defense against disk-level
+  attack (Section 11.3). RISC-V has no gate to protect; it prints its honest
+  NOT IMPLEMENTED line instead (`kernel-riscv64/src/main.rs:74`).
+- **The artifact envelope machinery** (Sections 3, 4 and 6): versioned
+  envelopes, explicit algorithm identifiers, device-policy-decides —
+  implemented and tested for signature-bearing *artifacts* (`.rapp` packages,
+  OTA packages, boot-slot packages, and the boot-metadata record under the
+  `BootImage` class, `kernel/src/storage/verified.rs:762-766`). The machinery
+  does not cover the boot payload today. The line between artifact coverage
+  and boot-payload coverage is exactly what this section records.
+- **The embedded Ring-3 image manifest** (`kernel/src/main.rs:192-241`):
+  build-time SHA-256 digests verified at boot — integrity against the
+  build-time values compiled into the kernel, not an asymmetric signature,
+  and the anchor is the kernel image itself (Section 5.3: "integrity against
+  corruption, not authenticity against a substituted image"; Section 11.3:
+  "a hash is not a signature").
+- **The fail-closed NOT IMPLEMENTED boot lines** (`kernel/src/main.rs:187,217`
+  on x86_64; `kernel-riscv64/src/main.rs:74` on RISC-V): the platform reports
+  the gap on every boot instead of implying coverage.
+
+**(d) The path to closure: the signed-bootloader work order — recorded, NOT
+scheduled, NOT implemented.** Closing Gate A's verified-boot criterion
+requires a repository-owned first-stage verifier that runs *before* the
+kernel image executes. The increments, as a sketch:
+
+1. **First-stage design and anchor provisioning.** Design a
+   repository-owned first-stage verifier that verifies a hybrid Ed25519 +
+   ML-DSA-65 signature over the boot payload (the kernel image bytes) and
+   fails closed — halts before kernel execution — on tamper, refusal or
+   absent anchor. The trust anchor must be provisioned out-of-band: a
+   developer/QEMU anchor for today's tree (anchor bytes baked into the first
+   stage at build time, or a QEMU-provided mechanism). This is the "external
+   bootloader + out-of-band trust anchor" the finding requires
+   (`docs/audit/INTEROS-AUTONOMOUS-PROGRESS.md:175-177`).
+2. **x86 BIOS/MBR integration.** Wire the verifier into the `bootloader`
+   0.11 BIOS/MBR image build, which today loads the single packaged kernel
+   ELF with no check (`docs/QEMU_PHONE_PLATFORM.md` §6, "Honest Bootloader
+   Boundary").
+3. **AArch64/RISC-V boot-chain integration.** The same verifier over the
+   QEMU `-kernel`/Fastboot v2 path and the RISC-V boot-firmware path,
+   composing with the Section 11.1 metadata gate (the first stage signs the
+   executed bytes; the metadata chain attests and binds the inventory) and
+   resolving the RISC-V blockers of Section 11.1 — in particular the 64 KiB
+   task stack against the ≈123.3 KiB ML-DSA-65 verify chain: the first stage
+   must fit its own budget or verify with a smaller footprint.
+4. **QEMU verification journeys with tamper-negative evidence.** Guest
+   journeys that tamper with the boot payload bytes and prove the first stage
+   refuses to execute (halt before any kernel serial output), with the
+   positive control (untampered payload boots) and the absent-anchor refusal
+   case — the evidence shape Section 11.3 demands before any boot-chain
+   claim ("a test-only verifier is not a secure boot chain").
+
+Status of (d): **not scheduled and not implemented.** No timeline, no branch,
+no prototype exists in this tree. Until it lands there is no honest "verified
+boot" claim on any architecture, and Gate A's verified-boot criterion stays
+open.
 
 ## 12. Related documents
 
