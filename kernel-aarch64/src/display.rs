@@ -978,18 +978,27 @@ impl SurfaceManager {
     /// H-01 follow-up (first real-QEMU run): repair the frame latch from the
     /// pixels' own state before any gate reads it.
     ///
-    /// WHY this exists: on these arches the SurfaceWrite syscall handler
-    /// (SYS_SURFACE_WRITE) copies pixels straight into `Surface.pixels`;
-    /// only the `SurfaceManager::write_surface` helper latches `has_frame`,
-    /// and the real guest's apps draw through the syscall -- the helper
-    /// serves the boot self-test and the unit suite. A flip that gates the
+    /// WHY this exists: the SurfaceWrite syscall handler (SYS_SURFACE_WRITE)
+    /// used to copy pixels straight into `Surface.pixels` without latching
+    /// `has_frame` -- only the `SurfaceManager::write_surface` helper latched
+    /// it, and the real guest's apps draw through the syscall (the helper
+    /// serves the boot self-test and the unit suite). A flip that gated the
     /// focus anchor, the occlusion pass and the blend pass on the raw latch
-    /// therefore skips EVERY drawn surface on a real guest: the scanout
-    /// freezes at the platform clear and the focus filter (the H-01 leak
-    /// fix) is inert. Measured on real QEMU -- the first run of
+    /// therefore skipped EVERY drawn surface on a real guest: the scanout
+    /// froze at the platform clear and the focus filter (the H-01 leak fix)
+    /// was inert. Measured on real QEMU -- the first run of
     /// tests/verify_compositor_occlusion_aarch64.py / _riscv64.py: 0 px of
     /// the app frame differed from the launcher baseline on both arches,
     /// while the helper-latched unit pins passed.
+    ///
+    /// WHY it stays: the syscall handler now latches `has_frame` at the write
+    /// boundary (its SYS_SURFACE_WRITE arm sets the latch under the same lock
+    /// acquisition as the pixel copy), so for syscall-drawn surfaces the latch
+    /// is already truthful when flip() reads it and this repair is a no-op.
+    /// It remains as defence-in-depth: any OTHER path that writes
+    /// `Surface.pixels` without latching (a future in-kernel drawing path
+    /// bypassing both the helper and the syscall) is still repaired from the
+    /// pixels' own state before any gate reads it.
     ///
     /// WHAT it guarantees: a surface carrying any pixel with alpha != 0 IS
     /// a drawn surface, whatever path wrote its pixels. WHAT it does not
@@ -1011,8 +1020,9 @@ impl SurfaceManager {
     pub fn flip(&mut self) -> u64 {
         self.flip_count += 1;
         // H-01 follow-up: repair the frame latch from the pixels before any
-        // gate reads it -- the SurfaceWrite syscall path never latches it
-        // (see repair_frame_latches).
+        // gate reads it -- the SurfaceWrite syscall path now latches at the
+        // write boundary, so this is defence-in-depth for any other
+        // unlatched pixel-writing path (see repair_frame_latches).
         self.repair_frame_latches();
         let mut flush_height = 0u32;
         {

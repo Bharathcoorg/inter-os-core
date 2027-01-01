@@ -1650,6 +1650,29 @@ pub fn sys_dispatch(syscall_nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
                             kbuf[base + 3],
                         ]);
                     }
+                    // H-01 follow-up (truth at the write boundary): the owner
+                    // has just drawn into this surface. Latch has_frame under
+                    // the same SURFACE_MANAGER lock acquisition as the pixel
+                    // copy, so the latch is truthful when written; flip()'s
+                    // repair_frame_latches remains defence-in-depth for any
+                    // other unlatched pixel-writing path. WHY inline instead
+                    // of routing through SurfaceManager::write_surface: this
+                    // handler streams user pixels in 256-pixel chunks through
+                    // a fixed stack buffer (zero heap, as the no_std syscall
+                    // path requires) with explicit NE-byte assembly, while
+                    // write_surface takes a single kernel-resident &[u32] and
+                    // its one-shot Err(-22) does not map onto this handler's
+                    // partial-write semantics (a chunk starting past the
+                    // surface end after pixels landed returns the count
+                    // written so far). copy_len >= 1 always holds at this
+                    // point (the loop runs only while written < pixel_count
+                    // with pixel_count > 0, and dst_off is guarded <
+                    // s.pixels.len()), so the latch is set exactly when at
+                    // least one pixel landed -- the same "any successful
+                    // owner write is a drawn frame" contract write_surface
+                    // carries; the blend loop's per-pixel alpha gate remains
+                    // the backstop against transparent frames.
+                    s.has_frame = true;
                     written += copy_len;
                     if copy_len < chunk {
                         break;

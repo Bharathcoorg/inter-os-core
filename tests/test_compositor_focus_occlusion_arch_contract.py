@@ -28,10 +28,12 @@ The fix ports x86's discipline to both arches:
   * front-to-back 64x64 tile occlusion where ONLY fully opaque surfaces
     commit tiles (a translucent surface never culls the layers beneath),
   * no-frame surfaces are never blended,
-  * the frame latch is repaired from the pixels' own state at every flip,
-    because the arch SurfaceWrite syscall path never latches it -- a drawn
-    surface must never be gated out by the latch (see
-    test_flip_repairs_the_frame_latch_from_the_pixels_before_gating),
+  * the frame latch is truthful at the write boundary -- the SurfaceWrite
+    syscall handler latches it where the pixels land -- and is additionally
+    repaired from the pixels' own state at every flip as defence-in-depth,
+    so a drawn surface is never gated out by the latch (see
+    test_the_syscall_surface_write_handler_latches_the_frame_at_write_time
+    and test_flip_repairs_the_frame_latch_from_the_pixels_before_gating),
   * the full-cover clear is skipped only when a fully opaque surface at the
     origin provably covers the whole scanout (the blend replaces every pixel
     it touches, so nothing stale can survive under it),
@@ -49,7 +51,11 @@ scanout froze at the platform clear on both arches (0 px of app frame vs the
 launcher baseline) while the helper-latched unit pins passed. flip() now
 repairs the latch from the pixels themselves; the journeys' green runs are
 the behavioural proof of the fixed shape, together with the kernel unit
-suites pinned at the bottom of this file.
+suites pinned at the bottom of this file. The follow-up increment latched
+the frame at the WRITE boundary inside both syscall handlers -- the latch
+is truthful when written, and the flip-time repair stays as
+defence-in-depth for any other unlatched pixel-writing path; the journeys
+re-prove the composite on real QEMU against the write-time latch.
 """
 
 import re
@@ -59,6 +65,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 AARCH64 = ROOT / "kernel-aarch64" / "src" / "display.rs"
 RISCV64 = ROOT / "kernel-riscv64" / "src" / "display.rs"
+AARCH64_SYSCALL = ROOT / "kernel-aarch64" / "src" / "syscall.rs"
+RISCV64_SYSCALL = ROOT / "kernel-riscv64" / "src" / "syscall.rs"
 
 # The first-pixel-alpha full-cover rule that the fix removed. It must not
 # come back: it is the stale-scanout half of the H-01 leak.
@@ -82,6 +90,19 @@ def _fn_body(text: str, signature: str) -> str:
 
 def _flip_body(text: str) -> str:
     return _fn_body(text, "pub fn flip(&mut self)")
+
+
+def _syscall_arm_body(text: str, arm: str, nxt: str) -> str:
+    """Returns the body of a sys_dispatch match arm, from the `arm` marker up
+    to the next arm marker `nxt`. The SYS_SURFACE_WRITE handler is a match
+    arm of the dispatch function, not a free fn, so `_fn_body` cannot reach
+    it; the arm markers ("SYS_SURFACE_WRITE =>", "SYS_SURFACE_DESTROY =>")
+    only occur at the handler arms themselves (the const declaration and the
+    capability allow-list entry carry no "=>")."""
+    start = text.index(arm)
+    rest = text[start:]
+    end = rest.index(nxt)
+    return rest[:end]
 
 
 # ---------------------------------------------------------------------------
@@ -195,8 +216,10 @@ def test_the_blend_pass_never_blends_a_no_frame_surface():
 
 
 # ---------------------------------------------------------------------------
-# The frame latch: repaired from the pixels, because the syscall path
-# never latches it. Found by the FIRST REAL RUN of both occlusion journeys.
+# The frame latch: truthful at the write boundary (the syscall handler
+# latches it where the pixels land) and repaired from the pixels at every
+# flip as defence-in-depth. The repair was found by the FIRST REAL RUN of
+# both occlusion journeys; the write-boundary latch closes the cause.
 # ---------------------------------------------------------------------------
 
 def test_flip_repairs_the_frame_latch_from_the_pixels_before_gating():
@@ -239,6 +262,55 @@ def test_flip_repairs_the_frame_latch_from_the_pixels_before_gating():
         assert "!s.has_frame" in repair and "(p >> 24) != 0" in repair, (
             f"{path.name}: the frame-latch repair no longer latches exactly the "
             "surfaces carrying a non-transparent pixel"
+        )
+
+
+def test_the_syscall_surface_write_handler_latches_the_frame_at_write_time():
+    """Truth at the WRITE boundary: each SYS_SURFACE_WRITE handler latches
+    has_frame where the pixels land, so the latch is truthful when flip()
+    reads it instead of relying on the flip-time repair alone.
+
+    WHY this pin exists: the first real QEMU run of both occlusion journeys
+    exposed the original defect -- the handlers copied pixels straight into
+    Surface.pixels while only the write_surface helper latched, so every
+    syscall-drawn surface was gated out of the anchor, the occlusion pass
+    and the blend pass (frozen scanout, inert focus filter) on both arches.
+    The flip-time repair (pinned above) fixed the read side; this pin fixes
+    the write side: the handler's arm must set `s.has_frame = true` AFTER
+    the per-chunk owner check and the pixel copy, under the same
+    surface-lock acquisition as the copy. The validated user-copy path is
+    pinned unchanged (range validation, chunked copy_from_user, per-chunk
+    owner check) so the latch cannot smuggle in a different write path
+    (e.g. a write_surface call whose bounds/error semantics differ from
+    this handler's partial-write contract). Scope is guaranteed by the
+    borrow checker: `s` only exists inside the handler's `if let Some(s)`
+    block, so the latch cannot outlive the owned-surface scope. The
+    flip-time repair remains as defence-in-depth for any other unlatched
+    pixel-writing path."""
+    for path in (AARCH64_SYSCALL, RISCV64_SYSCALL):
+        text = _read(path)
+        body = _syscall_arm_body(
+            text, "SYS_SURFACE_WRITE =>", "SYS_SURFACE_DESTROY =>"
+        )
+        assert "s.has_frame = true" in body, (
+            f"{path.name}: the SYS_SURFACE_WRITE handler no longer latches "
+            "has_frame at the write boundary; every syscall-drawn surface "
+            "would depend on the flip-time repair alone"
+        )
+        owner_at = body.find("s.owner_task != caller_pid")
+        copy_at = body.find("u32::from_ne_bytes")
+        latch_at = body.find("s.has_frame = true")
+        assert (
+            owner_at != -1 and copy_at != -1 and owner_at < copy_at < latch_at
+        ), (
+            f"{path.name}: the frame latch must be set after the per-chunk "
+            f"owner check and the pixel copy (truth at the write boundary, "
+            f"under the same lock acquisition); found owner@{owner_at}, "
+            f"copy@{copy_at}, latch@{latch_at}"
+        )
+        assert "validate_user_range" in body and "copy_from_user" in body, (
+            f"{path.name}: the SYS_SURFACE_WRITE handler's validated, "
+            "chunked user-copy path changed shape"
         )
 
 
@@ -364,6 +436,7 @@ def main() -> None:
     test_only_fully_opaque_surfaces_commit_tiles()
     test_the_blend_pass_never_blends_a_no_frame_surface()
     test_flip_repairs_the_frame_latch_from_the_pixels_before_gating()
+    test_the_syscall_surface_write_handler_latches_the_frame_at_write_time()
     test_the_full_cover_clear_is_not_decided_by_the_first_pixels_alpha()
     test_riscv64_blits_at_the_surfaces_real_offset()
     test_aarch64_keeps_its_offset_honouring_blit()
