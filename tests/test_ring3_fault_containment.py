@@ -41,7 +41,7 @@ except ImportError:
     def qemu_x86_audio_args(_):
         return []
 
-from tests.verify_acr_x86 import ensure_test_apk_generator, generate_apk, stage_apk_to_qemu
+from tests.verify_acr_x86 import PUBLISHER, ensure_test_apk_generator, generate_apk, stage_apk_to_qemu
 
 
 def find_qemu() -> str | None:
@@ -301,14 +301,17 @@ def run_fault_containment_test() -> int:
             f"endpoints={baseline.get('endpoints')}"
         )
 
-        # Step 3: Stage test APK #1 (for #UD)
+        # Step 3: Stage test APK #1 (for #UD). The device owner adopts the
+        # publisher of the staged artifact first (APK_TRUST), because the
+        # kernel binds a registration to the artifact signer and refuses a
+        # publisher the owner of the device never installed.
         print("[STEP 3] Generating and staging test APK (com.example.hello)...")
         gen_bin = ensure_test_apk_generator()
         apk_hello_path = artifact_dir / "app_hello.apk"
         apk_hello_bytes = generate_apk(gen_bin, "com.example.hello", apk_hello_path)
 
         kw = ["APK_HOST", "acr-app-runtime", "acrd", "FAULT"]
-        stage_apk_to_qemu(reader, "com.example.hello", apk_hello_bytes)
+        stage_apk_to_qemu(reader, "com.example.hello", apk_hello_bytes, publisher=PUBLISHER)
         assert reader.wait_for(
             "[ACR] Spawned Android process: pkg='com.example.hello'",
             timeout=30.0,
@@ -391,11 +394,13 @@ def run_fault_containment_test() -> int:
             f"Endpoints leaked after #UD: {reclaimed_ud.get('endpoints')} != {baseline.get('endpoints')}"
         )
 
-        # Step 6: Stage test APK #2 and inject Ring-3 #DE (Divide Error)
+        # Step 6: Stage test APK #2 and inject Ring-3 #DE (Divide Error).
+        # Same publisher adoption as Step 3: the owner must install the
+        # artifact's publisher before the kernel will accept the registration.
         print("[STEP 6] Staging second APK (com.example.counter) & injecting Ring-3 #DE...")
         apk_counter_path = artifact_dir / "app_counter.apk"
         apk_counter_bytes = generate_apk(gen_bin, "com.example.counter", apk_counter_path)
-        stage_apk_to_qemu(reader, "com.example.counter", apk_counter_bytes)
+        stage_apk_to_qemu(reader, "com.example.counter", apk_counter_bytes, publisher=PUBLISHER)
         assert reader.wait_for(
             "[ACR] Spawned Android process: pkg='com.example.counter'",
             timeout=30.0,

@@ -300,17 +300,26 @@ def main():
     # Directly inject an uncompleted transaction record (IFTX) into the superblock
     # of the persistent disk image.
     # In InterFS:
-    #   base_lba for persistent storage is 2048 (FilesystemLayout::canonical)
-    #   superblock is at base_lba (2048 * 512 = 1,048,576 bytes)
+    #   base_lba for persistent storage is 4096 (BLOCK_FS_BASE_LBA)
+    #   superblock is at base_lba (4096 * 512 = 2,097,152 bytes)
     #   TXN_OFFSET = 64
     # FsTransaction format:
     #   0..4: b"IFTX"
-    #   4: version = 1
+    #   4: version = 2 (TXN_VERSION)
     #   5: op = 2 (Write)
     #   8..12: inode_index = 0
     #   12: old_used = 1, old_size = 31, old_start = 0, old_count = 1
-    #   25: new_used = 1, new_size = 99, new_start = 50, new_count = 2 (uncommitted extent)
+    #   25: new_used = 1, new_size = 99, new_start = <derived>, new_count = 2
     #   56..64: sha256(buf[..56])[..8]
+    #
+    # WHY the uncommitted extent is derived from the disk instead of hardcoded:
+    # boot recovery applies the format rule "inode matches old -> free the new
+    # extent", so the injected extent must be sectors the bitmap holds free AND
+    # that no inode references -- the same cross-check FSCK itself performs.
+    # A hardcoded extent (this suite once assumed data sectors 50/51 were free)
+    # rots as soon as the platform's own VFS spill footprint grows over it:
+    # recovery then frees sectors out from under a live file and FSCK correctly
+    # reports the resulting leak (status=CORRUPT error=CorruptMetadata).
     sb_byte_offset = 4096 * 512
     with open(recovery_img, "r+b") as f:
         f.seek(sb_byte_offset)
@@ -320,6 +329,9 @@ def main():
         # Read inode_lba and bitmap_lba from superblock
         inode_lba = struct.unpack_from("<I", sb_sector, 32)[0]
         bitmap_lba = struct.unpack_from("<I", sb_sector, 24)[0]
+        bitmap_sectors = struct.unpack_from("<I", sb_sector, 28)[0]
+        data_sectors = struct.unpack_from("<I", sb_sector, 16)[0]
+        inode_count = struct.unpack_from("<I", sb_sector, 20)[0]
 
         # Read actual inode 0 from inode table (at 4096 + inode_lba)
         f.seek((4096 + inode_lba) * 512)
@@ -329,18 +341,59 @@ def main():
         old_start = struct.unpack_from("<I", inode0, 9)[0]
         old_count = struct.unpack_from("<I", inode0, 13)[0]
 
-        # Allocate uncommitted sectors (start=50, count=2) in the allocation bitmap
+        # Read the allocation bitmap and the whole inode table so the injection
+        # extent is derived from the disk's ACTUAL state, not an assumption.
         f.seek((4096 + bitmap_lba) * 512)
-        bitmap_sector0 = bytearray(f.read(512))
-        bitmap_sector0[6] |= 0x0C # set bits 50 and 51
+        bitmap = bytearray(f.read(bitmap_sectors * 512))
+        f.seek((4096 + inode_lba) * 512)
+        inode_table = f.read(inode_count * 64)
+
+        # The reference map: every data sector any used inode points at --
+        # exactly what the kernel's check_integrity compares the bitmap against.
+        referenced = bytearray(data_sectors)
+        for index in range(inode_count):
+            record = inode_table[index * 64:(index + 1) * 64]
+            if record[0] == 0:
+                continue
+            start = struct.unpack_from("<I", record, 9)[0]
+            count = struct.unpack_from("<I", record, 13)[0]
+            for block in range(start, start + count):
+                if block < data_sectors:
+                    referenced[block] = 1
+
+        # Find the first 2-sector run the bitmap holds free AND that no inode
+        # references. Recovery frees exactly these sectors on rollback, so
+        # freeing them must be able to corrupt nothing.
+        free_run = None
+        run = 0
+        for block in range(data_sectors):
+            bit_free = (bitmap[block // 8] >> (block % 8)) & 1 == 0
+            if bit_free and not referenced[block]:
+                if run == 0:
+                    run_start = block
+                run += 1
+                if run >= 2:
+                    free_run = run_start
+                    break
+            else:
+                run = 0
+        assert free_run is not None, (
+            f"No 2-sector free-and-unreferenced extent on the disk "
+            f"(data_sectors={data_sectors}); cannot inject the rollback scenario"
+        )
+
+        # Claim the derived run in the allocation bitmap, exactly as the
+        # interrupted write would have done before the simulated power cut.
+        for block in (free_run, free_run + 1):
+            bitmap[block // 8] |= 1 << (block % 8)
         f.seek((4096 + bitmap_lba) * 512)
-        f.write(bitmap_sector0)
+        f.write(bitmap)
 
         # Craft pending transaction:
         # inode 0 matches current disk state (old_*)
-        # new state points to uncommitted extent at start=50, count=2
-        # Recovery must detect current == old, free the uncommitted sectors at 50,
-        # and clear the transaction record in the superblock!
+        # new state points to the uncommitted extent at start=free_run, count=2
+        # Recovery must detect current == old, free the uncommitted sectors at
+        # free_run, and clear the transaction record in the superblock!
         txn_buf = bytearray(64)
         txn_buf[0:4] = b"IFTX"
         txn_buf[4] = 2 # version 2 (TXN_VERSION)
@@ -352,7 +405,7 @@ def main():
         struct.pack_into("<I", txn_buf, 25, old_count) # old_count (u32, 4 bytes: 25..29)
         txn_buf[29] = 1 # new_used (1 byte: 29)
         struct.pack_into("<Q", txn_buf, 30, old_size + 800) # new_size (u64, 8 bytes: 30..38)
-        struct.pack_into("<I", txn_buf, 38, 50) # new_start (u32, 4 bytes: 38..42)
+        struct.pack_into("<I", txn_buf, 38, free_run) # new_start (u32, 4 bytes: 38..42)
         struct.pack_into("<I", txn_buf, 42, 2) # new_count (u32, 4 bytes: 42..46)
         h = sha256(bytes(txn_buf[:56]))
         txn_buf[56:64] = h[:8]
@@ -362,7 +415,8 @@ def main():
         f.seek(sb_byte_offset)
         f.write(sb_sector)
         f.flush()
-    print("  [INJECTION] Injected pending IFTX transaction into Superblock sector 4096.")
+    print(f"  [INJECTION] Injected pending IFTX transaction into Superblock sector 4096 "
+          f"(uncommitted extent start={free_run}, count=2, derived free-and-unreferenced).")
 
     # Boot guest to trigger mount-time transaction rollback
     proc3, sock3, sess3 = launch_qemu(qemu_exe, boot_img, recovery_img, port=5563)
@@ -371,7 +425,9 @@ def main():
         assert ready3, "Transaction recovery reboot failed"
         print("  [OK] Guest successfully booted and recovered pending transaction.")
 
-        # FSCK must report CLEAN (no leaked sectors at extent 50)
+        # FSCK must report CLEAN: the rollback freed only the derived
+        # free-and-unreferenced extent, so nothing leaked and nothing live
+        # was freed out from under a file.
         fsck_txn = sess3.send_and_wait("FSCK", "[FSCK] status=")
         print(f"  [OK] Post-recovery FSCK: {fsck_txn}")
         assert "status=CLEAN" in fsck_txn
