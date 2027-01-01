@@ -12,6 +12,14 @@ with `APK_TRUST`, commits it to `acrd` (`APK_STAGE_COMMIT`), and verifies real
 guest DEX execution, isolated child spawn, `ActivityResumed`, `SurfaceCreate`,
 compositor pixel presentation, and profile-specific input/UI assertions —
 failing closed (exit 2) if the APK fixture is absent.
+
+The `scope` parameter selects how far the journey is judged: `full` (the
+default) verifies the whole chain above; `entry` — the fossify lane's
+re-scoped gate (owner decision, 2027-01-01) — stops at child-runtime entry
+(the lifecycle STATE walk through `ResourcesReady`), because the 6.3 MB
+`classes.dex` parse does not complete under TCG (recorded 2026-12-23,
+commit c2ad5672). The full-app `ActivityResumed` gate is one parameter away
+and unchanged for anyone who asks for it.
 """
 
 import argparse
@@ -26,6 +34,52 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILES = ("generic", "fossify", "editor", "calculator", "tuner")
+
+# WHY scopes: run_acceptance judges the journey at one of two depths, and the
+# choice is explicit so no gate can be narrowed silently. "full" (the default,
+# semantics unchanged for every existing caller) verifies the whole chain:
+# provision -> stage -> trust -> commit -> register -> spawn -> child runtime
+# -> ActivityResumed -> SurfaceCreate -> pixels -> profile UI assertions.
+# "entry" is the fossify lane's RE-SCOPED gate (owner decision, 2027-01-01):
+# it stops at child-runtime entry -- the lifecycle STATE walk through
+# ResourcesReady -- because the 6.3 MB classes.dex parse does not complete
+# within ~21 minutes of guest CPU time under TCG (recorded 2026-12-23, commit
+# c2ad5672: "the lifecycle sits at DexParsing"; raising the wait cannot fix a
+# parse that does not complete). The full-app ActivityResumed gate is MOVED to
+# the opt-in "full" scope, not deleted: scope="full" restores it unchanged.
+SCOPES = ("full", "entry")
+
+# WHY the entry-scope ceiling is 600 s and not the observed value: a ceiling
+# is a bound, not a speed target. The 2027-01-01 lane debut reached
+# ResourcesReady at 214.38 s of guest time (inside a 337.5 s run whose tail
+# was a dead 300 s ActivityResumed wait); the re-scope proof run the same
+# day, under concurrent host QEMU load, reached it at 325.4 s host-elapsed.
+# TCG progress stretches with load, so the bound must clear the CONTENDED
+# value, not the idle one: 600 s is ~2.8x the idle guest-clock value and
+# ~1.8x the contended one, and it held on the proof run. The pre-ceiling
+# phases are bounded (~40 s observed to spawn), so the worst-case journey
+# stays inside the lane's 900 s budget for this entry (manifest timeout_s,
+# which this change deliberately does not touch). If a contended run times
+# out here, the ceiling is too tight and must be raised with a documented
+# reason -- never the gate weakened to fit it.
+ENTRY_SCOPE_CEILING_S = 600.0
+
+# The proven-green child-runtime STATE walk the entry-scope gate verifies, in
+# the order userspace/system-service/src/lib.rs logs them. The walk STOPS at
+# ResourcesReady on purpose: the admission seams (charge_dex_files, the
+# admit_child_dex bytecode audit) and component dispatch live at/after the
+# DexParsing line, and the parse they gate does not complete under TCG --
+# DexParsing is the documented ceiling, not a regression this gate may wait
+# past. Verifying every earlier state (not just the ceiling) keeps the gate
+# fail-closed if the runtime's state order ever changes.
+ENTRY_SCOPE_STATE_WALK = (
+    "LaunchReceived",
+    "ArtifactOpened",
+    "ArtifactDigestVerified",
+    "ApkParsed",
+    "ResourcesPreparing",
+    "ResourcesReady",
+)
 
 
 def analyze_scanout_frame(
@@ -92,16 +146,20 @@ def _send_key_text(reader, text: str, kw: list[str], require_motion_event: bool 
             time.sleep(0.15)
 
 
-def run_acceptance(apk: Path, package: str, publisher: str, profile: str = "generic") -> int:
+def run_acceptance(apk: Path, package: str, publisher: str, profile: str = "generic",
+                   scope: str = "full") -> int:
     if profile not in PROFILES:
         print(f"[ERROR] Unknown profile '{profile}'. Expected one of {PROFILES}.", file=sys.stderr)
+        return 1
+    if scope not in SCOPES:
+        print(f"[ERROR] Unknown scope '{scope}'. Expected one of {SCOPES}.", file=sys.stderr)
         return 1
 
     apk_path = apk if apk.is_absolute() else (ROOT / apk)
 
     print("============================================================")
     print(f"  InterOS Core — Real APK Guest QEMU Acceptance ({apk_path.name})")
-    print(f"  Package: {package} | Publisher: {publisher} | Profile: {profile}")
+    print(f"  Package: {package} | Publisher: {publisher} | Profile: {profile} | Scope: {scope}")
     print("============================================================")
     if not apk_path.is_file():
         print(f"SKIPPED (NOT PASSED): real APK fixture missing at {apk_path}")
@@ -234,6 +292,81 @@ def run_acceptance(apk: Path, package: str, publisher: str, profile: str = "gene
                 "Timeout waiting for acrd verification & registration"
             assert reader.wait_for(f"[ACR] Spawned Android process: pkg='{package}'", timeout=30.0, print_keywords=kw), \
                 f"Timeout waiting for {package} process spawn"
+
+            if scope == "entry":
+                # RE-SCOPED GATE (owner decision, 2027-01-01): the fossify
+                # lane's mandatory verdict is the proven-green half --
+                # provision accepted -> staged -> publisher adopted ->
+                # registered with stable UID -> spawned -> child-runtime
+                # ENTRY. The walk below is the proven-green child-runtime
+                # STATE progression; the ceiling is a bound, not a speed
+                # target (see ENTRY_SCOPE_CEILING_S). DexParsing is entered
+                # immediately after ResourcesReady (observed 214.39 s guest
+                # time on the 2027-01-01 lane run) and is the documented
+                # known limit: the 6.3 MB classes.dex parse does not complete
+                # within ~21 minutes of guest CPU time under TCG (c2ad5672,
+                # 2026-12-23), so this gate deliberately does not wait past
+                # ResourcesReady and never claims the full app ran. The
+                # full-app ActivityResumed gate below is MOVED, not deleted:
+                # scope="full" restores it unchanged. The early return keeps
+                # this branch's verdict next to its own evidence; the shared
+                # finally still tears the guest down.
+                print(f"[*] Child-runtime entry: waiting for the lifecycle STATE walk "
+                      f"through ResourcesReady (ceiling {ENTRY_SCOPE_CEILING_S:.0f}s)...")
+                assert reader.wait_for("[acr-app-runtime] STATE: ResourcesReady",
+                                       timeout=ENTRY_SCOPE_CEILING_S, print_keywords=kw), (
+                    f"Timeout waiting for {package} child-runtime entry (ResourcesReady) "
+                    f"within the {ENTRY_SCOPE_CEILING_S:.0f}s ceiling. The guest tail below "
+                    f"shows how far the lifecycle walked; a timeout here means the ceiling "
+                    f"is too tight for the current host load and must be raised with a "
+                    f"documented reason -- the gate is never weakened to fit it.")
+                missing = [
+                    state for state in ENTRY_SCOPE_STATE_WALK
+                    if not any(f"[acr-app-runtime] STATE: {state}" in line
+                               for line in reader.captured_logs)
+                ]
+                assert not missing, (
+                    f"The child-runtime STATE walk did not complete; missing "
+                    f"state(s): {missing}")
+                # Fail-closed over the observed window: any lifecycle failure
+                # state (the runtime's Failed(...) arms) means entry was
+                # refused, not merely slow -- the same philosophy as the
+                # full-scope ACR-12 diagnostic gate below.
+                reader.drain_for(2.0)
+                failure_hits = [
+                    line for line in reader.captured_logs
+                    if "[acr-app-runtime] STATE: Failed" in line
+                ]
+                assert not failure_hits, (
+                    "The child runtime logged a lifecycle failure state inside "
+                    "the entry window; serial evidence:\n"
+                    + "\n".join(f"  [GUEST] {line}" for line in failure_hits))
+                ready_idx = next(
+                    (i for i, line in enumerate(reader.captured_logs)
+                     if "[acr-app-runtime] STATE: ResourcesReady" in line),
+                    None,
+                )
+                observed_s = reader.log_times[ready_idx] if ready_idx is not None else None
+                observed_txt = f"{observed_s:.1f}s" if observed_s is not None else "n/a"
+                walk_txt = " -> ".join(ENTRY_SCOPE_STATE_WALK)
+                print(f"[OK] {package} child runtime entered: STATE walk {walk_txt} "
+                      f"observed; ResourcesReady at {observed_txt} host-elapsed "
+                      f"(ceiling {ENTRY_SCOPE_CEILING_S:.0f}s); no lifecycle "
+                      f"failure state in the window")
+                print(f"\n[SUCCESS] Real APK Guest QEMU Acceptance PASSED "
+                      f"({package}, profile={profile}, scope=entry).")
+                print("[SUCCESS] Proven: provision accepted -> APK staged -> publisher "
+                      "adopted -> registered with stable UID -> spawned -> child-runtime "
+                      "entry (lifecycle STATE walk through ResourcesReady).")
+                print("[NOTE] Re-scoped gate (owner decision, 2027-01-01): this journey "
+                      "stops at child-runtime entry. The 6.3 MB classes.dex parse does not "
+                      "complete within ~21 minutes of guest CPU time under TCG (recorded "
+                      "2026-12-23, commit c2ad5672); DexParsing is the documented ceiling, "
+                      "not a regression. The full-app ActivityResumed gate is unchanged and "
+                      "opt-in via scope='full'; it returns to the lane when a parse-once/"
+                      "cached or streaming parse makes the full journey feasible.")
+                return 0
+
             # The debug acceptance image executes the APK/resource preparation
             # path under software emulation. A cold 10 MiB APK can spend several
             # minutes inflating and parsing its resource set before the first

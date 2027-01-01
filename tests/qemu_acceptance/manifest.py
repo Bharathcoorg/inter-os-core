@@ -463,12 +463,22 @@ ENTRIES = [
         [],
         "target/verify",
         "Delegates to test_real_apk_acceptance.run_acceptance with --profile "
-        "fossify; single boot. The APK is the git-ignored real signed fixture "
-        "(docs/ANDROID_COMPATIBILITY.md section 5); the suite exits 2 when it "
-        "is absent (its own fail-closed) and the lane preflights the fixture, "
-        "so a skip can never be read as a pass. Screendumps live in a per-run "
-        "temp directory and are deliberately not pinned; evidence is captured "
-        "stdout plus exit code.",
+        "fossify and scope='entry'; single boot. RE-SCOPED GATE (owner "
+        "decision, 2027-01-01): this journey is judged provision accepted -> "
+        "APK staged -> publisher adopted -> registered with stable UID -> "
+        "spawned -> child-runtime entry (the lifecycle STATE walk through "
+        "ResourcesReady). The full-app ActivityResumed gate is NOT deleted -- "
+        "it moved to the opt-in scope='full' -- because the 6.3 MB "
+        "classes.dex parse does not complete within ~21 minutes of guest CPU "
+        "time under TCG (recorded 2026-12-23, commit c2ad5672, 'THE TRUE "
+        "FINDING': the lifecycle sits at DexParsing; raising the wait cannot "
+        "fix it). The gate returns to full scope when a parse-once/cached or "
+        "streaming parse makes the full journey feasible. The APK is the "
+        "git-ignored real signed fixture (docs/ANDROID_COMPATIBILITY.md "
+        "section 5); the suite exits 2 when it is absent (its own fail-closed) "
+        "and the lane preflights the fixture, so a skip can never be read as "
+        "a pass. Screendumps live in a per-run temp directory and are "
+        "deliberately not pinned; evidence is captured stdout plus exit code.",
     ),
     _entry(
         "model-publication-reboot",

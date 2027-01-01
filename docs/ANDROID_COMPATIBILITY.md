@@ -383,6 +383,17 @@ Test counts are a dated observation, not a permanent compatibility metric.
   Android resource type or theme behavior.
 - Proprietary GMS/Play services are not supplied. The sovereign local bridges
   do not make proprietary dependencies compatible.
+- The live QEMU lane gate over this fixture (`tests/qemu/test_fossify_guest_apk.py`)
+  is scoped to the proven-green half of the journey -- provision accepted, APK
+  staged, publisher adopted, registered with a stable UID, spawned, and the
+  child runtime entered (the lifecycle state walk through `ResourcesReady`).
+  It does not claim the full app ran: the 6.3 MB `classes.dex` parse does not
+  complete within ~21 minutes of guest CPU time under TCG (recorded
+  2026-12-23, commit c2ad5672; the lifecycle sits at `DexParsing`), so the
+  full-app `ActivityResumed` expectation remains available only as the opt-in
+  `scope="full"` gate. The owner re-scoped the mandatory gate to this half on
+  2027-01-01; it returns to full scope when a parse-once/cached or streaming
+  parse makes the full journey feasible.
 
 ## 8. Contributor checks
 
