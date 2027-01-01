@@ -23,19 +23,22 @@
 //! passed by the caller on every operation, so a host test can supply doubles
 //! and a kernel supplies its real services when it binds this module.
 //!
-//! **Bound on AArch64 and RISC-V since G-1 step 3** (commit `9ad79253`): both
-//! arch kernels dispatch syscalls 21 (`NetSocket`), 23 (`NetRecvFrom`), and 96
-//! (`NetCloseSocket`) over this `SocketTable`, with x86 check-order parity
-//! (21 gates `NetworkSocket`/WRITE before the table is touched, 23 gates
+//! **Bound on AArch64 and RISC-V since G-1 step 3** (commit `9ad79253`) and
+//! on x86 since increment 1f: all three kernels dispatch syscalls 21
+//! (`NetSocket`), 23 (`NetRecvFrom`), and 96 (`NetCloseSocket`) over this
+//! `SocketTable`, with x86 check-order parity on every port (21 gates
+//! `NetworkSocket`/WRITE before the table is touched, 23 gates
 //! `NetworkReceive`/READ before the table and before any user byte, 96
-//! consults no capability — ownership is the authority). The x86 kernel does
-//! NOT call into this module yet — it still runs its own
-//! `kernel/src/net/socket.rs`. The datapath that feeds these sockets
-//! ([`super::datapath`]) is bound on both arch ports — AArch64 since
-//! increment 1d (`e4659c4c`), RISC-V since 1e (`728cf5e8`): inbound UDP
-//! datagrams reach a socket's mailbox on both (QEMU-proven by
-//! `tests/verify_aarch64_virtio_net.py` and
-//! `tests/verify_riscv_virtio_net.py`).
+//! consults no capability — ownership is the authority). On x86 the native
+//! `kernel/src/net/socket.rs` remains as the DNS resolver's private socket
+//! store (the resolver band, 53000-53007); the application UDP socket family
+//! lives here, and the port policy in both tables keeps no port bound in
+//! both. The datapath that feeds these sockets ([`super::datapath`]) is
+//! bound on all three ports — AArch64 since increment 1d (`e4659c4c`),
+//! RISC-V since 1e (`728cf5e8`), x86 since 1f: inbound UDP datagrams reach
+//! a socket's mailbox on all three (QEMU-proven by
+//! `tests/verify_aarch64_virtio_net.py`, `tests/verify_riscv_virtio_net.py`
+//! and `tests/verify_x86_e1000_core_datapath.py`).
 
 use super::device::NetError;
 use super::ipv4::Ipv4Address;

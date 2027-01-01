@@ -10,13 +10,16 @@
 //! (`kernel/src/net/mod.rs`: `send_udp_datagram`/`send_udp_datagram_authorized`,
 //! `transmit_frame`, `resolve_destination_mac`, the ARP resolution state
 //! machine, and the UDP subset of `poll_network_interface`). **It is bound
-//! on AArch64 and RISC-V** (G-1 increment 1d, commit `e4659c4c`; increment
-//! 1e, commit `728cf5e8`); **x86 still runs its own datapath.**
+//! on all three ports** (G-1 increment 1d, commit `e4659c4c`, AArch64;
+//! increment 1e, commit `728cf5e8`, RISC-V; increment 1f, x86_64).
 //!
-//! - The x86 kernel still runs its own `kernel/src/net` datapath untouched —
-//!   this module does not change it, and x86 does not call into it. The x86
-//!   rewiring (pointing `kernel/src/net`'s syscall surface at this code)
-//!   remains a follow-up increment.
+//! - The x86 kernel dispatches its UDP family (21/22/23/93/95/96) over this
+//!   datapath through `kernel/src/net_bind.rs` (increment 1f), on an
+//!   E1000-backed [`device::NetworkDevice`] adapter. The native
+//!   `kernel/src/net` datapath remains for the TCP/DNS/IPv6 surface and
+//!   stays the sole drainer of the devices: it taps the core-owned frames
+//!   (app UDP outside the resolver band, ARP replies) into the binding's
+//!   handoff ring, which this module's poll drains.
 //! - The AArch64 kernel constructs a [`UdpDatapath`] over a
 //!   [`super::virtio_net::VirtioNetDevice`] station and a 1 kHz tick source
 //!   (`kernel-aarch64/src/net_bind.rs`) and dispatches syscalls 22/93/95 as
@@ -102,9 +105,9 @@
 //!   increment.
 //! - DNS, DHCP, TLS, wireless, the routing table, IPv6, and everything the
 //!   x86 `init()` self-test exercises beyond the UDP slice.
-//! - The x86 rewiring itself: no x86 kernel constructs a [`UdpDatapath`]
-//!   and no x86 syscall arm calls in (the arch bindings landed with 1d
-//!   `e4659c4c` / 1e `728cf5e8`; the x86 rewiring is the follow-up).
+//! - The x86 rewiring landed with increment 1f: `kernel/src/net_bind.rs`
+//!   constructs a [`UdpDatapath`] and the x86 syscall arms call in (the arch
+//!   bindings landed earlier, with 1d `e4659c4c` / 1e `728cf5e8`).
 //!
 //! # Seams
 //!
@@ -275,9 +278,11 @@ impl DatapathDropStats {
 /// WHY a parameter and not the x86 constants: `DEFAULT_HOST_IP` (10.0.2.15)
 /// and `GATEWAY_IP` (10.0.2.2) are the x86 QEMU user-mode (SLIRP) platform
 /// addresses (`kernel/src/net/mod.rs:137-143`). The core names no platform
-/// default silently; the x86 backend supplies those addresses when it is
-/// rewired, and [`DatapathConfig::x86_qemu_slirp`] names them for that
-/// follow-up.
+/// default silently; the x86 binding supplies those addresses through
+/// [`DatapathConfig::x86_qemu_slirp`] (increment 1f,
+/// `kernel/src/net_bind.rs`) — and they are the SLIRP defaults on every
+/// architecture, so the aarch64/RISC-V bindings pass the same two addresses
+/// as explicit parameters.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DatapathConfig {
     /// This host's IPv4 address. Source address of transmitted packets, the
@@ -298,10 +303,12 @@ impl DatapathConfig {
     /// gateway 10.0.2.2 (`kernel/src/net/mod.rs` `DEFAULT_HOST_IP`/`GATEWAY_IP`).
     ///
     /// WHY this exists as a named constructor: the x86 kernel hardcodes these
-    /// two addresses, and the follow-up that rewires x86 onto this datapath
-    /// must supply exactly them. A real ARP request addressed to the gateway
-    /// is answered by QEMU with a real reply, which is the end-to-end proof
-    /// that a packet left the guest and a response came back (x86 :140-143).
+    /// two addresses, and the rewiring that points x86 onto this datapath
+    /// (increment 1f, `kernel/src/net_bind.rs`) supplies exactly them — the
+    /// constructor names them so the binding site cannot drift. A real ARP
+    /// request addressed to the gateway is answered by QEMU with a real
+    /// reply, which is the end-to-end proof that a packet left the guest and
+    /// a response came back (x86 :140-143).
     pub const fn x86_qemu_slirp() -> Self {
         Self {
             host_ip: Ipv4Address([10, 0, 2, 15]),

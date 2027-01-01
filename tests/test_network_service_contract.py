@@ -13,25 +13,31 @@ def must_absent(text, needle, label):
     assert needle not in text, f"{label} (found {needle!r})"
 
 def check_arch():
-    # G-1 step 3 + increments 1d/1e of the networking arch-parity increment:
-    # the AArch64 and RISC-V kernels bind the shared kernel-core net module
-    # (kernel-aarch64/kernel-core/src/net) for the socket-table subset, and
-    # since increment 1d AArch64 additionally binds the UDP datapath (the
-    # virtio-net station, the UdpDatapath, and live 22/93/95 arms); since
-    # increment 1e RISC-V binds the same datapath (the station discovered by
-    # the storage.rs scan pattern, the rdtime tick source converted through
-    # the FDT timebase-frequency, and the same live 22/93/95 arms). PLATFORM
-    # TRUTH: on BOTH arches inbound UDP delivery is functional end-to-end
-    # (proven by tests/verify_aarch64_virtio_net.py and
-    # tests/verify_riscv_virtio_net.py); the send path is live but no app
-    # sends. BOTH arches still refuse TCP/DNS (94/97-100) by name — no TCP,
-    # no DNS anywhere on the arch ports. What must hold on every boot: the
-    # wired handlers exist over the shared SocketTable, each arch's unported
-    # surface is a NAMED -38 refusal, netd is minted its grants by the
-    # supervisor alone, and the old spawn-die narrative is history. The full
-    # wiring is pinned by tests/test_arch_network_parity_contract.py; these
-    # needles are the service-level view (netd's own calls are the
-    # arch-independent needles above).
+    # G-1 step 3 + increments 1d/1e/1f of the networking arch-parity
+    # increment: the AArch64 and RISC-V kernels bind the shared kernel-core
+    # net module (kernel-aarch64/kernel-core/src/net) for the socket-table
+    # subset, and since increment 1d AArch64 additionally binds the UDP
+    # datapath (the virtio-net station, the UdpDatapath, and live 22/93/95
+    # arms); since increment 1e RISC-V binds the same datapath (the station
+    # discovered by the storage.rs scan pattern, the rdtime tick source
+    # converted through the FDT timebase-frequency, and the same live 22/93/95
+    # arms); since increment 1f x86_64 binds the same module for its UDP
+    # subset (21/22/23/93/95/96 over the E1000-backed station in
+    # kernel/src/net_bind.rs — the native poll stays the sole device drainer
+    # and taps the core-owned frames), while TCP/DNS (94/97-100) stay native
+    # on x86. PLATFORM TRUTH: on ALL THREE ports inbound UDP delivery is
+    # functional end-to-end (proven by tests/verify_aarch64_virtio_net.py,
+    # tests/verify_riscv_virtio_net.py and
+    # tests/verify_x86_e1000_core_datapath.py); the send path is live but no
+    # app sends. BOTH arches still refuse TCP/DNS (94/97-100) by name — no
+    # TCP, no DNS anywhere on the arch ports; x86 keeps them wired natively.
+    # What must hold on every boot: the wired handlers exist over the shared
+    # SocketTable, each arch's unported surface is a NAMED -38 refusal, netd
+    # is minted its grants by the supervisor alone, and the old spawn-die
+    # narrative is history. The full wiring is pinned by
+    # tests/test_arch_network_parity_contract.py; these needles are the
+    # service-level view (netd's own calls are the arch-independent needles
+    # above).
     for rel in ("kernel-aarch64/src/syscall.rs", "kernel-riscv64/src/syscall.rs"):
         src = (ROOT / rel).read_text(encoding="utf-8")
         must(src, "pub const SYS_NET_SOCKET: ", "net socket syscall constant")
@@ -174,6 +180,50 @@ def main():
     must(syscall, "if exhausted {", "DNS retry exhaustion gate")
     must(user, "CapabilityType::NetworkSend", "netd TX capability")
     must(user, "CapabilityType::NetworkReceive", "netd RX capability")
+    # --- x86_64 UDP family over the kernel-core binding (G-1 increment 1f) ---
+    #
+    # The needles above that concern the UDP family keep their shape: the
+    # handlers, the dispatcher arms, the owner-isolation check, the payload
+    # marshalling and the source-address rules are the native ones verbatim —
+    # only the tables and the datapath they operate on moved to the shared
+    # kernel-core module. What is NEW since 1f, pinned here: the UDP handlers
+    # route through the binding; the binding constructs the core SocketTable +
+    # UdpDatapath on the E1000 station with the REAL x86 seams (quota, budget,
+    # TRNG entropy, live resolver state — x86 has the machinery the sibling
+    # ports declare absent); the native poll stays the sole device drainer and
+    # taps the core-owned frames; and task exit releases the core table at
+    # both exit paths. TCP/DNS/IPv6 needles below are untouched: that surface
+    # stays native.
+    net_bind = (ROOT / "kernel/src/net_bind.rs").read_text(encoding="utf-8")
+    pci = (ROOT / "kernel/src/drivers/pci.rs").read_text(encoding="utf-8")
+    net_x86 = (ROOT / "kernel/src/net/mod.rs").read_text(encoding="utf-8")
+    must(syscall, "crate::net_bind::create_socket(", "21 routes through the core binding")
+    must(syscall, "crate::net_bind::send_datagram(", "22/95 route through the core binding")
+    must(syscall, "crate::net_bind::NET_SOCKET_TABLE", "23/95/96 operate the core socket table")
+    must(syscall, "crate::net_bind::poll_datapath()", "93 runs the core datapath half")
+    must(syscall, "crate::net_bind::release_task_sockets(id)", "task exit releases the core table")
+    must(net_bind, "CoreSocketTable::new()", "the binding owns the kernel-core SocketTable")
+    must(net_bind, "UdpDatapath::new(", "the binding constructs the core datapath")
+    must(net_bind, "DatapathConfig::x86_qemu_slirp()", "the named x86 QEMU user-net configuration")
+    must(net_bind, "get_system_ticks", "the tick source is the x86 system tick (1 kHz ms)")
+    must(net_bind, "E1000Station", "the E1000 station adapter")
+    must(net_bind, "NETWORK_DEVICE", "the adapter rides the x86 device seam (one E1000 owner)")
+    must(net_bind, "reserve_network_socket(", "the real per-process socket quota")
+    must(net_bind, "consume_background_network(", "the real per-process byte budget")
+    must(net_bind, "net_entropy_u64", "the real TRNG entropy seam")
+    must(net_bind, "DNS_RESOLVER", "the live resolver-state seam (99 is native on x86)")
+    must(net_bind, "NetError::DeviceDown", "fail-closed with no station, never a fabricated one")
+    assert "UnlimitedSocketQuota" not in net_bind, (
+        "x86 presents real accounting — the siblings' declared absence must not appear here"
+    )
+    assert "UnlimitedNetworkBudget" not in net_bind, (
+        "x86 presents real accounting — the siblings' declared absence must not appear here"
+    )
+    must(net_x86, "crate::net_bind::handoff_frame(&rx_buf[..len])", "the native poll taps the core-owned frames")
+    must(net_x86, "crate::net_bind::station_bound()", "the tap gates on the station")
+    must(net_x86, "crate::net_bind::release_task_sockets(task_id)", "the deferred task-exit path releases the core table")
+    must(pci, "net_bind::bind_station(", "the station is bound from the PCI attach path")
+    must(pci, "attach_e1000(nic)", "the E1000 attach stays the single driver hand-off")
     tcp = (ROOT / "kernel/src/net/tcp.rs").read_text(encoding="utf-8")
     dns = (ROOT / "kernel/src/net/dns.rs").read_text(encoding="utf-8")
     net = (ROOT / "kernel/src/net/mod.rs").read_text(encoding="utf-8")

@@ -19,13 +19,16 @@
 //! `ENABLE_E1000_BINDING` regression switch, and the `NETWORK_DEVICE` /
 //! `LOOPBACK_DEVICE` global statics. Those are x86 kernel instances and x86
 //! driver state; the architecture kernel that binds this core owns the
-//! singleton. **The seam is consumed on AArch64 and RISC-V since increments
-//! 1d/1e** (`e4659c4c` / `728cf5e8`): the socket-table syscalls bound in G-1
-//! step 3 (21/23/96) never touch a device, but the live 22/93/95 arms and
-//! the datapath bindings (`kernel-aarch64/src/net_bind.rs` and
-//! `kernel-riscv64/src/net_bind.rs`, over [`super::virtio_net::VirtioNetDevice`])
-//! do — inbound UDP delivery is QEMU-proven on both arches. x86 keeps its
-//! own E1000 driver outside this core.
+//! singleton. **The seam is consumed on all three ports** — AArch64 and
+//! RISC-V since increments 1d/1e (`e4659c4c` / `728cf5e8`), x86 since
+//! increment 1f: the socket-table syscalls bound in G-1 step 3 (21/23/96)
+//! never touch a device, but the live 22/93/95 arms and the datapath
+//! bindings (`kernel-aarch64/src/net_bind.rs` and
+//! `kernel-riscv64/src/net_bind.rs`, over [`super::virtio_net::VirtioNetDevice`],
+//! and `kernel/src/net_bind.rs`, over the x86 E1000 adapter) do — inbound
+//! UDP delivery is QEMU-proven on all three ports. x86 keeps its own E1000
+//! driver outside this core (`kernel/src/net/e1000.rs`); the x86 binding
+//! presents it over the seam through its own adapter.
 
 use super::ethernet::MacAddress;
 
@@ -169,10 +172,11 @@ pub enum NetworkBackend {
 ///
 /// WHY only the loopback variant here: the x86 original also carries an E1000
 /// variant with probe paths and an `attach_e1000` switch. The E1000 driver is
-/// x86 driver state (MMIO, DMA frames, the x86 physical/virtual map) and is a
-/// follow-up increment; an architecture binding this core attaches its physical
-/// backend on its side of the [`NetworkDevice`] seam. The link-state and MTU
-/// policy below is the x86 original's, unchanged.
+/// x86 driver state (MMIO, DMA frames, the x86 physical/virtual map) and
+/// stays in `kernel/src/net` outside this core — the x86 binding (increment
+/// 1f) attaches its physical backend on its side of the [`NetworkDevice`]
+/// seam, as every architecture binding this core does. The link-state and
+/// MTU policy below is the x86 original's, unchanged.
 pub enum NetworkDeviceBackend {
     Loopback(LoopbackDevice),
 }

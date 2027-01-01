@@ -554,6 +554,15 @@ pub fn sys_exit_with_code(exit_code: i32) -> ! {
         if released > 0 { serial_println!("[NET] Released {} socket(s) owned by exiting task {}.", released, id.0); }
         let tcp_released = crate::net::TCP_TABLE.lock().release_owner(owner);
         if tcp_released > 0 { serial_println!("[NET] Released {} TCP connection(s) owned by exiting task {}.", tcp_released, id.0); }
+        // The kernel-core SocketTable owns the application UDP socket family
+        // since the x86 rewiring (kernel/src/net_bind.rs), so the departing
+        // task's core sockets are reclaimed here too — each one's
+        // per-process quota reservation is returned as it is released. The
+        // scheduler's deferred path (`crate::net::cleanup_task`, reached from
+        // `reclaim_task`) releases the same family the same way; this is the
+        // immediate path.
+        let core_released = crate::net_bind::release_task_sockets(id);
+        if core_released > 0 { serial_println!("[NET] Released {} kernel-core socket(s) owned by exiting task {}.", core_released, id.0); }
         crate::ipc::IPC_ROUTER.lock().cleanup_task(id);
         let surfaces_cleaned = crate::drivers::display_kms::DRM_KMS.lock().destroy_surfaces_owned_by(id.0);
         if surfaces_cleaned > 0 {
@@ -2846,7 +2855,10 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
         }
         22 => {
             // NetSendTo: a1 = dst_ip_u32, a2 = dst_port, a3 = payload_ptr, a4 = payload_len
-            let dst_ip = crate::net::Ipv4Address((a1 as u32).to_be_bytes());
+            // The destination address is the kernel-core type: since the x86
+            // rewiring (kernel/src/net_bind.rs) the UDP send path dispatches
+            // over interos-kernel-core net.
+            let dst_ip = interos_kernel_core::net::Ipv4Address((a1 as u32).to_be_bytes());
             let dst_port = a2 as u16;
             let len = a4 as usize;
             if len > 2048 {
@@ -2860,7 +2872,9 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
         }
         23 => {
             // NetRecvFrom: a1 = sock_id, a2 = out_buf_ptr, a3 = out_buf_len
-            let sock_id = crate::net::SocketId(a1 as u32);
+            // The socket id addresses the kernel-core SocketTable (the single
+            // owner of the app UDP socket family — kernel/src/net_bind.rs).
+            let sock_id = interos_kernel_core::net::SocketId(a1 as u32);
             let len = a3 as usize;
             if len > 2048 {
                 return SyscallResult::InvalidArguments as i64;
@@ -4181,8 +4195,9 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
         }
         94 => match sys_tcp_connect(crate::net::Ipv4Address::new((a1 >> 24) as u8, (a1 >> 16) as u8, (a1 >> 8) as u8, a1 as u8), a2 as u16, a3 as u16, a4 as u32) { Ok(id) => id as i64, Err(e) => e as i64 },
         96 => {
-            // NetCloseSocket: a1 = socket id
-            sys_net_close_socket(crate::net::SocketId(a1 as u32)) as i64
+            // NetCloseSocket: a1 = socket id (the kernel-core table —
+            // kernel/src/net_bind.rs owns the app UDP socket family)
+            sys_net_close_socket(interos_kernel_core::net::SocketId(a1 as u32)) as i64
         }
         95 => {
             let len = a5 as usize;
@@ -4192,8 +4207,8 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
                 return SyscallResult::InvalidArguments as i64;
             }
             sys_net_send_socket(
-                crate::net::SocketId(a1 as u32),
-                crate::net::Ipv4Address((a2 as u32).to_be_bytes()),
+                interos_kernel_core::net::SocketId(a1 as u32),
+                interos_kernel_core::net::Ipv4Address((a2 as u32).to_be_bytes()),
                 a3 as u16,
                 &payload[..len],
             ) as i64
@@ -5197,15 +5212,22 @@ pub fn sys_net_socket(port: u16) -> Result<u32, SyscallResult> {
     let caps = current.cap_table.clone();
     drop(sched);
 
-    crate::net::SOCKET_TABLE
-        .lock()
-        .create_socket(task_id, port, &caps)
+    // Ownership split (kernel/src/net_bind.rs): the kernel-core SocketTable is
+    // the SINGLE owner of the application UDP socket family — this arm creates
+    // in it and nothing else. The native SOCKET_TABLE is the DNS resolver's
+    // private store (the resolver band); the port policy in both tables keeps
+    // the two from ever holding the same port. The pre-gate above and the
+    // table's own capability seam re-check the same authority; the real
+    // per-process socket quota, TRNG entropy and live resolver state ride as
+    // the core's seams (the binding's module documentation). The error mapping
+    // is the native one, verbatim: every refusal is PermissionDenied.
+    crate::net_bind::create_socket(task_id, port, &caps)
         .map(|id| id.0)
         .map_err(|_| SyscallResult::PermissionDenied)
 }
 
 /// Transmits a UDP packet from the current calling task.
-pub fn sys_net_close_socket(sock_id: crate::net::SocketId) -> SyscallResult {
+pub fn sys_net_close_socket(sock_id: interos_kernel_core::net::SocketId) -> SyscallResult {
     let sched = SCHEDULER.lock();
     let current = match sched.current_task() {
         Some(t) => t,
@@ -5213,23 +5235,33 @@ pub fn sys_net_close_socket(sock_id: crate::net::SocketId) -> SyscallResult {
     };
     let owner = current.id.0 as u32;
     drop(sched);
-    match crate::net::SOCKET_TABLE.lock().close_owned(sock_id, owner) {
+    // The core table is the single owner of the app UDP socket family; the
+    // close is owner-checked inside the table, which also returns the
+    // per-process quota reservation for the closed socket. NO capability is
+    // consulted — ownership is the authority (x86's rule, verbatim). The
+    // error mapping is the native one: a foreign id is PermissionDenied, an
+    // unknown id is InvalidArguments.
+    match crate::net_bind::NET_SOCKET_TABLE
+        .lock()
+        .close_owned(sock_id, owner, &crate::net_bind::ProcessSocketQuota)
+    {
         Ok(()) => SyscallResult::Success,
-        Err(NetError::CapabilityDenied) => SyscallResult::PermissionDenied,
+        Err(interos_kernel_core::net::NetError::CapabilityDenied) => SyscallResult::PermissionDenied,
         Err(_) => SyscallResult::InvalidArguments,
     }
 }
 
 pub fn sys_net_send_socket(
-    sock_id: crate::net::SocketId,
-    dst_ip: crate::net::Ipv4Address,
+    sock_id: interos_kernel_core::net::SocketId,
+    dst_ip: interos_kernel_core::net::Ipv4Address,
     dst_port: u16,
     payload: &[u8],
 ) -> SyscallResult {
     // Resolve the caller and check its capability before touching the socket
     // table or the budget: a refused send must not debit the background
-    // allowance. The single debit happens inside `send_udp_datagram` after the
-    // socket check below, so a wrong-owner or unbound socket is refused free.
+    // allowance. The single debit happens inside the core's
+    // `send_udp_datagram` after the socket check below, so a wrong-owner or
+    // unbound socket is refused free.
     let (caller_id, caps) = match send_caller() {
         Some(caller) => caller,
         None => return SyscallResult::PermissionDenied,
@@ -5238,33 +5270,58 @@ pub fn sys_net_send_socket(
         return SyscallResult::PermissionDenied;
     }
     let owner = caller_id.0 as u32;
+    // The owner/bound proof reads the kernel-core table (the single owner of
+    // the app UDP socket family — kernel/src/net_bind.rs); the source port is
+    // the socket's own bound port, the x86 socket-owned-port semantics.
     let src_port = {
-        let table = crate::net::SOCKET_TABLE.lock();
+        let table = crate::net_bind::NET_SOCKET_TABLE.lock();
         match table.get(sock_id) {
             Some(sock) if sock.owner_task_id == owner && sock.is_bound => sock.local_port,
             Some(_) => return SyscallResult::PermissionDenied,
             None => return SyscallResult::InvalidArguments,
         }
     };
-    let src_ip = if dst_ip.is_loopback() { crate::net::Ipv4Address::LOCALHOST } else { crate::net::DEFAULT_HOST_IP };
-    match crate::net::send_udp_datagram(src_ip, src_port, dst_ip, dst_port, payload, &caps) {
+    // The budget is billed to the scheduler's current task through the same
+    // (test-overridable) accessor the native send path uses; the debit itself
+    // happens inside the core, once, after authorization (x86's WHY: a
+    // refused send must never consume byte allowance). The real per-process
+    // byte budget is the seam the binding installs.
+    let caller_task = crate::net::caller_task_id().map(|t| t.0);
+    let send_gate = crate::net_bind::NetSendCapabilityGate { caps: &caps };
+    match crate::net_bind::send_datagram(
+        caller_task,
+        src_port,
+        dst_ip,
+        dst_port,
+        payload,
+        &send_gate,
+    ) {
         Ok(()) => SyscallResult::Success,
-        Err(NetError::NoPacketAvailable) => SyscallResult::NotReady,
+        Err(interos_kernel_core::net::NetError::NoPacketAvailable) => SyscallResult::NotReady,
         // WHY quota maps to NotReady: this is the refusal the old pre-debit
         // produced before the charge moved inside the net layer. The mapping is
         // preserved, and the charge now happens exactly once, after the cap and
         // socket-ownership checks.
-        Err(NetError::QueueFull) => SyscallResult::NotReady,
+        Err(interos_kernel_core::net::NetError::QueueFull) => SyscallResult::NotReady,
+        // WHY DeviceDown maps to Unavailable: with no E1000 station bound
+        // (ENABLE_E1000_BINDING false, no NIC on the bus, or a refused
+        // attach) the core datapath refuses rather than fabricating a
+        // loopback station — the requested hardware does not exist on this
+        // device, which is exactly `Unavailable`'s meaning. The native
+        // send path never produced this refusal (it fell back to the
+        // loopback backend); this is the core binding's honest addition.
+        Err(interos_kernel_core::net::NetError::DeviceDown) => SyscallResult::Unavailable,
         Err(_) => SyscallResult::NetworkError,
     }
 }
 
-pub fn sys_net_sendto(dst_ip: crate::net::Ipv4Address, dst_port: u16, payload: &[u8]) -> SyscallResult {
-    // Capability check first, then one debit inside `send_udp_datagram` ->
-    // `authorize_and_debit_network_send`, then the transmit. The old code
-    // debited `payload.len()` before the capability check and debited the frame
-    // length again inside the net layer, so a refused send consumed allowance
-    // and a successful send was charged twice with two different amounts.
+pub fn sys_net_sendto(dst_ip: interos_kernel_core::net::Ipv4Address, dst_port: u16, payload: &[u8]) -> SyscallResult {
+    // Capability check first, then one debit inside the core's
+    // `send_udp_datagram` -> `authorize_and_debit_network_send`, then the
+    // transmit. The old code debited `payload.len()` before the capability
+    // check and debited the frame length again inside the net layer, so a
+    // refused send consumed allowance and a successful send was charged twice
+    // with two different amounts.
     let (_, caps) = match send_caller() {
         Some(caller) => caller,
         None => return SyscallResult::PermissionDenied,
@@ -5273,34 +5330,48 @@ pub fn sys_net_sendto(dst_ip: crate::net::Ipv4Address, dst_port: u16, payload: &
         return SyscallResult::PermissionDenied;
     }
 
-    let src_ip = if dst_ip.is_loopback() {
-        crate::net::Ipv4Address::LOCALHOST
-    } else {
-        crate::net::DEFAULT_HOST_IP
-    };
-    match crate::net::send_udp_datagram(
-        src_ip,
+    // Fixed-port semantics (the x86 arm's): the send path never consults the
+    // socket table; the source port is 49152. The source-address rule (a
+    // loopback destination sourced from LOCALHOST, everything else from the
+    // stack's own host address) lives in the binding, over the same SLIRP
+    // addresses the native constants name. The budget is billed to the
+    // scheduler's current task through the same (test-overridable) accessor
+    // the native send path uses; the debit happens inside the core, once,
+    // after authorization, against the real per-process byte budget.
+    let caller_task = crate::net::caller_task_id().map(|t| t.0);
+    let send_gate = crate::net_bind::NetSendCapabilityGate { caps: &caps };
+    match crate::net_bind::send_datagram(
+        caller_task,
         49152,
         dst_ip,
         dst_port,
         payload,
-        &caps,
+        &send_gate,
     ) {
         Ok(()) => SyscallResult::Success,
         // WHY quota maps to NotReady: this is the refusal the old pre-debit
         // produced, kept so an exhausted budget still surfaces as NotReady
         // rather than a generic permission error. The charge now happens once,
         // after the capability check.
-        Err(NetError::QueueFull) => SyscallResult::NotReady,
+        Err(interos_kernel_core::net::NetError::QueueFull) => SyscallResult::NotReady,
+        // WHY DeviceDown maps to Unavailable: see sys_net_send_socket — with
+        // no E1000 station bound the core datapath refuses rather than
+        // fabricating a station, and "the hardware does not exist on this
+        // device" is `Unavailable`'s meaning.
+        Err(interos_kernel_core::net::NetError::DeviceDown) => SyscallResult::Unavailable,
         Err(_) => SyscallResult::PermissionDenied,
     }
 }
 
-/// Reads a packet from a UDP socket for the current calling task.
-
 /// Polls the canonical network device and dispatches received Ethernet/IP/UDP
 /// frames into the kernel socket table. Only the userspace network service may
 /// drive the device polling path through its NetworkReceive capability.
+///
+/// Since the x86 rewiring (kernel/src/net_bind.rs) this runs the native poll
+/// (the sole device drainer — the TCP/DNS/IPv6 surface's lifeline) and, while
+/// the E1000 station is bound, the kernel-core datapath over the frames the
+/// native poll tapped for it; the return value is the sum of the frames each
+/// half processed.
 pub fn sys_network_poll() -> Result<usize, SyscallResult> {
     let sched = SCHEDULER.lock();
     let current = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
@@ -5308,10 +5379,32 @@ pub fn sys_network_poll() -> Result<usize, SyscallResult> {
         return Err(SyscallResult::PermissionDenied);
     }
     drop(sched);
-    Ok(crate::net::poll_network_interface())
+    // The native poll runs FIRST and remains the sole drainer of the E1000
+    // and the loopback queues: its TCP demultiplexer, IPv6/NDP arms, ARP
+    // state machine and retransmission polling are the native TCP/DNS
+    // surface's lifeline (kernel/src/net_bind.rs, the ownership map). While
+    // the station is bound it taps the frames the core owns — app UDP
+    // outside the resolver band and ARP replies — into the binding's
+    // handoff ring.
+    let native = crate::net::poll_network_interface();
+    // The core half then drains the handoff ring (and the core's own
+    // loopback queue) into the kernel-core SocketTable. With no station
+    // bound the core refuses DeviceDown — that means "no station", not
+    // "poll failed", and the native half already served the platform's
+    // actual devices, so it contributes zero rather than turning 93 into an
+    // error on a NIC-less boot (the module documentation, "What the 93 arm
+    // answers"). Any OTHER core error on a bound station is a real fault and
+    // is surfaced, never swallowed.
+    let core = match crate::net_bind::poll_datapath() {
+        Ok(frames) => frames,
+        Err(interos_kernel_core::net::NetError::DeviceDown) => 0,
+        Err(_) => return Err(SyscallResult::NetworkError),
+    };
+    Ok(native + core)
 }
 
-pub fn sys_net_recvfrom(sock_id: crate::net::SocketId, out_buf: &mut [u8]) -> Result<usize, SyscallResult> {
+/// Reads a packet from a UDP socket for the current calling task.
+pub fn sys_net_recvfrom(sock_id: interos_kernel_core::net::SocketId, out_buf: &mut [u8]) -> Result<usize, SyscallResult> {
     let sched = SCHEDULER.lock();
     let current = match sched.current_task() {
         Some(t) => t,
@@ -5323,12 +5416,19 @@ pub fn sys_net_recvfrom(sock_id: crate::net::SocketId, out_buf: &mut [u8]) -> Re
     let caps = current.cap_table.clone();
     let current_id = current.id;
     drop(sched);
-    let mut sock_table = crate::net::SOCKET_TABLE.lock();
+    // The kernel-core SocketTable is the single owner of the app UDP socket
+    // family (kernel/src/net_bind.rs): this arm receives from it and nowhere
+    // else. The structure is the native one verbatim — unknown id is
+    // InvalidArguments, a foreign owner is PermissionDenied, and the socket's
+    // own capability-checked receive runs the real x86 has/authorize two-step
+    // through the binding's capability gate.
+    let mut sock_table = crate::net_bind::NET_SOCKET_TABLE.lock();
     let sock = sock_table.get_mut(sock_id).ok_or(SyscallResult::InvalidArguments)?;
     if sock.owner_task_id != current_id.0 as u32 {
         return Err(SyscallResult::PermissionDenied);
     }
-    let (bytes, _, _) = sock.recv_from(out_buf, &caps).map_err(|_| SyscallResult::PermissionDenied)?;
+    let gate = crate::net_bind::NetCapabilityGate { caps: &caps };
+    let (bytes, _, _) = sock.recv_from(out_buf, &gate).map_err(|_| SyscallResult::PermissionDenied)?;
     Ok(bytes)
 }
 
@@ -14456,9 +14556,11 @@ mod network_send_tests {
         owner: TaskId,
         caps: &crate::capability::CapabilityTable,
     ) -> u32 {
-        crate::net::SOCKET_TABLE
-            .lock()
-            .create_socket(owner.0 as u32, next_udp_port(), caps)
+        // The kernel-core SocketTable is the single owner of the app UDP
+        // socket family (kernel/src/net_bind.rs): test sockets are created
+        // through the same binding the 21 arm uses, so the send arm's
+        // owner/bound proof reads the table the socket actually lives in.
+        crate::net_bind::create_socket(owner.0 as u32, next_udp_port(), caps)
             .expect("test UDP socket must be created")
             .0
     }
@@ -14520,7 +14622,7 @@ mod network_send_tests {
         let caller = SendCallerGuard::new(|task| crate::capability::CapabilityTable::new_for_task(task, 4));
 
         assert_eq!(
-            sys_net_sendto(crate::net::Ipv4Address::LOCALHOST, 4242, payload),
+            sys_net_sendto(interos_kernel_core::net::Ipv4Address::LOCALHOST, 4242, payload),
             SyscallResult::PermissionDenied
         );
         assert_eq!(
@@ -14531,8 +14633,8 @@ mod network_send_tests {
 
         assert_eq!(
             sys_net_send_socket(
-                crate::net::SocketId(1),
-                crate::net::Ipv4Address::LOCALHOST,
+                interos_kernel_core::net::SocketId(1),
+                interos_kernel_core::net::Ipv4Address::LOCALHOST,
                 4242,
                 payload
             ),
@@ -14555,11 +14657,17 @@ mod network_send_tests {
     #[test]
     fn udp_sendto_debits_the_frame_exactly_once() {
         let (_process, _net) = network_send_scope();
+        // The rewired 22/95 arms dispatch over the kernel-core datapath, which
+        // refuses with DeviceDown while no E1000 station is bound (no
+        // loopback-as-station fallback). Bind the station for the case so the
+        // send runs over the core path exactly as it does on a NIC-equipped
+        // guest; the loopback destination then needs no device at all.
+        crate::net_bind::bind_station([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
         let payload = [0x41u8; 64];
         let caller = SendCallerGuard::new(|task| send_caps(task, false));
 
         assert_eq!(
-            sys_net_sendto(crate::net::Ipv4Address::LOCALHOST, 4242, &payload),
+            sys_net_sendto(interos_kernel_core::net::Ipv4Address::LOCALHOST, 4242, &payload),
             SyscallResult::Success
         );
         assert_eq!(
@@ -14572,14 +14680,16 @@ mod network_send_tests {
     #[test]
     fn udp_send_socket_debits_the_frame_exactly_once() {
         let (_process, _net) = network_send_scope();
+        // Station bound for the core datapath — see udp_sendto above.
+        crate::net_bind::bind_station([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
         let payload = [0x42u8; 64];
         let caller = SendCallerGuard::new(|task| send_caps(task, true));
         let sock_id = create_test_udp_socket(caller.task(), caller.caps());
 
         assert_eq!(
             sys_net_send_socket(
-                crate::net::SocketId(sock_id),
-                crate::net::Ipv4Address::LOCALHOST,
+                interos_kernel_core::net::SocketId(sock_id),
+                interos_kernel_core::net::Ipv4Address::LOCALHOST,
                 4242,
                 &payload
             ),
@@ -14610,6 +14720,8 @@ mod network_send_tests {
     #[test]
     fn udp_sendto_exhausted_quota_refuses_without_partial_debit() {
         let (_process, _net) = network_send_scope();
+        // Station bound for the core datapath — see udp_sendto above.
+        crate::net_bind::bind_station([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
         let payload = [0x44u8; 64];
         let caller = SendCallerGuard::new(|task| send_caps(task, false));
         // Just above the old pre-debit (payload.len()) but below the frame
@@ -14618,7 +14730,7 @@ mod network_send_tests {
         set_background_quota(caller.task(), (payload.len() + 10) as u32);
 
         assert_eq!(
-            sys_net_sendto(crate::net::Ipv4Address::LOCALHOST, 4242, &payload),
+            sys_net_sendto(interos_kernel_core::net::Ipv4Address::LOCALHOST, 4242, &payload),
             SyscallResult::NotReady,
             "an exhausted background budget must surface as NotReady"
         );
@@ -14632,6 +14744,8 @@ mod network_send_tests {
     #[test]
     fn udp_send_socket_exhausted_quota_refuses_without_partial_debit() {
         let (_process, _net) = network_send_scope();
+        // Station bound for the core datapath — see udp_sendto above.
+        crate::net_bind::bind_station([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
         let payload = [0x45u8; 64];
         let caller = SendCallerGuard::new(|task| send_caps(task, true));
         let sock_id = create_test_udp_socket(caller.task(), caller.caps());
@@ -14639,8 +14753,8 @@ mod network_send_tests {
 
         assert_eq!(
             sys_net_send_socket(
-                crate::net::SocketId(sock_id),
-                crate::net::Ipv4Address::LOCALHOST,
+                interos_kernel_core::net::SocketId(sock_id),
+                interos_kernel_core::net::Ipv4Address::LOCALHOST,
                 4242,
                 &payload
             ),

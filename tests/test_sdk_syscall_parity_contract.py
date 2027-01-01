@@ -538,6 +538,65 @@ class TestSdkSyscallParityContract(unittest.TestCase):
                     f"{rel}: {name} = {num} must sit in the named refusal set",
                 )
 
+    # -- 8. the x86_64 entry with its true split (G-1 increment 1f) -----------
+    def test_x86_wires_every_net_number_with_its_true_split(self):
+        """x86_64 wires ALL 11 SDK net syscall numbers — it keeps the full
+        family and does NOT adopt the arch ports' 5-number refusal set. Since
+        increment 1f the split is: the UDP subset (21/22/23/93/95/96)
+        dispatches over the architecture-neutral kernel-core net module
+        through kernel/src/net_bind.rs (the E1000-backed station, the core
+        SocketTable + UdpDatapath), while TCP/DNS (94/97-100) stay native
+        (kernel/src/net: TCP demux, the DNS resolver, retransmission
+        polling). Every number is a live dispatch arm; none is refused. The
+        arch-side test above keeps its named-constant/-38 shape (the arches
+        name every number as a constant); x86 dispatches by number with the
+        handler names the bijection test above already pins."""
+        text = (ROOT / "kernel" / "src" / "syscall" / "mod.rs").read_text(encoding="utf-8")
+        net_numbers = {
+            21: "sys_net_socket",
+            22: "sys_net_sendto",
+            23: "sys_net_recvfrom",
+            93: "sys_network_poll",
+            94: "sys_tcp_connect",
+            95: "sys_net_send_socket",
+            96: "sys_net_close_socket",
+            97: "sys_tcp_send",
+            98: "sys_tcp_recv",
+            99: "sys_dns_resolve",
+            100: "sys_tcp_close",
+        }
+        for num, handler in net_numbers.items():
+            self.assertRegex(
+                text,
+                rf"(?m)^\s*{num}\s*=>",
+                f"x86 must keep the live dispatch arm for net number {num}",
+            )
+            self.assertIn(
+                f"pub fn {handler}(",
+                text,
+                f"x86 must keep the {handler} handler for net number {num}",
+            )
+        # The UDP subset routes through the kernel-core binding ...
+        for needle in (
+            "crate::net_bind::create_socket(",
+            "crate::net_bind::send_datagram(",
+            "crate::net_bind::NET_SOCKET_TABLE",
+            "crate::net_bind::poll_datapath()",
+        ):
+            self.assertIn(
+                needle, text,
+                f"the x86 UDP subset must dispatch over the kernel-core binding: {needle}",
+            )
+        # ... while the TCP/DNS handlers stay native (they never name the
+        # binding — the split is visible in the code, not just in prose).
+        for handler in ("sys_tcp_connect", "sys_dns_resolve"):
+            body = text[text.index(f"pub fn {handler}("):]
+            body = body[: body.index("\n}\n")]
+            self.assertNotIn(
+                "net_bind", body,
+                f"{handler} is native on x86: it must not route through the binding",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

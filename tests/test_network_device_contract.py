@@ -74,7 +74,42 @@ def main():
     memory = (ROOT / "kernel/src/memory.rs").read_text(encoding="utf-8")
     must(memory, "pub fn allocate_dma_frames", "contiguous DMA frame allocation")
     must(memory, "pub fn map_mmio_region", "kernel MMIO mapping")
+    # --- the kernel-core station adapter (G-1 increment 1f) ------------------
+    #
+    # The E1000 stays the one and only x86 network device: the driver never
+    # changes hands (attach_e1000 above remains the single driver hand-off),
+    # and the kernel-core binding presents it over the core's NetworkDevice
+    # seam through a VIEW — the adapter in kernel/src/net_bind.rs rides
+    # NETWORK_DEVICE for mac/transmit and a handoff ring for receive, and
+    # constructs no second driver. With no station bound the core datapath
+    # refuses DeviceDown; there is no loopback-as-station fallback.
+    net_bind = (ROOT / "kernel/src/net_bind.rs").read_text(encoding="utf-8")
+    must(net_bind, "pub struct E1000Station", "the E1000 station adapter")
+    must(net_bind, "impl NetworkDevice for E1000Station", "the adapter implements the core device seam")
+    must(net_bind, "NETWORK_DEVICE.lock().transmit(frame)", "the adapter transmits through the device seam")
+    must(net_bind, "NETWORK_DEVICE.lock().info().mac", "the adapter reads the station MAC from the seam")
+    assert "E1000Device::" not in net_bind, (
+        "the binding must not construct a second E1000 driver — the one "
+        "attached at PCI init stays the single owner of the MMIO/DMA state"
+    )
+    must(net_bind, "NetError::DeviceDown", "fail-closed with no station, never a fabricated one")
+    must(pci, "net_bind::bind_station(", "the station is claimed from the PCI attach path")
+    attach_at = pci.index("attach_e1000(nic)")
+    bind_at = pci.index("net_bind::bind_station(")
+    assert attach_at < bind_at, "the station bind must follow a successful attach"
+    gate_at = pci.index("if !crate::net::ENABLE_E1000_BINDING")
+    assert gate_at < bind_at, (
+        "the ENABLE_E1000_BINDING regression switch must keep the core "
+        "binding inert: no attach, no station"
+    )
     print("network device abstraction contract: PASS")
+
+def test_network_device_contract():
+    # pytest collection wrapper: this file is also a bare-script contract
+    # (run_all_contracts.py executes it directly); the wrapper makes the same
+    # assertions collectible under pytest without changing either path — the
+    # pattern tests/test_network_service_contract.py established.
+    main()
 
 if __name__ == "__main__":
     main()

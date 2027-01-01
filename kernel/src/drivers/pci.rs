@@ -375,6 +375,14 @@ pub fn initialize_e1000_network() -> Result<(), &'static str> {
     }
     serial_println!("[NET] Intel E1000 network backend attached: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac.0[0], mac.0[1], mac.0[2], mac.0[3], mac.0[4], mac.0[5]);
+    // The kernel-core datapath binding (kernel/src/net_bind.rs): claim the
+    // freshly attached E1000 as the station for the core UDP datapath
+    // (syscalls 21/22/23/93/95/96). The driver itself stays inside
+    // NETWORK_DEVICE — this raises the station flag and logs the boot
+    // evidence line; it runs only on a successful attach, so ENABLE_E1000_BINDING
+    // and every attach refusal above keep the core binding inert exactly as
+    // the regression switch intends.
+    crate::net_bind::bind_station(mac.0);
     Ok(())
 }
 

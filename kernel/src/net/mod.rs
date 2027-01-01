@@ -5,6 +5,19 @@
 //!
 //! Exposes Ethernet II, ARP, IPv4, UDP, Loopback device, and capability-governed sockets.
 //! Enforces Zero-Trust Principle #2: Network operations require explicit capability tokens.
+//!
+//! # Ownership since the x86 rewiring (G-1 increment 1f)
+//!
+//! The application UDP socket family (syscalls 21/22/23/93/95/96) dispatches
+//! over the architecture-neutral kernel-core net module
+//! (`interos_kernel_core::net`) through the binding in `kernel/src/net_bind.rs`.
+//! This module's `SOCKET_TABLE` is the kernel DNS resolver's private socket
+//! store (the resolver band, 53000-53007); `TCP_TABLE` and the TCP/DNS/IPv6
+//! stacks below remain the native surface (syscalls 94/97-100 and the
+//! resolver path). `poll_network_interface` remains the sole drainer of the
+//! devices, and taps the frames the core owns into the binding's handoff ring
+//! when the E1000 station is bound — the full ownership map lives in
+//! `kernel/src/net_bind.rs`.
 
 pub mod arp;
 pub mod device;
@@ -198,9 +211,19 @@ pub static TCP_TABLE: Mutex<TcpConnectionTable> = Mutex::new(TcpConnectionTable:
 ///
 /// Global routing, ARP, and DNS cache state is intentionally preserved because
 /// those resources are system-wide rather than task-owned.
+///
+/// The kernel-core socket table is released here too: since the x86 rewiring
+/// (`kernel/src/net_bind.rs`) the core table — not this module's
+/// `SOCKET_TABLE` — owns the application UDP socket family, so a departing
+/// task's core sockets are part of what task exit must reclaim (each one's
+/// per-process quota reservation is returned as it is released). The native
+/// `SOCKET_TABLE` release above stays: it still holds the DNS resolver's
+/// sockets, and a resolver socket owned by a departing task must not outlive
+/// it.
 pub fn cleanup_task(task_id: TaskId) {
     SOCKET_TABLE.lock().release_owner(task_id.0 as u32);
     TCP_TABLE.lock().release_owner(task_id.0 as u32);
+    crate::net_bind::release_task_sockets(task_id);
 }
 
 /// Global bounded DNS resolver state. Keeping this state at network-subsystem
@@ -461,7 +484,13 @@ pub(crate) fn authorize_and_debit_network_send(
 /// process has no scheduled context it can hand a case, so a test-only override sits
 /// behind `#[cfg(test)]` here and compiles out of the guest binary entirely. See
 /// `SendCallerGuard`.
-fn caller_task_id() -> Option<TaskId> {
+///
+/// WHY `pub(crate)`: the kernel-core-bound send arms (22/95 in
+/// `kernel/src/syscall/mod.rs`, over `kernel/src/net_bind.rs`) bill the same
+/// budget to the same task and must read the same id through the same
+/// (test-overridable) accessor, so the native test override keeps governing
+/// the core-bound path too.
+pub(crate) fn caller_task_id() -> Option<TaskId> {
     #[cfg(test)]
     if let Some(task) = *TEST_SEND_CALLER.lock() {
         return Some(task);
@@ -711,6 +740,23 @@ pub fn poll_network_interface() -> usize {
 
                         match arp_pkt.opcode {
                             ArpOpcode::Reply => {
+                                // Tap for the kernel-core datapath
+                                // (`kernel/src/net_bind.rs`, the ownership
+                                // map): the core correlates replies against
+                                // its OWN in-flight requests — it records one
+                                // when the core's send path fires an ARP
+                                // request — so a reply this native path drops
+                                // as unsolicited may still be one the core
+                                // asked for. The tap happens BEFORE the native
+                                // validation below so the core sees every
+                                // reply and applies its own checks; ARP
+                                // REQUESTS are deliberately not tapped — the
+                                // native stack answers those, and a core
+                                // answer too would put duplicate replies on
+                                // the wire.
+                                if crate::net_bind::station_bound() && !is_loopback {
+                                    crate::net_bind::handoff_frame(&rx_buf[..len]);
+                                }
                                 // RFC 826: ARP replies must be unicast to our local MAC (never broadcast/multicast)
                                 if frame.dst_mac.is_broadcast() || frame.dst_mac.is_multicast() {
                                     record_net_drop(NetDropKind::MalformedChecksumOrLength, "arp_broadcast_reply_drop");
@@ -956,6 +1002,33 @@ pub fn poll_network_interface() -> usize {
                             }
                         } else if ip_pkt.protocol == IpProtocol::Udp {
                             if let Ok(udp_dg) = UdpDatagram::parse(ip_pkt.payload) {
+                                // Ownership split (`kernel/src/net_bind.rs`):
+                                // application UDP delivery belongs to the
+                                // kernel-core datapath — its SocketTable is
+                                // the single owner of the app UDP socket
+                                // family. While the station is bound, hand the
+                                // frame to the core's handoff ring and skip
+                                // native delivery entirely (the core runs its
+                                // own parse, checksum gate and delivery, so
+                                // there is exactly one delivery accounting per
+                                // frame). The native table keeps only the DNS
+                                // resolver band: the resolver's sockets live
+                                // there, and the port policy in both tables
+                                // guarantees no application socket can bind
+                                // that band, so no port is ever bound in both
+                                // tables. Loopback frames are never tapped:
+                                // the boot self-test's loopback UDP stays
+                                // native, and core loopback sends use the
+                                // core's own loopback queue.
+                                if crate::net_bind::station_bound()
+                                    && !is_loopback
+                                    && !(crate::net::socket::DNS_RESOLVER_PORT_MIN
+                                        ..=crate::net::socket::DNS_RESOLVER_PORT_MAX)
+                                        .contains(&udp_dg.dst_port)
+                                {
+                                    crate::net_bind::handoff_frame(&rx_buf[..len]);
+                                    continue;
+                                }
                                 if !verify_udp_checksum(ip_pkt.src.0, ip_pkt.dst.0, ip_pkt.payload) {
                                     log_net_drop("udp_checksum_mismatch");
                                     continue;
@@ -1513,6 +1586,12 @@ pub(crate) fn reset_net_state() {
     *DNS_RESOLVER.lock() = DnsResolver::new();
     LIVE_GATEWAY_ARP_LOGGED.store(false, Ordering::SeqCst);
     DROP_STATS.net_drop_stats_reset();
+    // The kernel-core binding's globals (kernel/src/net_bind.rs) outlive a
+    // single case the same way the tables above do: the core socket table,
+    // the handoff ring, the core loopback, the core datapath's own ARP state
+    // and the station flag are reset with them, so a core-bound case starts
+    // from the same clean slate as a native one.
+    crate::net_bind::reset_bind_state_for_tests();
 }
 
 /// Moves the global tick clock forward for the lifetime of the guard.

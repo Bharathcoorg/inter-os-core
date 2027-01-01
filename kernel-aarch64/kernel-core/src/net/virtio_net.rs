@@ -27,11 +27,12 @@
 //! - The UDP datapath ([`super::datapath`], commit `41f10243`) is bound on
 //!   AArch64 and RISC-V (increments 1d/1e). Networking via this path is
 //!   limited, on both arch ports, to the proven inbound UDP receive path
-//!   plus the live-but-unused send arms; x86 does not call into this module.
+//!   plus the live-but-unused send arms. x86 binds the same datapath
+//!   (increment 1f) over its own E1000 adapter and does not use this driver.
 //!
 //! The honest status: source-complete, host-tested against an in-memory fake
 //! device, bound and QEMU-exercised on AArch64 and RISC-V; unexercised on
-//! hardware and unbound on x86.
+//! hardware and unbound on x86, which keeps its E1000 driver.
 //!
 //! # What this driver is
 //!
