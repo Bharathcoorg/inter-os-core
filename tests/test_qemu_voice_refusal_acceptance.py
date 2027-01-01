@@ -34,6 +34,35 @@ boot ("[voiced] userspace voice & audio service online.") and nothing per
 request. The screen is the only place the refusal is rendered, so the
 journey reads it there -- the same evidence a person reads.
 
+WHY this journey scrolls the Runtime body before reading the glass (the
+fold discovery, recorded 2027-01-01 after the acceptance lane's first
+execution of this journey): the Runtime tab stacks the service registry
+(header plus one row per registered service -- eighteen on the Agents
+profile), the inference runtime card, the telemetry card, and finally the
+Voice & speech (voiced) card. On the 720x1440 scanout that stack runs past
+the fold: the voice card's chips -- the green GRANTED cap chip and the
+amber UNAVAILABLE probe chip -- render at content-y of roughly 2,000 px
+and beyond, while the visible body band is y=180..1284 (BODY_TOP and
+ACTION_TOP in the app's own layout), and a tab switch resets the scroll to
+zero. The chips were rendered and reachable all along, but only by
+scrolling; this journey was authored without a body-scroll gesture, so its
+first live execution read an unscrolled frame and counted amber=0. The
+journey now sends two body swipes over the Runtime body before the
+Phase-6 screendump; the scroll offset saturates at max scroll, and because
+the voice card is the surface's last card, a saturated scroll lands every
+chip on it in view with margin. Every tap and every assertion is
+unchanged -- the amber/red/green thresholds stand as authored, and with
+the voice card visible the green count now includes the GRANTED chip as
+the assertions intend.
+
+ENVIRONMENTAL NOTE for whoever reads a capture next (do not chase): this
+journey attaches only the boot image (snapshot=on, no data disk), so the
+kernel refuses to journal onto the protected boot device, and the
+background file writer's refused container writes surface in the serial
+stream as an IntegrityViolation line about every second. That storm is a
+deterministic byproduct of the disk-less topology by design, harmless to
+every assertion below, and orthogonal to the probe.
+
 The colors and geometry are the app's own, read from its source:
 - apps/agent_manager/src/theme.rs: error #EF4444 (Denied/Bad), warning
   #F59E0B (Unavailable), success #22C55E (Good, the GRANTED chip).
@@ -91,6 +120,22 @@ AGENT_MANAGER_TILE_TAP = b"TAP 146 988\n"
 RUNTIME_TAB_TAP = b"TAP 300 142\n"
 PROBE_ASR_TAP = b"TAP 359 1326\n"
 BACK_BUTTON_TAP = b"TAP 48 80\n"
+
+# The body scroll that brings the Voice & speech card into view (module
+# docstring: the fold note). The console verb interpolates the swipe into
+# its maximum 20 steps and posts a Down, the Moves and an Up; the input
+# router turns each in-body Move into a drag carrying that step's dy (-45 px
+# here) and the release into a drag carrying the full distance, and the app
+# applies every one as a scroll drag -- but only inside the body band
+# (y=180..1284, the app's BODY_TOP..ACTION_TOP); a drag outside the body is
+# a navigation gesture the app answers by exiting. Both endpoints therefore
+# stay well inside the band, and one drag moves the offset by roughly twice
+# the 900 px the finger travels. Two draws guarantee the offset saturates at
+# max scroll whatever the content height: the voice card is the Runtime
+# surface's last card, so a saturated scroll lands every chip on it in view
+# with margin.
+SCROLL_RUNTIME_DOWN = b"SWIPE 360 1200 360 300 20\n"
+SCROLL_RUNTIME_DRAWS = 2
 
 # How long the probe round-trip is given after the tap. voiced answers a
 # gate refusal in local-IPC microseconds; the drain is grace, not budget.
@@ -370,6 +415,21 @@ def run_voice_refusal_acceptance_test():
         assert runtime_tab, "Failed to switch to the Runtime tab"
         print("[VOICE REFUSAL TEST] [OK] Runtime tab presented.")
 
+        # WHY wait for the rebuild's frame here: the tab-switch tap is answered
+        # by a rebuild that repaints and flips, and the screendump below
+        # otherwise races that flip -- PPM 01 can capture the pre-switch
+        # Models frame. Evidence-only: no assertion reads PPM 01, so a miss
+        # warns instead of failing.
+        runtime_frame = reader.wait_for(
+            "[AGENT_MGR] Frame presented to scanout.",
+            timeout=25.0,
+            print_keywords=["AGENT_MGR", "scanout"],
+        )
+        if runtime_frame:
+            print("[VOICE REFUSAL TEST] [OK] The Runtime tab's rebuilt frame is on scanout before the capture.")
+        else:
+            print("[VOICE REFUSAL TEST] WARNING: no post-switch frame line before the capture; PPM 01 may show the pre-switch frame.")
+
         ppm_runtime = os.path.join(workspace, "target", "test_voice_refusal_01_runtime.ppm")
         size_runtime = take_screendump(reader, monitor_sock, ppm_runtime)
         if size_runtime:
@@ -389,6 +449,34 @@ def run_voice_refusal_acceptance_test():
         assert probe_frame, "the ASR probe tap produced no frame; the plate was not answered"
         print("[VOICE REFUSAL TEST] [OK] The probe tap was answered; waiting for voiced's reply...")
         reader.drain_for(PROBE_REPLY_GRACE_SECONDS)
+
+        # 5b. Bring the Voice & speech card into view before reading the glass.
+        #     The Runtime tab's stack runs past the fold on this 720x1440
+        #     scanout (module docstring: the fold note): the GRANTED and
+        #     UNAVAILABLE chips render at content-y of roughly 2,000 px and
+        #     beyond, the body band is y=180..1284, and the tab switch reset
+        #     the scroll to zero. The chips are rendered and reachable -- the
+        #     probe's reply rebuilt this very surface -- but only by
+        #     scrolling, so the journey scrolls. Two body swipes; the offset
+        #     saturates at max scroll, and the voice card is the surface's
+        #     last card, so every chip on it lands in view with margin.
+        print("[VOICE REFUSAL TEST] Scrolling the Runtime body down to the Voice & speech card...")
+        for draw in range(SCROLL_RUNTIME_DRAWS):
+            reader.send(SCROLL_RUNTIME_DOWN)
+            scrolled = reader.wait_for(
+                "[AGENT_MGR] Frame presented to scanout.",
+                timeout=25.0,
+                print_keywords=["AGENT_MGR", "scanout"],
+            )
+            assert scrolled, (
+                "the Runtime body scroll produced no frame: the swipe was not "
+                "answered as a body drag (check the [INPUT GESTURE] and "
+                "[ROUTER] lines); the voice card would stay below the fold"
+            )
+        print(f"[VOICE REFUSAL TEST] [OK] Runtime body scrolled ({SCROLL_RUNTIME_DRAWS} draws); the post-scroll frame is on scanout.")
+        # Settle: let any split event batch finish and its final repaint
+        # present before the screendump reads the scanout.
+        reader.drain_for(1.0)
 
         # 6. The refusal, read off the glass.
         print("[VOICE REFUSAL TEST] Phase 6: Reading the refusal off the screendump...")
