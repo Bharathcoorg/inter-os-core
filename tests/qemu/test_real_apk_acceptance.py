@@ -567,7 +567,22 @@ def main() -> int:
              "a bare run means the fossify profile",
     )
     cli = parser.parse_args()
-    return run_acceptance(cli.apk, cli.package, cli.publisher, cli.profile)
+    # WHY the fossify profile inherits the re-scoped lane gate: the owner
+    # decision (2027-01-01) scoped the fossify acceptance gate to the
+    # proven-green child-runtime entry — the 6.3 MB classes.dex parse does not
+    # complete within ~21 minutes of guest CPU time under TCG (recorded
+    # 2026-12-23, c2ad5672; DexParsing is the documented ceiling, not a
+    # regression). A bare CLI run IS the fossify journey (the defaults above),
+    # and the acceptance lane invokes this script argless — so the fossify
+    # profile's default scope is the re-scoped "entry" gate. Every other
+    # profile keeps the unchanged "full" semantics, and the opt-in full gate
+    # remains reachable via the wrapper's --scope full and via
+    # run_acceptance(scope="full"). This resolution applies to explicit
+    # --profile fossify invocations too: the re-scope is a property of the
+    # fossify acceptance path, not of the argument shapes.
+    scope = "entry" if cli.profile == "fossify" else "full"
+    return run_acceptance(cli.apk, cli.package, cli.publisher, cli.profile,
+                          scope=scope)
 
 
 if __name__ == "__main__":
