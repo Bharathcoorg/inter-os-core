@@ -4,7 +4,7 @@
 
 """InterOS Core — the mandatory QEMU acceptance lane.
 
-WHAT THIS RUNNER IS: the only place the 29 mandatory live-QEMU journeys are
+WHAT THIS RUNNER IS: the only place the 32 mandatory live-QEMU journeys are
 run as a gate. It executes the catalogued suites SERIALLY (one guest at a
 time), under per-suite budgets above every suite's worst case, with
 OS-enforced tree kill (qemu_acceptance/procutil.py) so a cut-off suite can
