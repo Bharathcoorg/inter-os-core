@@ -13,7 +13,7 @@ InterOS Core isolates platform policy outside the microkernel. System services e
 | **1** | `displayd` | Surface creation, framebuffer scanout boundary | Restart on failure | Present | **QEMU-verified** |
 | **2** | `inputd` | Normalized touch/gesture delivery | Restart on failure | Present | **QEMU-verified** |
 | **3** | `storaged` | Persistent VFS storage and file operations | Restart on failure | Present | **QEMU-verified** |
-| **4** | `netd` | Network socket polling and packet datapath | Restart on failure | Present | **QEMU-verified (loopback)** |
+| **4** | `netd` | Network socket polling and packet datapath | Restart on failure | Present — x86_64 drives the kernel's full net stack (Ethernet/ARP/IPv4/UDP/TCP/DNS; loopback and E1000 bound); AArch64/RISC-V drive the socket-table surface (syscalls 21/23/96) over the arch-neutral kernel-core net module | **QEMU-verified** on x86_64: the packet journeys in `tests/qemu/network/` (ARP/UDP, IPv6 NDP, robustness, TCP+DNS, guest HTTPS) run a real E1000 and keep the pcap as wire evidence. On AArch64/RISC-V the socket-table surface is live and netd survives boot (it once exited at socket creation): the boot self-tests prove the deny/allow/owner-check behaviour and are confirmed live in QEMU by `tests/verify_aarch64_boot.py` and `tests/verify_riscv_boot.py`, with netd's grants (caps 12/13/14, minted to netd alone) pinned by `tests/test_arch_network_parity_contract.py`. But the transmit/receive datapath (22/93/95) and TCP/DNS (94/97-100) answer named `-ENOSYS` refusals, the extracted UDP datapath is bound nowhere, no NIC is attached in either arch harness, and networking is **not end-to-end functional** on those ports |
 | **5** | `powerd` | Battery status, power profiles, DVFS boundary | Restart on failure | Present | **Unit-tested (emulated)** |
 | **6** | `modemd` | Cellular baseband, AT parser, SMS inbox | Restart on failure | Present | **Unit-tested (emulated)** |
 | **7** | `audiod` | Audio stream buffer playback and feedback | Restart on failure | Present | **Unit-tested (emulated)** |
@@ -43,7 +43,7 @@ InterOS Core isolates platform policy outside the microkernel. System services e
 Services do not receive unrestricted hardware authority by default:
 - **Domain-Scoped `SystemControl`**: Peripheral control APIs require object-scoped capabilities (`SystemControlPower`, `SystemControlTelephony`, `SystemControlAudio`, `SystemControlCamera`, `SystemControlSensor`). Generic `SystemControl` remains reserved strictly for privileged kernel initialization.
 - **Storage Partitioning**: The storage service (`storaged`) holds dedicated `FileSystemRead` and `FileSystemWrite` capabilities. Unsandboxed raw-block storage operations require explicit `StorageRawBlock` rights held by the vault controller.
-- **Network Boundaries**: Network access is split between socket creation (`NetworkSocket`), datagram transmit (`NetworkTransmit`), and packet reception (`NetworkReceive`).
+- **Network Boundaries**: Network access is split between socket creation (`NetworkSocket`, raw 12), datagram transmit (`NetworkSend`, raw 13), and packet reception (`NetworkReceive`, raw 14) -- the x86-canonical numbering (`kernel/src/capability/mod.rs`), which AArch64 and RISC-V resolve identically. The three belong to the network service alone: the x86 policy reserves `NetworkSend`/`NetworkReceive` for netd's data-plane, and on the arch kernels only the supervisor mints them, to netd alone, with the app-launch path refusing all three (pinned by `tests/test_arch_network_parity_contract.py`).
 - **Display Boundary**: Direct framebuffer flipping is restricted to `displayd` and `compositor` holding `FrameBufferDirect` tokens.
 - **Key Custody**: The keystore (`keystored`) is the only service that holds the device secret root. Callers derive opaque `KeyHandle`s through it and never receive raw key material; the search and companion domains are additionally gated on the caller's authenticated service identity.
 
@@ -99,7 +99,7 @@ Two trees hold model files, and they are deliberately apart:
 | :--- | :--- | :--- |
 | `/system/models/` | the platform | the catalogue itself; read-only |
 | `/storage/models/` | the person | models imported offline, listed by the File Manager beside their photos and notes |
-| `/data/models/` | the platform | the platform's own model slots and the registry record the services publish |
+| `/data/models/` | the platform | the platform's own model slots, the registry record the services publish, and the durable trust ledger |
 
 The storage service compares the catalogue against what the device actually
 holds and writes the result to `/data/models/registry.state`, a tab-separated
@@ -142,6 +142,30 @@ its acknowledgement. A later publication requires a fresh decision, and
 replacement or revocation reclaims the resident model, tokenizer, KV cache,
 backend load, and bound sessions.
 
+The trust decision itself is durable, and the service that made it does not
+write the record: `aid` holds `FileSystemRead` but not `FileSystemWrite`, so
+each decision travels as the sender-authenticated `TRST` IPC verb
+(`MSG_TYPE_MODEL_TRUST_RECORD`, `userspace/system-service/src/lib.rs`) to
+`storaged`, which records it in `/data/models/trust.state` -- a versioned,
+tab-separated ledger capped at the registry's own capacity
+(`TRUST_LEDGER_MAX_RECORDS`) -- quoting the kernel's own measured identity for
+the generation the decision named, and refusing the request when the current
+publication's generation does not match. No digest travels in the message, so
+nothing is trusted on arrival. `run_ai` restores the ledger at startup
+(`restore_model_trust`), and every restored record must re-pass the same
+device-side check a fresh grant passes (`open_descriptor_matches_expected`:
+generation binding, digest and size, the stat comparison, the write-bit
+refusal and the sha256 cross-check) -- a changed digest or generation, or a
+missing file, does not inherit trust and refuses exactly like an untrusted
+model. Uninstall withdraws the ledger line with the revoked publication. The
+storage service's own trust reports allocate nothing -- the daemon holds no
+`MemoryHeap`, and an allocating log line in its context aborts it -- so each
+renders into a fixed stack window (`log_storaged_trust!`).
+`tests/qemu/test_model_trust_reboot.py` proves the whole path on real QEMU in
+three boots: a recorded decision is resident again after the reboot, with the
+listing and the run gate agreeing, and after uninstall the model is absent and
+refused on the third boot.
+
 The Agent Manager's Models screen reads that record and says the same words.
 Its provider install badges also come from this publication-backed record: a
 readable ordinary model file is `present`, not `installed`, and only a current
@@ -183,8 +207,8 @@ the only component that measures the device's own storage.
 | Verb | What it does | What the answer says |
 | :--- | :--- | :--- |
 | `LIST` | reports every catalogue entry with this device's publication-backed state | the state, the digest, the path and the reason |
-| `INSTALL` | asks the storage service to publish the named model's already-present bytes, verifies them against the catalogue, then grants trust to the resulting kernel generation | the byte count and the path it was published at |
-| `UNINSTALL` | asks the storage service to revoke the named publication and every associated generation | that the public model path is no longer on the device |
+| `INSTALL` | asks the storage service to publish the named model's already-present bytes, verifies them against the catalogue, then grants trust to the resulting kernel generation and records the decision in the durable trust ledger | the byte count and the path it was published at |
+| `UNINSTALL` | asks the storage service to revoke the named publication and every associated generation, and withdraws the model's trust-ledger line with it | that the public model path is no longer on the device |
 | `LOAD` | makes the model resident and holds its tensor table | the tensor count and the bytes of the table |
 | `UNLOAD` | releases every hold the device has on the model: its resident table and, where a run had loaded it, the backend model with the ledger's reservation and bound sessions for its bytes | that it is no longer resident and no loaded model or reservation of it remains, or that the device held nothing to release |
 
