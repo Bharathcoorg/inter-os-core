@@ -97,7 +97,9 @@ DEFAULT_TOTAL_TIMEOUT_S = 43200.0  # 12 h, per the lane spec
 DEFAULT_KILL_GRACE_S = 10.0
 
 # WHY a scan cap on image markers: the marker check reads the image to look
-# for compiled-in verbs (e.g. TRIGGER_KERNEL_PANIC). Boot images are single-
+# for compiled-in debug-control-plane REPLY markers (never bare verb literals:
+# LTO folds those into code, so a verb scan is vacuous -- see
+# tools/check_release_image_debug_markers.py:16-19). Boot images are single-
 # digit MiB; a file past the cap is not an image this lane can verify a marker
 # in, and guessing would be worse than failing closed.
 MARKER_SCAN_CAP_BYTES = 256 * 1024 * 1024

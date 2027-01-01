@@ -119,23 +119,39 @@ def main():
     print("=" * 70)
 
     qemu_exe = find_qemu("qemu-system-x86_64.exe")
-    boot_img = ROOT / "target" / "inter-os-bios.img"
+    # WHY the knob: this suite drives PANIC_POLICY SET and TRIGGER_KERNEL_PANIC,
+    # which exist only in a debug-control-plane build. INTEROS_BOOT_IMAGE is the
+    # same knob tests/qemu/test_tls_trust_runtime.py:146-148 honours, so the
+    # acceptance lane points it at the acceptance-dev image without editing this
+    # tree; unset, the default stays the production image and the scan below
+    # loud-skips on it.
+    boot_img = Path(os.path.abspath(
+        os.environ.get("INTEROS_BOOT_IMAGE")
+        or os.path.join(ROOT, "target", "inter-os-bios.img")
+    ))
     assert boot_img.exists(), f"Boot image missing: {boot_img}"
 
     # Preflight opt-in detection. This suite drives PANIC_POLICY SET and
     # TRIGGER_KERNEL_PANIC, which are compiled OUT of production images behind the
     # `debug-control-plane` cargo feature (the COM1 console is unauthenticated, so a
     # production image must not let a serial line change the panic response or force
-    # a panic). The packaged BIOS image embeds the kernel's read-only strings, so a
-    # byte scan tells us whether this image was built with the feature ON. Against a
-    # production image the suite would fail confusingly (SET refused, no panic
+    # a panic). The scan looks for the gated handler's REPLY string
+    # "Controlled diagnostic fault" (kernel/src/serial.rs:3549-3553), NOT the verb
+    # literal: LTO folds `eq_ignore_ascii_case("VERB")` comparison literals into
+    # code, so "TRIGGER_KERNEL_PANIC" is absent even from a debug build and
+    # scanning for it is vacuous -- the trap is documented at
+    # tools/check_release_image_debug_markers.py:16-19 and
+    # tests/test_serial_debug_production_exclusion.py:90-97, which pin this reply
+    # string PRESENT in feature-on builds and ABSENT from production ones. Against
+    # a production image the suite would fail confusingly (SET refused, no panic
     # banner), so skip loudly and name the opt-in instead of launching QEMU.
-    if b"TRIGGER_KERNEL_PANIC" not in boot_img.read_bytes():
+    if b"Controlled diagnostic fault" not in boot_img.read_bytes():
         print("  [LOUD SKIP] Production image (debug-control-plane OFF): the")
-        print("              TRIGGER_KERNEL_PANIC / PANIC_POLICY SET verbs are compiled")
+        print("              PANIC_POLICY SET / TRIGGER_KERNEL_PANIC handlers are compiled")
         print("              out, so watchdog recovery cannot be exercised. Rebuild with")
-        print("              INTEROS_DEBUG_CONTROL_PLANE=1 (python tools/interos.py build")
-        print("              demo) and re-run. This is a SKIP, not a pass.")
+        print("              `python tools/interos.py build acceptance-dev` (the")
+        print("              debug-control-plane build) and point INTEROS_BOOT_IMAGE at")
+        print("              it. This is a SKIP, not a pass.")
         return
 
     port = 5560

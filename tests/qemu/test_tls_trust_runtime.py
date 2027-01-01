@@ -923,8 +923,9 @@ def main():
     if b"[TLS_TRUST] READY bytes=" not in image_blob:
         print("SKIP: production image (debug-control-plane OFF): the TLS_TRUST_BEGIN /")
         print("      CHUNK / COMMIT / REVOKE verbs are compiled out, so the trust dials")
-        print("      cannot run. Rebuild with INTEROS_DEBUG_CONTROL_PLANE=1")
-        print("      (`python tools/interos.py build demo`) and re-run. SKIP, not a pass.")
+        print("      cannot run. Rebuild with the debug-control-plane build")
+        print("      (`python tools/interos.py build acceptance-dev`) and point")
+        print("      INTEROS_BOOT_IMAGE at it. SKIP, not a pass.")
         return 2
 
     if DATA_DISK == MASTER_DISK:

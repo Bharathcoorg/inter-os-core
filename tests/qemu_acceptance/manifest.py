@@ -103,12 +103,17 @@ _MODEL_DEPOT_PRODUCER = (
     "absence and never synthesizes a substitute"
 )
 
-# WHY computed absolute paths for env values: the runner merges entry env dicts
-# verbatim into the subprocess environment (run_qemu_acceptance.py env.update),
-# and a suite that consumes a PATH-valued env must not depend on the lane's cwd
-# -- the same doctrine the runner applies to its argv script paths. Computing
-# from this module's location keeps no machine-specific literal in the repo.
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+# WHY the acceptance-dev image is also named as an absolute path: the lane
+# passes entry env verbatim to the suite (run_qemu_acceptance.py:606-607) --
+# unlike require paths, env values are never resolved against the catalogue
+# base -- and the suites that honour INTEROS_BOOT_IMAGE abspath it
+# (tests/qemu/test_tls_trust_runtime.py:146-148, tests/test_crash_watchdog.py).
+# Deriving it from REPO_ROOT keeps the value correct in every checkout. The
+# same doctrine governs every PATH-valued env in this catalogue (the runner
+# applies it to its argv script paths too): no machine-specific literal, no
+# cwd dependence.
+_DEV_IMAGE_PATH = str(REPO_ROOT / "target" / "verify" / "e2e_acceptance"
+                      / "inter-os-bios-tls-dev.img")
 
 
 def _qemu_x86():
@@ -272,17 +277,30 @@ ENTRIES = [
         "tests/test_crash_watchdog.py",
         CLASS_MANDATORY, TIER_SMOKE, 900,
         [_qemu_x86(),
-         _image("target/inter-os-bios.img", _IMG_DEMO_PRODUCER,
-                marker="TRIGGER_KERNEL_PANIC")],
+         _image("target/verify/e2e_acceptance/inter-os-bios-tls-dev.img",
+                _IMG_ACCEPTANCE_DEV_PRODUCER,
+                marker="Controlled diagnostic fault")],
         [],
         "target",
-        "This suite LOUD-SKIPs with exit 0 when the image lacks the "
-        "debug-control-plane marker (test_crash_watchdog.py:133-139) -- exactly "
-        "the exit-0-skip trap this lane exists to close. The lane preflights "
-        "the marker BYTES in preflight, so the skip path is unreachable from "
-        "the gate and an exit-0 run always exercised watchdog recovery. No "
-        "file artifact is pinned because the suite writes none; the captured "
-        "stdout is its evidence.",
+        "Single boot on the debug-control-plane image: PANIC_POLICY SET and "
+        "TRIGGER_KERNEL_PANIC are compiled OUT of production images, so the "
+        "production image can never satisfy this journey -- `build demo` "
+        "writes the production image and only the acceptance-dev producer "
+        "writes the debug one (tools/interos.py:562-572), which is why the "
+        "entry pins the dev image and points the suite's INTEROS_BOOT_IMAGE "
+        "knob at it (test_crash_watchdog.py:128-131). The marker is the "
+        "cfg-gated handler's REPLY string \"Controlled diagnostic fault\" "
+        "(kernel/src/serial.rs:3549-3553; the suite scans for it at "
+        "test_crash_watchdog.py:148-155), not the verb literal: LTO folds "
+        "verb literals into code, so TRIGGER_KERNEL_PANIC is absent even "
+        "from a debug build -- the repo documents this trap at "
+        "tools/check_release_image_debug_markers.py:16-19 and "
+        "tests/test_serial_debug_production_exclusion.py:90-97. The lane "
+        "preflights the marker BYTES, so the suite's loud-skip path is "
+        "unreachable from the gate and an exit-0 run always exercised "
+        "watchdog recovery. No file artifact is pinned because the suite "
+        "writes none; the captured stdout is its evidence.",
+        env={"INTEROS_BOOT_IMAGE": _DEV_IMAGE_PATH},
     ),
     _entry(
         "persistence",
@@ -305,9 +323,7 @@ ENTRIES = [
         "BLOCKED instead (the marker is empirically present in the dev image and "
         "absent from production), and INTEROS_KERNEL_IMAGE points the suite's "
         "own knob at the dev image.",
-        env={"INTEROS_KERNEL_IMAGE":
-             str(_REPO_ROOT / "target" / "verify" / "e2e_acceptance"
-                 / "inter-os-bios-tls-dev.img")},
+        env={"INTEROS_KERNEL_IMAGE": _DEV_IMAGE_PATH},
     ),
     _entry(
         "serial-tcp",
@@ -331,19 +347,31 @@ ENTRIES = [
         "tests/qemu/test_tls_trust_runtime.py",
         CLASS_MANDATORY, TIER_CORE, 1800,
         [_qemu_x86(),
-         _image("target/inter-os-bios.img", _IMG_DEMO_PRODUCER),
+         _image("target/verify/e2e_acceptance/inter-os-bios-tls-dev.img",
+                _IMG_ACCEPTANCE_DEV_PRODUCER,
+                marker="[TLS_TRUST] READY bytes="),
          _module("cryptography")],
         ["target/verify/tls_suite/guest-serial.log",
          "target/verify/tls_suite/peer-records.json"],
         "target/verify/tls_suite",
-        "Four dials plus anchor install over one boot. WHY the env knob: the "
-        "suite DELETES its work directory on a green run "
-        "(test_tls_trust_runtime.py:1212-1222), so without "
-        "TLS_SUITE_KEEP_ARTIFACTS=1 a PASS would leave no re-readable evidence "
-        "and every legitimate pass would read as a missing-artifact FAIL. The "
-        "lane sets the suite's own documented keep-knob so the pinned "
-        "artifacts exist exactly when the run passed.",
-        env={"TLS_SUITE_KEEP_ARTIFACTS": "1"},
+        "Four dials plus anchor install over one boot on the "
+        "debug-control-plane image: TLS_TRUST_BEGIN / CHUNK / COMMIT / REVOKE "
+        "are compiled OUT of production images, so the entry pins the "
+        "acceptance-dev image and points the suite's INTEROS_BOOT_IMAGE knob "
+        "at it (test_tls_trust_runtime.py:146-148). The marker is the gated "
+        "handler's REPLY string \"[TLS_TRUST] READY bytes=\" -- the same "
+        "marker the suite's own preflight scans for (line 923) and that "
+        "tests/test_serial_debug_production_exclusion.py pins present in "
+        "feature-on builds and absent from production ones -- so the lane "
+        "fail-closes in preflight instead of letting the suite's skip path "
+        "answer for it. WHY the keep knob: the suite DELETES its work "
+        "directory on a green run (test_tls_trust_runtime.py:1212-1222), so "
+        "without TLS_SUITE_KEEP_ARTIFACTS=1 a PASS would leave no re-readable "
+        "evidence and every legitimate pass would read as a missing-artifact "
+        "FAIL. The lane sets the suite's own documented keep-knob so the "
+        "pinned artifacts exist exactly when the run passed.",
+        env={"TLS_SUITE_KEEP_ARTIFACTS": "1",
+             "INTEROS_BOOT_IMAGE": _DEV_IMAGE_PATH},
     ),
     _entry(
         "cross-arch-persistence",
@@ -502,9 +530,13 @@ ENTRIES = [
         [],
         "target/verify",
         "Single boot with serial staging/trust/commit/launch phases, each "
-        "bounded by guest-clock waits. Exit 2 on a missing APK fixture is the "
-        "suite's own fail-closed (test_real_apk_acceptance.py:106-108) and the "
-        "lane preflights the fixture first. Screendumps are per-run temp files "
+        "bounded by guest-clock waits. The lane invokes it argless; the "
+        "parser's bare-run defaults (mirroring tests/qemu/test_fossify_guest_"
+        "apk.py:17,22-24) select the fossify profile and this same fixture, "
+        "so the argless run exercises the catalogued journey. Exit 2 on a "
+        "missing APK fixture is the suite's own fail-closed "
+        "(test_real_apk_acceptance.py:106-108) and the lane preflights the "
+        "fixture first. Screendumps are per-run temp files "
         "(lines 250-379) and deliberately not pinned; evidence is captured "
         "stdout plus exit code.",
     ),
@@ -581,9 +613,7 @@ ENTRIES = [
         "way. The FILE_WRITE marker preflight fails that state closed (BLOCKED, "
         "never a misleading FAIL), and INTEROS_KERNEL_IMAGE points the suite's "
         "own knob at the dev image.",
-        env={"INTEROS_KERNEL_IMAGE":
-             str(_REPO_ROOT / "target" / "verify" / "e2e_acceptance"
-                 / "inter-os-bios-tls-dev.img")},
+        env={"INTEROS_KERNEL_IMAGE": _DEV_IMAGE_PATH},
     ),
     _entry(
         "ring3-fault-containment",
