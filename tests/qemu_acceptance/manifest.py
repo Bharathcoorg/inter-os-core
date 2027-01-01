@@ -103,6 +103,13 @@ _MODEL_DEPOT_PRODUCER = (
     "absence and never synthesizes a substitute"
 )
 
+# WHY computed absolute paths for env values: the runner merges entry env dicts
+# verbatim into the subprocess environment (run_qemu_acceptance.py env.update),
+# and a suite that consumes a PATH-valued env must not depend on the lane's cwd
+# -- the same doctrine the runner applies to its argv script paths. Computing
+# from this module's location keeps no machine-specific literal in the repo.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
 
 def _qemu_x86():
     return {"kind": "qemu", "binary": "qemu-system-x86_64",
@@ -281,13 +288,26 @@ ENTRIES = [
         "persistence",
         "tests/test_persistence.py",
         CLASS_MANDATORY, TIER_SMOKE, 900,
-        [_qemu_x86(), _image("target/inter-os-bios.img", _IMG_DEMO_PRODUCER)],
+        [_qemu_x86(),
+         _image("target/verify/e2e_acceptance/inter-os-bios-tls-dev.img",
+                _IMG_ACCEPTANCE_DEV_PRODUCER, marker="FILE_WRITE")],
         [],
         "target",
         "Single boot; byte-for-byte VFS persistence is verified in-process and "
         "the test disk is scratch, so no file artifact can be pinned without "
         "pinning the scratch. Evidence is the captured stdout plus the exit "
-        "code; the suite's own asserts are the gate.",
+        "code; the suite's own asserts are the gate. WHY the debug-control-plane "
+        "image: the suite drives the guest through WRITE_FILE/READ_FILE, and "
+        "those verbs are compiled out of a production image (the cfg gate in "
+        "kernel/src/serial.rs) -- on a production image the suite's first write "
+        "fails as a misleading FAIL, which is exactly what the 2027-01-01 lane "
+        "debut recorded. The FILE_WRITE marker preflight makes that state "
+        "BLOCKED instead (the marker is empirically present in the dev image and "
+        "absent from production), and INTEROS_KERNEL_IMAGE points the suite's "
+        "own knob at the dev image.",
+        env={"INTEROS_KERNEL_IMAGE":
+             str(_REPO_ROOT / "target" / "verify" / "e2e_acceptance"
+                 / "inter-os-bios-tls-dev.img")},
     ),
     _entry(
         "serial-tcp",
@@ -527,26 +547,43 @@ ENTRIES = [
         ["target/test_recents_bridge_calculator.ppm",
          "target/test_recents_bridge_recents.ppm",
          "target/test_recents_drawer_calculator.ppm",
-         "target/test_recents_drawer_recents.ppm",
-         "target/test_recents_bridge_preview_transcript.txt"],
+         "target/test_recents_drawer_recents.ppm"],
         "target",
         "Two launch paths (bridge-launched and drawer-launched calculator), "
         "each boot-driven with screendump pixel correlation for Recents' live "
         "previews. The master data disk is copied/truncated to a scratch under "
         "%TEMP% and never written (test_recents_bridge_preview.py:325-337), so "
-        "it is not a hard prerequisite. The four screendumps plus the transcript "
-        "(line 499) are the evidence.",
+        "it is not a hard prerequisite. The four screendumps are the evidence. "
+        "WHY no transcript pin: the suite writes "
+        "target/test_recents_bridge_preview_transcript.txt ONLY on its failure "
+        "path (the except block at :498-506) -- it is failure diagnostics, and "
+        "pinning it failed every legitimate PASS: the 2027-01-01 lane debut "
+        "scored a suite that exited 0 with 'PASSED' and real correlation "
+        "numbers as FAIL for the absent transcript -- exactly the defect this "
+        "file's docstring predicted for an artifact a suite does not write on "
+        "the pass path.",
     ),
     _entry(
         "reboot-recovery",
         "tests/test_reboot_recovery.py",
         CLASS_MANDATORY, TIER_CORE, 1800,
-        [_qemu_x86(), _image("target/inter-os-bios.img", _IMG_DEMO_PRODUCER)],
+        [_qemu_x86(),
+         _image("target/verify/e2e_acceptance/inter-os-bios-tls-dev.img",
+                _IMG_ACCEPTANCE_DEV_PRODUCER, marker="FILE_WRITE")],
         ["target/recovery_report.json"],
         "target",
         "Two boots with a clean ACPI shutdown between; the JSON report "
         "(test_reboot_recovery.py:356-359) is the evidence. The recovery disk "
-        "is scratch (target/recovery_storage.img).",
+        "is scratch (target/recovery_storage.img). WHY the debug-control-plane "
+        "image: like persistence, the suite's Session-1 token write uses the "
+        "WRITE_FILE verb, which is compiled out of a production image -- the "
+        "2027-01-01 lane debut failed it on the production image exactly that "
+        "way. The FILE_WRITE marker preflight fails that state closed (BLOCKED, "
+        "never a misleading FAIL), and INTEROS_KERNEL_IMAGE points the suite's "
+        "own knob at the dev image.",
+        env={"INTEROS_KERNEL_IMAGE":
+             str(_REPO_ROOT / "target" / "verify" / "e2e_acceptance"
+                 / "inter-os-bios-tls-dev.img")},
     ),
     _entry(
         "ring3-fault-containment",
