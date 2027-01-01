@@ -1,18 +1,31 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-"""The catalogue of the 34 runtime-dependent suites, classified for the lane.
+"""The catalogue of the 37 gated suites, classified for the lane.
 
 WHAT THIS TABLE IS: every entry of `run_all_contracts.py`'s
-RUNTIME_DEPENDENT_SKIPPED_FILES, catalogued with the facts the acceptance lane
-needs to run it as a gate: how to invoke it, what it requires (each require
-naming the command that PRODUCES it), what evidence it must leave on disk, how
-long it may take, and WHY it is classified the way it is.
+RUNTIME_DEPENDENT_SKIPPED_FILES -- plus the three named gate additions below --
+catalogued with the facts the acceptance lane needs to run it as a gate: how
+to invoke it, what it requires (each require naming the command that PRODUCES
+it), what evidence it must leave on disk, how long it may take, and WHY it is
+classified the way it is.
 
-WHY the classification is mandatory(29)/environment(5): the lane's gate is the
-29 journeys that prove the platform on live QEMU. The other 5 are catalogued
-too -- a catalogue that silently dropped them would make the 34-vs-skip-list
-sync unauditable -- but they are gated on host extras the lane reports and does
+WHY the catalogue is a SUPERSET of the skip list: the two H-01 occlusion
+journeys are `verify_*.py` scripts the battery's `tests/**/test_*.py`
+discovery never collects, so they can never appear on the skip list -- this
+lane is the only gate that can run them. The trust-reboot journey is already
+run by the battery (with its own 5400 s budget override,
+run_all_contracts.py SCRIPT_TIMEOUT_OVERRIDES), but the lane is the mandatory
+acceptance gate and re-runs it under the lane's fail-closed verdicts, artifact
+attribution and OS-enforced tree kill. The three additions are pinned BY NAME
+in tests/test_qemu_acceptance_lane_integrity.py, which still requires the
+catalogue to cover the ENTIRE skip list and to contain nothing beyond exactly
+those three.
+
+WHY the classification is mandatory(32)/environment(5): the lane's gate is the
+32 journeys that prove the platform on live QEMU. The other 5 are catalogued
+too -- a catalogue that silently dropped them would make the skip-list sync
+unauditable -- but they are gated on host extras the lane reports and does
 not enforce: a two-gigabyte depot checkpoint, a Windows-only build workflow, an
 import that starts Device Studio's VNC worker. "0 physical-only": nothing in
 this table needs hardware that is not a QEMU guest or a host file.
@@ -328,6 +341,69 @@ ENTRIES = [
         "path -- and the lane still preflights both binaries plus both boot "
         "artifacts so the BLOCKED verdict names the producer before any boot.",
     ),
+    # ---------------------------------------- H-01 occlusion journeys (cross-arch)
+    # WHY beyond the skip list: verify_*.py scripts the battery's
+    # tests/**/test_*.py discovery never collects, so they can never appear on
+    # the skip list -- this lane is the only gate that can run them (see the
+    # module docstring). The additions are pinned by name in
+    # tests/test_qemu_acceptance_lane_integrity.py.
+    _entry(
+        "compositor-occlusion-aarch64",
+        "tests/verify_compositor_occlusion_aarch64.py",
+        CLASS_MANDATORY, TIER_CORE, 1800,
+        [_qemu_aarch64(),
+         _image("target/kernel-aarch64.img", _IMG_AARCH64_FLAT_PRODUCER),
+         {"kind": "python-module", "name": "PIL",
+          "producer": "pip install Pillow (the journey decodes QEMU PPM "
+                      "screendumps with it; the lane refuses to launch a "
+                      "pixel journey on an interpreter without it)"}],
+        ["target/compositor_occlusion_aarch64/baseline_launcher.png",
+         "target/compositor_occlusion_aarch64/app_calculator.png",
+         "target/compositor_occlusion_aarch64/serial_tail.txt"],
+        "target/compositor_occlusion_aarch64",
+        "Single-boot H-01 occlusion journey: unlock -> Calculator via the "
+        "Live Widgets dashboard -> band-subregion bleed assertions against "
+        "the launcher baseline -> '7 + 5 =' keypress band-repaint checks -> "
+        "no-panic. Its first real run exposed the missing frame-latch defect "
+        "(the arch SurfaceWrite syscall path never latches has_frame, so the "
+        "post-fix flip gated every drawn surface out and the scanout froze "
+        "at the platform clear on both arches); the latch repair in "
+        "kernel-aarch64/src/display.rs is pinned by "
+        "tests/test_compositor_focus_occlusion_arch_contract.py. The "
+        "baseline + app screendumps ARE the leak comparison, and the serial "
+        "tail proves the journey reached its end, so all three are pinned. "
+        "1800 s: measured worst case ~2-3 min on this host -- the lane's "
+        "multi-phase single-boot bucket, ~10x margin for a loaded host; the "
+        "journey's own internal timeouts bound it well under the budget. The "
+        "journey attaches no data disk (the arch image boots bare metal), so "
+        "none is a prerequisite.",
+    ),
+    _entry(
+        "compositor-occlusion-riscv64",
+        "tests/verify_compositor_occlusion_riscv64.py",
+        CLASS_MANDATORY, TIER_CORE, 1800,
+        [_qemu_riscv64(),
+         _image("kernel-riscv64/target/riscv64gc-unknown-none-elf/debug/"
+                "kernel-riscv64", _KERNEL_RISCV64_ELF_PRODUCER),
+         {"kind": "python-module", "name": "PIL",
+          "producer": "pip install Pillow (the journey decodes QEMU PPM "
+                      "screendumps with it; the lane refuses to launch a "
+                      "pixel journey on an interpreter without it)"}],
+        ["target/compositor_occlusion_riscv64/baseline_launcher.png",
+         "target/compositor_occlusion_riscv64/app_calculator.png",
+         "target/compositor_occlusion_riscv64/serial_tail.txt"],
+        "target/compositor_occlusion_riscv64",
+        "The riscv64 twin of compositor-occlusion-aarch64, same assertions "
+        "and same evidence chain. On this arch the Bochs VBE display is the "
+        "ONLY scanout (the kernel has no virtio-gpu), so the bochs screendump "
+        "is the platform's scanout observation point, not a convenience. Its "
+        "first real run exposed the same missing frame-latch defect; the "
+        "latch repair in kernel-riscv64/src/display.rs is pinned by "
+        "tests/test_compositor_focus_occlusion_arch_contract.py. 1800 s: same "
+        "measured worst case and same margin reasoning as its aarch64 twin. "
+        "The journey boots the kernel ELF directly with -bios default and "
+        "attaches no data disk, so none is a prerequisite.",
+    ),
     _entry(
         "fossify-guest-apk",
         "tests/qemu/test_fossify_guest_apk.py",
@@ -363,6 +439,37 @@ ENTRIES = [
         "refuses without (SystemExit at test_model_publication_reboot.py:63-"
         "66); the lane preflights it by name through the model resolver and "
         "never synthesizes it.",
+    ),
+    # WHY beyond the skip list: the battery already runs this journey with its
+    # own 5400 s budget override (run_all_contracts.py SCRIPT_TIMEOUT_OVERRIDES);
+    # the lane gates it too, under the lane's fail-closed verdicts and tree
+    # kill (see the module docstring). The additions are pinned by name in
+    # tests/test_qemu_acceptance_lane_integrity.py.
+    _entry(
+        "model-trust-reboot",
+        "tests/qemu/test_model_trust_reboot.py",
+        CLASS_MANDATORY, TIER_FULL, 5400,
+        [_qemu_x86(),
+         _image("target/verify/e2e_acceptance/inter-os-bios-tls-dev.img",
+                _IMG_ACCEPTANCE_DEV_PRODUCER),
+         _model("embeddinggemma-2-UD-Q4_K_XL.gguf")],
+        ["target/verify/model-lifecycle/trust-reboot.log"],
+        "target/verify/model-lifecycle",
+        "Three-boot F-2 journey: the trust decision survives the reboot, and "
+        "the revocation survives it too (MODEL LIST/LOAD/INSTALL across three "
+        "TCG boots on the debug-control-plane image). The suite rebuilds the "
+        "image itself when the provenance sidecar says it is stale "
+        "(ensure_image) and provisions its own fresh data disk every run "
+        "(trust-reboot-data.img), so the image is a hard prerequisite the "
+        "lane preflights and the disk is not; the depot model "
+        "embeddinggemma-2-UD-Q4_K_XL.gguf is the hard prerequisite the suite "
+        "itself refuses without (SystemExit at "
+        "test_model_trust_reboot.py:216-219) and the lane preflights by name "
+        "through the model resolver, never synthesizing it. 5400 s is the "
+        "battery's own per-suite override for this journey: the worst case is "
+        "an image rebuild + 175 MB provisioning + three TCG boots, observed "
+        "~25-45 min; a run past it is wedged, not slow. The transcript log "
+        "(written on every path, failures included) is the evidence.",
     ),
     _entry(
         "real-apk-acceptance",

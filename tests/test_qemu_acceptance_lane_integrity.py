@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
 """WHAT THIS FILE IS FOR: it proves the QEMU acceptance lane itself is
-trustworthy -- the fail-closed gate that runs the 29 mandatory live-QEMU
-journeys.
+trustworthy -- the fail-closed gate that runs the 32 mandatory live-QEMU
+journeys (the 29-entry battery skip list plus the three named gate additions
+in GATE_ADDITION_SCRIPTS below).
 
 WHY host-side pytest with FAKE suites: the lane's guarantees are about
 verdicts, budgets, tree kill, and arithmetic, and every one of those can be
@@ -35,6 +36,23 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 RUNNER = os.path.join(REPO_ROOT, "tests", "run_qemu_acceptance.py")
 MANIFEST_PATH = os.path.join(REPO_ROOT, "tests", "qemu_acceptance", "manifest.py")
 SKIP_LIST_RUNNER = os.path.join(REPO_ROOT, "tests", "run_all_contracts.py")
+
+# WHY this set exists: the lane catalogue is a SUPERSET of the battery's skip
+# list. The two H-01 occlusion journeys are verify_*.py scripts the battery's
+# tests/**/test_*.py discovery never collects, so they can never appear on the
+# skip list -- the lane is the only gate that can run them. The trust-reboot
+# journey is already run by the battery (with its own 5400 s budget override,
+# run_all_contracts.py SCRIPT_TIMEOUT_OVERRIDES), and the lane gates it too,
+# under the lane's fail-closed verdicts, artifact attribution and OS-enforced
+# tree kill. The additions are pinned BY NAME: test_f still requires the
+# catalogue to cover the ENTIRE skip list (nothing silently dropped) and to
+# contain nothing beyond exactly these three (nothing silently added). See
+# tests/qemu_acceptance/manifest.py's module docstring.
+GATE_ADDITION_SCRIPTS = frozenset({
+    "tests/verify_compositor_occlusion_aarch64.py",
+    "tests/verify_compositor_occlusion_riscv64.py",
+    "tests/qemu/test_model_trust_reboot.py",
+})
 
 IS_WINDOWS = os.name == "nt"
 
@@ -480,10 +498,17 @@ class LaneIntegrityTestCase(unittest.TestCase):
     # -- (f) manifest <-> skip-list sync --------------------------------------
 
     def test_f_manifest_covers_the_skip_list_and_every_entry_is_complete(self):
-        """All 34 RUNTIME_DEPENDENT_SKIPPED_FILES entries are catalogued,
-        classified (29 mandatory / 5 environment / 1 deferred, 0 physical),
-        and every mandatory entry carries timeout, requires, expected
-        artifacts, an artifact dir, and a why; every script exists."""
+        """The whole battery skip list plus the three named gate additions
+        (37 entries: 32 mandatory / 5 environment / 1 deferred, 0 physical)
+        are catalogued and classified; every mandatory entry carries timeout,
+        requires, expected artifacts, an artifact dir, and a why; every
+        script exists. WHY superset and not set-equality: the two H-01
+        occlusion journeys can never appear on the skip list (verify_*.py is
+        outside the battery's test_*.py discovery), and the trust-reboot
+        journey is deliberately gated by the lane as well as the battery --
+        see GATE_ADDITION_SCRIPTS. The auditability guarantee is unchanged:
+        the catalogue must still cover the ENTIRE skip list and may contain
+        nothing beyond exactly the named additions."""
         spec = importlib.util.spec_from_file_location(
             "run_all_contracts_sync", SKIP_LIST_RUNNER)
         runner_mod = importlib.util.module_from_spec(spec)
@@ -496,20 +521,25 @@ class LaneIntegrityTestCase(unittest.TestCase):
         mspec.loader.exec_module(manifest)
 
         entries = manifest.ENTRIES
-        self.assertEqual(len(entries), 34,
-                         "the catalogue must hold exactly the 34 skip-list "
-                         "entries")
+        self.assertEqual(
+            len(entries), 34 + len(GATE_ADDITION_SCRIPTS),
+            "the catalogue must hold the 34 skip-list entries plus exactly "
+            "the named gate additions")
         scripts = {e["script"] for e in entries}
-        self.assertEqual(scripts, skip_list,
-                         "catalogue and skip-list must agree in BOTH "
-                         "directions; catalogue-only=%r skip-only=%r"
-                         % (sorted(scripts - skip_list),
-                            sorted(skip_list - scripts)))
+        self.assertEqual(
+            scripts - skip_list, GATE_ADDITION_SCRIPTS,
+            "catalogue-only entries must be exactly the named gate additions; "
+            "unexpected=%r"
+            % sorted(scripts - skip_list - GATE_ADDITION_SCRIPTS))
+        self.assertEqual(
+            skip_list - scripts, frozenset(),
+            "skip-list entries missing from the catalogue: %r"
+            % sorted(skip_list - scripts))
         manifest.validate()
 
         mandatory = [e for e in entries if e["class"] == "mandatory"]
         environment = [e for e in entries if e["class"] == "environment"]
-        self.assertEqual(len(mandatory), 29)
+        self.assertEqual(len(mandatory), 32)
         self.assertEqual(len(environment), 5)
         deferred = [e["id"] for e in entries if e["deferred"]]
         self.assertEqual(deferred, ["e2b-guest-generation"])
@@ -557,11 +587,11 @@ class LaneIntegrityTestCase(unittest.TestCase):
             self.assertTrue(os.path.isfile(path),
                             "catalogued script missing: %s" % entry["script"])
 
-        # The tier census closes: smoke + core + full == the 29 mandatory.
+        # The tier census closes: smoke + core + full == the 32 mandatory.
         tiers = {}
         for entry in mandatory:
             tiers[entry["tier"]] = tiers.get(entry["tier"], 0) + 1
-        self.assertEqual(sum(tiers.values()), 29)
+        self.assertEqual(sum(tiers.values()), 32)
         self.assertEqual(set(tiers), {"smoke", "core", "full"})
 
     # -- (g) arithmetic closes; subset is incomplete --------------------------

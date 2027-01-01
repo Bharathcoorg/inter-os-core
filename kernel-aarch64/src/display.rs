@@ -975,8 +975,45 @@ impl SurfaceManager {
         (occluded, opaque_commit)
     }
 
+    /// H-01 follow-up (first real-QEMU run): repair the frame latch from the
+    /// pixels' own state before any gate reads it.
+    ///
+    /// WHY this exists: on these arches the SurfaceWrite syscall handler
+    /// (SYS_SURFACE_WRITE) copies pixels straight into `Surface.pixels`;
+    /// only the `SurfaceManager::write_surface` helper latches `has_frame`,
+    /// and the real guest's apps draw through the syscall -- the helper
+    /// serves the boot self-test and the unit suite. A flip that gates the
+    /// focus anchor, the occlusion pass and the blend pass on the raw latch
+    /// therefore skips EVERY drawn surface on a real guest: the scanout
+    /// freezes at the platform clear and the focus filter (the H-01 leak
+    /// fix) is inert. Measured on real QEMU -- the first run of
+    /// tests/verify_compositor_occlusion_aarch64.py / _riscv64.py: 0 px of
+    /// the app frame differed from the launcher baseline on both arches,
+    /// while the helper-latched unit pins passed.
+    ///
+    /// WHAT it guarantees: a surface carrying any pixel with alpha != 0 IS
+    /// a drawn surface, whatever path wrote its pixels. WHAT it does not
+    /// change: an undrawn surface (allocator fill, every pixel alpha 0)
+    /// stays unlatched and is skipped exactly as before, and the blend
+    /// loop's per-pixel alpha gate remains the backstop that never lets an
+    /// undrawn pixel reach the scanout. The latch, once set, short-circuits
+    /// the scan (`!s.has_frame`), so the repair costs at most one
+    /// early-exit alpha scan per surface, once per surface lifetime. Zero
+    /// heap, pure table walk.
+    fn repair_frame_latches(&mut self) {
+        for s in self.surfaces.iter_mut() {
+            if !s.has_frame && s.pixels.iter().any(|&p| (p >> 24) != 0) {
+                s.has_frame = true;
+            }
+        }
+    }
+
     pub fn flip(&mut self) -> u64 {
         self.flip_count += 1;
+        // H-01 follow-up: repair the frame latch from the pixels before any
+        // gate reads it -- the SurfaceWrite syscall path never latches it
+        // (see repair_frame_latches).
+        self.repair_frame_latches();
         let mut flush_height = 0u32;
         {
             let mut fb_guard = FRAMEBUFFER.lock();
@@ -1283,6 +1320,36 @@ mod tests {
     // the decision helpers are pure functions of the surface table, so these
     // tests need no framebuffer.
     // ---------------------------------------------------------------------
+
+    #[test]
+    fn flip_repairs_the_frame_latch_from_unlatched_pixels() {
+        // The SurfaceWrite syscall path copies pixels straight into
+        // Surface.pixels without latching has_frame (only write_surface
+        // latches, and the real guest's apps draw through the syscall). A
+        // flip must still treat such a surface as drawn: without the repair
+        // the scanout froze at the platform clear on real QEMU -- the first
+        // run of both occlusion journeys measured 0 px of app frame vs the
+        // launcher baseline on both arches.
+        let mut sm = SurfaceManager::new();
+        let drawn = sm.create_surface(10, 8, 8, 0).unwrap();
+        let undrawn = sm.create_surface(20, 8, 8, 10).unwrap();
+        let di = sm.surfaces.iter().position(|s| s.id == drawn).unwrap();
+        let ui = sm.surfaces.iter().position(|s| s.id == undrawn).unwrap();
+        // Written OUTSIDE write_surface, exactly as the syscall handler does.
+        sm.surfaces[di].pixels[0] = 0xFF112233;
+        assert!(!sm.surfaces[di].has_frame && !sm.surfaces[ui].has_frame);
+        let _ = sm.flip();
+        assert!(
+            sm.surfaces[di].has_frame,
+            "flip did not repair the drawn surface's frame latch"
+        );
+        assert!(
+            !sm.surfaces[ui].has_frame,
+            "flip latched a surface the owner never drew into"
+        );
+        // The repaired surface anchors composite focus; the undrawn one never does.
+        assert_eq!(sm.focused_composite_owner(), Some((10, 0)));
+    }
 
     #[test]
     fn focus_anchor_is_the_topmost_drawn_non_bar_surface() {

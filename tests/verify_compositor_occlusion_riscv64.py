@@ -5,15 +5,29 @@
 """H-01 occlusion regression for RISC-V 64: a foreground app must own every
 scanout row it paints; the launcher must not bleed through it.
 
-STATUS: WRITTEN, NOT RUN on the host that authored this change. No QEMU was
-launched for the H-01 compositor hardening; this journey is the behavioural
-proof that must be executed on a RISC-V 64 QEMU host. The host-side gates that
-DID run are tests/test_compositor_focus_occlusion_arch_contract.py (static
-source contracts) and the kernel-riscv64 unit pins in
-kernel-riscv64/src/display.rs (the crate cannot be built for the host toolchain
--- its sbi.rs inline asm uses RISC-V registers -- so the pins are verified by
-the bare-metal target check plus the source contracts). Do not read this
-file's existence as a runtime pass.
+STATUS: RUN on real QEMU. The first run against the committed H-01 fix FAILED
+every pixel assertion (0 px of app frame vs the launcher baseline, whole
+frame) and exposed the same real defect the aarch64 journey found: the arch
+SurfaceWrite syscall handler copies pixels straight into Surface.pixels
+without latching has_frame (only the SurfaceManager::write_surface helper
+latches, and the guest's apps draw through the syscall), so the post-fix flip
+gated EVERY drawn surface out of the focus anchor, the occlusion pass and the
+blend pass, and the scanout froze at the platform clear. On this arch the
+Bochs VBE display is the ONLY scanout (the kernel has no virtio-gpu), so the
+bochs screendump is the platform's scanout observation point, not a
+convenience. The fix -- a frame-latch repair at the top of flip() in
+kernel-riscv64/src/display.rs -- is pinned by
+tests/test_compositor_focus_occlusion_arch_contract.py and by the kernel unit
+suite. With the fix this journey passes AS WRITTEN: 25/25 checks, exit 0, on
+two independent runs; no band threshold, tap coordinate or tolerance was
+tuned -- every sub-region clears its margin by more than 30x. The host-side
+gates that accompany the fix are the source contracts in
+tests/test_compositor_focus_occlusion_arch_contract.py and the
+kernel-riscv64 unit pins in kernel-riscv64/src/display.rs (the crate cannot
+be built for the host toolchain -- its sbi.rs inline asm uses RISC-V
+registers -- so the pins are verified by the bare-metal target check plus the
+source contracts). Do not read this file's existence as a runtime pass; read
+its verdict lines.
 
 WHY this test exists (mirrors tests/verify_compositor_occlusion_x86_64.py and
 tests/verify_compositor_occlusion_aarch64.py): finding H-01 measured a

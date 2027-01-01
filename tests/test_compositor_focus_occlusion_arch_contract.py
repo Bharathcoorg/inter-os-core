@@ -28,6 +28,10 @@ The fix ports x86's discipline to both arches:
   * front-to-back 64x64 tile occlusion where ONLY fully opaque surfaces
     commit tiles (a translucent surface never culls the layers beneath),
   * no-frame surfaces are never blended,
+  * the frame latch is repaired from the pixels' own state at every flip,
+    because the arch SurfaceWrite syscall path never latches it -- a drawn
+    surface must never be gated out by the latch (see
+    test_flip_repairs_the_frame_latch_from_the_pixels_before_gating),
   * the full-cover clear is skipped only when a fully opaque surface at the
     origin provably covers the whole scanout (the blend replaces every pixel
     it touches, so nothing stale can survive under it),
@@ -37,8 +41,15 @@ These contracts are static on purpose: they are the gate that has to hold
 when nobody has a device in front of them (the aarch64/riscv64 kernel unit
 tests cannot execute on a host toolchain). The behavioural proof lives in the
 journeys tests/verify_compositor_occlusion_aarch64.py and
-tests/verify_compositor_occlusion_riscv64.py (written, not run on this host)
-and in the kernel unit suites pinned at the bottom of this file.
+tests/verify_compositor_occlusion_riscv64.py. Their FIRST REAL RUN on this
+host exposed a defect no static contract could see: the arch SurfaceWrite
+syscall handlers never latch the frame latch, so every drawn surface was
+gated out of the anchor, the occlusion pass and the blend pass, and the
+scanout froze at the platform clear on both arches (0 px of app frame vs the
+launcher baseline) while the helper-latched unit pins passed. flip() now
+repairs the latch from the pixels themselves; the journeys' green runs are
+the behavioural proof of the fixed shape, together with the kernel unit
+suites pinned at the bottom of this file.
 """
 
 import re
@@ -184,6 +195,54 @@ def test_the_blend_pass_never_blends_a_no_frame_surface():
 
 
 # ---------------------------------------------------------------------------
+# The frame latch: repaired from the pixels, because the syscall path
+# never latches it. Found by the FIRST REAL RUN of both occlusion journeys.
+# ---------------------------------------------------------------------------
+
+def test_flip_repairs_the_frame_latch_from_the_pixels_before_gating():
+    """The arch SurfaceWrite syscall handlers (kernel-aarch64/src/syscall.rs
+    and kernel-riscv64/src/syscall.rs, SYS_SURFACE_WRITE) copy pixels
+    straight into Surface.pixels; only the SurfaceManager::write_surface
+    helper latches has_frame, and the real guest's apps draw through the
+    syscall. A flip that gates the focus anchor, the occlusion pass and the
+    blend pass on the raw latch therefore skips EVERY drawn surface on a real
+    guest -- the scanout freezes at the platform clear and the focus filter
+    (the leak fix itself) is inert. Measured on real QEMU: the first run of
+    both occlusion journeys showed 0 px of app frame vs the launcher baseline
+    on both arches while the helper-latched unit pins passed.
+
+    flip() must therefore repair the latch from the pixels' own state first:
+    any surface carrying a non-transparent pixel is a drawn surface, whatever
+    path wrote it. The pin keeps the repair ahead of every gate that reads
+    the latch; it does NOT touch the gates -- an undrawn surface (allocator
+    fill, every pixel alpha 0) stays unlatched and is skipped exactly as
+    before, and the blend loop's per-pixel alpha gate remains the backstop
+    that never lets an undrawn pixel reach the scanout."""
+    for path in (AARCH64, RISCV64):
+        text = _read(path)
+        flip = _flip_body(text)
+        assert "self.repair_frame_latches()" in flip, (
+            f"{path.name}: flip() no longer repairs the frame latch from the "
+            "pixels; the SurfaceWrite syscall path never latches has_frame, so "
+            "every drawn surface would be gated out of the anchor, the "
+            "occlusion pass and the blend pass (frozen scanout, inert focus "
+            "filter)"
+        )
+        assert (
+            flip.index("self.repair_frame_latches()")
+            < flip.index("focused_composite_owner")
+        ), (
+            f"{path.name}: the frame-latch repair must run before the focus "
+            "anchor is derived"
+        )
+        repair = _fn_body(text, "fn repair_frame_latches(&mut self)")
+        assert "!s.has_frame" in repair and "(p >> 24) != 0" in repair, (
+            f"{path.name}: the frame-latch repair no longer latches exactly the "
+            "surfaces carrying a non-transparent pixel"
+        )
+
+
+# ---------------------------------------------------------------------------
 # The full-cover clear decision: no longer the first pixel's alpha.
 # ---------------------------------------------------------------------------
 
@@ -279,6 +338,7 @@ def test_scanout_geometry_and_present_path_are_untouched():
 
 def test_the_kernel_unit_suites_pin_the_behaviour():
     shared = (
+        "fn flip_repairs_the_frame_latch_from_unlatched_pixels()",
         "fn focus_anchor_is_the_topmost_drawn_non_bar_surface()",
         "fn background_surface_below_the_focus_is_never_blended()",
         "fn opaque_foreground_culls_the_background_in_the_occlusion_plan()",
@@ -303,6 +363,7 @@ def main() -> None:
     test_both_arches_run_a_front_to_back_tile_occlusion_pass()
     test_only_fully_opaque_surfaces_commit_tiles()
     test_the_blend_pass_never_blends_a_no_frame_surface()
+    test_flip_repairs_the_frame_latch_from_the_pixels_before_gating()
     test_the_full_cover_clear_is_not_decided_by_the_first_pixels_alpha()
     test_riscv64_blits_at_the_surfaces_real_offset()
     test_aarch64_keeps_its_offset_honouring_blit()
