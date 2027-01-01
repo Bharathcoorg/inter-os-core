@@ -157,6 +157,21 @@ def test_riscv64_raw_abi_selftest_pins_net_raw_resolution():
     assert 33 in raws, "raw 33 (x86_64 AgentTask) must stay fail-closed on RISC-V"
 
 
+def test_aarch64_agenttask_raw_stays_fail_closed():
+    """Raw 33 is x86_64's canonical AgentTask (docs/APPMCP_SPECIFICATION.md);
+    the AArch64 enum carries no such variant, so it fails closed here exactly
+    as it does on RISC-V (pinned above): answering `DisplayServer` fabricated
+    an authority for every userspace AgentTask CapLookup/CapHandleLookup. The
+    AI-gate contract pins the same decision across all three arches."""
+    src = _read(AARCH64_CAPABILITY)
+    assert not re.search(r"^\s*33\s*=>\s*Some\(", src, re.M), (
+        "raw 33 (x86_64 AgentTask) must not resolve to any AArch64 type"
+    )
+    assert "assert_eq!(CapabilityType::from_raw(33), None);" in src, (
+        "the AArch64 host test must pin raw 33 fail-closed"
+    )
+
+
 # --- 2. named constants + wired arms ------------------------------------------
 
 

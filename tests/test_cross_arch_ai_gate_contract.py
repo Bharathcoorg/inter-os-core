@@ -47,6 +47,8 @@ RISCV64_IMAGES = "kernel-riscv64/src/images.rs"
 AARCH64_SERVICES = "kernel-aarch64/src/services.rs"
 RISCV64_SERVICES = "kernel-riscv64/src/services.rs"
 RISCV64_CAPABILITY = "kernel-riscv64/src/capability.rs"
+AARCH64_CAPABILITY = "kernel-aarch64/src/capability.rs"
+X86_64_CAPABILITY = "kernel/src/capability/mod.rs"
 
 
 def _region(src: str, start: str, end: str) -> str:
@@ -312,6 +314,35 @@ def test_riscv64_agenttask_raw_stays_fail_closed():
     raws = [int(tok) for tok in re.findall(r"\d+", failclosed.group("raws"))]
     assert 33 in raws, "raw 33 (x86_64 AgentTask) must stay fail-closed on RISC-V"
     assert "assert_eq!(CapabilityType::from_raw(33), None);" in src
+
+
+def test_raw_33_is_canonical_agenttask_on_x86_and_fail_closed_on_the_ports():
+    """Raw 33 is x86_64's canonical `AgentTask` (kernel/src/capability/mod.rs;
+    docs/APPMCP_SPECIFICATION.md — the APP-MCP tool-invocation authority the
+    SDK names `cap_type::AGENT_TASK`). Neither port carries an AgentTask
+    variant, so 33 must fail closed there: AArch64 used to answer it with
+    `DisplayServer`, fabricating an authority for every userspace
+    CapLookup/CapHandleLookup; that regression is now pinned fail-closed on
+    AArch64 (host test included) alongside the RISC-V pin above. x86_64 —
+    the arch the numbering is canonical on — keeps resolving it to its own
+    AgentTask variant."""
+    x86 = _read(X86_64_CAPABILITY)
+    assert re.search(r"33\s*=>\s*Some\(CapabilityType::AgentTask\)", x86), (
+        "x86_64 must keep resolving raw 33 to its canonical AgentTask"
+    )
+    for port in (AARCH64_CAPABILITY, RISCV64_CAPABILITY):
+        src = _read(port)
+        assert not re.search(r"^\s*33\s*=>\s*Some\(", src, re.M), (
+            f"{port}: raw 33 (x86_64 AgentTask) must not resolve to any local type"
+        )
+        assert "assert_eq!(CapabilityType::from_raw(33), None);" in src, (
+            f"{port}: the host test must pin raw 33 fail-closed"
+        )
+    aarch = _read(AARCH64_CAPABILITY)
+    assert not re.search(r"^\s*AgentTask\s*,\s*$", aarch, re.M), (
+        "if this kernel grows an AgentTask variant, the raw-33 fail-closed "
+        "decision must be re-decided against x86's canonical numbering"
+    )
 
 
 if __name__ == "__main__":

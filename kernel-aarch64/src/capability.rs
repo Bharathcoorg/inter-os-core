@@ -92,6 +92,28 @@ pub enum CapabilityType {
 }
 
 impl CapabilityType {
+    /// Resolve a canonical raw capability number to its type.
+    ///
+    /// The raw numbering is x86_64's canonical scheme
+    /// (`kernel/src/capability/mod.rs`, `docs/APPMCP_SPECIFICATION.md`), so
+    /// raw 33 is `AgentTask` there — the authority gating the APP-MCP agent
+    /// tool-invocation flows. This enum carries NO `AgentTask` variant and
+    /// the agent-plan machinery that carries it does not exist on this port,
+    /// so raw 33 answers `None` and the lookup arms (CapLookup 132,
+    /// CapHandleLookup 150) turn that into `-EINVAL`.
+    ///
+    /// WHY fail closed: raw 33 previously resolved to `DisplayServer` here,
+    /// so a userspace `cap_type::AGENT_TASK` lookup (SDK
+    /// `interos-std`, e.g. the agent manager's tool-capability handle
+    /// requests) was answered from the DisplayServer authority — a
+    /// fabricated authority, since x86's AgentTask carries no display rights.
+    /// Fail-closed is the safe direction and mirrors the RISC-V fix
+    /// (`kernel-riscv64/src/capability.rs`). Asymmetry note: this port has
+    /// no `to_raw` for ANY type (x86 does, `AgentTask => 33`), so nothing
+    /// depends on a reverse mapping; `DisplayServer` is minted by ENUM
+    /// everywhere (the `services.rs` service ladder, the boot self-tests)
+    /// and stays fully reachable — only the raw-to-type lookup direction
+    /// changed.
     pub fn from_raw(val: u64) -> Option<Self> {
         match val {
             1 => Some(CapabilityType::SerialOutput),
@@ -118,10 +140,14 @@ impl CapabilityType {
             30 => Some(CapabilityType::ProcessThreads),
             31 => Some(CapabilityType::InferenceService),
             32 => Some(CapabilityType::SearchService),
-            33 => Some(CapabilityType::DisplayServer),
             38 => Some(CapabilityType::CryptoEntropyRead),
             41 => Some(CapabilityType::PackageInstall),
             42 => Some(CapabilityType::SurfaceCreate),
+            // Fail closed: unknown raws AND canonical raws whose x86_64 type
+            // this enum does not carry (e.g. 33 `AgentTask`) answer None, so
+            // CapLookup/CapHandleLookup refuse instead of answering from an
+            // unrelated type. Raw 33 is the regression case — it used to
+            // resolve to DisplayServer here.
             _ => None,
         }
     }
@@ -336,5 +362,23 @@ mod object_identity_tests {
         assert!(caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, 7));
         assert!(!caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, (1u64 << 32) | 7));
         assert!(!caps.authorize_object(CapabilityType::IpcSend, Rights::INVOKE, u64::MAX));
+    }
+}
+
+#[cfg(test)]
+mod raw_abi_alignment_tests {
+    use super::*;
+
+    #[test]
+    fn agent_task_raw_fails_closed_instead_of_resolving_to_display_server() {
+        // Regression (mirrors the RISC-V fix): canonical raw 33 is x86_64's
+        // AgentTask (kernel/src/capability/mod.rs; docs/APPMCP_SPECIFICATION.md)
+        // and this enum has no AgentTask variant — answering DisplayServer
+        // here fabricated an authority for every userspace AgentTask lookup
+        // (CapLookup 132 / CapHandleLookup 150 with the SDK's
+        // cap_type::AGENT_TASK). Fail closed: both arms turn None into
+        // -EINVAL. DisplayServer itself is unaffected — it is minted by ENUM
+        // (service ladder, boot self-tests), never by raw.
+        assert_eq!(CapabilityType::from_raw(33), None);
     }
 }
