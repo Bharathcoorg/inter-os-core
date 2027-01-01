@@ -75,12 +75,22 @@ def make_payload(path: Path, tag: bytes, size: int = 4096) -> Path:
 
 
 def build_package(work: Path, name: str, image: Path, version: int, pq: bool) -> dict:
-    """Builds a signed package with `ota-qemu-tool package`."""
+    """Builds a signed package with `ota-qemu-tool package`.
+
+    The tool requires an explicit publisher anchor (increment O2): the
+    journey declares the publisher key it is about to provision on the
+    device, and the tool cross-checks the declaration against the seed. The
+    declaration is an attribution, not a trust grant — the device decides
+    trust, and only a key the owner installed in the device's update trust
+    registry can admit a package.
+    """
     out = work / f"{name}.iota"
+    publisher = ota_qemu.publisher_key(PUBLISHER_SEED)
     args = [
         "package",
         "--out", str(out),
         "--sign-seed", PUBLISHER_SEED,
+        "--publisher-key", publisher,
     ]
     if pq:
         args += ["--pq-seed", PQ_SEED]
@@ -242,7 +252,19 @@ def journey_hybrid_admitted_and_staged(work: Path, data_disk: Path) -> None:
     staged = reference.slot("B") if reference.slot("B") and reference.slot("B").version == 2 else reference.slot("A")
     require(staged is not None and staged.version == 2, f"no slot holds version 2: {reference.raw}")
     require(staged.status == "testing", f"the staged slot is not in a trial: {staged}")
-    log(f"  [OK] the OTA media holds the staged slot {staged.slot} version=2 status={staged.status}")
+    # WHY THE PROVENANCE IS ASSERTED TOO: the kernel's staging commit is the
+    # device's own authenticated commit — a sealed (version-2) record. The
+    # host holds no device key and verifies no seal; `record_auth=sealed` is
+    # the media saying so, and the journey checks the device wrote what the
+    # forward-only rule says the device must write.
+    require(
+        reference.raw.get("record_auth") == "sealed",
+        f"the kernel's staging commit must be a sealed (version-2) record: {reference.raw}",
+    )
+    log(
+        f"  [OK] the OTA media holds the staged slot {staged.slot} version=2 status={staged.status} "
+        f"record_auth={reference.raw.get('record_auth')} (sealed by the device key; the host verifies nothing by it)"
+    )
 
     evidence = ota_qemu.boot_guest(DEV_IMAGE, ota_disk=ota_disk, data_disk=data_disk)
     require(evidence.booted and evidence.launcher, "the trial boot did not reach the launcher")

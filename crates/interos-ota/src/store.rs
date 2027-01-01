@@ -56,9 +56,11 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::hmac::HmacSha256;
 use crate::sha256::{constant_time_eq_32, sha256, Sha256};
 use crate::state::{
-    select_latest, MetadataRecord, OtaError, OtaState, Slot, SECTOR_SIZE,
+    metadata_commit_tag, select_latest, verify_record_seal, MetadataRecord, OtaError, OtaState,
+    RecordAuth, Slot, SECTOR_SIZE,
 };
 
 /// Slot header magic: "INTR_SLH" (Inter OS SLOT Header).
@@ -137,14 +139,86 @@ pub const QEMU_VIRT_OTA_BASE_LBA: u32 = 40960;
 /// `SlotContentTooLarge`, so the bound is enforced, not merely documented.
 pub const QEMU_VIRT_OTA_SLOT_SECTORS: u32 = 32 * 1024;
 
-/// Slot header format version.
+/// Slot header format version: the unsealed (legacy) format.
+///
+/// Version-1 headers carry the image length and its unkeyed SHA-256. The
+/// host tool and every device committed before the commit seal existed write
+/// them; they stay decodable forever, and a reader that meets one reports it
+/// as unsealed.
 pub const SLOT_HEADER_VERSION: u32 = 1;
+
+/// Slot header format version: the sealed (authenticated) format.
+///
+/// A version-2 header carries, beside the version-1 body and its SHA-256, a
+/// 32-byte commit seal under the device's commit-auth key, so the header the
+/// kernel committed cannot be re-published by a writer who can only recompute
+/// unkeyed digests. The seal covers the header body and its digest.
+pub const SLOT_HEADER_VERSION_SEALED: u32 = 2;
 
 /// Bytes of a slot header covered by the header digest.
 const SLOT_HEADER_BODY_LEN: usize = 56;
 
 /// Offset of the header digest inside a slot header.
 const SLOT_HEADER_DIGEST_OFFSET: usize = SLOT_HEADER_BODY_LEN;
+
+/// Offset of the commit seal inside a sealed (version-2) slot header:
+/// immediately after the header digest (56 + 32 = 88).
+pub const SLOT_HEADER_TAG_OFFSET: usize = SLOT_HEADER_DIGEST_OFFSET + 32;
+
+/// Length of the slot header commit seal in bytes.
+const SLOT_HEADER_TAG_LEN: usize = 32;
+
+/// The domain separator the slot header commit seal is computed over.
+///
+/// WHY IT IS DISTINCT FROM THE METADATA SEAL'S DOMAIN: one key material must
+/// never produce the same tag for two different facts. A header seal is not
+/// re-playable as a metadata seal, and vice versa.
+const SLOT_HEADER_TAG_DOMAIN: &[u8] = b"INTEROS-OTA-SLOT-V1";
+
+/// The commit seal of a slot header: HMAC-SHA-256 over the domain separator
+/// and the header's body plus digest (the first 88 bytes).
+fn slot_header_commit_tag(key: &[u8; 32], header: &[u8; SLOT_HEADER_BODY_LEN + 32]) -> [u8; 32] {
+    let mut message = [0u8; SLOT_HEADER_TAG_DOMAIN.len() + SLOT_HEADER_BODY_LEN + 32];
+    message[..SLOT_HEADER_TAG_DOMAIN.len()].copy_from_slice(SLOT_HEADER_TAG_DOMAIN);
+    message[SLOT_HEADER_TAG_DOMAIN.len()..].copy_from_slice(header);
+    HmacSha256::compute(key, &message)
+}
+
+/// How a decoded metadata selection was published, for readers that must
+/// apply the forward-only rule.
+///
+/// WHY THIS IS ITS OWN TYPE AND NOT `RecordAuth` ALONE: the store has already
+/// done the one check a keyless reader cannot — whether the seal verifies
+/// under the key this store holds. `Authenticated` means the selected record
+/// is a version-2 record whose seal verified under this store's key;
+/// `Unsealed` means the selected record is version 1 and carries no claim of
+/// authorship; `SealedUnverified` means the media holds a version-2 record
+/// and this store holds no key to check it with (the host tool's position —
+/// it reports the format honestly and verifies nothing).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SelectedRecordTrust {
+    /// Version 2, seal verified under this store's commit-auth key.
+    Authenticated,
+    /// Version 1: unkeyed bytes, no claim of authorship.
+    Unsealed,
+    /// Version 2 whose seal this store could not verify (no key held).
+    SealedUnverified,
+}
+
+/// A loaded durable state with its provenance.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LoadedOtaState {
+    /// The committed state.
+    pub state: OtaState,
+    /// How the selected record was published.
+    pub trust: SelectedRecordTrust,
+    /// Whether a metadata copy was refused because its commit seal did not
+    /// verify under this store's key. A sealed record whose seal does not
+    /// verify is a forged or tampered commit, not a record: the copy is
+    /// refused, and the flag lets the kernel say so out loud instead of
+    /// reporting a quiet fallback to an older generation.
+    pub tamper_detected: bool,
+}
 
 /// Errors the block layer reports.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -343,10 +417,27 @@ pub struct BlockDeviceOtaStore<D> {
     next_generation: u64,
     copies: [Option<MetadataRecord>; 2],
     boot_area_checked: bool,
+    /// The device's commit-auth key, when this store is the device's own.
+    ///
+    /// WHY AN OPTION AND NOT A ZERO-KEY DEFAULT: a store without a key is a
+    /// reference reader (the host tool) or an architecture that has not taken
+    /// the commit-seal increment yet (AArch64); it publishes and reads
+    /// version-1 records and reports version-2 records as sealed-unverified.
+    /// A zero key would silently "seal" every commit under published bytes,
+    /// which is the one thing a seal must never be. The x86 kernel constructs
+    /// this store with the key derived from the device seed
+    /// (`kernel/src/storage/persistent.rs`, `ota_commit_auth_key`); a device
+    /// whose seed is not established yet refuses to commit rather than
+    /// committing unsealed (fail closed).
+    commit_auth_key: Option<[u8; 32]>,
+    /// Set by [`read_copy`] when a sealed copy was refused because its seal
+    /// did not verify; reset by every [`load_with_auth`].
+    tamper_detected: bool,
 }
 
 impl<D: BlockDevice> BlockDeviceOtaStore<D> {
-    /// Creates a store over `device` with the given layout.
+    /// Creates a store over `device` with the given layout, without a
+    /// commit-auth key: commits are version-1 (unsealed) records.
     pub fn new(device: D, layout: Layout) -> BlockDeviceOtaStore<D> {
         BlockDeviceOtaStore {
             device,
@@ -354,6 +445,59 @@ impl<D: BlockDevice> BlockDeviceOtaStore<D> {
             next_generation: 0,
             copies: [None, None],
             boot_area_checked: false,
+            commit_auth_key: None,
+            tamper_detected: false,
+        }
+    }
+
+    /// Creates a store over `device` that seals its commits under `key`.
+    ///
+    /// WHY THE KEY IS TAKEN HERE AND NOT DERIVED HERE: this crate is
+    /// dependency-free and device-agnostic on purpose; the key belongs to the
+    /// device (derived from its seed, published once by the keystore) and the
+    /// architecture kernel is what knows it. The store's job is to use the
+    /// key it is given consistently — seal every commit, verify every seal —
+    /// and to refuse to invent a key of its own.
+    pub fn with_commit_auth_key(
+        device: D,
+        layout: Layout,
+        key: [u8; 32],
+    ) -> BlockDeviceOtaStore<D> {
+        BlockDeviceOtaStore {
+            device,
+            layout,
+            next_generation: 0,
+            copies: [None, None],
+            boot_area_checked: false,
+            commit_auth_key: Some(key),
+            tamper_detected: false,
+        }
+    }
+
+    /// The commit seal of a record body, when this store holds a key.
+    ///
+    /// WHY THE SEAL COVERS THE BODY EXACTLY AS IT WILL SIT ON THE MEDIA: the
+    /// version bytes are part of the covered body, so a writer seals the
+    /// sealed format's own body (`encode_as_version(META_VERSION_SEALED,
+    /// None)`), never the legacy encoding's. A seal computed over one format
+    /// and written into the other is a seal that does not verify — which is
+    /// the point: the seal is bound to the bytes the device holds.
+    fn seal_body(&self, generation: u64, body: &[u8; crate::state::META_BODY_LEN]) -> Option<[u8; 32]> {
+        let key = self.commit_auth_key?;
+        Some(metadata_commit_tag(&key, generation, body))
+    }
+
+    /// Whether a sealed record's tag verifies under this store's key. A
+    /// store without a key cannot verify: it reports `false` and says nothing
+    /// about the record's authorship either way.
+    fn seal_verifies(&self, generation: u64, bytes: &[u8; SECTOR_SIZE], tag: &[u8; 32]) -> bool {
+        match self.commit_auth_key {
+            Some(key) => {
+                let mut body = [0u8; crate::state::META_BODY_LEN];
+                body.copy_from_slice(&bytes[..crate::state::META_BODY_LEN]);
+                verify_record_seal(&key, generation, &body, tag)
+            }
+            None => false,
         }
     }
 
@@ -375,6 +519,18 @@ impl<D: BlockDevice> BlockDeviceOtaStore<D> {
     /// The generation the next commit will use.
     pub fn next_generation(&self) -> u64 {
         self.next_generation
+    }
+
+    /// Whether the last [`load_with_auth`](Self::load_with_auth) refused a
+    /// sealed metadata copy because its commit seal did not verify.
+    ///
+    /// WHY THIS IS AN ACCESSOR AND NOT ONLY A FIELD OF THE RESULT: when *no*
+    /// copy verifies, the load answers `None` — and a device whose sealed
+    /// history was destroyed must still be able to say that a seal refusal
+    /// happened, instead of reporting a quiet "nothing committed" that is
+    /// indistinguishable from a factory-fresh device.
+    pub fn tamper_detected(&self) -> bool {
+        self.tamper_detected
     }
 
     /// Refuses to write to a device whose first sector carries a boot
@@ -445,16 +601,38 @@ impl<D: BlockDevice> BlockDeviceOtaStore<D> {
             .map_err(|_| OtaError::DeviceFlushFailed)
     }
 
-    /// Reads one metadata copy, returning `None` when it holds no verifying
-    /// record.
-    fn read_copy(&mut self, index: usize) -> Result<Option<MetadataRecord>, OtaError> {
+    /// Reads one metadata copy, returning the record with its publication
+    /// status, or `None` when the copy holds no believing record.
+    ///
+    /// A copy whose digest does not verify is not a record. A copy that is
+    /// sealed under a key this store holds and whose seal does not verify is
+    /// not a record either: it is a forged or tampered commit, and believing
+    /// its body while refusing its seal would be believing the forgery. Both
+    /// refusals leave the other copy to carry the state; `tamper_detected`
+    /// records that a seal refusal happened, so the kernel can report it
+    /// instead of letting a tampered commit look like a quiet fallback.
+    fn read_copy(
+        &mut self,
+        index: usize,
+    ) -> Result<Option<(MetadataRecord, RecordAuth)>, OtaError> {
         let bytes = self.read_sector(self.layout.meta_lba(index))?;
-        match MetadataRecord::decode(&bytes) {
-            Ok(record) => Ok(Some(record)),
+        let (record, auth) = match MetadataRecord::decode_with_auth(&bytes) {
+            Ok(pair) => pair,
             // A copy that does not verify is not a record. It does not make
             // the load fail: the other copy may still carry a good state.
-            Err(_) => Ok(None),
+            Err(_) => return Ok(None),
+        };
+        if let RecordAuth::Sealed(tag) = auth {
+            if self.commit_auth_key.is_some() && !self.seal_verifies(record.generation, &bytes, &tag)
+            {
+                self.tamper_detected = true;
+                return Ok(None);
+            }
+            // Either this store holds no key (a reference reader: the body's
+            // digest verified, and the seal is reported as it is), or the seal
+            // verified above.
         }
+        Ok(Some((record, auth)))
     }
 
     /// The copy a commit must write: the one that does not hold the newest
@@ -471,15 +649,61 @@ impl<D: BlockDevice> BlockDeviceOtaStore<D> {
     }
 }
 
-impl<D: BlockDevice> OtaStore for BlockDeviceOtaStore<D> {
-    fn load(&mut self) -> Result<Option<OtaState>, OtaError> {
+impl<D: BlockDevice> BlockDeviceOtaStore<D> {
+    /// Loads the committed state together with its provenance.
+    ///
+    /// WHY THIS EXISTS BESIDE [`OtaStore::load`]: the trait method answers
+    /// "what does the media hold", which is the question a reference reader
+    /// and a pre-seal architecture ask. The device's own decision paths ask a
+    /// second question — "what does the media hold, and was it the device's
+    /// own authenticated commit?" — because the forward-only rule refuses or
+    /// clamps what was not. The trait method is unchanged for everyone; this
+    /// is what the x86 kernel's admission, staging, confirmation, rollback and
+    /// boot-stage paths call.
+    pub fn load_with_auth(&mut self) -> Result<Option<LoadedOtaState>, OtaError> {
         self.ensure_device_capacity()?;
+        self.tamper_detected = false;
         let copy_a = self.read_copy(0)?;
         let copy_b = self.read_copy(1)?;
-        let selected = select_latest(copy_a, copy_b)?;
-        self.copies = [copy_a, copy_b];
-        self.next_generation = selected.map(|r| r.generation).unwrap_or(0);
-        Ok(selected.map(|r| r.state))
+        let record_a = copy_a.as_ref().map(|(r, _)| r);
+        let record_b = copy_b.as_ref().map(|(r, _)| r);
+        let selected = select_latest(record_a.copied(), record_b.copied())?;
+        self.copies = [copy_a.map(|(r, _)| r), copy_b.map(|(r, _)| r)];
+        self.next_generation = selected.as_ref().map(|r| r.generation).unwrap_or(0);
+        let Some(record) = selected else {
+            return Ok(None);
+        };
+        // The selected record survived `read_copy`: either it is unsealed, or
+        // it is sealed and either its seal verified under this store's key or
+        // this store holds no key to check it with. The auth that came with
+        // the winning copy is the selected record's auth — no re-read, no
+        // guess.
+        let winning = if record_a.map(|r| r.generation) == Some(record.generation)
+            && record_b.map(|r| r.generation) != Some(record.generation)
+        {
+            copy_a
+        } else {
+            copy_b
+        };
+        let trust = match winning.map(|(_, auth)| auth) {
+            Some(RecordAuth::Unsealed) => SelectedRecordTrust::Unsealed,
+            Some(RecordAuth::Sealed(_)) if self.commit_auth_key.is_some() => {
+                SelectedRecordTrust::Authenticated
+            }
+            Some(RecordAuth::Sealed(_)) => SelectedRecordTrust::SealedUnverified,
+            None => SelectedRecordTrust::Unsealed,
+        };
+        Ok(Some(LoadedOtaState {
+            state: record.state,
+            trust,
+            tamper_detected: self.tamper_detected,
+        }))
+    }
+}
+
+impl<D: BlockDevice> OtaStore for BlockDeviceOtaStore<D> {
+    fn load(&mut self) -> Result<Option<OtaState>, OtaError> {
+        Ok(self.load_with_auth()?.map(|loaded| loaded.state))
     }
 
     fn save(&mut self, state: &OtaState) -> Result<(), OtaError> {
@@ -496,7 +720,7 @@ impl<D: BlockDevice> OtaStore for BlockDeviceOtaStore<D> {
         // commit goes and what generation it carries.
         let copy_a = self.read_copy(0)?;
         let copy_b = self.read_copy(1)?;
-        self.copies = [copy_a, copy_b];
+        self.copies = [copy_a.as_ref().map(|(r, _)| r).copied(), copy_b.as_ref().map(|(r, _)| r).copied()];
         let newest = self.copies[0]
             .map(|record| record.generation)
             .unwrap_or(0)
@@ -507,7 +731,27 @@ impl<D: BlockDevice> OtaStore for BlockDeviceOtaStore<D> {
             generation,
             state: *state,
         };
-        let bytes = record.encode();
+        // WHY THE SEAL COVERS THE SEALED FORMAT'S OWN BODY: the version bytes
+        // are inside the covered body, so a seal computed over the legacy
+        // encoding would not verify the sealed record written around it. The
+        // sealed-format body (version 2, no seal) is built first, sealed, and
+        // the seal written into the sealed encoding — the seal covers exactly
+        // the bytes the device will hold. The read-back below re-verifies the
+        // seal from the bytes the device actually returned, so `Ok` means "the
+        // device holds a record sealed under this store's key", not "the
+        // write call returned".
+        let bytes = match self.commit_auth_key {
+            Some(_) => {
+                let base = record.encode_as_version(crate::state::META_VERSION_SEALED, None);
+                let mut body = [0u8; crate::state::META_BODY_LEN];
+                body.copy_from_slice(&base[..crate::state::META_BODY_LEN]);
+                match self.seal_body(generation, &body) {
+                    Some(tag) => record.encode_sealed(&tag),
+                    None => return Err(OtaError::PersistenceFailed),
+                }
+            }
+            None => record.encode(),
+        };
         let target = self.target_copy();
 
         // The record is written whole: one sector, one write. A torn sector
@@ -519,9 +763,21 @@ impl<D: BlockDevice> OtaStore for BlockDeviceOtaStore<D> {
         // Read-back verification: `Ok` means the bytes came back off the
         // device and describe exactly what was committed (invariant I6).
         let readback = self.read_sector(self.layout.meta_lba(target))?;
-        let decoded = MetadataRecord::decode(&readback).map_err(|_| OtaError::PersistenceFailed)?;
+        let (decoded, auth) =
+            MetadataRecord::decode_with_auth(&readback).map_err(|_| OtaError::PersistenceFailed)?;
         if decoded.generation != generation || decoded.state != *state {
             return Err(OtaError::PersistenceFailed);
+        }
+        match (&auth, self.commit_auth_key) {
+            (RecordAuth::Sealed(tag), Some(key)) => {
+                let mut body = [0u8; crate::state::META_BODY_LEN];
+                body.copy_from_slice(&readback[..crate::state::META_BODY_LEN]);
+                if !verify_record_seal(&key, generation, &body, tag) {
+                    return Err(OtaError::PersistenceFailed);
+                }
+            }
+            (RecordAuth::Unsealed, None) => {}
+            _ => return Err(OtaError::PersistenceFailed),
         }
 
         self.copies[target] = Some(record);
@@ -555,17 +811,47 @@ impl<D: BlockDevice> OtaStore for BlockDeviceOtaStore<D> {
         self.flush()?;
 
         let digest = sha256(image);
-        let header = encode_slot_header(image_len, digest);
+        // WHY THE HEADER IS SEALED WHEN THIS STORE HOLDS A KEY: the header is
+        // the record that publishes the slot's bytes, and a header anybody can
+        // re-publish is a slot anybody can repoint. The seal covers the header
+        // body and its digest under the device's commit-auth key, so the
+        // header the device committed cannot be re-written by a writer who can
+        // only recompute unkeyed digests. The seal is computed over the
+        // sealed format's own header (the version bytes are inside the
+        // covered body), exactly as the metadata seal is.
+        let header = match self.commit_auth_key {
+            Some(key) => {
+                let base =
+                    encode_slot_header(image_len, digest, SLOT_HEADER_VERSION_SEALED, None);
+                let tag = slot_header_seal(&key, &base);
+                encode_slot_header(image_len, digest, SLOT_HEADER_VERSION_SEALED, Some(&tag))
+            }
+            None => encode_slot_header(image_len, digest, SLOT_HEADER_VERSION, None),
+        };
         self.write_sector(self.layout.slot_base(slot), &header)?;
         self.flush()?;
 
         // Read-back verification of the slot header: `Ok` means the header
-        // reached persistent media and matches what was written.
+        // reached persistent media, matches what was written, and — when this
+        // store sealed it — carries a seal that verifies under its key.
         let readback = self.read_sector(self.layout.slot_base(slot))?;
-        let (read_len, read_digest) =
-            decode_slot_header(&readback).map_err(|_| OtaError::PersistenceFailed)?;
-        if read_len != image_len || !constant_time_eq_32(&read_digest, &digest) {
+        let info = decode_slot_header(&readback).map_err(|_| OtaError::PersistenceFailed)?;
+        if info.len != image_len || !constant_time_eq_32(&info.digest, &digest) {
             return Err(OtaError::PersistenceFailed);
+        }
+        match (info.tag, self.commit_auth_key) {
+            (Some(tag), Some(key)) if !slot_header_seal_verifies(&key, &readback, &tag) => {
+                return Err(OtaError::PersistenceFailed);
+            }
+            // Sealed header, seal verified under this store's key.
+            (Some(_), Some(_)) => {}
+            // Sealed header, this store holds no key to check it with: the
+            // digest verified, and the seal is reported as it sits.
+            (Some(_), None) => {}
+            // This store sealed the header, so the read-back must be sealed;
+            // an unsealed read-back is not what was committed.
+            (None, Some(_)) => return Err(OtaError::PersistenceFailed),
+            (None, None) => {}
         }
         Ok(())
     }
@@ -593,7 +879,8 @@ pub fn read_slot_from<D: BlockDevice>(
         // No header: the slot holds no published image.
         return Ok(None);
     }
-    let (len, digest) = decode_slot_header(&header)?;
+    let info = decode_slot_header(&header)?;
+    let (len, digest) = (info.len, info.digest);
     let capacity = layout.slot_capacity_bytes();
     if len as usize > capacity {
         return Err(OtaError::SlotContentTooLarge);
@@ -664,7 +951,8 @@ fn verify_slot_with_expected<D: BlockDevice>(
         // No header: the slot holds no published image.
         return Ok(None);
     }
-    let (len, digest) = decode_slot_header(&header)?;
+    let info = decode_slot_header(&header)?;
+    let (len, digest) = (info.len, info.digest);
     if let Some((expected_len, expected_digest)) = expected {
         if len != expected_len || !constant_time_eq_32(&digest, expected_digest) {
             return Err(OtaError::SlotDigestMismatch);
@@ -691,23 +979,65 @@ fn verify_slot_with_expected<D: BlockDevice>(
     Ok(Some(len))
 }
 
-/// Encodes a slot header naming an image.
-fn encode_slot_header(len: u32, digest: [u8; 32]) -> [u8; SECTOR_SIZE] {
+/// A decoded slot header: what it names and how it was published.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct SlotHeaderInfo {
+    /// The image length the header names.
+    len: u32,
+    /// The image digest the header names.
+    digest: [u8; 32],
+    /// The commit seal, when the header is a version-2 (sealed) header.
+    /// Verifying it is the reader's job, under the device's key: an unkeyed
+    /// reader reports the seal as it sits and checks nothing by it.
+    tag: Option<[u8; SLOT_HEADER_TAG_LEN]>,
+}
+
+/// Encodes a slot header naming an image, in an explicit format version,
+/// sealed under `tag` when given.
+///
+/// WHY THE VERSION IS EXPLICIT: the version bytes are inside the covered
+/// body, so the commit seal must be computed over the sealed format's own
+/// header. A writer that seals builds the sealed-version header first, seals
+/// that, and writes the seal into it — the seal covers exactly the bytes the
+/// device will hold.
+fn encode_slot_header(
+    len: u32,
+    digest: [u8; 32],
+    version: u32,
+    tag: Option<&[u8; SLOT_HEADER_TAG_LEN]>,
+) -> [u8; SECTOR_SIZE] {
     let mut out = [0u8; SECTOR_SIZE];
     out[0..8].copy_from_slice(&SLOT_HEADER_MAGIC);
-    out[8..12].copy_from_slice(&SLOT_HEADER_VERSION.to_le_bytes());
+    out[8..12].copy_from_slice(&version.to_le_bytes());
     out[12..20].copy_from_slice(&0u64.to_le_bytes());
     out[20..24].copy_from_slice(&len.to_le_bytes());
     out[24..56].copy_from_slice(&digest);
     let header_digest = sha256(&out[..SLOT_HEADER_BODY_LEN]);
     out[SLOT_HEADER_DIGEST_OFFSET..SLOT_HEADER_DIGEST_OFFSET + 32].copy_from_slice(&header_digest);
+    if let Some(tag) = tag {
+        out[SLOT_HEADER_TAG_OFFSET..SLOT_HEADER_TAG_OFFSET + SLOT_HEADER_TAG_LEN]
+            .copy_from_slice(tag);
+    }
     out
 }
 
+/// The commit seal of a slot header about to be written, under `key`.
+fn slot_header_seal(key: &[u8; 32], header: &[u8; SECTOR_SIZE]) -> [u8; SLOT_HEADER_TAG_LEN] {
+    let mut covered = [0u8; SLOT_HEADER_BODY_LEN + 32];
+    covered.copy_from_slice(&header[..SLOT_HEADER_BODY_LEN + 32]);
+    slot_header_commit_tag(key, &covered)
+}
+
 /// Decodes a slot header, verifying the header's own digest.
-fn decode_slot_header(header: &[u8; SECTOR_SIZE]) -> Result<(u32, [u8; 32]), OtaError> {
+///
+/// Versions 1 and 2 both decode: version 1 is the unsealed legacy header,
+/// version 2 carries the commit seal for the reader to verify under the
+/// device's key. An unknown version is corrupt — a format this build cannot
+/// place in the sealed/unsealed world is not a header it may invent a trust
+/// story for.
+fn decode_slot_header(header: &[u8; SECTOR_SIZE]) -> Result<SlotHeaderInfo, OtaError> {
     let version = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
-    if version != SLOT_HEADER_VERSION {
+    if version != SLOT_HEADER_VERSION && version != SLOT_HEADER_VERSION_SEALED {
         return Err(OtaError::SlotHeaderCorrupt);
     }
     let mut expected = [0u8; 32];
@@ -718,7 +1048,36 @@ fn decode_slot_header(header: &[u8; SECTOR_SIZE]) -> Result<(u32, [u8; 32]), Ota
     let len = u32::from_le_bytes([header[20], header[21], header[22], header[23]]);
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&header[24..56]);
-    Ok((len, digest))
+    let tag = if version == SLOT_HEADER_VERSION_SEALED {
+        let mut tag = [0u8; SLOT_HEADER_TAG_LEN];
+        tag.copy_from_slice(
+            &header[SLOT_HEADER_TAG_OFFSET..SLOT_HEADER_TAG_OFFSET + SLOT_HEADER_TAG_LEN],
+        );
+        Some(tag)
+    } else {
+        None
+    };
+    Ok(SlotHeaderInfo { len, digest, tag })
+}
+
+/// Whether a sealed header's tag verifies under `key`.
+fn slot_header_seal_verifies(key: &[u8; 32], header: &[u8; SECTOR_SIZE], tag: &[u8; SLOT_HEADER_TAG_LEN]) -> bool {
+    constant_time_eq_32(&slot_header_seal(key, header), tag)
+}
+
+/// Verifies a sealed slot header's commit seal under the device's key.
+///
+/// WHY THIS IS PUBLIC: the boot stage reads slot headers directly (it checks
+/// the header against the metadata before streaming the payload), and a
+/// header it cannot place in the sealed/unsealed world is a header it must
+/// refuse. The verification primitive stays in the crate that owns the format;
+/// the decision to refuse stays with the kernel.
+pub fn verify_slot_header_seal(
+    key: &[u8; 32],
+    header: &[u8; SECTOR_SIZE],
+    tag: &[u8; 32],
+) -> bool {
+    slot_header_seal_verifies(key, header, tag)
 }
 
 #[cfg(test)]

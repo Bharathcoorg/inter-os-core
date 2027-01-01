@@ -28,6 +28,7 @@
 //! * I5 — A slot whose status is `Unverified` or `Corrupted` is never selected
 //!   for boot.
 
+use crate::hmac::HmacSha256;
 use crate::sha256::{constant_time_eq_32, sha256};
 
 /// Hardware sector size assumed by the block layer.
@@ -36,8 +37,27 @@ pub const SECTOR_SIZE: usize = 512;
 /// Metadata record magic: "INTR_OMD" (Inter OS OTA MetaData).
 pub const META_MAGIC: [u8; 8] = *b"INTR_OMD";
 
-/// Metadata record format version.
+/// Metadata record format version: the unsealed (legacy) format.
+///
+/// WHY VERSION 1 STILL EXISTS: version-1 records carry only the unkeyed
+/// SHA-256, and the host tool, the AArch64 kernel and every device committed
+/// before the commit seal existed write and read them. Version 1 stays
+/// decodable forever — a reader that meets one reports it as
+/// [`RecordAuth::Unsealed`], and the kernels decide per path what an
+/// unsealed record may do (the x86 kernel refuses or clamps it fail-closed;
+/// see `kernel/src/ota.rs` and `docs/RECOVERY_AND_UPDATES.md`).
 pub const META_VERSION: u32 = 1;
+
+/// Metadata record format version: the sealed (authenticated) format.
+///
+/// A version-2 record carries, beside the version-1 body and its SHA-256, a
+/// 32-byte commit seal: an HMAC-SHA-256 under the device's commit-auth key
+/// over the domain separator, the generation and the body. The seal is what
+/// makes the record the device's own commit rather than bytes anybody could
+/// have written: recomputing the body's SHA-256 is free for a disk writer,
+/// computing the seal is not, because the key is derived from the device's
+/// own seed and lives outside the OTA media.
+pub const META_VERSION_SEALED: u32 = 2;
 
 /// Size of one metadata record: exactly one sector.
 pub const META_RECORD_SIZE: usize = SECTOR_SIZE;
@@ -47,6 +67,67 @@ pub const META_BODY_LEN: usize = 156;
 
 /// Offset of the record digest inside a metadata record.
 pub const META_DIGEST_OFFSET: usize = META_BODY_LEN;
+
+/// Offset of the commit seal inside a sealed (version-2) metadata record.
+///
+/// The seal sits immediately after the record digest (156 + 32 = 188); the
+/// rest of the sector is zero padding that carries no information. The body
+/// layout is byte-identical to version 1, so a reader that verifies only the
+/// digest reads the same fields at the same offsets in both versions.
+pub const META_TAG_OFFSET: usize = META_DIGEST_OFFSET + 32;
+
+/// Length of the commit seal in bytes.
+pub const META_TAG_LEN: usize = 32;
+
+/// The domain separator the metadata commit seal is computed over.
+///
+/// WHY A DOMAIN SEPARATOR: the same key material must never produce the same
+/// tag for two different facts. The journal derives its record key with the
+/// domain `interos.journal.v1`; the OTA commit seal derives its own key with
+/// `interos.ota.meta.v1` (`kernel/src/storage/persistent.rs`), and the tag
+/// below carries this separator so a seal over one record kind is never
+/// re-playable as a seal over another.
+pub const META_TAG_DOMAIN: &[u8] = b"INTEROS-OTA-META-V1";
+
+/// How a decoded metadata record was published.
+///
+/// WHY THIS IS PART OF THE DECODE RESULT AND NOT A SIDE CHANNEL: a reader
+/// that cannot tell an authenticated commit from unkeyed bytes cannot apply
+/// the forward-only rule — "unkeyed legacy records are never trusted as
+/// authenticated" — because it cannot see which one it is holding. The tag
+/// bytes are returned as they sit on the media; verifying them is the
+/// reader's job, because the key belongs to the device and not to this crate.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RecordAuth {
+    /// A version-1 record: the body's unkeyed SHA-256 verifies, and nothing
+    /// more. No key, no seal, no claim of authorship.
+    Unsealed,
+    /// A version-2 record: the body's SHA-256 verifies and the media carries
+    /// a 32-byte commit seal. Whether the seal was computed under the device's
+    /// key is for the reader to establish with [`verify_record_seal`].
+    Sealed([u8; META_TAG_LEN]),
+}
+
+/// The commit seal of a metadata record: HMAC-SHA-256 over the domain
+/// separator, the generation and the body.
+///
+/// WHY THE GENERATION IS IN THE SEAL: a seal covers exactly the bytes the
+/// record claims. Without the generation, a valid seal on an old body could be
+/// re-played at a newer generation — a downgrade wearing a good seal — and the
+/// reader would have no way to tell the re-play from the commit.
+pub fn metadata_commit_tag(key: &[u8; 32], generation: u64, body: &[u8; META_BODY_LEN]) -> [u8; 32] {
+    let mut message = [0u8; META_TAG_DOMAIN.len() + 8 + META_BODY_LEN];
+    message[..META_TAG_DOMAIN.len()].copy_from_slice(META_TAG_DOMAIN);
+    message[META_TAG_DOMAIN.len()..META_TAG_DOMAIN.len() + 8]
+        .copy_from_slice(&generation.to_le_bytes());
+    message[META_TAG_DOMAIN.len() + 8..].copy_from_slice(body);
+    HmacSha256::compute(key, &message)
+}
+
+/// Verifies a sealed record's commit seal under `key`.
+pub fn verify_record_seal(key: &[u8; 32], generation: u64, body: &[u8; META_BODY_LEN], tag: &[u8; META_TAG_LEN]) -> bool {
+    constant_time_eq_32(&metadata_commit_tag(key, generation, body), tag)
+}
 
 /// Errors the OTA subsystem reports.
 ///
@@ -296,17 +377,53 @@ pub struct MetadataRecord {
 }
 
 impl MetadataRecord {
-    /// Encodes this record into exactly one sector.
+    /// Encodes this record into exactly one sector, in the unsealed
+    /// (version-1) format.
     ///
     /// WHY THE DIGEST IS OVER A FIXED PREFIX: the body is a fixed 112-byte
     /// layout with every field at a fixed offset, so the digest covers every
     /// field without any ambiguity about what was hashed. The remaining bytes
     /// of the sector are zero padding and are not covered — they carry no
     /// information.
+    ///
+    /// WHY AN UNSEALED ENCODER STILL EXISTS: the host tool, the AArch64
+    /// kernel and the journal-free readers write and read version-1 records;
+    /// the format is forward-compatible, not forward-exclusive. A writer that
+    /// holds a commit-auth key seals its commits with [`encode_sealed`]
+    /// instead; a writer that holds none publishes what it is — unsealed —
+    /// and every reader meets it as [`RecordAuth::Unsealed`].
     pub fn encode(&self) -> [u8; META_RECORD_SIZE] {
+        self.encode_as_version(META_VERSION, None)
+    }
+
+    /// Encodes this record into exactly one sector, sealed (version-2) under
+    /// `tag`.
+    ///
+    /// The tag is computed by the writer with [`metadata_commit_tag`] under
+    /// the device's commit-auth key; this method writes it where a reader
+    /// looks for it. The body and its SHA-256 are byte-identical to version
+    /// 1, so a digest-only reader reads the same fields — it simply learns
+    /// nothing about authorship, which is the truth about what it can check.
+    pub fn encode_sealed(&self, tag: &[u8; META_TAG_LEN]) -> [u8; META_RECORD_SIZE] {
+        self.encode_as_version(META_VERSION_SEALED, Some(tag))
+    }
+
+    /// Encodes this record in an explicit format version, with or without a
+    /// seal.
+    ///
+    /// WHY THIS IS VISIBLE INSIDE THE CRATE: the commit seal covers the
+    /// record exactly as it will sit on the media — including the version
+    /// bytes, which are part of the covered body. A writer that seals must
+    /// therefore seal the *sealed format's* body, not the legacy encoding's,
+    /// and that body is this function with `META_VERSION_SEALED` and no tag.
+    pub(crate) fn encode_as_version(
+        &self,
+        version: u32,
+        tag: Option<&[u8; META_TAG_LEN]>,
+    ) -> [u8; META_RECORD_SIZE] {
         let mut out = [0u8; META_RECORD_SIZE];
         out[0..8].copy_from_slice(&META_MAGIC);
-        out[8..12].copy_from_slice(&META_VERSION.to_le_bytes());
+        out[8..12].copy_from_slice(&version.to_le_bytes());
         out[12..20].copy_from_slice(&self.generation.to_le_bytes());
         out[20] = self.state.active_slot.index() as u8;
         encode_slot(&mut out, 24, &self.state.slot_a);
@@ -320,15 +437,35 @@ impl MetadataRecord {
         }
         let digest = sha256(&out[..META_BODY_LEN]);
         out[META_DIGEST_OFFSET..META_DIGEST_OFFSET + 32].copy_from_slice(&digest);
+        if let Some(tag) = tag {
+            out[META_TAG_OFFSET..META_TAG_OFFSET + META_TAG_LEN].copy_from_slice(tag);
+        }
         out
     }
 
     /// Decodes a record from a sector, verifying the record digest.
     ///
+    /// The publication status is dropped: this is the reader's question "what
+    /// does the media hold". A reader that must apply the forward-only rule —
+    /// one that needs to know whether the record is the device's own
+    /// authenticated commit — calls [`decode_with_auth`](Self::decode_with_auth)
+    /// instead.
+    pub fn decode(bytes: &[u8]) -> Result<MetadataRecord, OtaError> {
+        Self::decode_with_auth(bytes).map(|(record, _auth)| record)
+    }
+
+    /// Decodes a record from a sector, verifying the record digest, and
+    /// reports how it was published.
+    ///
     /// A record whose digest does not verify is refused (`MetadataCorrupt`):
     /// it is not a record that can be partly believed, and a torn write must
-    /// never be able to produce a state that looks like a commit.
-    pub fn decode(bytes: &[u8]) -> Result<MetadataRecord, OtaError> {
+    /// never be able to produce a state that looks like a commit. A record
+    /// that verifies is returned with its [`RecordAuth`]: version 1 is
+    /// unsealed, version 2 carries the seal bytes for the reader to verify
+    /// under the device's key. An unknown format version is refused — a
+    /// format this build cannot place in the sealed/unsealed world is not a
+    /// record it may invent a trust story for.
+    pub fn decode_with_auth(bytes: &[u8]) -> Result<(MetadataRecord, RecordAuth), OtaError> {
         if bytes.len() < META_RECORD_SIZE {
             return Err(OtaError::MetadataCorrupt);
         }
@@ -336,7 +473,7 @@ impl MetadataRecord {
             return Err(OtaError::MetadataCorrupt);
         }
         let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if version != META_VERSION {
+        if version != META_VERSION && version != META_VERSION_SEALED {
             return Err(OtaError::MetadataCorrupt);
         }
         let mut expected = [0u8; 32];
@@ -368,16 +505,26 @@ impl MetadataRecord {
             }
             _ => return Err(OtaError::MetadataCorrupt),
         };
-        Ok(MetadataRecord {
-            generation,
-            state: OtaState {
-                active_slot,
-                slot_a,
-                slot_b,
-                version_floor,
-                confirmed_attestation,
+        let auth = if version == META_VERSION {
+            RecordAuth::Unsealed
+        } else {
+            let mut tag = [0u8; META_TAG_LEN];
+            tag.copy_from_slice(&bytes[META_TAG_OFFSET..META_TAG_OFFSET + META_TAG_LEN]);
+            RecordAuth::Sealed(tag)
+        };
+        Ok((
+            MetadataRecord {
+                generation,
+                state: OtaState {
+                    active_slot,
+                    slot_a,
+                    slot_b,
+                    version_floor,
+                    confirmed_attestation,
+                },
             },
-        })
+            auth,
+        ))
     }
 }
 

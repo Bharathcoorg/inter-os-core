@@ -274,9 +274,13 @@ mod tests {
             state: valid,
         };
         let encoded = record.encode();
-        let decoded = MetadataRecord::decode(&encoded).expect("metadata must decode");
+        let (decoded, auth) =
+            MetadataRecord::decode_with_auth(&encoded).expect("metadata must decode");
         assert_eq!(decoded.state.version_floor, 11);
         assert_eq!(decoded.state.confirmed_attestation, valid.confirmed_attestation);
+        // The record the policy layer writes is unsealed (version 1): policy
+        // never seals, and a reader must be able to see that it did not.
+        assert_eq!(auth, crate::state::RecordAuth::Unsealed);
     }
 
     #[test]

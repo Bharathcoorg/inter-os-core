@@ -137,6 +137,16 @@ pub struct DurableOtaReport {
     pub running_image_matches: Option<bool>,
     /// The version each slot's metadata names.
     pub slot_versions: [u32; 2],
+    /// Whether the committed metadata record this report was read from is
+    /// the device's own authenticated commit: a version-2 record whose commit
+    /// seal verifies under the device's key.
+    ///
+    /// WHY THE REPORT CARRIES IT: a report that cannot say whether its
+    /// state is the device's own would present unkeyed bytes — or bytes a
+    /// disk writer rewrote — in the device's voice. `false` means the media
+    /// holds state this device did not authenticate, and every consumer of
+    /// the report must weigh that.
+    pub record_authenticated: bool,
 }
 
 /// What the device concluded about the package in the selected slot.
@@ -211,7 +221,14 @@ pub fn read_durable_state(
 
     let copy_a = read_metadata_copy(&mut device, layout.meta_a_lba)?;
     let copy_b = read_metadata_copy(&mut device, layout.meta_b_lba)?;
-    let record = select_latest(copy_a, copy_b)?;
+    let record = select_latest(
+        copy_a.as_ref().map(|c| c.record),
+        copy_b.as_ref().map(|c| c.record),
+    )?;
+    // The selected record's publication status, answered the same way the
+    // store answers it: a version-2 record is authenticated only when its
+    // seal verifies under the device's key.
+    let record_authenticated = selected_copy_authenticated(&record, &copy_a, &copy_b);
     let Some(record) = record else {
         return Ok(DurableOtaReport {
             committed: false,
@@ -222,6 +239,7 @@ pub fn read_durable_state(
             package: None,
             running_image_matches: None,
             slot_versions: [0, 0],
+            record_authenticated: false,
         });
     };
 
@@ -270,6 +288,7 @@ pub fn read_durable_state(
         package,
         running_image_matches: None,
         slot_versions,
+        record_authenticated,
     })
 }
 
@@ -435,6 +454,14 @@ fn running_image_digest(drive: &mut AtaDrive) -> Result<[u8; 32], BlockDeviceErr
     Ok(hasher.finalize())
 }
 
+/// One metadata copy as it sits on the media: the decoded record, how it was
+/// published, and the raw body bytes the digest and the commit seal cover.
+struct DurableMetadataCopy {
+    record: MetadataRecord,
+    auth: interos_ota::state::RecordAuth,
+    body: [u8; interos_ota::state::META_BODY_LEN],
+}
+
 /// Reads one metadata copy, treating a copy that does not verify as absent.
 ///
 /// WHY A BAD COPY IS "ABSENT" AND NOT AN ERROR: the store keeps two copies so
@@ -444,16 +471,61 @@ fn running_image_digest(drive: &mut AtaDrive) -> Result<[u8; 32], BlockDeviceErr
 fn read_metadata_copy(
     device: &mut StagingDevice<'_>,
     lba: u32,
-) -> Result<Option<MetadataRecord>, OtaError> {
+) -> Result<Option<DurableMetadataCopy>, OtaError> {
     let mut sector = [0u8; 512];
     device
         .read_sector(lba, &mut sector)
         .map_err(|_| OtaError::PersistenceFailed)?;
-    match MetadataRecord::decode(&sector) {
-        Ok(record) => Ok(Some(record)),
+    match MetadataRecord::decode_with_auth(&sector) {
+        Ok((record, auth)) => {
+            let mut body = [0u8; interos_ota::state::META_BODY_LEN];
+            body.copy_from_slice(&sector[..interos_ota::state::META_BODY_LEN]);
+            Ok(Some(DurableMetadataCopy {
+                record,
+                auth,
+                body,
+            }))
+        }
         Err(OtaError::MetadataCorrupt) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Whether the selected record is the device's own authenticated commit.
+///
+/// WHY THE RAW BODY IS CARRIED: the seal covers the body exactly as it sits
+/// on the media — version bytes included — so verifying it needs those bytes,
+/// not a re-encoding. A version-2 record whose seal verifies under the
+/// device's key is authenticated; a version-1 record, a seal that does not
+/// verify, or a device with no key published is not, and the report says so.
+fn selected_copy_authenticated(
+    selected: &Option<MetadataRecord>,
+    copy_a: &Option<DurableMetadataCopy>,
+    copy_b: &Option<DurableMetadataCopy>,
+) -> bool {
+    let Some(record) = selected else {
+        return false;
+    };
+    // The copy the selection came from: the first copy at the selected
+    // generation. When both copies carry the same generation (a case the
+    // store never produces legitimately and `select_latest` only accepts when
+    // the states are identical), the conservative answer is the one this
+    // function gives for copy A.
+    let copy = copy_a
+        .as_ref()
+        .filter(|c| c.record.generation == record.generation)
+        .or_else(|| copy_b.as_ref().filter(|c| c.record.generation == record.generation));
+    let Some(copy) = copy else {
+        return false;
+    };
+    let interos_ota::state::RecordAuth::Sealed(tag) = copy.auth else {
+        return false;
+    };
+    let key = crate::storage::persistent::ota_commit_auth_key();
+    if key == [0u8; 32] {
+        return false;
+    }
+    interos_ota::state::verify_record_seal(&key, record.generation, &copy.body, &tag)
 }
 
 /// Runs the guest-owned durable A/B boot selection, verification, and
@@ -496,6 +568,7 @@ pub fn report_durable_ota_state() {
         device,
         layout,
         1,
+        device_commit_auth_key(),
         |pubkey, msg, sig| crate::crypto::ed25519::verify_signature_with_key(pubkey, msg, sig),
         |pubkey| {
             crate::package::REVOCATION_REGISTRY
@@ -547,14 +620,25 @@ pub fn report_durable_ota_state() {
             let mut digest_hex = [0u8; 64];
             let digest_str = format_digest_hex(&sel.content_digest, &mut digest_hex);
             let status_token = boot_status_token(sel.status, sel.rolled_back_from.is_some());
+            // WHY THE PROVENANCE RIDES ON THE SELECTION LINE: the console
+            // reports two facts and must not blur them — what the media holds
+            // and whether it is the device's own authenticated commit. A
+            // selection read from an unkeyed record is a read-back
+            // attestation, and `record_auth=unauthenticated` says so.
+            let record_auth_token = if sel.record_authenticated {
+                "sealed"
+            } else {
+                "unauthenticated"
+            };
 
             crate::serial_println!(
-                "[OTA] selected_slot={} version={} digest={} status={} tries_left={}",
+                "[OTA] selected_slot={} version={} digest={} status={} tries_left={} record_auth={}",
                 slot_name(sel.slot),
                 sel.version,
                 digest_str,
                 status_token,
-                sel.tries_left
+                sel.tries_left,
+                record_auth_token
             );
 
             if let (Some(image_len), Some(image_digest)) = (sel.image_len, sel.image_digest) {
@@ -603,6 +687,7 @@ pub fn confirm_trial_boot_on_milestone() {
         return;
     };
     let layout = Layout::x86_phone_ota_region();
+    let commit_auth = device_commit_auth_key();
     let result = {
         #[cfg(target_os = "none")]
         {
@@ -613,7 +698,7 @@ pub fn confirm_trial_boot_on_milestone() {
                     cache_start_lba: 0,
                     cache_sectors: 0,
                 };
-                boot::confirm_trial_boot(device, layout)
+                boot::confirm_trial_boot(device, layout, commit_auth)
             })
         }
         #[cfg(not(target_os = "none"))]
@@ -624,7 +709,7 @@ pub fn confirm_trial_boot_on_milestone() {
                 cache_start_lba: 0,
                 cache_sectors: 0,
             };
-            boot::confirm_trial_boot(device, layout)
+            boot::confirm_trial_boot(device, layout, commit_auth)
         }
     };
     *crate::drivers::ata::ATA_STAGING.lock() = Some(drive);
@@ -641,7 +726,21 @@ pub fn confirm_trial_boot_on_milestone() {
             );
         }
         Ok(None) => {}
-        Err(error) => {
+        // WHY THE REFUSALS ARE NAMED: a confirmation refused because the
+        // committed record is not the device's own is the forward-only rule
+        // doing its job, and an operator diagnosing it needs the reason on
+        // the console — not a generic failure that reads like a media fault.
+        Err(boot::ConfirmRefusal::UnauthenticatedState) => {
+            crate::serial_println!(
+                "[OTA] trial_confirmation_refused reason=unauthenticated_state"
+            );
+        }
+        Err(boot::ConfirmRefusal::CommitAuthUnavailable) => {
+            crate::serial_println!(
+                "[OTA] trial_confirmation_refused reason=commit_auth_unavailable"
+            );
+        }
+        Err(boot::ConfirmRefusal::Media(error)) => {
             crate::serial_println!("[OTA] trial_confirmation_failed={:?}", error);
         }
     }
@@ -685,6 +784,62 @@ pub enum Ring3OtaError {
     NoTrialSlot,
     NoRollbackTarget,
     PersistenceFailed,
+    /// The media holds committed A/B state, but it is not the device's own
+    /// authenticated commit: the record is unsealed (a version-1 legacy
+    /// record) or its commit seal does not verify.
+    ///
+    /// WHY THIS IS A REFUSAL AND NOT A CLAMPED STATE: the forward-only rule
+    /// says an unkeyed record is never trusted as authenticated. A device
+    /// whose decision state is unkeyed has no authenticated update history to
+    /// build on — staging on top of it would launder unauthenticated facts
+    /// into a sealed commit, and confirming or rolling back on it would move
+    /// the device's state on facts nobody vouched for. The device refuses
+    /// every decision path on such media; the honest recovery is an operator
+    /// act (re-provision or wipe the OTA region), and that is stated in
+    /// `docs/RECOVERY_AND_UPDATES.md` rather than papered over.
+    UnauthenticatedState,
+    /// The device's commit-auth key is not published yet (the keystore has no
+    /// device seed), so a sealed commit cannot be made.
+    ///
+    /// WHY THE COMMIT IS REFUSED RATHER THAN MADE UNSEALED: an unsealed
+    /// commit is exactly what this increment refuses to produce — a record
+    /// anybody who can write the media can re-publish. A device without a
+    /// seed does not get an unauthenticated update path by accident.
+    CommitAuthUnavailable,
+}
+
+impl Ring3OtaError {
+    /// The refusal, in a stable greppable token.
+    pub fn reason_token(&self) -> &'static str {
+        match self {
+            Ring3OtaError::NoDevice => "no_device",
+            Ring3OtaError::NotCommitted => "not_committed",
+            Ring3OtaError::InvalidPackage => "invalid_package",
+            Ring3OtaError::UntrustedPublisher => "untrusted_publisher",
+            Ring3OtaError::VersionTooOld => "version_too_old",
+            Ring3OtaError::NoTrialSlot => "no_trial_slot",
+            Ring3OtaError::NoRollbackTarget => "no_rollback_target",
+            Ring3OtaError::PersistenceFailed => "persistence_failed",
+            Ring3OtaError::UnauthenticatedState => "unauthenticated_state",
+            Ring3OtaError::CommitAuthUnavailable => "commit_auth_unavailable",
+        }
+    }
+}
+
+/// The device's OTA commit-auth key, when the keystore has published one.
+///
+/// WHY THE ZERO KEY IS NOT A KEY: `ota_commit_auth_key()` answers all zeroes
+/// until the keystore seeds (the same lifecycle as the journal auth key). A
+/// zero key would seal every commit under published bytes — the one thing a
+/// seal must never be — so the OTA paths treat "no key published" as "no
+/// sealed commits" and refuse rather than downgrade.
+fn device_commit_auth_key() -> Option<[u8; 32]> {
+    let key = crate::storage::persistent::ota_commit_auth_key();
+    if key == [0u8; 32] {
+        None
+    } else {
+        Some(key)
+    }
 }
 
 fn with_staging_device<T>(
@@ -722,19 +877,37 @@ fn with_staging_device<T>(
     result
 }
 
-/// Reads the current durable `MetadataRecord` from an OTA block device.
+/// Reads the current durable `MetadataRecord` from an OTA block device,
+/// refusing state the device did not authenticate.
+///
+/// WHY THE CLAMP IS HERE AND NOT ONLY IN THE CALLERS: this is the read the
+/// update service reports device state from. A record that is unsealed, or
+/// sealed under a seal that does not verify, is not the device's own commit —
+/// reporting its facts as device state would launder unkeyed bytes into the
+/// device's voice. The refusal is the honest answer: this device holds no
+/// authenticated committed state.
 pub fn read_ota_state_on_device<D: OtaBlockDevice>(
     device: D,
     layout: Layout,
+    commit_auth: Option<[u8; 32]>,
 ) -> Result<MetadataRecord, Ring3OtaError> {
-    let mut store = BlockDeviceOtaStore::new(device, layout);
-    let state = store
-        .load()
+    let mut store = match commit_auth {
+        Some(key) => BlockDeviceOtaStore::with_commit_auth_key(device, layout, key),
+        None => BlockDeviceOtaStore::new(device, layout),
+    };
+    let loaded = store
+        .load_with_auth()
         .map_err(|_| Ring3OtaError::PersistenceFailed)?
         .ok_or(Ring3OtaError::NotCommitted)?;
+    if store.tamper_detected() {
+        crate::serial_println!("[OTA] tamper_detected=1 reason=commit_seal_mismatch");
+    }
+    if loaded.trust != interos_ota::store::SelectedRecordTrust::Authenticated {
+        return Err(Ring3OtaError::UnauthenticatedState);
+    }
     Ok(MetadataRecord {
         generation: store.next_generation(),
-        state,
+        state: loaded.state,
     })
 }
 
@@ -841,11 +1014,17 @@ pub fn package_admitted_on_device<D: OtaBlockDevice>(
     layout: Layout,
     package: &[u8],
     is_trusted: impl Fn(&[u8; 32]) -> bool,
+    commit_auth: Option<[u8; 32]>,
 ) -> Result<u32, Ring3OtaError> {
-    let mut store = BlockDeviceOtaStore::new(device, layout);
-    let current = store
-        .load()
-        .map_err(|_| Ring3OtaError::PersistenceFailed)?
+    // WHY THE QUERY REFUSES WHEN THE DEVICE CANNOT COMMIT: the answer has to
+    // be the answer the staging path would give, and staging refuses without
+    // a commit-auth key (it will not write an unsealed record). A query that
+    // answered "admitted" on a device that would refuse to stage is a second
+    // answer to the same question, and this is the one place the two are
+    // allowed to differ: the query tells the truth about the staging path.
+    let commit_auth = commit_auth.ok_or(Ring3OtaError::CommitAuthUnavailable)?;
+    let mut store = BlockDeviceOtaStore::with_commit_auth_key(device, layout, commit_auth);
+    let current = load_authenticated_state(&mut store)?
         .unwrap_or_else(|| interos_ota::state::OtaState::initial(1));
     let manifest = admit_package(
         &current,
@@ -857,6 +1036,35 @@ pub fn package_admitted_on_device<D: OtaBlockDevice>(
     Ok(manifest.version)
 }
 
+/// Loads the committed state for a decision path, applying the forward-only
+/// rule: a committed record that is not the device's own authenticated commit
+/// is refused, and a seal refusal is reported rather than swallowed.
+///
+/// WHY THIS IS ONE FUNCTION FOR EVERY DECISION PATH: admission, staging,
+/// confirmation and rollback must not be able to disagree about what counts
+/// as committed state. One loader, one rule: `Ok(None)` for a genuinely fresh
+/// device, `Ok(Some(state))` only for a sealed record whose seal verified,
+/// `Err(UnauthenticatedState)` for anything else.
+fn load_authenticated_state<D: OtaBlockDevice>(
+    store: &mut BlockDeviceOtaStore<D>,
+) -> Result<Option<interos_ota::state::OtaState>, Ring3OtaError> {
+    let loaded = store
+        .load_with_auth()
+        .map_err(|_| Ring3OtaError::PersistenceFailed)?;
+    if store.tamper_detected() {
+        crate::serial_println!("[OTA] tamper_detected=1 reason=commit_seal_mismatch");
+    }
+    match loaded {
+        None => Ok(None),
+        Some(loaded) => {
+            if loaded.trust != interos_ota::store::SelectedRecordTrust::Authenticated {
+                return Err(Ring3OtaError::UnauthenticatedState);
+            }
+            Ok(Some(loaded.state))
+        }
+    }
+}
+
 /// Verifies a signed OTA package and writes it ONLY to the inactive slot on `device`,
 /// then promotes that slot to `Testing` with trial attempts armed.
 pub fn stage_verified_package_on_device<D: OtaBlockDevice>(
@@ -866,11 +1074,20 @@ pub fn stage_verified_package_on_device<D: OtaBlockDevice>(
     expected_board: u32,
     expected_arch: u32,
     is_trusted: impl Fn(&[u8; 32]) -> bool,
+    commit_auth: Option<[u8; 32]>,
 ) -> Result<(Slot, u32), Ring3OtaError> {
-    let mut store = BlockDeviceOtaStore::new(device, layout);
-    let current = store
-        .load()
-        .map_err(|_| Ring3OtaError::PersistenceFailed)?
+    // WHY THE COMMIT IS REFUSED WITHOUT A KEY: staging writes the device's
+    // durable decision state, and a decision state written unsealed is a
+    // record anybody who can write the media can re-publish. The device does
+    // not produce that record by accident: no commit-auth key, no commit.
+    let commit_auth = commit_auth.ok_or(Ring3OtaError::CommitAuthUnavailable)?;
+    let mut store = BlockDeviceOtaStore::with_commit_auth_key(device, layout, commit_auth);
+    // WHY THE CLAMP IS HERE: staging on top of an unauthenticated record
+    // would carry that record's facts — its version floor, its active slot,
+    // its attestation — into a sealed commit, laundering unkeyed bytes into
+    // the device's own authenticated history. The forward-only rule refuses
+    // instead.
+    let current = load_authenticated_state(&mut store)?
         .unwrap_or_else(|| interos_ota::state::OtaState::initial(1));
 
     let manifest = admit_package(
@@ -923,10 +1140,17 @@ pub fn stage_verified_package_on_device<D: OtaBlockDevice>(
 pub fn confirm_trial_boot_on_device<D: OtaBlockDevice>(
     device: D,
     layout: Layout,
+    commit_auth: Option<[u8; 32]>,
 ) -> Result<bool, Ring3OtaError> {
-    match boot::confirm_trial_boot(device, layout) {
+    match boot::confirm_trial_boot(device, layout, commit_auth) {
         Ok(Some(_)) => Ok(true),
         Ok(None) => Ok(false),
+        Err(boot::ConfirmRefusal::UnauthenticatedState) => {
+            Err(Ring3OtaError::UnauthenticatedState)
+        }
+        Err(boot::ConfirmRefusal::CommitAuthUnavailable) => {
+            Err(Ring3OtaError::CommitAuthUnavailable)
+        }
         Err(_) => Err(Ring3OtaError::PersistenceFailed),
     }
 }
@@ -936,11 +1160,17 @@ pub fn confirm_trial_boot_on_device<D: OtaBlockDevice>(
 pub fn rollback_slot_on_device<D: OtaBlockDevice>(
     device: D,
     layout: Layout,
+    commit_auth: Option<[u8; 32]>,
 ) -> Result<Slot, Ring3OtaError> {
-    let mut store = BlockDeviceOtaStore::new(device, layout);
-    let current = store
-        .load()
-        .map_err(|_| Ring3OtaError::PersistenceFailed)?
+    // WHY THE ROLLBACK IS REFUSED ON UNAUTHENTICATED STATE: a rollback moves
+    // the device's active slot on the strength of the record it reads. On an
+    // unkeyed record that strength is nobody's — the move would be taken on
+    // facts a disk writer chose — and the commit that recorded it would seal
+    // those facts in as the device's own. Refuse; the device does not roll
+    // back on unauthenticated media.
+    let commit_auth = commit_auth.ok_or(Ring3OtaError::CommitAuthUnavailable)?;
+    let mut store = BlockDeviceOtaStore::with_commit_auth_key(device, layout, commit_auth);
+    let current = load_authenticated_state(&mut store)?
         .ok_or(Ring3OtaError::NotCommitted)?;
     let fallback = match current.active_slot {
         Slot::SlotA => Slot::SlotB,
@@ -973,12 +1203,16 @@ pub const DEVICE_ARCH_ID: u32 = ARCH_X86_64;
 
 /// Ring-3 syscall backend: reads durable OTA metadata from `ATA_STAGING`.
 pub fn ring3_read_ota_state() -> Result<MetadataRecord, Ring3OtaError> {
-    with_staging_device(|device, layout| read_ota_state_on_device(device, layout))
+    with_staging_device(|device, layout| {
+        read_ota_state_on_device(device, layout, device_commit_auth_key())
+    })
 }
 
 /// Ring-3 syscall backend: verifies and stages a signed OTA package into the inactive slot
 /// strictly against the device-owned board, architecture, publisher trust store, and
-/// anti-rollback floor.
+/// anti-rollback floor. The commit that records the staging is sealed under the
+/// device's commit-auth key; a device without one refuses the stage rather than
+/// writing an unauthenticated record.
 pub fn ring3_stage_verified_package(package: &[u8]) -> Result<(Slot, u32), Ring3OtaError> {
     with_staging_device(|device, layout| {
         stage_verified_package_on_device(
@@ -988,6 +1222,7 @@ pub fn ring3_stage_verified_package(package: &[u8]) -> Result<(Slot, u32), Ring3
             DEVICE_BOARD_ID,
             DEVICE_ARCH_ID,
             |key| crate::package::REVOCATION_REGISTRY.lock().is_update_key_trusted(key),
+            device_commit_auth_key(),
         )
     })
 }
@@ -998,20 +1233,28 @@ pub fn ring3_stage_verified_package(package: &[u8]) -> Result<(Slot, u32), Ring3
 /// media, and a question must not change what is on the media.
 pub fn ring3_package_admitted(package: &[u8]) -> Result<u32, Ring3OtaError> {
     with_staging_device(|device, layout| {
-        package_admitted_on_device(device, layout, package, |key| {
-            crate::package::REVOCATION_REGISTRY.lock().is_update_key_trusted(key)
-        })
+        package_admitted_on_device(
+            device,
+            layout,
+            package,
+            |key| crate::package::REVOCATION_REGISTRY.lock().is_update_key_trusted(key),
+            device_commit_auth_key(),
+        )
     })
 }
 
 /// Ring-3 syscall backend: confirms a `Testing` trial boot durably.
 pub fn ring3_confirm_trial_boot() -> Result<bool, Ring3OtaError> {
-    with_staging_device(|device, layout| confirm_trial_boot_on_device(device, layout))
+    with_staging_device(|device, layout| {
+        confirm_trial_boot_on_device(device, layout, device_commit_auth_key())
+    })
 }
 
 /// Ring-3 syscall backend: rolls back to the alternate `Valid` slot.
 pub fn ring3_rollback_slot() -> Result<Slot, Ring3OtaError> {
-    with_staging_device(|device, layout| rollback_slot_on_device(device, layout))
+    with_staging_device(|device, layout| {
+        rollback_slot_on_device(device, layout, device_commit_auth_key())
+    })
 }
 
 #[cfg(test)]
@@ -1021,6 +1264,10 @@ pub(crate) mod tests {
     use alloc::vec::Vec;
     use interos_ota::package::{build_package, PackageManifest, ARCH_X86_64, BOARD_X86_QEMU_PHONE};
     use interos_ota::state::SlotStatus;
+    /// The commit-auth key these tests seal under: the device's own key in
+    /// production, a fixed test key here (the keystore is not initialized in
+    /// host tests, and a sealed commit needs its key).
+    const TEST_COMMIT_KEY: [u8; 32] = [0x7Bu8; 32];
 
     struct MemBlockDev {
         sectors: Vec<[u8; 512]>,
@@ -1097,7 +1344,7 @@ pub(crate) mod tests {
         };
         let mut dev = MemBlockDev::new(64);
         assert_eq!(
-            read_ota_state_on_device(&mut dev, layout),
+            read_ota_state_on_device(&mut dev, layout, Some(TEST_COMMIT_KEY)),
             Err(Ring3OtaError::NotCommitted)
         );
 
@@ -1113,7 +1360,7 @@ pub(crate) mod tests {
                 BOARD_X86_QEMU_PHONE,
                 ARCH_X86_64,
                 |_| false
-            ),
+            , Some(TEST_COMMIT_KEY)),
             Err(Ring3OtaError::UntrustedPublisher)
         );
 
@@ -1125,26 +1372,27 @@ pub(crate) mod tests {
             BOARD_X86_QEMU_PHONE,
             ARCH_X86_64,
             |k| *k == pk,
-        )
+        
+        Some(TEST_COMMIT_KEY))
         .expect("trusted v2 package must stage");
         assert_eq!(slot, Slot::SlotB);
         assert_eq!(ver, 2);
 
-        let rec = read_ota_state_on_device(&mut dev, layout).expect("state committed");
+        let rec = read_ota_state_on_device(&mut dev, layout, Some(TEST_COMMIT_KEY)).expect("state committed");
         assert_eq!(rec.state.active_slot, Slot::SlotB);
         assert_eq!(rec.state.slot_b.status, SlotStatus::Testing);
         assert_eq!(rec.state.slot_b.version, 2);
 
         // Rollback from Testing B returns to Valid A.
-        let rolled = rollback_slot_on_device(&mut dev, layout).expect("rollback to A");
+        let rolled = rollback_slot_on_device(&mut dev, layout, Some(TEST_COMMIT_KEY)).expect("rollback to A");
         assert_eq!(rolled, Slot::SlotA);
-        let rec_after_rb = read_ota_state_on_device(&mut dev, layout).expect("state after rb");
+        let rec_after_rb = read_ota_state_on_device(&mut dev, layout, Some(TEST_COMMIT_KEY)).expect("state after rb");
         assert_eq!(rec_after_rb.state.active_slot, Slot::SlotA);
         assert_eq!(rec_after_rb.state.slot_b.status, SlotStatus::Unverified);
 
         // No valid alternate slot remains after B is Unverified -> rollback refuses.
         assert_eq!(
-            rollback_slot_on_device(&mut dev, layout),
+            rollback_slot_on_device(&mut dev, layout, Some(TEST_COMMIT_KEY)),
             Err(Ring3OtaError::NoRollbackTarget)
         );
 
@@ -1157,12 +1405,13 @@ pub(crate) mod tests {
             BOARD_X86_QEMU_PHONE,
             ARCH_X86_64,
             |k| *k == pk,
-        )
+        
+        Some(TEST_COMMIT_KEY))
         .expect("v3 stage");
         assert_eq!(slot3, Slot::SlotB);
         assert_eq!(ver3, 3);
-        assert_eq!(confirm_trial_boot_on_device(&mut dev, layout), Ok(true));
-        let rec_confirmed = read_ota_state_on_device(&mut dev, layout).expect("confirmed");
+        assert_eq!(confirm_trial_boot_on_device(&mut dev, layout, Some(TEST_COMMIT_KEY)), Ok(true));
+        let rec_confirmed = read_ota_state_on_device(&mut dev, layout, Some(TEST_COMMIT_KEY)).expect("confirmed");
         assert_eq!(rec_confirmed.state.slot_b.status, SlotStatus::Valid);
     }
 
@@ -1194,7 +1443,8 @@ pub(crate) mod tests {
             BOARD_X86_QEMU_PHONE,
             ARCH_X86_64,
             |k| *k == pk,
-        )
+        
+        Some(TEST_COMMIT_KEY))
         .expect("trusted v2 package must stage");
         assert_eq!(slot, Slot::SlotB);
         assert_eq!(ver, 2);
@@ -1208,7 +1458,7 @@ pub(crate) mod tests {
             assert_eq!(staged, pkg, "the slot payload is the package itself");
         }
 
-        let record = read_ota_state_on_device(&mut reopened, layout).expect("state committed");
+        let record = read_ota_state_on_device(&mut reopened, layout, Some(TEST_COMMIT_KEY)).expect("state committed");
         assert_eq!(record.state.slot(slot).content_len, pkg.len() as u32);
         assert_eq!(record.state.slot(slot).content_digest, sha256_bytes(&pkg));
     }
@@ -1265,7 +1515,8 @@ pub(crate) mod tests {
             BOARD_X86_QEMU_PHONE,
             ARCH_X86_64,
             |k| *k == ed_pk,
-        );
+        
+        Some(TEST_COMMIT_KEY));
         assert_eq!(res_no_pq, Err(Ring3OtaError::InvalidPackage));
 
         // Build valid hybrid IOSQ envelope covering Sha256(manifest.signed_bytes()).
@@ -1314,7 +1565,8 @@ pub(crate) mod tests {
             BOARD_X86_QEMU_PHONE,
             ARCH_X86_64,
             |k| *k == ed_pk,
-        );
+        
+        Some(TEST_COMMIT_KEY));
         assert_eq!(res_tampered, Err(Ring3OtaError::InvalidPackage));
 
         // Valid hybrid Ed25519 + ML-DSA-65 package -> staged to Slot B.
@@ -1327,7 +1579,8 @@ pub(crate) mod tests {
             BOARD_X86_QEMU_PHONE,
             ARCH_X86_64,
             |k| *k == ed_pk,
-        )
+        
+        Some(TEST_COMMIT_KEY))
         .expect("valid hybrid pq package must stage");
         assert_eq!(slot, Slot::SlotB);
         assert_eq!(ver, 2);
@@ -1421,9 +1674,10 @@ pub(crate) mod tests {
             layout,
             &classical_only_pkg,
             |k| *k == ed_pk,
-        );
+        
+        Some(TEST_COMMIT_KEY));
         let hybrid_verdict =
-            package_admitted_on_device(&mut dev, layout, &hybrid_pkg, |k| *k == ed_pk);
+            package_admitted_on_device(&mut dev, layout, &hybrid_pkg, |k| *k == ed_pk, Some(TEST_COMMIT_KEY));
 
         // WHY THE ROOT IS REMOVED BEFORE THE ASSERTIONS: a failed assertion
         // would otherwise leave the device's policy changed for every test
@@ -1531,7 +1785,8 @@ pub(crate) mod tests {
             BOARD_X86_QEMU_PHONE,
             ARCH_X86_64,
             |k| *k == ed_pk,
-        );
+        
+        Some(TEST_COMMIT_KEY));
 
         // WHY the roots are removed before the assertion: a failed assertion
         // must not leave the device's trust state changed for every test
@@ -1584,7 +1839,7 @@ pub(crate) mod tests {
         // 1. Absent floor, never provisioned: classical admission is staged
         //    (the seed log says so).
         set_floor(PqAdmissionFloor::Absent);
-        let fresh = package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == ed_pk);
+        let fresh = package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == ed_pk, Some(TEST_COMMIT_KEY));
 
         // 2. Revoked-only root set: the raw map holds a root, but a revoked
         //    root must not wrongly engage the gate.
@@ -1601,16 +1856,16 @@ pub(crate) mod tests {
             reg.place_key_on_crl(&pq_id, RevocationReason::KeyCompromised, 90, "owner")
                 .expect("the CRL has room");
         }
-        let revoked_only = package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == ed_pk);
+        let revoked_only = package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == ed_pk, Some(TEST_COMMIT_KEY));
 
         // 3. Corrupt floor: fail closed.
         set_floor(PqAdmissionFloor::Corrupt);
-        let corrupt = package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == ed_pk);
+        let corrupt = package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == ed_pk, Some(TEST_COMMIT_KEY));
 
         // 4. Ratcheted Hybrid floor with no trusted root: still refuses
         //    classical -- the device moved to hybrid admission and stays.
         set_floor(PqAdmissionFloor::Set(interos_pqc::ProtectionLevel::Hybrid));
-        let ratcheted = package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == ed_pk);
+        let ratcheted = package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == ed_pk, Some(TEST_COMMIT_KEY));
 
         // WHY the cleanup runs before the assertions: a failed assertion must
         // not leave the device's policy changed for every test after this.
@@ -1637,4 +1892,258 @@ pub(crate) mod tests {
             "a ratcheted Hybrid floor refuses classical even with no trusted root"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // The forward-only clamp on the ring-3 decision paths.
+    // -----------------------------------------------------------------------
+
+    /// Staging on top of an unauthenticated committed record is refused: the
+    /// stage would carry the record's facts — its floor, its active slot, its
+    /// attestation — into a sealed commit, laundering unkeyed bytes into the
+    /// device's own authenticated history.
+    #[test]
+    fn ring3_stage_refuses_unauthenticated_committed_state() {
+        let _guard = OTA_TEST_MUTEX.lock();
+        let layout = Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        };
+        let mut dev = MemBlockDev::new(64);
+        // Seed an UNSEALED (version-1) committed state with a keyless store:
+        // the host tool's staged media, or a device that never sealed.
+        {
+            let mut store = BlockDeviceOtaStore::new(&mut dev, layout);
+            store
+                .save(&interos_ota::state::OtaState::initial(1))
+                .expect("unsealed seed");
+        }
+        let version = u32::from_le_bytes([
+            dev.sectors[2][8],
+            dev.sectors[2][9],
+            dev.sectors[2][10],
+            dev.sectors[2][11],
+        ]);
+        assert_eq!(version, interos_ota::state::META_VERSION);
+
+        let seed = [0x42u8; 32];
+        let (pkg, pk) = signed_pkg(&seed, 2, b"interos-v2-kernel");
+        assert_eq!(
+            stage_verified_package_on_device(
+                &mut dev,
+                layout,
+                &pkg,
+                BOARD_X86_QEMU_PHONE,
+                ARCH_X86_64,
+                |k| *k == pk,
+                Some(TEST_COMMIT_KEY),
+            ),
+            Err(Ring3OtaError::UnauthenticatedState),
+            "staging on unauthenticated state must be refused, not laundered into a sealed commit",
+        );
+    }
+
+    /// A device whose commit-auth key is not published refuses the stage
+    /// rather than writing an unsealed record: the device does not produce
+    /// the record this increment exists to prevent, by accident.
+    #[test]
+    fn ring3_stage_refuses_without_a_commit_auth_key() {
+        let _guard = OTA_TEST_MUTEX.lock();
+        let layout = Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        };
+        let mut dev = MemBlockDev::new(64);
+        let seed = [0x42u8; 32];
+        let (pkg, pk) = signed_pkg(&seed, 2, b"interos-v2-kernel");
+        assert_eq!(
+            stage_verified_package_on_device(
+                &mut dev,
+                layout,
+                &pkg,
+                BOARD_X86_QEMU_PHONE,
+                ARCH_X86_64,
+                |k| *k == pk,
+                None,
+            ),
+            Err(Ring3OtaError::CommitAuthUnavailable),
+        );
+        // The refusal happened before any write: the media is still empty.
+        assert!(dev.sectors[2].iter().all(|b| *b == 0));
+    }
+
+    /// The admission query answers what the staging path would decide —
+    /// including its refusals: a keyless device and an unauthenticated
+    /// committed state both refuse the query, and a fresh device with a key
+    /// answers, so the refusals are the clamp and not a query that never
+    /// works.
+    #[test]
+    fn ring3_admission_query_refuses_unauthenticated_and_keyless_states() {
+        let _guard = OTA_TEST_MUTEX.lock();
+        let layout = Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        };
+        let seed = [0x42u8; 32];
+        let (pkg, pk) = signed_pkg(&seed, 2, b"interos-v2-kernel");
+
+        // A device with no commit-auth key cannot answer what it would stage.
+        let mut dev = MemBlockDev::new(64);
+        assert_eq!(
+            package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == pk, None),
+            Err(Ring3OtaError::CommitAuthUnavailable),
+        );
+
+        // An unsealed committed state is refused: the query tells the truth
+        // about the staging path.
+        {
+            let mut store = BlockDeviceOtaStore::new(&mut dev, layout);
+            store
+                .save(&interos_ota::state::OtaState::initial(1))
+                .expect("unsealed seed");
+        }
+        assert_eq!(
+            package_admitted_on_device(&mut dev, layout, &pkg, |k| *k == pk, Some(TEST_COMMIT_KEY)),
+            Err(Ring3OtaError::UnauthenticatedState),
+        );
+
+        // The control: a fresh device with a key answers.
+        let mut fresh = MemBlockDev::new(64);
+        assert_eq!(
+            package_admitted_on_device(&mut fresh, layout, &pkg, |k| *k == pk, Some(TEST_COMMIT_KEY)),
+            Ok(2),
+        );
+    }
+
+    /// Confirmation and rollback refuse unauthenticated state: both move the
+    /// device's state on the strength of the record they read, and on an
+    /// unkeyed record that strength is nobody's.
+    #[test]
+    fn ring3_confirm_and_rollback_refuse_unauthenticated_state() {
+        let _guard = OTA_TEST_MUTEX.lock();
+        let layout = Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        };
+        let mut dev = MemBlockDev::new(64);
+        {
+            let mut store = BlockDeviceOtaStore::new(&mut dev, layout);
+            let mut state = interos_ota::state::OtaState::initial(1);
+            state = interos_ota::policy::stage_candidate(&state, Slot::SlotB, 2, 64, [0xAA; 32]);
+            state = interos_ota::policy::promote_to_testing(&state, Slot::SlotB);
+            store.save(&state).expect("unsealed seed");
+        }
+        assert_eq!(
+            confirm_trial_boot_on_device(&mut dev, layout, Some(TEST_COMMIT_KEY)),
+            Err(Ring3OtaError::UnauthenticatedState),
+        );
+        assert_eq!(
+            rollback_slot_on_device(&mut dev, layout, Some(TEST_COMMIT_KEY)),
+            Err(Ring3OtaError::UnauthenticatedState),
+        );
+        assert_eq!(
+            confirm_trial_boot_on_device(&mut dev, layout, None),
+            Err(Ring3OtaError::CommitAuthUnavailable),
+        );
+    }
+
+    /// A sealed commit is version 2 on the media, reads back authenticated
+    /// under the device key, and refuses a keyless reader: the keyless reader
+    /// cannot verify the seal, and a seal it cannot verify is not a seal it
+    /// may believe.
+    #[test]
+    fn ring3_sealed_commit_is_version_2_and_reads_back_authenticated() {
+        let _guard = OTA_TEST_MUTEX.lock();
+        let layout = Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        };
+        let mut dev = MemBlockDev::new(64);
+        let seed = [0x42u8; 32];
+        let (pkg, pk) = signed_pkg(&seed, 2, b"interos-v2-kernel");
+        let (slot, ver) = stage_verified_package_on_device(
+            &mut dev,
+            layout,
+            &pkg,
+            BOARD_X86_QEMU_PHONE,
+            ARCH_X86_64,
+            |k| *k == pk,
+            Some(TEST_COMMIT_KEY),
+        )
+        .expect("trusted v2 package must stage");
+        assert_eq!(slot, Slot::SlotB);
+        assert_eq!(ver, 2);
+
+        // The media holds a version-2 (sealed) record.
+        let version = u32::from_le_bytes([
+            dev.sectors[2][8],
+            dev.sectors[2][9],
+            dev.sectors[2][10],
+            dev.sectors[2][11],
+        ]);
+        assert_eq!(version, interos_ota::state::META_VERSION_SEALED);
+
+        // The device reads its own commit back as authenticated.
+        let rec = read_ota_state_on_device(&mut dev, layout, Some(TEST_COMMIT_KEY))
+            .expect("authenticated read");
+        assert_eq!(rec.state.active_slot, Slot::SlotB);
+        assert_eq!(rec.generation, 1);
+
+        // A keyless reader cannot verify the seal and is refused.
+        assert_eq!(
+            read_ota_state_on_device(&mut dev, layout, None),
+            Err(Ring3OtaError::UnauthenticatedState),
+        );
+    }
+
+    /// A tampered sealed commit is refused, and the device falls back to the
+    /// last authenticated generation: a seal that does not verify is a forged
+    /// or tampered commit, not a record, and the media's older honest
+    /// generation still stands.
+    #[test]
+    fn ring3_tampered_sealed_commit_falls_back_to_the_last_authenticated_generation() {
+        let _guard = OTA_TEST_MUTEX.lock();
+        let layout = Layout {
+            meta_a_lba: 2,
+            meta_b_lba: 3,
+            slot_a_lba: 4,
+            slot_b_lba: 24,
+            slot_payload_sectors: 16,
+        };
+        let mut dev = MemBlockDev::new(64);
+        {
+            let mut store =
+                BlockDeviceOtaStore::with_commit_auth_key(&mut dev, layout, TEST_COMMIT_KEY);
+            let s1 = interos_ota::state::OtaState::initial(1);
+            store.save(&s1).expect("sealed commit 1");
+            let mut s2 = s1;
+            s2.version_floor = 2;
+            store.save(&s2).expect("sealed commit 2");
+        }
+        // Tamper with the NEWEST copy's seal: the body still verifies its
+        // digest, so only the seal check catches the rewrite.
+        for byte in dev.sectors[3][188..220].iter_mut() {
+            *byte ^= 0xFF;
+        }
+
+        let rec = read_ota_state_on_device(&mut dev, layout, Some(TEST_COMMIT_KEY))
+            .expect("the older authenticated generation still stands");
+        assert_eq!(rec.generation, 1, "the tampered newest commit must lose");
+        assert_eq!(rec.state.version_floor, 1);
+    }
+
 }

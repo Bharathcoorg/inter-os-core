@@ -2270,6 +2270,10 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
             0xdd, 0xee, 0xff, 0x01,
         ];
         let ring3_pubkey = crypto::ed25519_public_key(&ring3_seed);
+        // The deterministic identifier of the self-test's post-quantum root
+        // (SHA-256 of a fixed seed): the negative-path check provisions it and
+        // the end of the section withdraws it, so it is named once, here.
+        let pq_root_id = crypto::sha256(&[0x51u8; 32]);
         let build_ring3_pkg = |version: u32, tag: &[u8]| -> alloc::vec::Vec<u8> {
             let image: alloc::vec::Vec<u8> = tag.to_vec();
             let mut manifest = PackageManifest::for_image(
@@ -2285,15 +2289,87 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
             build_package(&manifest, &image)
         };
 
-        // The registry starts withdrawn so the journey's answers are about
-        // this boot's arrangements and not about a previous boot's.
-        ota::OTA_UPDATE_TRUST.lock().clear();
-        assert!(
-            ota::OTA_UPDATE_TRUST.lock().provision_update_key(&ring3_pubkey),
-            "the self-test publisher key must provision"
-        );
+        // The boot begins from the device's durable trust state: the
+        // owner-provisioned registry is restored from the journal, and every
+        // restored entry re-passes the checks a fresh grant passes. A record
+        // that is altered, missing or unverifiable is refused fail-closed —
+        // never inherited — and the registry stays empty.
+        match ota::OTA_UPDATE_TRUST.lock().restore_from_journal() {
+            ota::TrustRestore::Restored(n) => kprintln!(
+                "[OTA3] registry restored key(s)={} from journal (re-validated)",
+                n
+            ),
+            ota::TrustRestore::Absent => kprintln!(
+                "[OTA3] registry absent from journal (fresh device or never provisioned)"
+            ),
+            ota::TrustRestore::Corrupt => kprintln!(
+                "[OTA3] registry CORRUPT: the journal record could not be re-validated; the registry stays empty (fail closed, never inherited)"
+            ),
+        }
 
-        if !interos_kernel_core::storage::persistent::is_block_device_bound() {
+        let journal_bound = interos_kernel_core::storage::persistent::is_block_device_bound();
+        // The self-test provisions its own publisher key. On a device with a
+        // bound journal the provisioning is durable — commit or fail, and a
+        // failure here is a real failure on a device that must accept it.
+        // Without a journal the key stays RAM-only for this boot, labeled:
+        // the self-test's answers are about this boot's arrangements, and a
+        // test key must not become a durable trust root by accident.
+        //
+        // WHY THE DURABLE SELF-TEST KEY IS HONEST ABOUT ITS WINDOW: a crash
+        // between this provision and the self-test's withdrawal at the end of
+        // the section leaves the self-test entries in the durable registry
+        // until the next boot's self-test withdraws them. The window is one
+        // boot; the entries grant nothing to any task (the OTA syscalls are
+        // capability-gated and no boot task holds the authority); and it is
+        // stated here rather than hidden.
+        if journal_bound {
+            match ota::OTA_UPDATE_TRUST.lock().provision_update_key_durable(&ring3_pubkey) {
+                Ok(true) => {
+                    kprintln!("[OTA3] registry record committed (self-test key, durable)");
+                }
+                Ok(false) => {
+                    kprintln!(
+                        "[OTA3] registry: self-test key already installed (durable registry)"
+                    );
+                }
+                Err(()) => {
+                    panic!("the journal refused the self-test registry commit on a bound device");
+                }
+            }
+            // The persistence proof inside one boot: the record just committed
+            // is re-loaded from the journal and re-validated, and the
+            // self-test key is found in it. This is a reload of the durable
+            // record, not a power cycle — the console says so — and it is the
+            // proof that a restored registry earns its place again.
+            {
+                let mut probe = ota::OtaUpdateTrust::new();
+                match probe.restore_from_journal() {
+                    ota::TrustRestore::Restored(_) => {
+                        assert!(
+                            probe.is_update_key_trusted(&ring3_pubkey),
+                            "the reloaded registry must hold the self-test key after re-validation",
+                        );
+                        kprintln!(
+                            "[OTA3] registry re-validation after reload: self-test key present (simulated reboot)"
+                        );
+                    }
+                    other => panic!(
+                        "the journal must hold the registry record just committed: {:?}",
+                        other
+                    ),
+                }
+            }
+        } else {
+            assert!(
+                ota::OTA_UPDATE_TRUST.lock().provision_update_key(&ring3_pubkey),
+                "the self-test publisher key must provision"
+            );
+            kprintln!(
+                "[OTA3] registry persist unavailable (no block device bound); self-test key is RAM-only this boot"
+            );
+        }
+
+        if !journal_bound {
             // The honest answer for a device with no block device: the path
             // exists, the media does not, and neither admission nor staging
             // can be answered.
@@ -2445,13 +2521,15 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
             // The probe version is far above any floor the journey can raise,
             // so a refusal here is unambiguously the post-quantum policy and
             // not the version gate.
-            let pq_root_id = crypto::sha256(&[0x51u8; 32]);
-            assert!(
-                ota::OTA_UPDATE_TRUST
-                    .lock()
-                    .provision_update_pq_root(&pq_root_id, 2),
-                "the self-test post-quantum root must provision"
-            );
+            match ota::OTA_UPDATE_TRUST
+                .lock()
+                .provision_update_pq_root_durable(&pq_root_id, 2)
+            {
+                Ok(_) => {}
+                Err(()) => {
+                    panic!("the self-test post-quantum root must provision on a bound device");
+                }
+            }
             let pq_probe = build_ring3_pkg(0x7FFF_FFFF, b"INTEROS_RING3_SELFTEST_PQ_PROBE");
             match ota::ring3_package_admitted(&pq_probe) {
                 Ok(version) => {
@@ -2470,12 +2548,39 @@ pub extern "C" fn aarch64_kernel_main(dtb_phys_addr: usize) -> ! {
             }
         }
 
-        // The registry is RAM-only: withdraw it so the rest of the boot (and
-        // any later reader) finds the device in its shipped state.
-        ota::OTA_UPDATE_TRUST.lock().clear();
-        kprintln!(
-            "[OTA3] trust registry withdrawn after self-test (RAM-only; a reboot withdraws it regardless)"
-        );
+        // Withdraw the self-test's own entries so the rest of the boot (and
+        // any later reader) finds the device without the test key — durably
+        // when the journal is bound, so the device's shipped state holds no
+        // test key, and whatever the owner provisioned is left untouched.
+        if journal_bound {
+            match ota::OTA_UPDATE_TRUST.lock().withdraw_update_key_durable(&ring3_pubkey) {
+                Ok(_) => {}
+                Err(()) => {
+                    kprintln!(
+                        "[OTA3] WARNING: the journal refused the self-test key withdrawal; the key stays durable until the next boot withdraws it"
+                    );
+                }
+            }
+            match ota::OTA_UPDATE_TRUST
+                .lock()
+                .withdraw_update_pq_root_durable(&pq_root_id)
+            {
+                Ok(_) => {}
+                Err(()) => {
+                    kprintln!(
+                        "[OTA3] WARNING: the journal refused the self-test post-quantum root withdrawal; it stays durable until the next boot withdraws it"
+                    );
+                }
+            }
+            kprintln!(
+                "[OTA3] self-test entries withdrawn (durable); owner registry untouched"
+            );
+        } else {
+            ota::OTA_UPDATE_TRUST.lock().clear();
+            kprintln!(
+                "[OTA3] trust registry withdrawn after self-test (RAM-only; no journal is bound on this device)"
+            );
+        }
 
         // The syscall arms exist and fail closed: with no credentialed caller
         // (the boot self-test runs before any task holds the OTA authority),

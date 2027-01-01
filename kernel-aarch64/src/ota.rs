@@ -641,17 +641,78 @@ pub struct PqUpdateRootRef {
     pub algorithm_id: u16,
 }
 
+/// The journal kind carrying the AArch64/qemu-virt OTA update trust registry.
+///
+/// WHY kind 13: the kind space is per journal (per device), and on the
+/// qemu-virt data device kind 13 is free — its alternating pair already
+/// exists in the journal's declared layout, so the registry gets a kind of
+/// its own without widening the range or moving any existing record. See the
+/// kind note in `kernel-aarch64/kernel-core/src/storage/persistent.rs`.
+pub const OTA_TRUST_JOURNAL_KIND: u8 = 13;
+
+/// Magic opening the persisted registry record: "IOTR" (Inter OS OTA Trust
+/// Registry).
+pub const OTA_TRUST_MAGIC: [u8; 4] = *b"IOTR";
+
+/// Format version of the persisted registry record.
+pub const OTA_TRUST_VERSION: u8 = 1;
+
+/// Bytes of one persisted post-quantum root record: the key identifier and
+/// the scheme identifier.
+const PQ_ROOT_RECORD_LEN: usize = 34;
+
+/// What a restore from the journal found.
+///
+/// WHY THE OUTCOMES ARE NAMED AND NOT A BOOL: "nothing was there" and
+/// "something was there and I refuse it" are different facts for the console
+/// and for the operator, and both must fail closed — the registry is empty
+/// either way, and a record the device cannot vouch for is never inherited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustRestore {
+    /// A record was present, every entry re-passed the checks a fresh grant
+    /// passes, and it replaced the registry. Carries the number of Ed25519
+    /// keys restored.
+    Restored(usize),
+    /// No record is present (a device that has never provisioned, or media
+    /// the journal has not seen): the registry stays empty. Fail closed —
+    /// nothing is inherited.
+    Absent,
+    /// A record was present but could not be verified: bad magic, unknown
+    /// version, wrong length, a zero or duplicate key, an out-of-range count,
+    /// trailing bytes, or a journal record tag that does not verify. The
+    /// registry stays empty — fail closed, never inherited.
+    Corrupt,
+}
+
 /// The device's update trust registry: the Ed25519 publisher keys this device
 /// trusts for updates, and the post-quantum update roots it holds.
 ///
-/// WHY THIS IS SMALL AND RAM-ONLY IN THIS SLICE: the x86 registry is journal-
-/// backed and carries revocation state (`kernel/src/package/revocation.rs`).
-/// This AArch64 registry holds only what the ring-3 path decides on — publisher
-/// trust and the presence of a post-quantum root — and it lives in RAM, so a
-/// reboot withdraws what was provisioned. Durable provisioning (a journal kind
-/// and an operator channel) is follow-up work; until it lands, nothing may
-/// claim an AArch64 trust root survives a power cycle.
-#[derive(Debug)]
+/// WHY THIS IS JOURNAL-BACKED: the x86 registry is journal-backed
+/// (`kernel/src/package/revocation.rs`), and an AArch64 registry that lives
+/// only in RAM withdraws everything at every reboot — provisioning a device
+/// for updates would have to be repeated on every power cycle, and no claim
+/// could be made that a trust root survives. This registry is therefore
+/// persisted through the kernel-core journal (`commit_kind`/`load_latest_kind`
+/// on [`OTA_TRUST_JOURNAL_KIND`]), the same mechanism the x86 registry rides,
+/// and every restore re-validates: each restored entry passes the same checks
+/// a fresh grant passes, and a record that is altered, missing or unverifiable
+/// is refused fail-closed — never inherited.
+///
+/// WHAT THIS REGISTRY STILL DOES NOT CARRY, stated precisely: revocation
+/// state (x86's kind-2 record) and the post-quantum public keys (the AArch64
+/// build holds root *references* only, because the ML-DSA verification the
+/// keys would gate does not run on this architecture — see
+/// [`Ring3OtaError::PqEnvelopeUnsupported`]). And the journal's record tag on
+/// AArch64 is computed under the zero key until a keystore publishes the
+/// journal auth key on this architecture — a stated limitation of the journal
+/// here, inherited by this record, recorded in
+/// `docs/RECOVERY_AND_UPDATES.md` and not claimed to be otherwise.
+///
+/// WHY `Clone`/`Copy`: the durable provision and withdraw methods snapshot the
+/// registry before touching it, so a refused journal commit can roll the
+/// snapshot back. The registry is small (four keys, four root references) and
+/// every field is plain data — copying it is the cheapest correct snapshot.
+#[derive(Debug, Clone, Copy)]
 pub struct OtaUpdateTrust {
     update_keys: [Option<[u8; 32]>; MAX_UPDATE_KEYS],
     pq_roots: [Option<PqUpdateRootRef>; MAX_UPDATE_PQ_ROOTS],
@@ -723,11 +784,290 @@ impl OtaUpdateTrust {
         false
     }
 
-    /// Withdraws every key and root. Used by the boot self-test so the
-    /// registry's state is a known quantity within one boot.
+    /// Installs a post-quantum update trust root AND commits the registry to
+    /// the journal — the durable counterpart of
+    /// [`provision_update_pq_root`](Self::provision_update_pq_root).
+    ///
+    /// `Ok(false)` means the root was already installed or the registry is
+    /// full (nothing changed). `Ok(true)` means the root is installed and the
+    /// registry is on the journal. `Err(())` means the insert was rolled
+    /// back: the journal refused the commit, or the entry is one this registry
+    /// cannot represent (a zero identifier, or a scheme it does not know — 2
+    /// is ML-DSA-65, the only scheme this registry files).
+    pub fn provision_update_pq_root_durable(
+        &mut self,
+        key_id: &[u8; 32],
+        algorithm_id: u16,
+    ) -> Result<bool, ()> {
+        if *key_id == [0u8; 32] || algorithm_id != 2 {
+            return Err(());
+        }
+        for root in self.pq_roots.iter().flatten() {
+            if constant_time_eq_32(&root.key_id, key_id) {
+                return Ok(false);
+            }
+        }
+        let slot = self.pq_roots.iter().position(|s| s.is_none());
+        let Some(slot) = slot else {
+            return Ok(false); // full: nothing changed, nothing to commit
+        };
+        let previous = *self;
+        self.pq_roots[slot] = Some(PqUpdateRootRef {
+            key_id: *key_id,
+            algorithm_id,
+        });
+        if self.persist_to_journal().is_err() {
+            *self = previous;
+            return Err(());
+        }
+        Ok(true)
+    }
+
+    /// Withdraws every key and root. Used by tests so the registry's state is
+    /// a known quantity within one boot.
     pub fn clear(&mut self) {
         self.update_keys = [None, None, None, None];
         self.pq_roots = [None, None, None, None];
+    }
+
+    // -----------------------------------------------------------------------
+    // Journal persistence: commit, restore, and the re-validation rule.
+    // -----------------------------------------------------------------------
+
+    /// The journal image of the registry.
+    ///
+    /// Layout: magic, version, the two counts, one reserved byte, then the
+    /// Ed25519 keys and the post-quantum root references. The record carries
+    /// no digest of its own: the journal's record tag covers the header fields
+    /// and the full payload (kind, generation, length, payload), so an
+    /// altered record fails the journal's own check before this registry ever
+    /// parses it — the same division of labour the x86 trust store's journal
+    /// records run under.
+    fn journal_image(&self) -> Vec<u8> {
+        let n_ed = self.update_keys.iter().flatten().count();
+        let n_pq = self.pq_roots.iter().flatten().count();
+        let mut image = Vec::with_capacity(8 + n_ed * 32 + n_pq * PQ_ROOT_RECORD_LEN);
+        image.extend_from_slice(&OTA_TRUST_MAGIC);
+        image.push(OTA_TRUST_VERSION);
+        image.push(n_ed as u8);
+        image.push(n_pq as u8);
+        image.push(0); // reserved
+        for key in self.update_keys.iter().flatten() {
+            image.extend_from_slice(key);
+        }
+        for root in self.pq_roots.iter().flatten() {
+            image.extend_from_slice(&root.key_id);
+            image.extend_from_slice(&root.algorithm_id.to_le_bytes());
+        }
+        image
+    }
+
+    /// Parses a journal image and replaces the registry only when every entry
+    /// re-passes the checks a fresh grant passes.
+    ///
+    /// WHY THE RE-VALIDATION IS THIS STRICT: a restored registry is trust the
+    /// device will act on, and the campaign's rule for restored state is that
+    /// it earns its place again — every key non-zero and unique, every count
+    /// in range, the layout exact to the byte, nothing trailing. A record
+    /// that fails any of it is refused whole: a registry that half-loaded is
+    /// a registry whose missing half is silently untrusted, and a registry
+    /// whose present half is attacker-shaped is worse than an empty one.
+    fn restore_from_journal_image(&mut self, buf: &[u8]) -> Result<usize, ()> {
+        if buf.len() < 8 || buf[..4] != OTA_TRUST_MAGIC {
+            return Err(());
+        }
+        if buf[4] != OTA_TRUST_VERSION {
+            return Err(());
+        }
+        let n_ed = buf[5] as usize;
+        let n_pq = buf[6] as usize;
+        if n_ed > MAX_UPDATE_KEYS || n_pq > MAX_UPDATE_PQ_ROOTS {
+            return Err(());
+        }
+        if buf[7] != 0 {
+            return Err(());
+        }
+        let expected_len = 8 + n_ed * 32 + n_pq * PQ_ROOT_RECORD_LEN;
+        if buf.len() != expected_len {
+            return Err(());
+        }
+
+        let mut keys: [Option<[u8; 32]>; MAX_UPDATE_KEYS] = [None, None, None, None];
+        let mut key_count = 0usize;
+        let mut pos = 8usize;
+        for _ in 0..n_ed {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&buf[pos..pos + 32]);
+            pos += 32;
+            // A fresh grant refuses a zero key and a duplicate; so does a
+            // restore.
+            if key == [0u8; 32] {
+                return Err(());
+            }
+            if keys.iter().flatten().any(|existing| constant_time_eq_32(existing, &key)) {
+                return Err(());
+            }
+            keys[key_count] = Some(key);
+            key_count += 1;
+        }
+
+        let mut roots: [Option<PqUpdateRootRef>; MAX_UPDATE_PQ_ROOTS] = [None, None, None, None];
+        let mut root_count = 0usize;
+        for _ in 0..n_pq {
+            let mut key_id = [0u8; 32];
+            key_id.copy_from_slice(&buf[pos..pos + 32]);
+            pos += 32;
+            let algorithm_id =
+                u16::from_le_bytes([buf[pos], buf[pos + 1]]) as u16;
+            pos += 2;
+            // A fresh grant files a root under a non-zero identifier and a
+            // scheme this registry knows (2 = ML-DSA-65); a restore holds the
+            // same line.
+            if key_id == [0u8; 32] {
+                return Err(());
+            }
+            if algorithm_id != 2 {
+                return Err(());
+            }
+            if roots
+                .iter()
+                .flatten()
+                .any(|existing| constant_time_eq_32(&existing.key_id, &key_id))
+            {
+                return Err(());
+            }
+            roots[root_count] = Some(PqUpdateRootRef {
+                key_id,
+                algorithm_id,
+            });
+            root_count += 1;
+        }
+        if pos != buf.len() {
+            return Err(());
+        }
+
+        self.update_keys = keys;
+        self.pq_roots = roots;
+        Ok(key_count)
+    }
+
+    /// Commits the registry to the journal.
+    ///
+    /// WHY THE COMMIT IS ALL-OR-NOTHING: a key trusted in RAM but absent from
+    /// the journal is a key the next reboot does not have — and this registry
+    /// exists precisely so that provisioning survives. The caller rolls the
+    /// in-memory change back on failure ([`provision_update_key_durable`] and
+    /// the withdraw methods do), so a failed commit never leaves a phantom
+    /// trust root behind.
+    fn persist_to_journal(&self) -> Result<(), ()> {
+        let image = self.journal_image();
+        interos_kernel_core::storage::persistent::commit_kind(&image, OTA_TRUST_JOURNAL_KIND)
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    /// Restores the registry from the journal, re-validating every entry.
+    ///
+    /// The registry is replaced only when the record verifies whole; an
+    /// absent, altered or unverifiable record leaves the registry empty and
+    /// reports which — fail closed, never inherited.
+    pub fn restore_from_journal(&mut self) -> TrustRestore {
+        // The largest image this registry can produce: a fixed stack buffer,
+        // because the restore runs on a kernel task's stack and the bound is
+        // known at compile time.
+        const RESTORE_BUF_LEN: usize =
+            8 + MAX_UPDATE_KEYS * 32 + MAX_UPDATE_PQ_ROOTS * PQ_ROOT_RECORD_LEN;
+        let mut buf = [0u8; RESTORE_BUF_LEN];
+        match interos_kernel_core::storage::persistent::load_latest_kind(&mut buf, OTA_TRUST_JOURNAL_KIND)
+        {
+            Ok(Some((_generation, len))) => {
+                // `load_latest_kind` refuses a record longer than the buffer,
+                // so `len` is within bounds; the image parser checks the rest.
+                let mut registry = OtaUpdateTrust::new();
+                match registry.restore_from_journal_image(&buf[..len]) {
+                    Ok(n) => {
+                        *self = registry;
+                        TrustRestore::Restored(n)
+                    }
+                    Err(()) => TrustRestore::Corrupt,
+                }
+            }
+            // No record, or the record could not be read (an altered record
+            // fails the journal's own tag check before this code sees it):
+            // both leave the registry empty, and the console distinguishes
+            // them.
+            Ok(None) => TrustRestore::Absent,
+            Err(_) => TrustRestore::Corrupt,
+        }
+    }
+
+    /// Installs an Ed25519 update publisher key AND commits the registry to
+    /// the journal.
+    ///
+    /// `Ok(false)` means the key was already installed or the registry is
+    /// full (nothing changed). `Ok(true)` means the key is installed and the
+    /// registry is on the journal. `Err(())` means the insert was rolled back
+    /// because the journal refused the commit: the device does not keep a key
+    /// it cannot make durable.
+    pub fn provision_update_key_durable(&mut self, key: &[u8; 32]) -> Result<bool, ()> {
+        if self.is_update_key_trusted(key) {
+            return Ok(false);
+        }
+        let slot = self.update_keys.iter().position(|s| s.is_none());
+        let Some(slot) = slot else {
+            return Ok(false); // full: nothing changed, nothing to commit
+        };
+        let previous = *self;
+        self.update_keys[slot] = Some(*key);
+        if self.persist_to_journal().is_err() {
+            *self = previous;
+            return Err(());
+        }
+        Ok(true)
+    }
+
+    /// Withdraws an Ed25519 update publisher key and commits the withdrawal.
+    ///
+    /// The key is removed from RAM and from the journal in one act: a
+    /// withdrawal that survives only in RAM would be re-installed by the next
+    /// boot's restore, and a withdrawal that survives only on the journal
+    /// would leave this boot trusting a key the owner withdrew. `Ok(false)`
+    /// means the key was not installed (nothing changed).
+    pub fn withdraw_update_key_durable(&mut self, key: &[u8; 32]) -> Result<bool, ()> {
+        let Some(slot) = self
+            .update_keys
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|k| constant_time_eq_32(k, key)))
+        else {
+            return Ok(false);
+        };
+        let previous = *self;
+        self.update_keys[slot] = None;
+        if self.persist_to_journal().is_err() {
+            *self = previous;
+            return Err(());
+        }
+        Ok(true)
+    }
+
+    /// Withdraws a post-quantum update root (by identifier) and commits the
+    /// withdrawal. Same all-or-nothing contract as
+    /// [`withdraw_update_key_durable`](Self::withdraw_update_key_durable).
+    pub fn withdraw_update_pq_root_durable(&mut self, key_id: &[u8; 32]) -> Result<bool, ()> {
+        let Some(slot) = self
+            .pq_roots
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|r| constant_time_eq_32(&r.key_id, key_id)))
+        else {
+            return Ok(false);
+        };
+        let previous = *self;
+        self.pq_roots[slot] = None;
+        if self.persist_to_journal().is_err() {
+            *self = previous;
+            return Err(());
+        }
+        Ok(true)
     }
 }
 
@@ -1640,5 +1980,121 @@ mod ring3_tests {
         trust.clear();
         assert!(!trust.is_update_key_trusted(&key));
         assert!(!trust.has_update_pq_roots());
+    }
+
+    // -----------------------------------------------------------------------
+    // Registry journal persistence: the commit image, restore-time
+    // re-validation, and the fail-closed rule for records the device cannot
+    // vouch for.
+    // -----------------------------------------------------------------------
+
+    /// The registry image round-trips: a registry published through the
+    /// journal image and restored from it comes back entry for entry.
+    #[test]
+    fn the_registry_image_round_trips_through_restore() {
+        let mut trust = OtaUpdateTrust::new();
+        let key_a = [0x11u8; 32];
+        let key_b = [0x33u8; 32];
+        assert!(trust.provision_update_key(&key_a));
+        assert!(trust.provision_update_key(&key_b));
+        let pq_id = [0x22u8; 32];
+        assert!(trust.provision_update_pq_root(&pq_id, 2));
+
+        let image = trust.journal_image();
+        let mut restored = OtaUpdateTrust::new();
+        let n = restored
+            .restore_from_journal_image(&image)
+            .expect("the image must re-validate");
+        assert_eq!(n, 2);
+        assert!(restored.is_update_key_trusted(&key_a));
+        assert!(restored.is_update_key_trusted(&key_b));
+        assert!(restored.has_update_pq_roots());
+        assert_eq!(restored.update_pq_root_count(), 1);
+    }
+
+    /// A record the device cannot vouch for is refused whole: bad magic,
+    /// unknown version, counts past the registry's bounds, trailing bytes, a
+    /// truncated image, a zero key, a duplicate key, a zero root identifier,
+    /// an unknown scheme. Every one of these leaves the registry empty —
+    /// fail closed, never inherited.
+    #[test]
+    fn restore_refuses_every_image_the_device_cannot_vouch_for() {
+        let mut good = OtaUpdateTrust::new();
+        let key = [0x11u8; 32];
+        assert!(good.provision_update_key(&key));
+        let pq_id = [0x22u8; 32];
+        assert!(good.provision_update_pq_root(&pq_id, 2));
+        let image = good.journal_image();
+
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        // Bad magic.
+        let mut bad = image.clone();
+        bad[0] ^= 0xFF;
+        cases.push(bad);
+        // Unknown version.
+        let mut bad = image.clone();
+        bad[4] = 9;
+        cases.push(bad);
+        // A count past the registry's bounds.
+        let mut bad = image.clone();
+        bad[5] = (MAX_UPDATE_KEYS + 1) as u8;
+        cases.push(bad);
+        // Trailing bytes.
+        let mut bad = image.clone();
+        bad.push(0);
+        cases.push(bad);
+        // A truncated image.
+        cases.push(image[..image.len() - 1].to_vec());
+        // A zero key.
+        let mut bad = image.clone();
+        bad[8..40].fill(0);
+        cases.push(bad);
+        // A zero root identifier.
+        let mut bad = image.clone();
+        bad[40..72].fill(0);
+        cases.push(bad);
+        // An unknown scheme (the root's algorithm byte).
+        let mut bad = image.clone();
+        bad[72] = 9;
+        cases.push(bad);
+        // A duplicate key: two records claiming the same key.
+        let mut hand = Vec::new();
+        hand.extend_from_slice(&OTA_TRUST_MAGIC);
+        hand.push(OTA_TRUST_VERSION);
+        hand.push(2); // two keys
+        hand.push(0); // no pq roots
+        hand.push(0); // reserved
+        hand.extend_from_slice(&key);
+        hand.extend_from_slice(&key);
+        cases.push(hand);
+
+        for (i, case) in cases.iter().enumerate() {
+            let mut registry = OtaUpdateTrust::new();
+            assert!(
+                registry.restore_from_journal_image(case).is_err(),
+                "case {i} must be refused",
+            );
+            assert!(!registry.is_update_key_trusted(&key));
+            assert!(!registry.has_update_pq_roots());
+        }
+    }
+
+    /// A durable provision rolls the registry back when the journal refuses
+    /// the commit: the device does not keep a key it cannot make durable.
+    /// (With no journal device bound — the host-test position — every commit
+    /// fails, which is exactly the refusal this pins.)
+    #[test]
+    fn a_durable_provision_rolls_back_when_the_journal_refuses() {
+        let _guard = RING3_TEST_MUTEX.lock();
+        let mut trust = OtaUpdateTrust::new();
+        let key = [0x44u8; 32];
+        assert!(
+            trust.provision_update_key_durable(&key).is_err(),
+            "with no journal bound, the commit must fail",
+        );
+        assert!(
+            !trust.is_update_key_trusted(&key),
+            "a refused commit must not leave a phantom trust root in RAM",
+        );
     }
 }

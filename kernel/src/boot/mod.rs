@@ -40,8 +40,9 @@ use interos_ota::policy::{
 use interos_ota::sha256::{constant_time_eq_32, Sha256};
 use interos_ota::state::{OtaError, OtaState, Slot, SlotStatus};
 use interos_ota::store::{
-    verify_slot_from, BlockDevice as OtaBlockDevice, BlockDeviceOtaStore, Layout, OtaStore,
-    SLOT_HEADER_MAGIC,
+    verify_slot_from, verify_slot_header_seal, BlockDevice as OtaBlockDevice,
+    BlockDeviceOtaStore, Layout, OtaStore, SelectedRecordTrust, SLOT_HEADER_MAGIC,
+    SLOT_HEADER_TAG_OFFSET, SLOT_HEADER_VERSION, SLOT_HEADER_VERSION_SEALED,
 };
 
 /// Outcome of the guest-owned boot selection and verification stage.
@@ -53,6 +54,25 @@ pub enum BootStageOutcome {
     NoBootableSlot,
     /// A bootable, verified slot was selected.
     Selected(SelectedBootSlot),
+}
+
+/// Why a trial confirmation was refused before it could be committed.
+///
+/// WHY THESE ARE NOT `OtaError` VARIANTS: the forward-only refusals are the
+/// kernel's policy, not the crate's vocabulary. The crate describes the media
+/// ("this record does not verify"); the kernel decides what an
+/// unauthenticated record may not do ("no confirmation on unkeyed state").
+/// Keeping the two vocabularies apart is what stops the clamp from leaking
+/// into the architecture-neutral state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmRefusal {
+    /// The committed record is not the device's own authenticated commit.
+    UnauthenticatedState,
+    /// The device's commit-auth key is not published, so a sealed commit
+    /// cannot be made.
+    CommitAuthUnavailable,
+    /// The media refused the confirmation for one of the store's reasons.
+    Media(OtaError),
 }
 
 /// Reason a slot was rolled back during boot selection.
@@ -97,6 +117,14 @@ pub enum SlotRefusal {
     PublisherNotTrusted,
     /// Image bytes inside the package do not match `manifest.image_digest`.
     ImageDigestMismatch,
+    /// The slot header's commit seal did not verify under the device's key,
+    /// or the header was sealed and the device holds no key to verify it with.
+    ///
+    /// WHY THIS IS ITS OWN REFUSAL: a header whose seal does not verify is a
+    /// header the device did not publish. Reporting it as a digest mismatch
+    /// would describe the symptom and hide the cause — the cause is that the
+    /// slot's publication record is not the device's own.
+    HeaderSealMismatch,
 }
 
 impl SlotRefusal {
@@ -113,6 +141,7 @@ impl SlotRefusal {
             SlotRefusal::SignatureInvalid => "package Ed25519 signature is invalid",
             SlotRefusal::PublisherNotTrusted => "package publisher key is not trusted",
             SlotRefusal::ImageDigestMismatch => "package image bytes do not match signed digest",
+            SlotRefusal::HeaderSealMismatch => "slot header commit seal does not verify under the device key",
         }
     }
 }
@@ -138,6 +167,16 @@ pub struct SelectedBootSlot {
     pub publisher_key: Option<[u8; 32]>,
     /// Whether this boot rolled back from the other slot.
     pub rolled_back_from: Option<(Slot, RollbackReason)>,
+    /// Whether the committed record this selection was read from is the
+    /// device's own authenticated commit.
+    ///
+    /// WHY THIS RIDES ALONG WITH THE SELECTION: the boot stage answers two
+    /// questions and must not blur them — "what does the media hold, and does
+    /// it verify?" (the selection, asked in both modes) and "is this state the
+    /// device's own?" (the provenance, answered only by a sealed record). A
+    /// selection read from an unkeyed record is a read-back attestation and
+    /// nothing more; the flag is what lets the console say so.
+    pub record_authenticated: bool,
 }
 
 /// Whether the launcher milestone has already been processed on this boot.
@@ -200,10 +239,41 @@ pub fn check_boot_version_floor(
 ///
 /// `verify_sig` checks an Ed25519 signature `(pubkey, signed_bytes, signature)`.
 /// `is_trusted` checks whether `pubkey` is in the device's trusted update keys.
+/// `commit_auth` is the device's OTA commit-auth key, when the keystore has
+/// published one.
+///
+/// # The two modes, and why there are two
+///
+/// WHEN THE COMMITTED RECORD IS THE DEVICE'S OWN (sealed, seal verified), this
+/// is the full stage: selection, verification, attempt accounting, rollback,
+/// and every state change committed — each commit sealed under the device key,
+/// so the next boot reads back the device's own authenticated history.
+///
+/// WHEN THE COMMITTED RECORD IS NOT (unsealed legacy record, or a seal that
+/// does not verify), the stage runs in READ-BACK mode: it selects, verifies
+/// and reports exactly as before — the package-level checks are keyed by the
+/// publisher, not by the record, and they stay honest — but it commits
+/// NOTHING. No attempt accounting, no corruption marks, no active-slot moves:
+/// a state change derived from an unauthenticated record would launder
+/// unkeyed bytes into the device's authenticated history the moment it was
+/// committed. The record's version floor is clamped out of the decision (the
+/// effective floor is the device's own minimum), and the selection is reported
+/// with `record_authenticated = false` so the console can say what it is.
+///
+/// WHY READ-BACK AND NOT TOTAL REFUSAL: the boot stage's stated purpose is to
+/// report what the media holds and attest the update decision — including on
+/// media written before the commit seal existed (the host tool's staged
+/// journeys) and on media an attacker may have rewritten. Refusing to look at
+/// such media would hide the tamper; reading it back and committing nothing
+/// reports the tamper and keeps the device's state clean. The decision paths
+/// (admission, staging, confirmation, rollback) refuse unauthenticated state
+/// outright — see `kernel/src/ota.rs`; the boot stage is the attestation eye,
+/// not a second decision-maker.
 pub fn select_and_account_boot<D, S, T>(
     device: D,
     layout: Layout,
     min_floor: u32,
+    commit_auth: Option<[u8; 32]>,
     verify_sig: S,
     is_trusted: T,
 ) -> Result<BootStageOutcome, OtaError>
@@ -212,10 +282,25 @@ where
     S: Fn(&[u8; 32], &[u8], &[u8; 64]) -> bool,
     T: Fn(&[u8; 32]) -> bool,
 {
-    let mut store = BlockDeviceOtaStore::new(device, layout);
-    let Some(mut state) = store.load()? else {
+    let mut store = match commit_auth {
+        Some(key) => BlockDeviceOtaStore::with_commit_auth_key(device, layout, key),
+        None => BlockDeviceOtaStore::new(device, layout),
+    };
+    let Some(mut loaded) = store.load_with_auth()? else {
         return Ok(BootStageOutcome::NoCommittedState);
     };
+    if store.tamper_detected() {
+        crate::serial_println!("[OTA] tamper_detected=1 reason=commit_seal_mismatch");
+    }
+    let record_authenticated = loaded.trust == SelectedRecordTrust::Authenticated;
+    let mut state = loaded.state;
+    if !record_authenticated {
+        // The forward-only clamp: an unkeyed record's version floor is not
+        // the device's floor. Zeroing it leaves the effective floor at the
+        // device's own minimum (`min_floor`), so a floor an attacker wrote
+        // can neither lower the device's nor raise it into a decision.
+        state.version_floor = 0;
+    }
 
     let mut rolled_back_from: Option<(Slot, RollbackReason)> = None;
 
@@ -226,6 +311,8 @@ where
         };
 
         // Persist active_slot if select_boot_slot_enforced fell back to the alternate slot.
+        // In read-back mode the fallback is reported, not committed: the
+        // device's active slot moves only on its own authenticated commits.
         if slot != state.active_slot {
             let skipped = state.active_slot;
             if rolled_back_from.is_none() && state.slot(skipped).status.is_bootable() {
@@ -235,7 +322,9 @@ where
                 ));
             }
             state.active_slot = slot;
-            store.save(&state)?;
+            if record_authenticated {
+                store.save(&state)?;
+            }
         }
 
         let meta = *state.slot(slot);
@@ -261,6 +350,7 @@ where
                 &state,
                 slot,
                 min_floor,
+                commit_auth,
                 &verify_sig,
                 &is_trusted,
             )
@@ -271,10 +361,16 @@ where
             Ok(pkg) => pkg,
             Err(refusal) => {
                 // Corrupt/untrusted/downgraded slot: mark Corrupted durably and
-                // fall back to the alternate slot if available.
+                // fall back to the alternate slot if available. In read-back
+                // mode the refusal is reported and the fallback evaluated in
+                // memory — the media is not touched, because a mark written
+                // from an unauthenticated record would be the device's
+                // state carrying a stranger's facts.
                 let mut next = mark_corrupted(&state, slot);
                 next.active_slot = slot.alternate();
-                store.save(&next)?;
+                if record_authenticated {
+                    store.save(&next)?;
+                }
                 state = next;
                 if rolled_back_from.is_none() {
                     rolled_back_from = Some((slot, RollbackReason::VerificationFailed(refusal)));
@@ -286,8 +382,10 @@ where
         // Slot is verified. If it is on a trial boot (`Testing`), decrement
         // attempts durably before proceeding. When attempts reach 0,
         // `account_boot_failure` marks it `Corrupted` and switches `active_slot`
-        // to the alternate slot in the same commit.
-        if meta.status == SlotStatus::Testing {
+        // to the alternate slot in the same commit. In read-back mode the
+        // accounting is not committed: the attempts the media records stand,
+        // and the report says so.
+        if meta.status == SlotStatus::Testing && record_authenticated {
             let next = account_boot_failure(&state);
             store.save(&next)?;
             state = next;
@@ -315,6 +413,7 @@ where
             image_digest,
             publisher_key,
             rolled_back_from,
+            record_authenticated,
         }));
     }
 
@@ -326,27 +425,49 @@ where
 ///
 /// Re-verifies the active slot's payload digest against `metadata.content_digest`
 /// before promoting to `Valid`. If the durable save fails, attempts to mark
-/// the slot `Unverified` (fail-safe) and returns `Err(OtaError::PersistenceFailed)`.
+/// the slot `Unverified` (fail-safe) and returns `Err(ConfirmRefusal::Media(...))`.
+///
+/// # The forward-only rule on confirmation
+///
+/// A confirmation is the strongest commit the device makes: it promotes a
+/// slot, raises the anti-rollback floor, and writes the durable trial
+/// attestation. On this increment it is therefore made only on the device's
+/// own authenticated state — a sealed record whose seal verified under the
+/// device key. An unsealed record (or one whose seal does not verify) is
+/// refused: promoting a slot on unkeyed facts, and sealing that promotion as
+/// the device's own, is exactly the laundering the forward-only rule exists
+/// to stop. The attestation's write-only semantics are preserved — the kernel
+/// writes it only here, on authenticated state, and no read path inherits it
+/// from an unkeyed record.
 pub fn confirm_trial_boot<D: OtaBlockDevice>(
     device: D,
     layout: Layout,
-) -> Result<Option<SelectedBootSlot>, OtaError> {
-    let mut store = BlockDeviceOtaStore::new(device, layout);
-    let Some(state) = store.load()? else {
+    commit_auth: Option<[u8; 32]>,
+) -> Result<Option<SelectedBootSlot>, ConfirmRefusal> {
+    let commit_auth = commit_auth.ok_or(ConfirmRefusal::CommitAuthUnavailable)?;
+    let mut store = BlockDeviceOtaStore::with_commit_auth_key(device, layout, commit_auth);
+    let Some(loaded) = store.load_with_auth().map_err(ConfirmRefusal::Media)? else {
         return Ok(None);
     };
+    if store.tamper_detected() {
+        crate::serial_println!("[OTA] tamper_detected=1 reason=commit_seal_mismatch");
+    }
+    if loaded.trust != SelectedRecordTrust::Authenticated {
+        return Err(ConfirmRefusal::UnauthenticatedState);
+    }
+    let state = loaded.state;
     let active = state.active_slot;
     let meta = *state.slot(active);
     match meta.status {
         SlotStatus::Valid => return Ok(None),
         SlotStatus::Testing => {}
-        _ => return Err(OtaError::SlotNotBootable),
+        _ => return Err(ConfirmRefusal::Media(OtaError::SlotNotBootable)),
     }
 
     if meta.content_len == 0 {
         let corrupted = mark_corrupted(&state, active);
         let _ = store.save(&corrupted);
-        return Err(OtaError::SlotContentMissing);
+        return Err(ConfirmRefusal::Media(OtaError::SlotContentMissing));
     }
 
     let alt = state.slot(active.alternate());
@@ -356,13 +477,21 @@ pub fn confirm_trial_boot<D: OtaBlockDevice>(
     {
         let corrupted = mark_corrupted(&state, active);
         let _ = store.save(&corrupted);
-        return Err(OtaError::AntiRollback);
+        return Err(ConfirmRefusal::Media(OtaError::AntiRollback));
     }
 
-    if verify_slot_payload_against_metadata(store.device_mut(), &layout, active, &meta).is_err() {
+    if verify_slot_payload_against_metadata(
+        store.device_mut(),
+        &layout,
+        active,
+        &meta,
+        Some(commit_auth),
+    )
+    .is_err()
+    {
         let corrupted = mark_corrupted(&state, active);
         let _ = store.save(&corrupted);
-        return Err(OtaError::SlotDigestMismatch);
+        return Err(ConfirmRefusal::Media(OtaError::SlotDigestMismatch));
     }
 
     let valid_state = promote_to_valid(&state, active);
@@ -379,12 +508,13 @@ pub fn confirm_trial_boot<D: OtaBlockDevice>(
                 image_digest: None,
                 publisher_key: None,
                 rolled_back_from: None,
+                record_authenticated: true,
             }))
         }
         Err(_) => {
             let poison = mark_unverified(&state, active);
             let _ = store.save(&poison);
-            Err(OtaError::PersistenceFailed)
+            Err(ConfirmRefusal::Media(OtaError::PersistenceFailed))
         }
     }
 }
@@ -400,6 +530,7 @@ fn verify_slot_payload_against_metadata<D: OtaBlockDevice>(
     layout: &Layout,
     slot: Slot,
     meta: &interos_ota::state::SlotMetadata,
+    commit_auth: Option<[u8; 32]>,
 ) -> Result<(), SlotRefusal> {
     let mut slot_header = [0u8; 512];
     if device
@@ -411,6 +542,30 @@ fn verify_slot_payload_against_metadata<D: OtaBlockDevice>(
     if slot_header[0..8] != SLOT_HEADER_MAGIC {
         return Err(SlotRefusal::PayloadDigestMismatch);
     }
+    verify_slot_header_against_metadata(&slot_header, meta, commit_auth)?;
+
+    match verify_slot_from(device, layout, slot) {
+        Ok(Some(len)) if len == meta.content_len => Ok(()),
+        Ok(Some(_)) => Err(SlotRefusal::PayloadLengthMismatch),
+        Ok(None) | Err(_) => Err(SlotRefusal::PayloadDigestMismatch),
+    }
+}
+
+/// Checks a slot header against the metadata it must agree with, and — when
+/// the header is sealed — against the device's commit-auth key.
+///
+/// WHY THE SEAL CHECK LIVES HERE: the header is the record that publishes the
+/// slot's bytes. A header whose seal does not verify under the device key is
+/// a header the device did not publish, whether the digest agrees or not; and
+/// a header sealed by a device that holds no key to verify it with is a seal
+/// this device cannot place, which fails closed for the same reason an
+/// unverifiable record does. An unsealed (version-1) header passes the digest
+/// checks alone: it makes no claim of authorship, and it is checked for none.
+fn verify_slot_header_against_metadata(
+    slot_header: &[u8; 512],
+    meta: &interos_ota::state::SlotMetadata,
+    commit_auth: Option<[u8; 32]>,
+) -> Result<(), SlotRefusal> {
     let header_len = u32::from_le_bytes([
         slot_header[20],
         slot_header[21],
@@ -425,12 +580,23 @@ fn verify_slot_payload_against_metadata<D: OtaBlockDevice>(
     if !constant_time_eq_32(&header_digest, &meta.content_digest) {
         return Err(SlotRefusal::PayloadDigestMismatch);
     }
-
-    match verify_slot_from(device, layout, slot) {
-        Ok(Some(len)) if len == meta.content_len => Ok(()),
-        Ok(Some(_)) => Err(SlotRefusal::PayloadLengthMismatch),
-        Ok(None) | Err(_) => Err(SlotRefusal::PayloadDigestMismatch),
+    let version =
+        u32::from_le_bytes([slot_header[8], slot_header[9], slot_header[10], slot_header[11]]);
+    if version == SLOT_HEADER_VERSION_SEALED {
+        let key = commit_auth.ok_or(SlotRefusal::HeaderSealMismatch)?;
+        let mut tag = [0u8; 32];
+        tag.copy_from_slice(
+            &slot_header[SLOT_HEADER_TAG_OFFSET..SLOT_HEADER_TAG_OFFSET + 32],
+        );
+        if !verify_slot_header_seal(&key, slot_header, &tag) {
+            return Err(SlotRefusal::HeaderSealMismatch);
+        }
+    } else if version != SLOT_HEADER_VERSION {
+        // A format version this build cannot place is not a header it may
+        // believe.
+        return Err(SlotRefusal::PayloadDigestMismatch);
     }
+    Ok(())
 }
 
 fn verify_slot_full<D, S, T>(
@@ -439,6 +605,7 @@ fn verify_slot_full<D, S, T>(
     state: &OtaState,
     slot: Slot,
     min_floor: u32,
+    commit_auth: Option<[u8; 32]>,
     verify_sig: &S,
     is_trusted: &T,
 ) -> Result<VerifiedPackageInfo, SlotRefusal>
@@ -449,7 +616,9 @@ where
 {
     let meta = state.slot(slot);
 
-    // 1. Verify slot header matches metadata length and digest.
+    // 1. Verify slot header matches metadata length and digest, and — when
+    //    the header is sealed — that its commit seal verifies under the
+    //    device key.
     let mut slot_header = [0u8; 512];
     if device
         .read_sector(layout.slot_base(slot), &mut slot_header)
@@ -460,20 +629,7 @@ where
     if slot_header[0..8] != SLOT_HEADER_MAGIC {
         return Err(SlotRefusal::PayloadDigestMismatch);
     }
-    let header_len = u32::from_le_bytes([
-        slot_header[20],
-        slot_header[21],
-        slot_header[22],
-        slot_header[23],
-    ]);
-    if header_len != meta.content_len {
-        return Err(SlotRefusal::PayloadLengthMismatch);
-    }
-    let mut header_digest = [0u8; 32];
-    header_digest.copy_from_slice(&slot_header[24..56]);
-    if !constant_time_eq_32(&header_digest, &meta.content_digest) {
-        return Err(SlotRefusal::PayloadDigestMismatch);
-    }
+    verify_slot_header_against_metadata(&slot_header, meta, commit_auth)?;
 
     // 2. Decode package manifest and fail fast on board/arch/floor/signature/trust
     //    before streaming the full ~15 MiB payload.
@@ -648,6 +804,10 @@ mod tests {
     use interos_ota::policy::{promote_to_testing, stage_candidate};
     use interos_ota::sha256::sha256;
     use interos_ota::store::BlockError;
+    /// The commit-auth key these tests seal under: the device's own key in
+    /// production, a fixed test key here (the keystore is not initialized in
+    /// host tests, and a sealed commit needs its key).
+    const TEST_COMMIT_KEY: [u8; 32] = [0x7Bu8; 32];
 
     struct MemBlockDevice {
         sectors: Vec<[u8; 512]>,
@@ -708,7 +868,7 @@ mod tests {
     fn setup_initial_v1(key: &SigningKey) -> MemBlockDevice {
         let layout = test_layout();
         let dev = MemBlockDevice::new(layout.total_sectors() as usize + 8);
-        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(dev, layout, TEST_COMMIT_KEY);
         let pkg_v1 = sign_package(key, b"interos-image-v1", 1);
         store.write_slot(Slot::SlotA, &pkg_v1).unwrap();
         let mut state = OtaState::initial(1);
@@ -728,7 +888,7 @@ mod tests {
         let layout = test_layout();
         let dev = setup_initial_v1(&key);
 
-        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(dev, layout, TEST_COMMIT_KEY);
         let mut state = store.load().unwrap().unwrap();
         let pkg_v2 = sign_package(&key, b"interos-image-v2", 2);
         store.write_slot(Slot::SlotB, &pkg_v2).unwrap();
@@ -739,7 +899,7 @@ mod tests {
         let dev = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        let outcome = select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+        let outcome = select_and_account_boot(dev, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey)
             .expect("boot selection");
         match outcome {
             BootStageOutcome::Selected(sel) => {
@@ -758,14 +918,14 @@ mod tests {
         };
         // Re-run select_and_account_boot on a fresh clone to get mutated device,
         // then confirm on that mutated device.
-        let mut store2 = BlockDeviceOtaStore::new(dev_after_boot, layout);
+        let mut store2 = BlockDeviceOtaStore::with_commit_auth_key(dev_after_boot, layout, TEST_COMMIT_KEY);
         let mut s2 = store2.load().unwrap().unwrap();
         s2 = account_boot_failure(&s2);
         store2.save(&s2).unwrap();
         let dev_for_confirm = MemBlockDevice {
             sectors: store2.device().sectors.clone(),
         };
-        let confirmed = confirm_trial_boot(dev_for_confirm, layout)
+        let confirmed = confirm_trial_boot(dev_for_confirm, layout, Some(TEST_COMMIT_KEY))
             .expect("confirm")
             .expect("promoted");
         assert_eq!(confirmed.slot, Slot::SlotB);
@@ -781,7 +941,7 @@ mod tests {
         let layout = test_layout();
         let dev = setup_initial_v1(&key);
 
-        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(dev, layout, TEST_COMMIT_KEY);
         let mut state = store.load().unwrap().unwrap();
         let pkg_v2 = sign_package(&key, b"interos-image-v2-bad", 2);
         store.write_slot(Slot::SlotB, &pkg_v2).unwrap();
@@ -794,7 +954,7 @@ mod tests {
         let dev = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        let outcome = select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+        let outcome = select_and_account_boot(dev, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey)
             .expect("boot selection");
         match outcome {
             BootStageOutcome::Selected(sel) => {
@@ -819,7 +979,7 @@ mod tests {
         let layout = test_layout();
         let dev = setup_initial_v1(&key);
 
-        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(dev, layout, TEST_COMMIT_KEY);
         let mut state = store.load().unwrap().unwrap();
         let pkg_v2 = sign_package(&untrusted_key, b"interos-image-v2-untrusted", 2);
         store.write_slot(Slot::SlotB, &pkg_v2).unwrap();
@@ -830,7 +990,7 @@ mod tests {
         let dev = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        let outcome = select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+        let outcome = select_and_account_boot(dev, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey)
             .expect("boot selection");
         match outcome {
             BootStageOutcome::Selected(sel) => {
@@ -856,9 +1016,10 @@ mod tests {
         let layout = test_layout();
 
         // Slot A is Valid at version 3.
-        let mut store = BlockDeviceOtaStore::new(
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(
             MemBlockDevice::new(layout.total_sectors() as usize + 8),
             layout,
+            TEST_COMMIT_KEY
         );
         let pkg_v3 = sign_package(&key, b"interos-image-v3", 3);
         store.write_slot(Slot::SlotA, &pkg_v3).unwrap();
@@ -876,7 +1037,7 @@ mod tests {
         let dev = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        let outcome = select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+        let outcome = select_and_account_boot(dev, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey)
             .expect("boot selection");
         match outcome {
             BootStageOutcome::Selected(sel) => {
@@ -905,7 +1066,7 @@ mod tests {
         use crate::package::revocation::{pq_key_id, REVOCATION_REGISTRY};
 
         let layout = test_layout();
-        let mut store = BlockDeviceOtaStore::new(MemBlockDevice::new(layout.total_sectors() as usize), layout);
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(MemBlockDevice::new(layout.total_sectors() as usize), layout, TEST_COMMIT_KEY);
 
         let key = SigningKey::from_bytes(&[0x51u8; 32]);
         let pubkey = key.verifying_key().to_bytes();
@@ -982,7 +1143,7 @@ mod tests {
         let dev = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        let outcome = select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+        let outcome = select_and_account_boot(dev, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey)
             .expect("boot selection");
 
         {
@@ -1015,7 +1176,7 @@ mod tests {
         let layout = test_layout();
         let dev = setup_initial_v1(&key);
 
-        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(dev, layout, TEST_COMMIT_KEY);
         let mut state = store.load().unwrap().unwrap();
         // Stage and promote v2, but raise version_floor to 2 (v1 is now below the floor).
         let pkg_v2 = sign_package(&key, b"interos-image-v2-floor", 2);
@@ -1029,7 +1190,7 @@ mod tests {
         let dev = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        let outcome = select_and_account_boot(dev, layout, 2, verify_ed25519, |k| *k == pubkey)
+        let outcome = select_and_account_boot(dev, layout, 2, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey)
             .expect("boot selection");
         assert_eq!(
             outcome,
@@ -1046,9 +1207,10 @@ mod tests {
         let layout = test_layout();
 
         // 1. Equal-version replay: Slot A Valid v2, Slot B Testing v2 -> must roll back to Slot A.
-        let mut store = BlockDeviceOtaStore::new(
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(
             MemBlockDevice::new(layout.total_sectors() as usize + 8),
             layout,
+            TEST_COMMIT_KEY
         );
         let pkg_v2_a = sign_package(&key, b"interos-image-v2-a", 2);
         store.write_slot(Slot::SlotA, &pkg_v2_a).unwrap();
@@ -1065,7 +1227,7 @@ mod tests {
         let dev = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        match select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+        match select_and_account_boot(dev, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey)
             .expect("boot selection")
         {
             BootStageOutcome::Selected(sel) => {
@@ -1098,7 +1260,7 @@ mod tests {
         let dev2 = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        match select_and_account_boot(dev2, layout, 1, verify_ed25519, |k| *k == pubkey)
+        match select_and_account_boot(dev2, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey)
             .expect("boot selection")
         {
             BootStageOutcome::Selected(sel) => {
@@ -1191,7 +1353,7 @@ mod tests {
 
         let layout = test_layout();
         let mut store =
-            BlockDeviceOtaStore::new(MemBlockDevice::new(layout.total_sectors() as usize), layout);
+            BlockDeviceOtaStore::with_commit_auth_key(MemBlockDevice::new(layout.total_sectors() as usize), layout, TEST_COMMIT_KEY);
 
         let key = SigningKey::from_bytes(&[0xA1u8; 32]);
         let pubkey = key.verifying_key().to_bytes();
@@ -1240,7 +1402,7 @@ mod tests {
         let dev = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        match select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey)
+        match select_and_account_boot(dev, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey)
             .expect("boot selection")
         {
             BootStageOutcome::Selected(sel) => {
@@ -1270,7 +1432,7 @@ mod tests {
 
         let layout = test_layout();
         let mut store =
-            BlockDeviceOtaStore::new(MemBlockDevice::new(layout.total_sectors() as usize), layout);
+            BlockDeviceOtaStore::with_commit_auth_key(MemBlockDevice::new(layout.total_sectors() as usize), layout, TEST_COMMIT_KEY);
 
         let key = SigningKey::from_bytes(&[0xB1u8; 32]);
         let other_key = SigningKey::from_bytes(&[0xB2u8; 32]);
@@ -1325,7 +1487,7 @@ mod tests {
         let dev1 = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        match select_and_account_boot(dev1, layout, 1, verify_ed25519, |k| {
+        match select_and_account_boot(dev1, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| {
             *k == pubkey || *k == other_pubkey
         })
         .unwrap()
@@ -1379,7 +1541,7 @@ mod tests {
         let dev2 = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        match select_and_account_boot(dev2, layout, 1, verify_ed25519, |k| {
+        match select_and_account_boot(dev2, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| {
             *k == pubkey || *k == other_pubkey
         })
         .unwrap()
@@ -1444,7 +1606,7 @@ mod tests {
         let dev3 = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        match select_and_account_boot(dev3, layout, 1, verify_ed25519, |k| {
+        match select_and_account_boot(dev3, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| {
             *k == pubkey || *k == other_pubkey
         })
         .unwrap()
@@ -1471,7 +1633,7 @@ mod tests {
         let layout = test_layout();
         let dev = setup_initial_v1(&key);
 
-        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(dev, layout, TEST_COMMIT_KEY);
         let mut state = store.load().unwrap().unwrap();
         // Stage a Testing slot claiming content_len == 0 (bypass attempt).
         state = stage_candidate(&state, Slot::SlotB, 2, 0, [0u8; 32]);
@@ -1481,7 +1643,7 @@ mod tests {
         let dev1 = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        match select_and_account_boot(dev1, layout, 1, verify_ed25519, |k| *k == pubkey).unwrap() {
+        match select_and_account_boot(dev1, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey).unwrap() {
             BootStageOutcome::Selected(sel) => {
                 assert_eq!(sel.slot, Slot::SlotA);
                 assert_eq!(
@@ -1503,7 +1665,7 @@ mod tests {
             sectors: store.device().sectors.clone(),
         };
         assert_eq!(
-            select_and_account_boot(dev2, layout, 1, verify_ed25519, |k| *k == pubkey).unwrap(),
+            select_and_account_boot(dev2, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey).unwrap(),
             BootStageOutcome::NoBootableSlot
         );
     }
@@ -1516,7 +1678,7 @@ mod tests {
         let dev = setup_initial_v1(&key);
 
         // 1. Testing slot with content_len == 0 must fail with SlotContentMissing.
-        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(dev, layout, TEST_COMMIT_KEY);
         let mut state = store.load().unwrap().unwrap();
         state = stage_candidate(&state, Slot::SlotB, 2, 0, [0u8; 32]);
         state = promote_to_testing(&state, Slot::SlotB);
@@ -1526,8 +1688,8 @@ mod tests {
             sectors: store.device().sectors.clone(),
         };
         assert_eq!(
-            confirm_trial_boot(dev1, layout),
-            Err(OtaError::SlotContentMissing)
+            confirm_trial_boot(dev1, layout, Some(TEST_COMMIT_KEY)),
+            Err(ConfirmRefusal::Media(OtaError::SlotContentMissing))
         );
 
         // 2. Testing slot with version <= valid alternate slot (or < version_floor) must fail with AntiRollback.
@@ -1549,7 +1711,7 @@ mod tests {
         let dev2 = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        assert_eq!(confirm_trial_boot(dev2, layout), Err(OtaError::AntiRollback));
+        assert_eq!(confirm_trial_boot(dev2, layout, Some(TEST_COMMIT_KEY)), Err(ConfirmRefusal::Media(OtaError::AntiRollback)));
     }
 
     #[test]
@@ -1560,7 +1722,7 @@ mod tests {
         let layout = test_layout();
         let dev = setup_initial_v1(&key);
 
-        let mut store = BlockDeviceOtaStore::new(dev, layout);
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(dev, layout, TEST_COMMIT_KEY);
         let base_state = store.load().unwrap().unwrap();
 
         // 1. Wrong board.
@@ -1583,7 +1745,7 @@ mod tests {
         let dev1 = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        match select_and_account_boot(dev1, layout, 1, verify_ed25519, |k| *k == pubkey).unwrap() {
+        match select_and_account_boot(dev1, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey).unwrap() {
             BootStageOutcome::Selected(sel) => assert_eq!(
                 sel.rolled_back_from,
                 Some((
@@ -1614,7 +1776,7 @@ mod tests {
         let dev2 = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        match select_and_account_boot(dev2, layout, 1, verify_ed25519, |k| *k == pubkey).unwrap() {
+        match select_and_account_boot(dev2, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey).unwrap() {
             BootStageOutcome::Selected(sel) => assert_eq!(
                 sel.rolled_back_from,
                 Some((
@@ -1643,7 +1805,7 @@ mod tests {
         let dev3 = MemBlockDevice {
             sectors: store.device().sectors.clone(),
         };
-        match select_and_account_boot(dev3, layout, 1, verify_ed25519, |k| *k == pubkey).unwrap() {
+        match select_and_account_boot(dev3, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey).unwrap() {
             BootStageOutcome::Selected(sel) => assert_eq!(
                 sel.rolled_back_from,
                 Some((
@@ -1676,9 +1838,10 @@ mod tests {
         let pubkey = key.verifying_key().to_bytes();
         let layout = test_layout();
 
-        let mut store = BlockDeviceOtaStore::new(
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(
             MemBlockDevice::new(layout.total_sectors() as usize),
             layout,
+            TEST_COMMIT_KEY
         );
         let mut state = OtaState::initial(1);
         let classical_v2 = sign_package(&key, b"classical-floor-v2", 2);
@@ -1704,15 +1867,15 @@ mod tests {
         // for every test that runs after this one.
         set_floor(PqAdmissionFloor::Absent);
         let dev1 = MemBlockDevice { sectors: base_sectors.clone() };
-        let run1 = select_and_account_boot(dev1, layout, 1, verify_ed25519, |k| *k == pubkey);
+        let run1 = select_and_account_boot(dev1, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey);
 
         set_floor(PqAdmissionFloor::Corrupt);
         let dev2 = MemBlockDevice { sectors: base_sectors.clone() };
-        let run2 = select_and_account_boot(dev2, layout, 1, verify_ed25519, |k| *k == pubkey);
+        let run2 = select_and_account_boot(dev2, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey);
 
         set_floor(PqAdmissionFloor::Set(ProtectionLevel::Hybrid));
         let dev3 = MemBlockDevice { sectors: base_sectors.clone() };
-        let run3 = select_and_account_boot(dev3, layout, 1, verify_ed25519, |k| *k == pubkey);
+        let run3 = select_and_account_boot(dev3, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey);
 
         set_floor(PqAdmissionFloor::Absent);
 
@@ -1757,9 +1920,10 @@ mod tests {
         use crate::package::revocation::{pq_key_id, PqTrustRoot, REVOCATION_REGISTRY};
 
         let layout = test_layout();
-        let mut store = BlockDeviceOtaStore::new(
+        let mut store = BlockDeviceOtaStore::with_commit_auth_key(
             MemBlockDevice::new(layout.total_sectors() as usize),
             layout,
+            TEST_COMMIT_KEY
         );
 
         let key = signing_key(41);
@@ -1843,7 +2007,7 @@ mod tests {
             sectors: store.device().sectors.clone(),
         };
         let outcome =
-            select_and_account_boot(dev, layout, 1, verify_ed25519, |k| *k == pubkey).unwrap();
+            select_and_account_boot(dev, layout, 1, Some(TEST_COMMIT_KEY), verify_ed25519, |k| *k == pubkey).unwrap();
 
         match outcome {
             BootStageOutcome::Selected(sel) => {
@@ -1859,4 +2023,260 @@ mod tests {
             other => panic!("unexpected outcome: {:?}", other),
         }
     }
+
+    // -----------------------------------------------------------------------
+    // The forward-only clamp on the boot stage: read-back, not commit.
+    // -----------------------------------------------------------------------
+
+    /// A block device whose sectors are shared through an `Rc`, so a test can
+    /// hand the boot stage a device and still read the media afterwards.
+    ///
+    /// WHY THIS EXISTS: "read-back mode commits nothing" is a claim about the
+    /// media after the stage ran, and `select_and_account_boot` takes its
+    /// device by value. A shared handle is what lets the test ask the media
+    /// what happened to it.
+    struct SharedMemDevice {
+        sectors: std::rc::Rc<std::cell::RefCell<Vec<[u8; 512]>>>,
+    }
+
+    impl SharedMemDevice {
+        fn new(sectors: std::rc::Rc<std::cell::RefCell<Vec<[u8; 512]>>>) -> Self {
+            Self { sectors }
+        }
+    }
+
+    impl OtaBlockDevice for SharedMemDevice {
+        fn read_sector(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), BlockError> {
+            let sectors = self.sectors.borrow();
+            let idx = lba as usize;
+            if idx >= sectors.len() {
+                return Err(BlockError::LbaOutOfRange);
+            }
+            buf.copy_from_slice(&sectors[idx]);
+            Ok(())
+        }
+
+        fn write_sector(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), BlockError> {
+            let mut sectors = self.sectors.borrow_mut();
+            let idx = lba as usize;
+            if idx >= sectors.len() {
+                return Err(BlockError::LbaOutOfRange);
+            }
+            sectors[idx].copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn sector_count(&self) -> u32 {
+            self.sectors.borrow().len() as u32
+        }
+    }
+
+    /// The forward-only read-back rule: a boot stage against an unsealed
+    /// (version-1) committed record selects, verifies and reports — with
+    /// `record_authenticated = false` — and commits NOTHING. No attempt
+    /// accounting, no corruption mark, no active-slot move: a state change
+    /// derived from an unauthenticated record would launder unkeyed bytes
+    /// into the device's authenticated history the moment it was committed.
+    #[test]
+    fn boot_stage_on_unsealed_record_reports_and_commits_nothing() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        let layout = test_layout();
+        let key = signing_key(61);
+        let pubkey = key.verifying_key().to_bytes();
+
+        // Seed an UNSEALED committed state with a keyless store: the host
+        // tool's staged media, or a device that never sealed. Slot B holds a
+        // trusted package and is on a trial (Testing, 3 attempts).
+        let sectors = std::rc::Rc::new(std::cell::RefCell::new(vec![
+            [0u8; 512];
+            layout.total_sectors() as usize + 8
+        ]));
+        {
+            let mut store = BlockDeviceOtaStore::new(
+                SharedMemDevice::new(sectors.clone()),
+                layout,
+            );
+            let pkg = sign_package(&key, b"interos-unsealed-trial", 2);
+            store.write_slot(Slot::SlotB, &pkg).unwrap();
+            let mut state = OtaState::initial(1);
+            state = stage_candidate(&state, Slot::SlotB, 2, pkg.len() as u32, sha256(&pkg));
+            state = promote_to_testing(&state, Slot::SlotB);
+            store.save(&state).unwrap();
+        }
+        let meta_version = u32::from_le_bytes([
+            sectors.borrow()[layout.meta_a_lba as usize][8],
+            sectors.borrow()[layout.meta_a_lba as usize][9],
+            sectors.borrow()[layout.meta_a_lba as usize][10],
+            sectors.borrow()[layout.meta_a_lba as usize][11],
+        ]);
+        assert_eq!(meta_version, interos_ota::state::META_VERSION);
+
+        // The boot stage runs with the device key: read-back mode.
+        let outcome = select_and_account_boot(
+            SharedMemDevice::new(sectors.clone()),
+            layout,
+            1,
+            Some(TEST_COMMIT_KEY),
+            verify_ed25519,
+            |k| *k == pubkey,
+        )
+        .unwrap();
+        match outcome {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotB);
+                assert_eq!(sel.version, 2);
+                assert!(
+                    !sel.record_authenticated,
+                    "an unsealed record is not the device's own commit",
+                );
+                assert_eq!(
+                    sel.tries_left, 3,
+                    "read-back mode reports the attempts the media records; it does not spend them",
+                );
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+
+        // The media is untouched: still version 1, trial intact, attempts full.
+        {
+            let mut store =
+                BlockDeviceOtaStore::new(SharedMemDevice::new(sectors.clone()), layout);
+            let state = store.load().unwrap().expect("state still committed");
+            assert_eq!(state.active_slot, Slot::SlotB);
+            assert_eq!(state.slot_b.status, SlotStatus::Testing);
+            assert_eq!(state.slot_b.boot_tries_left, 3, "read-back mode commits nothing");
+        }
+        assert_eq!(
+            u32::from_le_bytes([
+                sectors.borrow()[layout.meta_a_lba as usize][8],
+                sectors.borrow()[layout.meta_a_lba as usize][9],
+                sectors.borrow()[layout.meta_a_lba as usize][10],
+                sectors.borrow()[layout.meta_a_lba as usize][11],
+            ]),
+            interos_ota::state::META_VERSION,
+            "read-back mode does not seal a commit over an unkeyed record",
+        );
+    }
+
+    /// The forward-only floor clamp: an unkeyed record's version floor is not
+    /// the device's floor. Clamped out, the v2 package (above the device's
+    /// own minimum) is selected and verified; with the attacker's floor
+    /// honored it would have been refused as below the floor.
+    #[test]
+    fn boot_stage_clamps_an_unsealed_version_floor_out_of_the_decision() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        let layout = test_layout();
+        let key = signing_key(62);
+        let pubkey = key.verifying_key().to_bytes();
+
+        let sectors = std::rc::Rc::new(std::cell::RefCell::new(vec![
+            [0u8; 512];
+            layout.total_sectors() as usize + 8
+        ]));
+        {
+            let mut store =
+                BlockDeviceOtaStore::new(SharedMemDevice::new(sectors.clone()), layout);
+            let pkg = sign_package(&key, b"interos-clamp-trial", 2);
+            store.write_slot(Slot::SlotB, &pkg).unwrap();
+            let mut state = OtaState::initial(1);
+            state = stage_candidate(&state, Slot::SlotB, 2, pkg.len() as u32, sha256(&pkg));
+            state = promote_to_testing(&state, Slot::SlotB);
+            // An attacker-written floor: honored nowhere, believed nowhere.
+            state.version_floor = 99;
+            store.save(&state).unwrap();
+        }
+
+        let outcome = select_and_account_boot(
+            SharedMemDevice::new(sectors.clone()),
+            layout,
+            1,
+            Some(TEST_COMMIT_KEY),
+            verify_ed25519,
+            |k| *k == pubkey,
+        )
+        .unwrap();
+        match outcome {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotB);
+                assert_eq!(sel.version, 2);
+                assert!(!sel.record_authenticated);
+            }
+            other => panic!(
+                "unexpected outcome {:?}: the clamped floor must let the v2 package be selected",
+                other
+            ),
+        }
+    }
+
+    /// An untrusted package on unsealed media is refused in the read-back
+    /// report, and the media holds neither a corruption mark nor a moved
+    /// active slot: the refusal is attested, not committed.
+    #[test]
+    fn boot_stage_reports_an_untrusted_package_on_unsealed_media_without_committing() {
+        let _guard = crate::ota::tests::OTA_TEST_MUTEX.lock();
+        let layout = test_layout();
+        let key = signing_key(63);
+        let untrusted = signing_key(99);
+        let pubkey = key.verifying_key().to_bytes();
+
+        let sectors = std::rc::Rc::new(std::cell::RefCell::new(vec![
+            [0u8; 512];
+            layout.total_sectors() as usize + 8
+        ]));
+        {
+            let mut store =
+                BlockDeviceOtaStore::new(SharedMemDevice::new(sectors.clone()), layout);
+            // Slot A: the trusted factory image; Slot B: an UNTRUSTED trial.
+            let pkg_a = sign_package(&key, b"interos-factory", 1);
+            store.write_slot(Slot::SlotA, &pkg_a).unwrap();
+            let pkg_b = sign_package(&untrusted, b"interos-untrusted-trial", 2);
+            store.write_slot(Slot::SlotB, &pkg_b).unwrap();
+            let mut state = OtaState::initial(1);
+            state = stage_candidate(&state, Slot::SlotB, 2, pkg_b.len() as u32, sha256(&pkg_b));
+            state = promote_to_testing(&state, Slot::SlotB);
+            store.save(&state).unwrap();
+        }
+
+        let outcome = select_and_account_boot(
+            SharedMemDevice::new(sectors.clone()),
+            layout,
+            1,
+            Some(TEST_COMMIT_KEY),
+            verify_ed25519,
+            |k| *k == pubkey,
+        )
+        .unwrap();
+        // The untrusted trial is refused and the trusted factory slot is
+        // selected for the read-back report ...
+        match outcome {
+            BootStageOutcome::Selected(sel) => {
+                assert_eq!(sel.slot, Slot::SlotA);
+                assert_eq!(sel.version, 1);
+                assert!(!sel.record_authenticated);
+                assert!(matches!(
+                    sel.rolled_back_from,
+                    Some((
+                        Slot::SlotB,
+                        RollbackReason::VerificationFailed(SlotRefusal::PublisherNotTrusted)
+                    ))
+                ));
+            }
+            other => panic!("unexpected outcome: {:?}", other),
+        }
+        // ... and the media is untouched: no corruption mark, no moved active
+        // slot. The refusal is attested on the console, not written to media
+        // that nobody authenticated.
+        {
+            let mut store =
+                BlockDeviceOtaStore::new(SharedMemDevice::new(sectors.clone()), layout);
+            let state = store.load().unwrap().unwrap();
+            assert_eq!(state.active_slot, Slot::SlotB, "read-back mode does not move the active slot");
+            assert_eq!(
+                state.slot_b.status,
+                SlotStatus::Testing,
+                "read-back mode does not mark the refusal onto the media",
+            );
+        }
+    }
+
 }

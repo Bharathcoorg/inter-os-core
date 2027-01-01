@@ -38,18 +38,43 @@
 //!   confirmed by reading the record back off the device, so `Ok` means "the
 //!   bytes were read back from the device", not "the write call returned".
 //!
-//! WHAT THIS CRATE DOES NOT CLAIM: the metadata digest is an unkeyed SHA-256.
-//! It detects torn writes, bit rot and casual corruption. It does not stop an
-//! attacker who can write the whole disk from forging a record and its digest;
-//! that needs a keyed MAC anchored in a secret the attacker cannot read (the
-//! repository's journal solves this with an HMAC over a device seed). The A/B
-//! layout is crash-consistent, not tamper-proof.
+//! WHAT THIS CRATE CLAIMS ABOUT TRUST, precisely:
+//!
+//! * A version-1 metadata record (and slot header) carries an unkeyed SHA-256.
+//!   It detects torn writes, bit rot and casual corruption. It makes no claim
+//!   of authorship: anyone who can write the media can re-publish a
+//!   version-1 record and its digest.
+//! * A version-2 record (the *sealed* format) carries, beside that digest, a
+//!   commit seal: an HMAC-SHA-256 under a key the device derives from its own
+//!   seed and holds outside the OTA media (`hmac.rs`, `state.rs`,
+//!   `store.rs`). A writer who can only recompute unkeyed digests cannot
+//!   re-publish a sealed commit. This is the same keyed-MAC construction the
+//!   repository's journal runs over a device seed — not a parallel path.
+//! * Sealing is the *device's* decision, made by the kernel that holds the
+//!   key; this crate neither derives keys nor decides who may trust a record.
+//!   The x86 kernel seals its commits and refuses or clamps unsealed records
+//!   fail-closed (`kernel/src/ota.rs`, `kernel/src/boot/mod.rs`); the host
+//!   tool and the AArch64 kernel read and write version-1 records and report
+//!   version-2 records as sealed-unverified. The forward-only rule — a
+//!   version-1 record is never trusted as authenticated — is enforced by the
+//!   kernels, and is recorded in `docs/RECOVERY_AND_UPDATES.md`.
+//! * The seal is a software-backed integrity mechanism. It raises the bar
+//!   from "recompute the digest" to "forge a keyed MAC under the device
+//!   seed"; it cannot protect against an attacker who can read and
+//!   consistently rewrite the device's own seeded storage, because that seed
+//!   derives the key. That limit is the journal's own limit, and it is not
+//!   claimed to be otherwise.
+//!
+//! The A/B layout is crash-consistent; the sealed format makes the device's
+//! own commits tamper-evident against writers without the device key. It is
+//! not verified boot, and nothing here attests the bytes that execute.
 
 #![no_std]
 
 extern crate alloc;
 
 pub mod engine;
+pub mod hmac;
 pub mod package;
 pub mod policy;
 pub mod sha256;
@@ -74,9 +99,12 @@ pub use policy::{
 };
 pub use sha256::{constant_time_eq_32, sha256, Sha256, SHA256_DIGEST_LENGTH};
 pub use state::{
-    MetadataRecord, OtaError, OtaState, Slot, SlotMetadata, SlotStatus, META_MAGIC,
-    META_RECORD_SIZE, META_VERSION, SECTOR_SIZE,
+    metadata_commit_tag, verify_record_seal, MetadataRecord, OtaError, OtaState, RecordAuth,
+    Slot, SlotMetadata, SlotStatus, META_MAGIC, META_RECORD_SIZE, META_TAG_DOMAIN,
+    META_TAG_LEN, META_TAG_OFFSET, META_VERSION, META_VERSION_SEALED, SECTOR_SIZE,
 };
 pub use store::{
-    BlockDevice, BlockDeviceOtaStore, BlockError, Layout, OtaStore, SLOT_HEADER_MAGIC,
+    verify_slot_header_seal, BlockDevice, BlockDeviceOtaStore, BlockError, Layout,
+    LoadedOtaState, OtaStore, SelectedRecordTrust, SLOT_HEADER_MAGIC, SLOT_HEADER_TAG_OFFSET,
+    SLOT_HEADER_VERSION, SLOT_HEADER_VERSION_SEALED,
 };

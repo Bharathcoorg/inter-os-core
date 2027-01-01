@@ -93,7 +93,11 @@ fn a_metadata_record_round_trips() {
         state,
     };
     let bytes = record.encode();
-    assert_eq!(MetadataRecord::decode(&bytes).expect("must decode"), record);
+    let (decoded, auth) = MetadataRecord::decode_with_auth(&bytes).expect("must decode");
+    assert_eq!(decoded, record);
+    // An encoded-by-the-writer record is unsealed unless the writer sealed
+    // it; the plain encoder publishes version 1.
+    assert_eq!(auth, crate::state::RecordAuth::Unsealed);
 }
 
 /// A single flipped byte in a record makes it not a record at all. This is
@@ -996,8 +1000,8 @@ fn stale_metadata_copy_cannot_downgrade_version_floor_across_reboot() {
     // Determine which metadata LBA holds the older generation and overwrite it with a
     // valid-digest stale record at generation 1 claiming version_floor = 540.
     let mut device = engine.store().device().clone_media();
-    let rec_a = MetadataRecord::decode(device.sector(layout().meta_a_lba)).ok();
-    let rec_b = MetadataRecord::decode(device.sector(layout().meta_b_lba)).ok();
+    let rec_a = MetadataRecord::decode_with_auth(&device.sector(layout().meta_a_lba)).ok().map(|(r, _)| r);
+    let rec_b = MetadataRecord::decode_with_auth(&device.sector(layout().meta_b_lba)).ok().map(|(r, _)| r);
     let (stale_lba, newest_gen) = match (rec_a, rec_b) {
         (Some(a), Some(b)) if a.generation > b.generation => (layout().meta_b_lba, a.generation),
         (Some(_a), Some(b)) => (layout().meta_a_lba, b.generation),
@@ -1283,4 +1287,291 @@ fn a_qemu_virt_store_run_never_touches_the_journal_tail_or_the_filesystem_extent
     );
     let payload_a = (QEMU_VIRT_OTA_BASE_LBA + 3) as usize * SECTOR_SIZE;
     assert_eq!(&bytes[payload_a..payload_a + 64], &image[..64]);
+}
+
+// ---------------------------------------------------------------------------
+// The commit seal: sealed records, tamper refusal, and the forward-only read.
+// ---------------------------------------------------------------------------
+
+use crate::state::{
+    metadata_commit_tag, verify_record_seal, RecordAuth, META_TAG_OFFSET, META_VERSION_SEALED,
+    SECTOR_SIZE,
+};
+use crate::store::SelectedRecordTrust;
+
+const SEAL_KEY: [u8; 32] = [0x7Bu8; 32];
+const OTHER_KEY: [u8; 32] = [0x9Cu8; 32];
+
+/// The fixed 156-byte body a seal covers, lifted out of an encoded record.
+fn sealed_body(bytes: &[u8]) -> [u8; crate::state::META_BODY_LEN] {
+    let mut body = [0u8; crate::state::META_BODY_LEN];
+    body.copy_from_slice(&bytes[..crate::state::META_BODY_LEN]);
+    body
+}
+
+/// A sealed record round-trips, and its seal verifies under the key that
+/// computed it — and under no other key.
+///
+/// WHY THE SEAL IS COMPUTED OVER THE SEALED FORMAT'S BODY: the version bytes
+/// are inside the covered body, so the seal covers the record exactly as it
+/// will sit on the media — the sealed format's own encoding, not the legacy
+/// one. This is the convention the store follows; a seal computed over the
+/// legacy body would not verify the sealed record written around it.
+#[test]
+fn a_sealed_record_round_trips_and_its_seal_is_key_bound() {
+    let record = MetadataRecord {
+        generation: 9,
+        state: OtaState::initial(CURRENT_VERSION),
+    };
+    let sealed_format = record.encode_as_version(META_VERSION_SEALED, None);
+    let body = sealed_body(&sealed_format);
+    let tag = metadata_commit_tag(&SEAL_KEY, record.generation, &body);
+    let bytes = record.encode_sealed(&tag);
+
+    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    assert_eq!(version, META_VERSION_SEALED, "the sealed record is version 2");
+    let (decoded, auth) = MetadataRecord::decode_with_auth(&bytes).expect("must decode");
+    assert_eq!(decoded, record);
+    assert_eq!(auth, RecordAuth::Sealed(tag));
+    assert!(verify_record_seal(&SEAL_KEY, record.generation, &body, &tag));
+    assert!(
+        !verify_record_seal(&OTHER_KEY, record.generation, &body, &tag),
+        "a seal under one key must not verify under another: the seal is the device's, not anybody's",
+    );
+}
+
+/// The seal covers the generation: a valid seal on an old body cannot be
+/// re-played at a newer generation, which is the downgrade wearing a good
+/// seal that the generation binding exists to prevent.
+#[test]
+fn a_seal_does_not_replay_across_generations() {
+    let state = OtaState::initial(CURRENT_VERSION);
+    let old = MetadataRecord { generation: 4, state };
+    let old_sealed_format = old.encode_as_version(META_VERSION_SEALED, None);
+    let body_at_4 = sealed_body(&old_sealed_format);
+    let tag = metadata_commit_tag(&SEAL_KEY, old.generation, &body_at_4);
+
+    // The same state at a newer generation, re-stamped with the old seal.
+    let replayed = MetadataRecord { generation: 5, state };
+    let forged = replayed.encode_sealed(&tag);
+    // The body differs only in the generation field, which the seal covers:
+    // recompute what the seal at generation 5 would have to be and show it
+    // is not the old tag.
+    let honest = metadata_commit_tag(&SEAL_KEY, 5, &sealed_body(&forged));
+    assert_ne!(honest, tag, "the generation is inside the seal; generations never share a tag");
+    assert!(
+        !verify_record_seal(&SEAL_KEY, 5, &body_at_4, &tag),
+        "the old seal must not verify the replayed record at generation 5",
+    );
+}
+
+/// A keyed store seals every commit, and its own load reports the commit as
+/// authenticated.
+#[test]
+fn a_keyed_store_seals_its_commits_and_reads_them_back_as_authenticated() {
+    let mut store = BlockDeviceOtaStore::with_commit_auth_key(fresh_device(), layout(), SEAL_KEY);
+    let state = OtaState::initial(CURRENT_VERSION);
+    store.save(&state).expect("sealed commit");
+
+    let bytes = store.device().sector(layout().meta_a_lba);
+    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    assert_eq!(version, META_VERSION_SEALED, "the keyed store commits version-2 records");
+
+    let mut reopened = BlockDeviceOtaStore::with_commit_auth_key(
+        store.device().clone_media(),
+        layout(),
+        SEAL_KEY,
+    );
+    let loaded = reopened.load_with_auth().expect("load").expect("committed");
+    assert_eq!(loaded.trust, SelectedRecordTrust::Authenticated);
+    assert!(!loaded.tamper_detected);
+    assert_eq!(loaded.state, state);
+}
+
+/// A keyed store refuses a sealed copy whose seal does not verify: the copy
+/// is a forged commit, the tamper is reported, and the load falls back to the
+/// copy that did verify (or to nothing).
+#[test]
+fn a_keyed_store_refuses_a_sealed_copy_whose_seal_does_not_verify() {
+    let mut store = BlockDeviceOtaStore::with_commit_auth_key(fresh_device(), layout(), SEAL_KEY);
+    let state_a = OtaState::initial(CURRENT_VERSION);
+    store.save(&state_a).expect("commit 1");
+    let state_b = {
+        let mut s = state_a;
+        s.version_floor = CURRENT_VERSION + 1;
+        s
+    };
+    store.save(&state_b).expect("commit 2");
+
+    // Tamper with the NEWEST copy's seal bytes on the media: the body still
+    // verifies its digest (the tamper is in the seal, not the body), so only
+    // the seal check can catch it. Commit 2 landed on copy B (the store
+    // writes the copy that does not hold the newest generation).
+    let mut device = store.device().clone_media();
+    device.poke(layout().meta_b_lba, META_TAG_OFFSET, &[0xFFu8; 32]);
+
+    let mut keyed = BlockDeviceOtaStore::with_commit_auth_key(device, layout(), SEAL_KEY);
+    let loaded = keyed.load_with_auth().expect("load").expect("a copy still verifies");
+    assert!(
+        keyed.tamper_detected(),
+        "a sealed copy with a broken seal must be reported as tamper, not believed",
+    );
+    assert_eq!(
+        loaded.state.version_floor, CURRENT_VERSION,
+        "the tampered newest commit must lose to the older verifying copy",
+    );
+
+    // The same media read by a store holding a DIFFERENT key: every sealed
+    // copy fails its seal, so nothing verifies — and the store still reports
+    // the tamper instead of letting the refusal look like a fresh device.
+    let mut wrong_key = BlockDeviceOtaStore::with_commit_auth_key(
+        store.device().clone_media(),
+        layout(),
+        OTHER_KEY,
+    );
+    let loaded = wrong_key.load_with_auth().expect("load");
+    assert!(
+        loaded.is_none(),
+        "a store without the sealing key verifies no copy of a sealed history",
+    );
+    assert!(
+        wrong_key.tamper_detected(),
+        "a total seal refusal must be reported, not mistaken for absence",
+    );
+}
+
+/// A keyless store (the host tool's position, and the AArch64 kernel's for
+/// now) reads sealed records without claiming to verify them, and reads
+/// unsealed records as unsealed.
+#[test]
+fn a_keyless_store_reports_sealed_records_as_sealed_unverified() {
+    let mut keyed = BlockDeviceOtaStore::with_commit_auth_key(fresh_device(), layout(), SEAL_KEY);
+    let state = OtaState::initial(CURRENT_VERSION);
+    keyed.save(&state).expect("sealed commit");
+
+    let mut keyless = BlockDeviceOtaStore::new(keyed.device().clone_media(), layout());
+    let loaded = keyless.load_with_auth().expect("load").expect("committed");
+    assert_eq!(loaded.trust, SelectedRecordTrust::SealedUnverified);
+    assert!(!loaded.tamper_detected, "a keyless store checks nothing and claims nothing");
+    // The trait-level load still answers the state: the reference reader's
+    // question is "what does the media hold", and the media holds it.
+    let plain = keyless.load().expect("load").expect("committed");
+    assert_eq!(plain, state);
+}
+
+/// A keyed store reads a legacy unsealed record as unsealed: the forward-only
+/// rule starts at the reader, and the record keeps its honest status.
+#[test]
+fn a_keyed_store_reads_a_legacy_unsealed_record_as_unsealed() {
+    let mut legacy = BlockDeviceOtaStore::new(fresh_device(), layout());
+    let state = OtaState::initial(CURRENT_VERSION);
+    legacy.save(&state).expect("unsealed commit");
+    let bytes = legacy.device().sector(layout().meta_a_lba);
+    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    assert_eq!(version, crate::state::META_VERSION);
+
+    let mut keyed = BlockDeviceOtaStore::with_commit_auth_key(
+        legacy.device().clone_media(),
+        layout(),
+        SEAL_KEY,
+    );
+    let loaded = keyed.load_with_auth().expect("load").expect("committed");
+    assert_eq!(loaded.trust, SelectedRecordTrust::Unsealed);
+    assert!(!loaded.tamper_detected, "an unsealed record is not tamper; it is unkeyed");
+}
+
+/// A keyed store's commit supersedes a legacy unsealed history by generation:
+/// the device migrates by committing sealed records over the old ones, and
+/// the newest sealed commit is what a reboot selects.
+#[test]
+fn a_sealed_commit_supersedes_a_legacy_unsealed_history() {
+    let mut legacy = BlockDeviceOtaStore::new(fresh_device(), layout());
+    let state = OtaState::initial(CURRENT_VERSION);
+    legacy.save(&state).expect("unsealed commit 1");
+    legacy.save(&state).expect("unsealed commit 2");
+
+    let mut keyed = BlockDeviceOtaStore::with_commit_auth_key(
+        legacy.device().clone_media(),
+        layout(),
+        SEAL_KEY,
+    );
+    let mut raised = state;
+    raised.version_floor = CURRENT_VERSION + 1;
+    keyed.save(&raised).expect("sealed commit 3");
+
+    let mut rebooted = BlockDeviceOtaStore::with_commit_auth_key(
+        keyed.device().clone_media(),
+        layout(),
+        SEAL_KEY,
+    );
+    let loaded = rebooted.load_with_auth().expect("load").expect("committed");
+    assert_eq!(loaded.trust, SelectedRecordTrust::Authenticated);
+    assert_eq!(loaded.state.version_floor, CURRENT_VERSION + 1);
+    assert_eq!(rebooted.next_generation(), 3);
+}
+
+/// A keyed store seals the slot header it writes, and a keyless reader reads
+/// the same slot by digest; the header seal is the domain-separated HMAC the
+/// kernel computes under the device key.
+#[test]
+fn a_keyed_store_seals_the_slot_header_it_publishes() {
+    let mut keyed = BlockDeviceOtaStore::with_commit_auth_key(fresh_device(), layout(), SEAL_KEY);
+    let image = vec![0x5Au8; SECTOR_SIZE * 2 + 7];
+    keyed.write_slot(Slot::SlotA, &image).expect("sealed slot write");
+
+    let header = keyed.device().sector(layout().slot_base(Slot::SlotA));
+    let version = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    assert_eq!(
+        version,
+        crate::store::SLOT_HEADER_VERSION_SEALED,
+        "the keyed store publishes version-2 slot headers",
+    );
+    // The image reads back through the digest path (the keyless read).
+    let read_back = keyed.read_slot(Slot::SlotA).expect("read").expect("holds content");
+    assert_eq!(read_back, image);
+
+    // A keyless reader reads the same slot: the digest verifies, and the
+    // seal is checked here by hand under the key the kernel would hold.
+    let mut keyless = BlockDeviceOtaStore::new(keyed.device().clone_media(), layout());
+    let read_back = keyless.read_slot(Slot::SlotA).expect("read").expect("holds content");
+    assert_eq!(read_back, image);
+    let header = keyless.device().sector(layout().slot_base(Slot::SlotA));
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&header[88..120]);
+    let mut covered = [0u8; 88];
+    covered.copy_from_slice(&header[..88]);
+    let expected = crate::hmac::HmacSha256::compute(&SEAL_KEY, &{
+        let mut m = Vec::new();
+        m.extend_from_slice(b"INTEROS-OTA-SLOT-V1");
+        m.extend_from_slice(&covered);
+        m
+    });
+    assert_eq!(tag, expected, "the header seal is the domain-separated HMAC the kernel computes");
+}
+
+/// A slot header whose seal does not verify under the device key is not a
+/// header the device published: the rewritten seal is detectable by anyone
+/// holding the key, which is what makes a re-published header refuseable.
+#[test]
+fn a_rewritten_slot_header_seal_is_detectable_under_the_device_key() {
+    let mut keyed = BlockDeviceOtaStore::with_commit_auth_key(fresh_device(), layout(), SEAL_KEY);
+    let image = vec![0x6Bu8; SECTOR_SIZE];
+    keyed.write_slot(Slot::SlotB, &image).expect("slot write");
+
+    // Rewrite the header's seal on the media. The body and digest still
+    // verify; only the seal check catches the rewrite.
+    let mut device = keyed.device().clone_media();
+    device.poke(layout().slot_base(Slot::SlotB), 88, &[0xEEu8; 32]);
+    let header = device.sector(layout().slot_base(Slot::SlotB));
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&header[88..120]);
+    let mut covered = [0u8; 88];
+    covered.copy_from_slice(&header[..88]);
+    let expected = crate::hmac::HmacSha256::compute(&SEAL_KEY, &{
+        let mut m = Vec::new();
+        m.extend_from_slice(b"INTEROS-OTA-SLOT-V1");
+        m.extend_from_slice(&covered);
+        m
+    });
+    assert_ne!(tag, expected, "the rewritten seal must not match the device's seal");
 }

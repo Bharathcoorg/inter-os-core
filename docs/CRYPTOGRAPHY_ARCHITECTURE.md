@@ -559,6 +559,119 @@ boot. The three kinds this section is about are:
 historical sector address: the new kinds take the extension slots below the
 primary region rather than moving anything that was already there.
 
+**The kind space is per journal (per device).** The x86 journal and the
+kernel-core journal on the qemu-virt boards are different devices' records
+with parallel layouts, and the same kind number files different facts on
+each. On the qemu-virt data device the facts in use are kinds 1 (package
+registry), 2 (publisher CRL), 3 (publisher trust), 4 (VFS), 5 (package blob)
+and 9 (the journal selftest's rollback-floor record); kind 13 carries the
+AArch64 OTA update trust registry (increment O2, `kernel-aarch64/src/ota.rs`,
+`OTA_TRUST_JOURNAL_KIND`) — a kind of its own, with its declared pair already
+in the layout, so the registry was persisted without widening the range or
+moving any existing record. The x86 kind 13 is the kernel wrap key; the two
+never meet, because the two journals never meet.
+
+### 5.5 The OTA metadata commit seal: scope, limits, and the later work order
+
+> **Increment record (2027-01-01).** The repository owner chose the minimal
+> increment for O2 — the #2-ranked remaining security finding — by explicit
+> choice: **forward-only authenticated kernel commits plus a provenance clamp
+> for OTA metadata/version floor, a journal-persisted AArch64 trust registry,
+> and a required publisher anchor in `ota-qemu-tool`.** This subsection is
+> that record: what the seal covers, what the clamp does per path, the
+> factory baseline's treatment, and the full keyed-metadata migration that
+> remains a later work order — not scheduled, not implemented.
+
+**What the seal is.** The x86 kernel's own OTA commits — the metadata records
+and slot headers it writes to durable media — are sealed (format version 2):
+beside the record's SHA-256 they carry an HMAC-SHA-256 commit seal under the
+device's **commit-auth key**, derived from the device seed with the domain
+`interos.ota.meta.v1` and published at the same point as the journal auth key
+(`kernel/src/storage/persistent.rs`, `set_journal_auth_key` /
+`ota_commit_auth_key`). This is the keyed-record construction the journal
+already runs over a device seed — the same primitive, the same lifecycle, the
+same fail-closed semantics — applied to the OTA decision records; it is not a
+parallel crypto path. The seal covers the generation and the body exactly as
+they sit on the media, so a record cannot be re-played across generations or
+re-formatted without breaking its seal. A device whose seed is not established
+publishes no key and refuses sealed commits rather than committing unsealed
+(`Ring3OtaError::CommitAuthUnavailable`).
+
+**What the clamp does, per path (forward-only).** Unkeyed (version-1) records
+are never trusted as authenticated, and a sealed record whose seal does not
+verify is refused as tamper (`[OTA] tamper_detected=1`):
+
+- *Admission query, staging, confirmation, rollback (x86 ring-3):* refuse an
+  unauthenticated committed state outright
+  (`Ring3OtaError::UnauthenticatedState`); a device with no committed state
+  is fresh and proceeds from the device minimum. Staging on top of an
+  unkeyed record would carry its facts into a sealed commit — laundering
+  unkeyed bytes into the device's authenticated history — so it is refused,
+  not clamped.
+- *Boot stage (x86 `kernel::ota::boot`):* read-back mode. Selection,
+  verification and reporting proceed (the package-level checks are keyed by
+  the publisher, not by the record); the record's version floor is clamped out
+  of the decision (the effective floor is the device's own minimum); and
+  nothing is committed — no attempt accounting, no corruption marks, no
+  active-slot moves. The selection is reported with
+  `record_auth=<sealed|unauthenticated>` so the console cannot blur the two.
+- *`version_floor`:* honored only from a sealed record; the highest
+  authenticated value stands, and an attacker-written floor on unkeyed media
+  is believed nowhere.
+- *`confirmed_attestation`:* write-only semantics preserved — written only by
+  confirmation on sealed commits; no read path inherits it from an unkeyed
+  record.
+- *AArch64:* unchanged in this increment (its commits stay version-1; see the
+  work order below). Its trust registry is journal-persisted with
+  restore-time re-validation: every restored entry re-passes the checks a
+  fresh grant passes, and an altered, missing or unverifiable record is
+  refused fail-closed, never inherited.
+
+**The factory baseline keeps its honest behavior.** A device with no committed
+record stands down (`NoCommittedState`): there is no decision state to
+authenticate, the executed image comes from the boot medium regardless
+(§11.4), and inventing a sealed baseline for an unprovisioned device would be
+a claim the device cannot support. A device whose sealed history was destroyed
+is unprovisioned: it refuses update operations fail-closed rather than acting
+on unkeyed state; recovery is an operator act.
+
+**The limits, stated as the journal states them.** The seal is a
+software-backed integrity mechanism. It raises the bar for forging a committed
+OTA record from "recompute the unkeyed SHA-256" (free for anyone who can write
+the media) to "forge a keyed MAC under the device seed". It cannot protect
+against an attacker who can read and consistently rewrite the device's own
+seeded storage, because that seed derives the key — the journal's own limit
+(`kernel/src/storage/persistent.rs`, `record_tag`), inherited verbatim. A
+journal-anchored floor ratchet (a keyed durable record surviving OTA-region
+rewrites) is a possible hardening; it needs a journal kind the x86 contract
+tests pin at 13, and it is folded into the work order below rather than
+squeezed into this increment.
+
+**The later work order — full keyed-metadata migration: NOT SCHEDULED, NOT
+IMPLEMENTED.** What remains, stated precisely:
+
+1. *AArch64 sealed commits.* The AArch64 kernel's metadata and slot-header
+   commits are version-1 records; sealing them needs the same key publication
+   on that architecture (its journal auth key is not published by any keystore
+   in this tree today — the journal's record tag there is computed under the
+   zero key, a stated limitation).
+2. *Legacy journal migration/rotation.* Devices carrying version-1 histories
+   migrate by supersession (sealed commits outrank them by generation); a
+   migration that rewrites or retires the legacy records does not exist.
+3. *Owner provisioning channel for the AArch64 registry.* The registry is
+   journal-persisted, but no authenticated operator channel provisions it on
+   AArch64 yet; today only the boot self-test writes it (and withdraws its own
+   entries).
+4. *AArch64 hybrid acceptance.* Unchanged: post-quantum claims are refused
+   fail-closed (`PqEnvelopeUnsupported`) until the ML-DSA verifier has an
+   execution path that fits the task stack.
+5. *The journal-anchored floor ratchet*, if ever wanted, as described above.
+
+Until this work order lands, the honest statement is: the x86 device's own
+commits are authenticated and unkeyed state is refused or clamped fail-closed;
+every other on-disk OTA record remains unkeyed, exactly as before. No part of
+this is verified boot — §11.4 stands.
+
 ## 6. Verification order per artifact
 
 Every signature-bearing artifact follows the same order: parse exactly, bind the
@@ -569,7 +682,7 @@ then admit.
 | :--- | :--- | :--- | :--- |
 | native `.rapp` | `kernel/src/package/rapp.rs` | v2-v4: SHA-256 payload digest; v5: SHA-256 digest of the covered package bytes (Section 3.5) | publisher trust store, then signature, then trust; v5 additionally requires Ed25519 **and** ML-DSA-65 over the same covered digest |
 | OTA package | `crates/interos-ota/src/package.rs` (classical manifest check), `kernel/src/ota.rs` (ring-3 staging) | Ed25519 over the signed manifest; hybrid envelope over `SHA-256(manifest.signed_bytes())` | update trust store, gated by the **durable admission floor** (the kind-11 `PQT2` record), consulted unconditionally: a ratcheted or corrupt floor requires a hybrid envelope even when no update post-quantum root is currently trusted; on a never-provisioned device the legacy triggers apply — a trusted (non-revoked) update post-quantum root, or an `IOSQ` envelope on the package. Under the hybrid path the kernel requires Ed25519 **and** ML-DSA-65 under the `Update` policy |
-| OTA metadata | `crates/interos-ota/src/state.rs` | SHA-256 over the record's own bytes, **unkeyed** | **none**: the digest detects a torn write, not a forged record; an attacker who can write the whole disk can forge a record and its digest, which `crates/interos-ota/src/lib.rs` states in the crate's own words |
+| OTA metadata | `crates/interos-ota/src/state.rs` | SHA-256 over the record's own bytes; a version-2 record — the device's own authenticated commit (§5.5) — adds an HMAC-SHA-256 commit seal under the device's commit-auth key | **none for a version-1 record**: its unkeyed digest detects a torn write, not a forged record — an attacker who can write the whole disk can forge a version-1 record and its digest, which `crates/interos-ota/src/lib.rs` states in the crate's own words; a version-2 record's commit seal raises that bar to forging a MAC under the device seed (§5.5) |
 | boot image (slot package) | `kernel/src/boot/mod.rs` | SHA-256 over the package manifest; hybrid envelope over `SHA-256(manifest.signed_bytes())` | update trust store, gated by the same **durable admission floor** consulted unconditionally: a ratcheted or corrupt floor requires a hybrid envelope even with no trusted update post-quantum root; on a never-provisioned device the legacy triggers apply (a trusted, non-revoked update root, or an `IOSQ` envelope on the slot). Under the hybrid path the kernel requires Ed25519 **and** ML-DSA-65 under the `BootImage` policy |
 | boot image (task images inside the kernel) | `kernel/src/task/images.rs` | compiled into the kernel image | **no authenticity**: nothing in this path checks a signature |
 | boot-integrity metadata pair (record + envelope) | x86_64: `kernel/src/storage/verified.rs`; AArch64: `kernel-aarch64/kernel-core/src/boot_trust.rs`; RISC-V: **nothing — NOT IMPLEMENTED** (Section 11) | SHA-256 of the record bytes inside the envelope's payload digest | update trust store installed by the owner, under the boot-image class policy (Ed25519 + ML-DSA-65, both must verify); the RISC-V kernel verifies no pair and its boot line says so |
@@ -1149,7 +1262,11 @@ does not cover the BIOS/MBR image or the executed kernel image:
   image that never executes.
 
 An OTA signature must never be presented or consumed as verified boot. It is
-update-artifact authentication plus update-decision attestation.
+update-artifact authentication plus update-decision attestation. The O2
+increment (§5.5) strengthens update-decision trust — the device's own commits
+are sealed and unkeyed state is refused or clamped fail-closed — and changes
+nothing here: the executed bytes remain unsigned, and no part of the commit
+seal or the clamp may be presented as verified boot.
 
 **(c) What exists and is committed — the re-scope erases none of it.**
 

@@ -150,6 +150,23 @@ const EXTENSION_SLOT_COUNT: u32 = 10;
 pub const TOTAL_SLOT_COUNT: u32 = SLOT_COUNT + EXTENSION_SLOT_COUNT;
 pub const JOURNAL_MIN_KIND: u8 = 1;
 pub const JOURNAL_MAX_KIND: u8 = 13;
+/// WHY kind 13 carries the AArch64/qemu-virt OTA update trust registry.
+///
+/// The kind space is per journal (per device): the x86 journal files its own
+/// facts under these numbers (kind 13 there is the kernel wrap key), and the
+/// qemu-virt boards file theirs. On the qemu-virt data device the facts in
+/// use are kinds 1 (package registry), 2 (publisher CRL), 3 (publisher
+/// trust), 4 (VFS), 5 (package blob) and 9 (the journal selftest's rollback
+/// floor record); kind 13 was free, and it is the last declared kind — its
+/// alternating pair already exists at slots 24/25, so the registry gets a
+/// kind of its own without widening the range or moving any existing record
+/// (the rule `pair_start_for_kind` states). The registry record is committed
+/// and read back through `commit_kind`/`load_latest_kind` like every other
+/// kind, so it inherits the journal's record tag; on AArch64 today no
+/// keystore publishes the journal auth key, so that tag is computed under the
+/// zero key — a stated limitation of the journal on this architecture, not
+/// of the registry (see `kernel-aarch64/src/ota.rs` and
+/// `docs/RECOVERY_AND_UPDATES.md`).
 /// Payload bytes one slot can hold.
 ///
 /// WHY this is `SLOT_SECTORS - 1` sectors and not `SLOT_SECTORS * 512 - 64`:

@@ -30,6 +30,11 @@ WHAT IS CHECKED, and what each check is for:
      not implement the OTA management syscalls say so instead of pretending
      the query is everywhere, and an architecture that does implement them is
      pinned to the same admission-once rules the x86 kernel is.
+  7. The forward-only rules of increment O2 are wired: the x86 kernel's own
+     commits are sealed under a device key and unkeyed records are refused or
+     clamped fail-closed; the AArch64 trust registry is journal-persisted with
+     restore-time re-validation; and the host tool's packaging requires an
+     explicit publisher anchor.
 
 WHY THIS IS A SOURCE CONTRACT AND NOT A RUNTIME ONE: the update service's own
 cases exercise the behaviour against a mock platform, and the kernel's own
@@ -383,6 +388,87 @@ def test_the_architectures_state_their_ota_boundary():
     )
 
 
+def test_the_forward_only_commit_rules_are_pinned():
+    """The device's own OTA commits are authenticated, and unkeyed records are
+    never trusted as authenticated (increment O2).
+
+    WHY THIS IS A SOURCE CONTRACT: the seal, the clamp and the registry
+    persistence are wiring facts — which code path holds the key, which path
+    refuses an unkeyed record, and where the AArch64 registry is committed.
+    The QEMU journeys observe them on real media; this pins that the wiring is
+    still there, so a refactor cannot quietly drop the rule.
+    """
+    # x86: the commit-auth key is published at the journal key's publication
+    # point, under its own domain separator.
+    persistent = read(ROOT / "kernel" / "src" / "storage" / "persistent.rs")
+    must(
+        "pub fn set_journal_auth_key" in persistent
+        and "interos.ota.meta.v1" in persistent,
+        "the x86 kernel must publish the OTA commit-auth key at the journal "
+        "key's publication point, under its own domain",
+    )
+    must(
+        "pub fn ota_commit_auth_key" in persistent,
+        "the x86 kernel must expose the OTA commit-auth key to the OTA paths",
+    )
+
+    # x86: the decision paths source the key and refuse unauthenticated state.
+    ota = read(KERNEL_OTA)
+    must(
+        "fn device_commit_auth_key(" in ota,
+        "the x86 OTA paths must source the commit-auth key from the "
+        "keystore's publication, not from a constant",
+    )
+    must(
+        "UnauthenticatedState" in ota and "CommitAuthUnavailable" in ota,
+        "the x86 OTA decision paths must refuse unauthenticated state and "
+        "keyless commits",
+    )
+    must(
+        "with_commit_auth_key" in ota,
+        "the x86 OTA commits must be sealed under the device key",
+    )
+
+    # x86: the boot stage reports provenance and refuses confirmation on
+    # unauthenticated state.
+    boot = read(ROOT / "kernel" / "src" / "boot" / "mod.rs")
+    must(
+        "record_authenticated" in boot,
+        "the x86 boot stage must report whether the committed record is the "
+        "device's own authenticated commit",
+    )
+    must(
+        "UnauthenticatedState" in boot,
+        "the x86 boot stage must refuse confirmation on unauthenticated state",
+    )
+
+    # AArch64: the trust registry is journal-persisted with restore-time
+    # re-validation — not RAM-only.
+    a64_ota = read(ROOT / "kernel-aarch64" / "src" / "ota.rs")
+    must(
+        "restore_from_journal" in a64_ota and "provision_update_key_durable" in a64_ota,
+        "the AArch64 trust registry must be journal-persisted with "
+        "restore-time re-validation",
+    )
+    must(
+        "OTA_TRUST_JOURNAL_KIND" in a64_ota,
+        "the AArch64 trust registry must have a journal kind of its own",
+    )
+
+    # The host tool: packaging requires an explicit publisher anchor, and the
+    # developer/test-signed path is an explicit opt-in.
+    tool = read(ROOT / "crates" / "ota-qemu-tool" / "src" / "main.rs")
+    must(
+        "package needs a publisher anchor" in tool,
+        "ota-qemu-tool package must refuse without an explicit publisher "
+        "anchor",
+    )
+    must(
+        "--developer-anchor" in tool,
+        "the developer/test-signed packaging path must be an explicit opt-in",
+    )
+
+
 def main():
     print("Running OTA update-service admission contract tests...")
 
@@ -409,6 +495,9 @@ def main():
 
     test_the_architectures_state_their_ota_boundary()
     print("  [PASS] The architectures state their OTA boundary")
+
+    test_the_forward_only_commit_rules_are_pinned()
+    print("  [PASS] The forward-only commit rules are pinned")
 
     print("OTA update-service admission contract: PASS")
 

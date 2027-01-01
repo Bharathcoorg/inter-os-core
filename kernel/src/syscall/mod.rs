@@ -13818,12 +13818,20 @@ fn map_ring3_ota_error(err: crate::ota::Ring3OtaError) -> SyscallResult {
     match err {
         crate::ota::Ring3OtaError::NoDevice => SyscallResult::DeviceError,
         crate::ota::Ring3OtaError::NotCommitted => SyscallResult::FileNotFound,
+        // WHY THE FORWARD-ONLY REFUSALS MAP THIS WAY: an unauthenticated
+        // committed record is an integrity and provenance refusal — the
+        // device will not vouch for state it did not author — and a missing
+        // commit-auth key is a state the device could not make durable as an
+        // authenticated commit. Neither is a malformed argument, and neither
+        // may be reported as success.
         crate::ota::Ring3OtaError::InvalidPackage
         | crate::ota::Ring3OtaError::UntrustedPublisher
-        | crate::ota::Ring3OtaError::VersionTooOld => SyscallResult::IntegrityViolation,
+        | crate::ota::Ring3OtaError::VersionTooOld
+        | crate::ota::Ring3OtaError::UnauthenticatedState => SyscallResult::IntegrityViolation,
         crate::ota::Ring3OtaError::NoTrialSlot
         | crate::ota::Ring3OtaError::NoRollbackTarget => SyscallResult::InvalidArguments,
-        crate::ota::Ring3OtaError::PersistenceFailed => SyscallResult::StateSyncFailed,
+        crate::ota::Ring3OtaError::PersistenceFailed
+        | crate::ota::Ring3OtaError::CommitAuthUnavailable => SyscallResult::StateSyncFailed,
     }
 }
 

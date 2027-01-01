@@ -323,11 +323,32 @@ fn load_latest_from(
 /// would re-enter that lock and deadlock the boot.
 static JOURNAL_AUTH_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 
+/// Authentication key for the OTA metadata commit seal, published once the
+/// device seed exists.
+///
+/// It lives in its own static, derived at the same publication point as the
+/// journal key and under its own domain separator, for the same reason the
+/// journal key does: the keystore publishes it while holding its own lock, and
+/// the OTA commit path must not re-enter that lock. A zero (unpublished) key
+/// makes every seal check fail closed.
+static OTA_COMMIT_AUTH_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+
 /// Publishes the journal authentication key. Called by the keystore once it has
 /// a device seed. Passing a zero key makes record verification fail closed.
+///
+/// WHY THE OTA COMMIT-AUTH KEY IS PUBLISHED HERE TOO: the OTA metadata commit
+/// seal ([`interos_ota`]'s version-2 records) is authenticated under a key
+/// derived from the same device seed, with its own domain separator — the same
+/// construction, the same lifecycle, the same fail-closed semantics as the
+/// journal key. The keystore's single publication point is what keeps the two
+/// keys born together: a device that has a journal key has a commit-auth key,
+/// and a device that has neither refuses to commit sealed OTA state rather
+/// than committing under published bytes.
 pub fn set_journal_auth_key(seed: &[u8; 32]) {
     let key = crate::crypto::hmac::HmacSha256::compute(seed, b"interos.journal.v1");
     *JOURNAL_AUTH_KEY.lock() = Some(key);
+    let ota_key = crate::crypto::hmac::HmacSha256::compute(seed, b"interos.ota.meta.v1");
+    *OTA_COMMIT_AUTH_KEY.lock() = Some(ota_key);
 }
 
 fn journal_auth_key() -> [u8; 32] {
@@ -335,6 +356,22 @@ fn journal_auth_key() -> [u8; 32] {
         Some(key) => key,
         // No key published yet: a zero key makes every tag mismatch rather than
         // silently accepting an unauthenticated record.
+        None => [0u8; 32],
+    }
+}
+
+/// The device's OTA metadata commit-auth key, or all zeroes when the keystore
+/// has not published one yet.
+///
+/// WHY ZEROES AND NOT AN OPTION AT THE CALL SITES: a zero key makes every
+/// seal mismatch rather than silently accepting or producing an
+/// unauthenticated record — the same fail-closed shape as the journal key
+/// above. The x86 OTA paths check for the zero key explicitly and refuse to
+/// commit sealed state until the seed exists (`kernel/src/ota.rs`), so a zero
+/// key can never reach a commit.
+pub fn ota_commit_auth_key() -> [u8; 32] {
+    match *OTA_COMMIT_AUTH_KEY.lock() {
+        Some(key) => key,
         None => [0u8; 32],
     }
 }
@@ -1111,5 +1148,34 @@ mod tests {
         let got = load_latest_from(&mut reader, &mut out, 7).expect("load after power loss");
         assert_eq!(got, Some((gen, 5)), "the committed record must survive the power cut");
         assert_eq!(&out[..5], b"hello");
+    }
+
+    /// The OTA commit-auth key is published at the same point as the journal
+    /// key, derived from the same device seed under its own domain separator.
+    ///
+    /// WHY THE DOMAINS MUST DIFFER: one key material must never produce the
+    /// same key for two different facts. A journal record tag and an OTA
+    /// metadata commit seal are different facts; the seed derives both, and
+    /// the domain separators are what keep the two derivations apart.
+    #[test]
+    fn the_ota_commit_auth_key_is_published_with_the_journal_key_under_its_own_domain() {
+        let seed = [0x31u8; 32];
+        set_journal_auth_key(&seed);
+
+        let ota_key = ota_commit_auth_key();
+        assert_ne!(ota_key, [0u8; 32], "the key is published when the seed exists");
+
+        let expected_ota = crate::crypto::hmac::HmacSha256::compute(&seed, b"interos.ota.meta.v1");
+        let expected_journal =
+            crate::crypto::hmac::HmacSha256::compute(&seed, b"interos.journal.v1");
+        assert_eq!(ota_key, expected_ota, "the OTA key is the seed under its own domain");
+        assert_ne!(
+            ota_key, expected_journal,
+            "the OTA domain and the journal domain never produce the same key",
+        );
+
+        // Publishing again is idempotent: the same seed yields the same keys.
+        set_journal_auth_key(&seed);
+        assert_eq!(ota_commit_auth_key(), expected_ota);
     }
 }

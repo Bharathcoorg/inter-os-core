@@ -35,6 +35,38 @@
 //! The file is opened read/write, every write is flushed to it, and the tool
 //! can be killed at any point -- which is how the interrupted-update case is
 //! exercised against the real media.
+//!
+//! # The publisher anchor on `package` (fail closed by default)
+//!
+//! `package` signs with `--sign-seed`, and a package signed by a seed the
+//! operator holds is self-signed: the signature says who signed it, not
+//! whether any device will trust it. Packaging therefore requires an
+//! explicit publisher anchor:
+//!
+//!   * `--publisher-key <hex>` — the publisher key the package is attributed
+//!     to. The tool cross-checks it against the key `--sign-seed` derives and
+//!     refuses a mismatch: a package whose signature covers one key and names
+//!     another is not a package anybody signed. The output labels the package
+//!     `attribution=declared`.
+//!   * `--developer-anchor` — the explicit opt-in for a developer/test-signed
+//!     package with no declared production publisher. The output labels it
+//!     `developer_signed=true` and warns on stderr.
+//!   * Neither — the package is REFUSED with guidance. No anchor, no package.
+//!
+//! The anchor is an attribution, NOT a trust grant: the device decides trust,
+//! and only a key the owner installed in the device's update trust registry
+//! can admit a package (`kernel/src/ota.rs`, `kernel-aarch64/src/ota.rs`).
+//!
+//! # The tool's place relative to sealed device commits
+//!
+//! The device's own OTA commits are sealed (version-2 records, keyed by the
+//! device's commit-auth key — `crates/interos-ota`). This tool holds no
+//! device key: it writes version-1 (unsealed) records, reports sealed records
+//! as `record_auth=sealed` in `status` (the media says so; the host verifies
+//! nothing by it), and REFUSES its write paths (`stage`, `select`, `boot-ok`,
+//! `boot-fail`) on media the device has sealed — a tool write there would
+//! replace the device's authenticated history with records the device refuses.
+//! The device remains the authority either way.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -198,7 +230,30 @@ struct Args {
     pq_seed: Option<String>,
     /// Where a built package is written.
     out: Option<PathBuf>,
+    /// The explicit developer/test-anchor opt-in for `package`.
+    ///
+    /// WHY THIS EXISTS AND WHY IT IS AN OPT-IN: `package` signs with
+    /// `--sign-seed`, and a package signed by a seed the operator holds is
+    /// self-signed — the signature says who signed it, not whether the device
+    /// will trust it. Packaging must therefore name a publisher anchor
+    /// explicitly: either the publisher key the package is attributed to
+    /// (`--publisher-key`, cross-checked against the seed) or the explicit
+    /// developer/test-anchor declaration (`--developer-anchor`), which labels
+    /// the output as developer-signed. Fail closed by default: no anchor, no
+    /// package.
+    developer_anchor: bool,
     rest: Vec<String>,
+}
+
+/// The publisher anchor a `package` run declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageAnchor {
+    /// The operator declared the publisher key the package is attributed to,
+    /// and the seed derives exactly that key.
+    DeclaredPublisher,
+    /// The operator explicitly opted into a developer/test-signed package
+    /// with no declared production publisher.
+    DeveloperSigned,
 }
 
 /// Decodes a hex string into bytes.
@@ -233,6 +288,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
     let mut architecture = DEFAULT_ARCHITECTURE;
     let mut pq_seed = None;
     let mut out = None;
+    let mut developer_anchor = false;
     let mut rest = Vec::new();
     let mut argv = argv.into_iter();
     while let Some(arg) = argv.next() {
@@ -292,6 +348,9 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
             "--out" => {
                 out = Some(PathBuf::from(argv.next().ok_or("--out needs a path")?));
             }
+            "--developer-anchor" => {
+                developer_anchor = true;
+            }
             other => rest.push(other.to_string()),
         }
     }
@@ -318,6 +377,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         architecture,
         pq_seed,
         out,
+        developer_anchor,
         rest,
     })
 }
@@ -383,9 +443,64 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn cmd_status(args: &Args) -> Result<(), String> {
-    let engine = open_engine(args, false)?;
+    let mut engine = open_engine(args, false)?;
     print_state(&engine);
+    // WHY THE STATUS REPORTS PROVENANCE: the host holds no device key and
+    // verifies no seal; it reports the publication format the media carries,
+    // honestly labeled. `record_auth=sealed` means the media carries a
+    // version-2 (the device's own commit format) record — the media says so;
+    // the host checked nothing by it. `unsealed` means a version-1 record:
+    // unkeyed bytes, no claim of authorship. `none` means no committed
+    // record.
+    let loaded = engine
+        .store_mut()
+        .load_with_auth()
+        .map_err(|e| format!("cannot load the OTA state: {:?}", e))?;
+    let record_auth = match loaded {
+        Some(loaded) => match loaded.trust {
+            interos_ota::SelectedRecordTrust::Authenticated
+            | interos_ota::SelectedRecordTrust::SealedUnverified => "sealed",
+            interos_ota::SelectedRecordTrust::Unsealed => "unsealed",
+        },
+        None => "none",
+    };
+    println!("record_auth={}", record_auth);
     Ok(())
+}
+
+/// Refuses a write path on media the device has sealed.
+///
+/// WHY THIS EXISTS: the host tool writes version-1 (unsealed) records — it
+/// holds no device key and cannot seal. On media the kernel has committed
+/// sealed (version-2) records, a tool write would replace the device's own
+/// authenticated history with records the device refuses, destroying the
+/// sealed state in the process. The tool is the development reference and
+/// media writer for media the device has not sealed; on sealed media it
+/// refuses and says why. The device remains the authority either way: even
+/// without this guard, a device would refuse an unsealed commit over its own
+/// sealed history — the guard spares the operator the surprise and the media
+/// the clobbering.
+fn refuse_write_on_sealed_media(
+    engine: &mut OtaEngine<BlockDeviceOtaStore<FileBlockDevice>>,
+) -> Result<(), String> {
+    let loaded = engine
+        .store_mut()
+        .load_with_auth()
+        .map_err(|e| format!("cannot load the OTA state: {:?}", e))?;
+    match loaded {
+        Some(loaded)
+            if loaded.trust != interos_ota::SelectedRecordTrust::Unsealed =>
+        {
+            Err(
+                "this media holds the device's own sealed (version-2) commits; the host tool \
+                 writes unsealed version-1 records and the device refuses them. Operate on \
+                 media the device has not sealed, or let the device own its state — the \
+                 host tool is the development reference, not the device's authority."
+                    .to_string(),
+            )
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Signs a package manifest with the publisher's seed.
@@ -479,6 +594,7 @@ fn cmd_stage(args: &Args) -> Result<(), String> {
     let package = build_package(&signed, &image);
 
     let mut engine = open_engine(args, true)?;
+    refuse_write_on_sealed_media(&mut engine)?;
     // The repair pass first: it records the factory baseline on a fresh device
     // and makes sure the active slot may be booted at all.
     engine.reconcile().map_err(|e| format!("reconcile failed: {:?}", e))?;
@@ -498,6 +614,11 @@ fn cmd_stage(args: &Args) -> Result<(), String> {
 fn cmd_select(args: &Args) -> Result<(), String> {
     let extract = args.rest.first().map(PathBuf::from);
     let mut engine = open_engine(args, false)?;
+    // WHY THE GUARD IS HERE TOO: `select` runs the repair pass, and the
+    // repair pass writes when the state is unhealthy. On sealed media the
+    // tool refuses rather than repairing the device's own commits into
+    // unsealed ones.
+    refuse_write_on_sealed_media(&mut engine)?;
     engine
         .reconcile()
         .map_err(|e| format!("reconcile failed: {:?}", e))?;
@@ -580,6 +701,7 @@ fn package_error(error: &PackageError) -> String {
 
 fn cmd_boot_ok(args: &Args) -> Result<(), String> {
     let mut engine = open_engine(args, false)?;
+    refuse_write_on_sealed_media(&mut engine)?;
     engine
         .commit_successful_boot()
         .map_err(|e| format!("the successful boot could not be recorded: {:?}", e))?;
@@ -590,6 +712,7 @@ fn cmd_boot_ok(args: &Args) -> Result<(), String> {
 
 fn cmd_boot_fail(args: &Args) -> Result<(), String> {
     let mut engine = open_engine(args, false)?;
+    refuse_write_on_sealed_media(&mut engine)?;
     let slot = engine
         .handle_boot_failure()
         .map_err(|e| format!("the boot failure could not be recorded: {:?}", e))?;
@@ -646,6 +769,45 @@ fn cmd_package(args: &Args) -> Result<(), String> {
     seed_bytes.copy_from_slice(&seed);
     let signing_key = SigningKey::from_bytes(&seed_bytes);
 
+    // WHY THE PUBLISHER ANCHOR IS REQUIRED: this tool signs with a seed the
+    // operator holds, so every package it builds is self-signed — the
+    // signature says who signed it, not whether any device will trust it.
+    // Packaging must therefore name the publisher anchor explicitly, and the
+    // name is cross-checked: a package whose signature covers one key and
+    // names another is not a package anybody signed. The anchor is an
+    // attribution, NOT a trust grant — the device decides trust, and only a
+    // key the owner installed in the device's update trust registry can admit
+    // a package. Fail closed by default: no anchor, no package.
+    let derived_key = signing_key.verifying_key().to_bytes();
+    let anchor = match (&args.publisher_key, args.developer_anchor) {
+        (Some(hex_key), _) => {
+            let declared = decode_hex(hex_key, 32)?;
+            if declared != derived_key {
+                return Err(
+                    "the declared --publisher-key does not match the key --sign-seed derives: \
+                     a package whose signature covers one key and names another is not a package \
+                     anybody signed. Pass the publisher key this package is attributed to, or \
+                     --developer-anchor to build an explicitly developer/test-signed package."
+                        .to_string(),
+                );
+            }
+            PackageAnchor::DeclaredPublisher
+        }
+        (None, true) => PackageAnchor::DeveloperSigned,
+        (None, false) => {
+            return Err(
+                "package needs a publisher anchor: pass --publisher-key <hex> — the publisher \
+                 public key this package is attributed to (it must match the key --sign-seed \
+                 derives) — or --developer-anchor to build an explicitly developer/test-signed \
+                 package. Packaging names a publisher: a self-signed package with no declaration \
+                 is how a test key becomes a surprise production key. The device decides trust; \
+                 only a key the owner installed in the device's update trust registry can admit \
+                 a package."
+                    .to_string(),
+            )
+        }
+    };
+
     let pq_seed = match &args.pq_seed {
         Some(pq_seed_hex) => {
             let bytes = decode_hex(pq_seed_hex, 32)?;
@@ -673,6 +835,23 @@ fn cmd_package(args: &Args) -> Result<(), String> {
         println!("pq_key_id={}", hex(&sha256(pq_public)));
     }
     println!("publisher_key={}", hex(&built.publisher_key));
+    match anchor {
+        PackageAnchor::DeclaredPublisher => {
+            println!("attribution=declared");
+            println!(
+                "trust=device_registry: the device admits this package only if its owner \
+                 installed this publisher key as an update trust root"
+            );
+        }
+        PackageAnchor::DeveloperSigned => {
+            println!("developer_signed=true");
+            eprintln!(
+                "WARNING: developer/test-signed package — no production publisher anchor was \
+                 declared. The device admits this package only if its owner installed this key \
+                 as an update trust root; a developer key is trusted on no device by default."
+            );
+        }
+    }
     println!("package={}", output.display());
     println!("package_bytes={}", built.package.len());
     println!("version={}", version);
@@ -907,7 +1086,7 @@ fn usage() {
         "usage:\n  \
          ota-qemu-tool status  --disk <img> [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n  \
          ota-qemu-tool pubkey  --sign-seed <hex>\n  \
-         ota-qemu-tool package --out <path> <image> <version> --sign-seed <hex> [--pq-seed <hex>] [--board <n>] [--arch <n>]\n  \
+         ota-qemu-tool package --out <path> <image> <version> --sign-seed <hex> (--publisher-key <hex> | --developer-anchor) [--pq-seed <hex>] [--board <n>] [--arch <n>]\n  \
          ota-qemu-tool stage   --disk <img> <image> <version> --sign-seed <hex> [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n  \
          ota-qemu-tool select  --disk <img> [extract-to] [--publisher-key <hex>] [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n  \
          ota-qemu-tool boot-ok --disk <img> [--board <n>] [--arch <n>] [--base <lba>] [--slot-sectors <n>]\n  \
@@ -1152,5 +1331,73 @@ mod tests {
                     .expect("the key length"),
             );
         assert!(interos_pqc::mldsa::ml_dsa_65_verify(&pq_key, &message, &[], &pq.2));
+    }
+
+    /// The publisher anchor gate on `package`: no anchor is refused with
+    /// guidance; a declared publisher key that matches the seed packages with
+    /// `attribution=declared`; a mismatched declaration is refused; the
+    /// explicit developer anchor packages with `developer_signed=true`.
+    #[test]
+    fn packaging_requires_an_explicit_publisher_anchor() {
+        let dir = std::env::temp_dir().join("ota_qemu_tool_anchor_gate");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let image = dir.join("anchor_gate_image.bin");
+        std::fs::write(&image, b"anchor gate test image").expect("write image");
+        let out = dir.join("anchor_gate.iota");
+        let seed_hex = "0f1e2d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeeff0";
+        let seed: [u8; 32] = {
+            let bytes = decode_hex(seed_hex, 32).expect("seed hex");
+            bytes.try_into().expect("32 bytes")
+        };
+        let publisher_hex = hex(&SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+
+        let base_args = || {
+            vec![
+                "--out".to_string(),
+                out.to_str().unwrap().to_string(),
+                "--sign-seed".to_string(),
+                seed_hex.to_string(),
+                image.to_str().unwrap().to_string(),
+                "2".to_string(),
+            ]
+        };
+
+        // No anchor: refused, with guidance that names both ways forward.
+        let args = parse_args(base_args()).expect("parse");
+        let err = cmd_package(&args).expect_err("no anchor must be refused");
+        assert!(
+            err.contains("publisher anchor") && err.contains("--developer-anchor"),
+            "the refusal must carry guidance: {err}",
+        );
+
+        // The declared publisher key matches the seed: the package builds and
+        // is labeled as attributed to the declared publisher.
+        let mut argv = base_args();
+        argv.push("--publisher-key".to_string());
+        argv.push(publisher_hex.clone());
+        let args = parse_args(argv).expect("parse");
+        cmd_package(&args).expect("the declared anchor must package");
+
+        // A declaration that does not match the seed: refused — a package
+        // whose signature covers one key and names another is not signed by
+        // anybody.
+        let mut argv = base_args();
+        argv.push("--publisher-key".to_string());
+        argv.push(hex(&[0xEEu8; 32]));
+        let args = parse_args(argv).expect("parse");
+        let err = cmd_package(&args).expect_err("a mismatched declaration must be refused");
+        assert!(
+            err.contains("does not match the key"),
+            "the mismatch refusal must say why: {err}",
+        );
+
+        // The explicit developer anchor: the package builds, labeled.
+        let mut argv = base_args();
+        argv.push("--developer-anchor".to_string());
+        let args = parse_args(argv).expect("parse");
+        cmd_package(&args).expect("the developer anchor must package");
+        assert!(out.exists());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

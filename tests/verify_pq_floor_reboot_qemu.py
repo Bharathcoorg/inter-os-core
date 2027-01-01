@@ -152,10 +152,14 @@ def derive_pq_public_key(work: Path) -> tuple[str, str]:
     if ota_qemu.TOOL.exists():
         payload = make_payload(work / "pqfloor_keyderive.bin", b"INTEROS_PQ_FLOOR_")
         out = work / "pqfloor_keyderive.iota"
+        # The tool requires an explicit publisher anchor (increment O2): the
+        # journey declares the publisher key it provisions, and the tool
+        # cross-checks it against the seed.
         result = ota_qemu.run_tool(
             "package",
             "--out", str(out),
             "--sign-seed", PUBLISHER_SEED,
+            "--publisher-key", ota_qemu.publisher_key(PUBLISHER_SEED),
             "--pq-seed", PQ_SEED,
             str(payload), "2",
         )
@@ -354,10 +358,12 @@ def run_classical_refusal_check(session: ota_qemu.GuestSession, work: Path) -> s
     log("\n--- [BOOT 2, EXTRA] Classical-only package after the reboot: still refused ---")
     payload = make_payload(work / "classical_v2.bin", b"INTEROS_CLASSICAL_V2_")
     package = work / "classical_v2.iota"
+    # The tool requires an explicit publisher anchor (increment O2).
     ota_qemu.run_tool(
         "package",
         "--out", str(package),
         "--sign-seed", PUBLISHER_SEED,
+        "--publisher-key", ota_qemu.publisher_key(PUBLISHER_SEED),
         str(payload), "2",
     )
     require(package.exists(), "the classical package was not written by the tool")

@@ -18,14 +18,18 @@ WHAT IS OBSERVED, on the device and not on a model of it:
     and read back with `status`; the region geometry follows the board
     identifier, and the x86 region on the same disk is provably untouched.
   * PHASE B (guest journey): a fresh AArch64 guest — the boot self-test's
-    ring-3 section — answers the read-only admission query for a package it
-    builds and signs itself, checks publisher trust both ways, stages the
-    package into the inactive slot, refuses a second stage while the trial is
-    open, confirms the trial, refuses a rollback the anti-rollback floor
-    forbids, stages and rolls back again, and refuses a classical-only package
-    once it holds a post-quantum update root. The journal on the same device is
-    intact through the journey (its boot signals are still on the console),
-    because the OTA region is non-overlapping with the journal tail.
+    ring-3 section — restores the journal-persisted trust registry (absent on
+    a fresh device), commits the self-test key durably, reloads the record and
+    re-validates it (the persistence proof inside one boot), answers the
+    read-only admission query for a package it builds and signs itself, checks
+    publisher trust both ways, stages the package into the inactive slot,
+    refuses a second stage while the trial is open, confirms the trial,
+    refuses a rollback the anti-rollback floor forbids, stages and rolls back
+    again, refuses a classical-only package once it holds a post-quantum
+    update root, and withdraws its own registry entries durably at the end.
+    The journal on the same device is intact through the journey (its boot
+    signals are still on the console), because the OTA region is
+    non-overlapping with the journal tail.
   * PHASE B (host read-back): after the guest shuts down, the host reads the
     same scratch disk and finds exactly the durable state the guest reported —
     active slot B v2 valid, slot A v3 unverified — at generation 4, proving
@@ -84,8 +88,19 @@ REQUIRED_BOOT_SIGNALS = [
 # here on purpose: if the crate's named region ever moves, this test must fire
 # and force a conscious update, the same way `tests/test_ota_durable_ab.py`
 # pins the x86 geometry.
+#
+# WHY THE REGISTRY SIGNALS ARE HERE TOO: the AArch64 trust registry is
+# journal-persisted (increment O2). On a fresh device the boot restores an
+# absent registry, the self-test commits its own key durably, reloads the
+# record and re-validates it (the persistence proof inside one boot — a reload
+# of the durable record, not a power cycle, and the console says so), runs the
+# media journey, and withdraws its own entries durably at the end. The
+# owner-provisioned entries (none on a scratch disk) are left untouched.
 OTA3_JOURNEY = [
     "[OTA3] ring3 path present: board=2 arch=2 layout=qemu_virt base_lba=40960 slot_sectors=32768",
+    "[OTA3] registry absent from journal (fresh device or never provisioned)",
+    "[OTA3] registry record committed (self-test key, durable)",
+    "[OTA3] registry re-validation after reload: self-test key present (simulated reboot)",
     "[OTA3] state=uncommitted",
     "[OTA3] admitted version=2 publisher=",
     "[OTA3] publisher_check trusted=1 key=",
@@ -97,7 +112,7 @@ OTA3_JOURNEY = [
     "[OTA3] staged slot=A version=3",
     "[OTA3] rolled_back to_slot=B",
     "[OTA3] refused_with_pq_root version=0 reason=pq_verification_unavailable",
-    "[OTA3] trust registry withdrawn after self-test",
+    "[OTA3] self-test entries withdrawn (durable); owner registry untouched",
     "[OTA3] syscall_arm OtaPackageAdmitted refused_uncredentialed_caller verified",
 ]
 

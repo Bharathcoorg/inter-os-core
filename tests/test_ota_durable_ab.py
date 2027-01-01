@@ -456,10 +456,14 @@ def test_the_durable_ab_contract_can_fail():
     ), "an engine that adopts before the write passed"
 
     # 3. The store picks its target from a view it never read back.
+    # WHY THE PATTERN IS THE TUPLE-MAPPING FORM: the commit seal (increment O2)
+    # made `read_copy` hand back `(record, auth)` pairs, so the copies the
+    # store keeps are mapped out of those pairs. The fixture still removes the
+    # read-back exactly as before — the rule it pins is unchanged.
     stale = store.replace(
         """        let copy_a = self.read_copy(0)?;
         let copy_b = self.read_copy(1)?;
-        self.copies = [copy_a, copy_b];""",
+        self.copies = [copy_a.as_ref().map(|(r, _)| r).copied(), copy_b.as_ref().map(|(r, _)| r).copied()];""",
         "",
         1,
     )
@@ -469,35 +473,28 @@ def test_the_durable_ab_contract_can_fail():
     ), "a store that never read the device passed"
 
     # 4. The slot header is published before the image's bytes are written.
-    early_header = store.replace(
-        """        let payload_base = self.layout.slot_payload_base(slot);
-        let mut sector = [0u8; SECTOR_SIZE];
-        for (index, chunk) in image.chunks(SECTOR_SIZE).enumerate() {
-            sector.fill(0);
-            sector[..chunk.len()].copy_from_slice(chunk);
-            self.write_sector(payload_base + index as u32, &sector)?;
-        }
-        self.flush()?;
-
-        let digest = sha256(image);
-        let header = encode_slot_header(image_len, digest);
-        self.write_sector(self.layout.slot_base(slot), &header)?;
-        self.flush()?;""",
-        """        let digest = sha256(image);
-        let header = encode_slot_header(image_len, digest);
+    # WHY A TWO-STEP MOVE: the header construction grew a sealed/unsealed
+    # branch (increment O2), and pinning the whole block — comments included —
+    # would make the fixture brittle to doc wording. The fixture lifts the
+    # header write out and drops it before the payload write; the detector
+    # sees the same ordering fault it always saw.
+    header_block = """        let header = match self.commit_auth_key {
+            Some(key) => {
+                let base =
+                    encode_slot_header(image_len, digest, SLOT_HEADER_VERSION_SEALED, None);
+                let tag = slot_header_seal(&key, &base);
+                encode_slot_header(image_len, digest, SLOT_HEADER_VERSION_SEALED, Some(&tag))
+            }
+            None => encode_slot_header(image_len, digest, SLOT_HEADER_VERSION, None),
+        };
         self.write_sector(self.layout.slot_base(slot), &header)?;
         self.flush()?;
-
-        let payload_base = self.layout.slot_payload_base(slot);
-        let mut sector = [0u8; SECTOR_SIZE];
-        for (index, chunk) in image.chunks(SECTOR_SIZE).enumerate() {
-            sector.fill(0);
-            sector[..chunk.len()].copy_from_slice(chunk);
-            self.write_sector(payload_base + index as u32, &sector)?;
-        }
-        self.flush()?;""",
-        1,
-    )
+"""
+    payload_anchor = "        let payload_base = self.layout.slot_payload_base(slot);\n"
+    assert header_block in store, "the slot write the detector watches moved; this fixture is stale"
+    assert payload_anchor in store, "the slot write the detector watches moved; this fixture is stale"
+    early_header = store.replace(header_block, "", 1)
+    early_header = early_header.replace(payload_anchor, header_block + "\n" + payload_anchor, 1)
     assert early_header != store, "the slot write the detector watches moved; this fixture is stale"
     assert any(
         "published before the image's bytes" in fault for fault in _slot_publish_faults(early_header)

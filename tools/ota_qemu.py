@@ -21,6 +21,22 @@ WHAT THIS MODULE NEVER DOES:
   * It NEVER extracts a slot image to override the boot medium.
   * It NEVER mutates trial/confirmation/rollback state on behalf of a running
     or rebooting guest.
+
+WHAT THE UNDERLYING TOOL REQUIRES (increment O2):
+  * `ota-qemu-tool package` requires an explicit publisher anchor: either
+    `--publisher-key <hex>` (the publisher the package is attributed to,
+    cross-checked against `--sign-seed`) or `--developer-anchor` (the
+    explicit opt-in for a developer/test-signed package). No anchor, no
+    package. The anchor is an attribution, not a trust grant — the device
+    decides trust, and only a key the owner installed in the device's update
+    trust registry can admit a package.
+  * `ota-qemu-tool status` reports `record_auth=<sealed|unsealed|none>`: the
+    publication format of the committed metadata record. The host holds no
+    device key and verifies no seal — `sealed` means the media says so.
+  * The tool's write paths (`stage`, `select`, `boot-ok`, `boot-fail`) refuse
+    on media the device has sealed (version-2 records): the tool writes
+    unsealed version-1 records, and a tool write there would replace the
+    device's authenticated history with records the device refuses.
 """
 
 from __future__ import annotations
