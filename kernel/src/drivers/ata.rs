@@ -264,6 +264,23 @@ pub struct AtaDrive {
     /// Consecutive bus-master read timeouts after DMA was confirmed working;
     /// falls back permanently to PIO after 3 consecutive timeouts.
     consecutive_dma_timeouts: u8,
+    /// Whether the bus-master engine this driver instances serves this drive's
+    /// channel.
+    ///
+    /// WHY the engine is bound to a channel and not to a drive: the engine and
+    /// the descriptor table it reads belong to one channel (`BUS_MASTER` is
+    /// discovered at the primary channel's half of the controller's bus-master
+    /// window, and the secondary channel's half has no engine of its own here).
+    /// A bus-master command issued on the secondary channel while the primary
+    /// engine is armed leaves the secondary drive latched in a DMA-pending
+    /// state: the drive waits for data movement its own channel never starts,
+    /// and the IDE core then ignores every taskfile register write to it while
+    /// it is "busy with the previous command". The reads that follow answer
+    /// with the wrong bytes and the writes are swallowed while their DRQ
+    /// handshake still passes -- a disk that reports success and holds nothing.
+    /// The secondary channel is therefore program-controlled only, and this
+    /// flag is what keeps its drives off the engine.
+    bus_master_capable: bool,
 }
 
 impl AtaDrive {
@@ -291,6 +308,8 @@ impl AtaDrive {
             consecutive_dma_write_timeouts: 0,
             dma_reads: None,
             consecutive_dma_timeouts: 0,
+            // The primary channel is the channel `BUS_MASTER` serves.
+            bus_master_capable: true,
         }
     }
 
@@ -318,6 +337,8 @@ impl AtaDrive {
             consecutive_dma_write_timeouts: 0,
             dma_reads: None,
             consecutive_dma_timeouts: 0,
+            // The primary channel is the channel `BUS_MASTER` serves.
+            bus_master_capable: true,
         }
     }
 
@@ -359,6 +380,11 @@ impl AtaDrive {
             consecutive_dma_write_timeouts: 0,
             dma_reads: None,
             consecutive_dma_timeouts: 0,
+            // The secondary channel has no bus-master engine in this driver:
+            // the one engine belongs to the primary channel, and a bus-master
+            // command on this channel would latch the drive in a DMA-pending
+            // state no engine will ever finish. See `bus_master_capable`.
+            bus_master_capable: false,
         }
     }
 
@@ -844,7 +870,12 @@ impl BlockDevice for AtaDrive {
         // it walks the inode table, and that walk is on the path every model
         // byte takes, so the difference is the difference between a model
         // read and a model read that crawls.
-        if self.dma_reads != Some(false) {
+        //
+        // WHY the channel is asked first: the engine serves one channel. A
+        // drive on the other channel has no engine, and a bus-master command
+        // issued for it would latch the drive in a DMA-pending state that no
+        // engine will ever finish -- see `bus_master_capable`.
+        if self.bus_master_capable && self.dma_reads != Some(false) {
             let mut engine = BUS_MASTER.lock();
             if let Some(bus_master) = engine.as_mut() {
                 if bus_master.capacity() >= SECTOR_SIZE {
@@ -1003,8 +1034,11 @@ impl BlockDevice for AtaDrive {
 
         // The bus-master engine moves the same bytes without the two hundred
         // and fifty-six data-port reads a sector costs, and under hardware
-        // acceleration those reads are what the transfer is made of.
-        if self.dma_reads != Some(false) {
+        // acceleration those reads are what the transfer is made of. A drive
+        // on the channel the engine does not serve has no engine to ask
+        // (`bus_master_capable`), and goes straight to the program-controlled
+        // path below.
+        if self.bus_master_capable && self.dma_reads != Some(false) {
             let _channel = ATA_CHANNEL.lock();
             let mut engine = BUS_MASTER.lock();
             if let Some(bus_master) = engine.as_mut() {
@@ -1102,8 +1136,11 @@ impl BlockDevice for AtaDrive {
 
         // The bus-master engine moves the same bytes without the two hundred
         // and fifty-six data-port writes a sector costs, and a payload the
-        // device writes whole pays that per sector.
-        if self.dma_writes != Some(false) {
+        // device writes whole pays that per sector. A drive on the channel the
+        // engine does not serve has no engine to ask (`bus_master_capable`),
+        // and a bus-master write issued for it would latch the drive in a
+        // DMA-pending state whose data the engine never moves.
+        if self.bus_master_capable && self.dma_writes != Some(false) {
             let mut engine = BUS_MASTER.lock();
             if let Some(bus_master) = engine.as_mut() {
                 if bus_master.capacity() >= buffer.len() {
@@ -1189,6 +1226,13 @@ impl BlockDevice for AtaDrive {
     /// engine failed a transfer still gets a working path because the
     /// program-controlled path splits a larger request.
     fn preferred_read_sectors(&self) -> usize {
+        // WHY the drive's channel decides: the window below is the engine's,
+        // and a drive on the channel the engine does not serve never moves a
+        // byte through it -- its one-command window is the program-controlled
+        // multi-sector limit the trait's default answers with.
+        if !self.bus_master_capable {
+            return crate::storage::block::MAX_MULTI_SECTOR_TRANSFER;
+        }
         let engine = BUS_MASTER.lock();
         match engine.as_ref() {
             Some(bus_master) => core::cmp::min(
@@ -1351,6 +1395,35 @@ mod tests {
         let working = AtaDrive::new_secondary_master();
         assert!(working.is_master);
         assert!(!working.probe_only);
+    }
+
+    #[test]
+    fn the_bus_master_engine_belongs_to_the_primary_channel_alone() {
+        // The engine and the descriptor table it reads belong to one channel,
+        // and the driver instances one engine on the primary channel. A drive
+        // on the secondary channel must never be asked to issue a bus-master
+        // command: the drive would latch in a DMA-pending state no engine will
+        // ever finish, and the IDE core would ignore its taskfile writes from
+        // then on.
+        assert!(AtaDrive::new_primary_master().bus_master_capable);
+        assert!(AtaDrive::new_primary_slave().bus_master_capable);
+        assert!(!AtaDrive::new_secondary_master_probe().bus_master_capable);
+        assert!(!AtaDrive::new_secondary_master().bus_master_capable);
+    }
+
+    #[test]
+    fn a_secondary_drive_answers_with_the_program_controlled_window() {
+        // A drive with no engine of its own moves one program-controlled
+        // command's worth of sectors, not the engine's larger window.
+        let working = AtaDrive::new_secondary_master();
+        assert_eq!(
+            working.preferred_read_sectors(),
+            crate::storage::block::MAX_MULTI_SECTOR_TRANSFER
+        );
+        assert_eq!(
+            working.preferred_write_sectors(),
+            crate::storage::block::MAX_MULTI_SECTOR_TRANSFER
+        );
     }
 
     #[test]

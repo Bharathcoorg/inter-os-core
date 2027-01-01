@@ -67,10 +67,13 @@ struct StagingDevice<'a> {
 impl StagingDevice<'_> {
     /// Fills the cache with the sector at `lba` using PIO `read_sector`.
     ///
-    /// WHY PIO AND NOT `read_multi_sector`: `ATA_STAGING` lives on the
-    /// secondary IDE channel (`0x170`), whereas `AtaDrive::read_multi_sector`
-    /// programs the primary-channel `BUS_MASTER` DMA engine (`BMIDE + 0`),
-    /// leaving `DRQ=1` latched on the secondary drive and corrupting reads.
+    /// WHY PIO AND NOT THE BUS-MASTER ENGINE: `ATA_STAGING` lives on the
+    /// secondary IDE channel (`0x170`), and the driver's bus-master engine
+    /// belongs to the primary channel. A bus-master command issued on this
+    /// channel would latch the drive in a DMA-pending state no engine will
+    /// ever finish, after which the drive ignores its taskfile writes; so the
+    /// drive carries `bus_master_capable = false` and every read here is
+    /// program-controlled (`drivers/ata.rs`, `bus_master_capable`).
     fn fill(&mut self, lba: u32) -> Result<(), BlockError> {
         let total = self.drive.sector_count();
         if total == 0 || lba >= total {
