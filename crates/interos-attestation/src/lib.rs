@@ -236,15 +236,35 @@ impl<const N: usize> FixedString<N> {
 }
 
 /// What the bootloader says about itself.
+///
+/// WHY this is record-format vocabulary and not a platform capability
+/// claim: these variants name what an attestation record encodes when a
+/// bootloader REPORTS a state. They are not an assertion that any platform
+/// here has them. Under the Gate A re-scope
+/// (docs/CRYPTOGRAPHY_ARCHITECTURE.md §11.4, the formal decision record),
+/// verified boot of the executed payload is NOT IMPLEMENTED on every
+/// architecture: no bootloader in this tree enforces signatures, and no
+/// hardware anchor exists. A record from this platform carrying
+/// `Locked`, `SecureBootEnforcing`, or any enforcing state would therefore
+/// be recording a claim the platform cannot truthfully make — wire this
+/// enum into a producer only with that boundary in view, and never let a
+/// consumer read a variant as "the platform enforces secure boot".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootloaderState {
     /// The bootloader refused to report its state.
     Unreadable,
     /// The bootloader is locked and will only accept signed images.
+    ///
+    /// A reported state, not a platform capability: see the enum-level WHY
+    /// (Gate A re-scope, §11.4) — no bootloader in this tree locks.
     Locked,
     /// The bootloader is unlocked and accepts unsigned images.
     Unlocked,
     /// The bootloader reports that secure boot is enforcing.
+    ///
+    /// A reported state, not a platform capability: §11.4 records that no
+    /// architecture enforces secure boot; this variant exists so a record
+    /// can faithfully encode such a claim from a platform that HAS one.
     SecureBootEnforcing,
     /// The bootloader reports that secure boot is not enforcing.
     SecureBootDisabled,
@@ -276,13 +296,33 @@ impl BootloaderState {
 }
 
 /// The root of trust the running image was verified against.
+///
+/// WHY this is record-format vocabulary and not a platform capability
+/// claim: these variants name what an attestation record encodes when a
+/// platform REPORTS where its root lives. Under the boot-integrity baseline
+/// (docs/CRYPTOGRAPHY_ARCHITECTURE.md §11.3: no ROM anchor, no measured
+/// boot, no secure element or TPM on any architecture) and the Gate A
+/// re-scope (§11.4: verified boot of the executed payload is NOT
+/// IMPLEMENTED), `SecureElement`, `Bootloader`, and `PlatformKeystore`
+/// describe roots this platform does not have; they exist so a record from
+/// a platform that HAS them can be encoded faithfully, and a consumer must
+/// never read a variant as "this platform enforces that root". The honest
+/// current answers for this platform are the two the code documents: the
+/// software-trusted image root (build-time digests — a hash, not a
+/// signature) or `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootOfTrust {
     /// The platform has no root of trust to report.
     None,
     /// A hardware secure element holds the root.
+    ///
+    /// A reported state, not a platform capability: §11.3 records that no
+    /// architecture has a secure element or TPM.
     SecureElement,
     /// The bootloader holds the root.
+    ///
+    /// A reported state, not a platform capability: §11.4 records that no
+    /// bootloader here verifies the executed payload.
     Bootloader,
     /// The root is a key held in the platform's own keystore.
     PlatformKeystore,
