@@ -30,10 +30,12 @@
 //! `NetworkReceive`/READ before the table and before any user byte, 96
 //! consults no capability — ownership is the authority). The x86 kernel does
 //! NOT call into this module yet — it still runs its own
-//! `kernel/src/net/socket.rs` — and the datapath that would feed these sockets
-//! ([`super::datapath`]) is bound nowhere, so a socket on either arch can be
-//! created, bound, and closed, but its mailbox stays empty until the datapath
-//! binding lands.
+//! `kernel/src/net/socket.rs`. The datapath that feeds these sockets
+//! ([`super::datapath`]) is bound on AArch64 since increment 1d (`e4659c4c`):
+//! inbound UDP datagrams reach a socket's mailbox there (QEMU-proven by
+//! `tests/verify_aarch64_virtio_net.py`). On RISC-V the datapath is still
+//! unbound, so a socket there can be created, bound, and closed while its
+//! mailbox stays empty until that binding lands.
 
 use super::device::NetError;
 use super::ipv4::Ipv4Address;

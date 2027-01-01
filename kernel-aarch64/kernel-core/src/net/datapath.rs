@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Bharath B R <https://github.com/Bharathcoorg>
 
-//! The UDP transmit/receive datapath — extracted, host-tested, bound nowhere.
+//! The UDP transmit/receive datapath — extracted, host-tested, bound on
+//! AArch64 since increment 1d (`e4659c4c`).
 //!
 //! # Platform truth — read this first
 //!
@@ -9,22 +10,30 @@
 //! (`kernel/src/net/mod.rs`: `send_udp_datagram`/`send_udp_datagram_authorized`,
 //! `transmit_frame`, `resolve_destination_mac`, the ARP resolution state
 //! machine, and the UDP subset of `poll_network_interface`). **It is bound on
-//! no architecture yet.**
+//! AArch64** (G-1 increment 1d, commit `e4659c4c`); **it is bound on no other
+//! architecture yet.**
 //!
 //! - The x86 kernel still runs its own `kernel/src/net` datapath untouched —
-//!   this module does not change it, and x86 does not call into it.
-//! - The AArch64 and RISC-V kernels still answer syscalls 22/93/95 (the
-//!   datapath surface) with the named `-38` (`-ENOSYS`) refusals cited in
-//!   `kernel-aarch64/src/syscall.rs` — no live arm exists for them here.
-//!   (The socket-table surface around this datapath IS bound — syscalls
-//!   21/23/96 are live on both arches since `9ad79253` — so a socket can be
-//!   created, bound, and closed while its mailbox stays empty: nothing feeds
-//!   it until this datapath is bound.)
-//! - Networking therefore remains **unavailable end-to-end on every
-//!   architecture** via this path. The x86 rewiring (pointing
-//!   `kernel/src/net`'s syscall surface at this code) and the arch binding
-//!   (live 22/93/95 arms + a device + a tick source installed by each arch
-//!   kernel) are follow-up increments.
+//!   this module does not change it, and x86 does not call into it. The x86
+//!   rewiring (pointing `kernel/src/net`'s syscall surface at this code)
+//!   remains a follow-up increment.
+//! - The AArch64 kernel constructs a [`UdpDatapath`] over a
+//!   [`super::virtio_net::VirtioNetDevice`] station and a 1 kHz tick source
+//!   (`kernel-aarch64/src/net_bind.rs`) and dispatches syscalls 22/93/95 as
+//!   live arms with the deny-before-copy check order. The inbound UDP receive
+//!   path is QEMU-proven end-to-end by `tests/verify_aarch64_virtio_net.py`
+//!   (a host-originated datagram reached guest socket 4242 and netd drained
+//!   it); the send arms are live with no shipping app sending.
+//! - The RISC-V kernel still answers 22/93/95 with the named `-38`
+//!   (`-ENOSYS`) refusals — that binding is the follow-up increment. (The
+//!   socket-table surface around this datapath IS bound on both arches —
+//!   syscalls 21/23/96 are live since `9ad79253` — so on RISC-V a socket can
+//!   be created, bound, and closed while its mailbox stays empty: nothing
+//!   feeds it until the datapath is bound there.)
+//! - Networking therefore remains **unavailable end-to-end on RISC-V and
+//!   x86** via this path, and on AArch64 it is limited to the proven inbound
+//!   UDP receive path plus the live-but-unused send arms; TCP/DNS (94/97/98/
+//!   99/100) remain refused on both arches.
 //!
 //! # What was ported, verbatim where arch-neutral
 //!
@@ -92,8 +101,9 @@
 //!   increment.
 //! - DNS, DHCP, TLS, wireless, the routing table, IPv6, and everything the
 //!   x86 `init()` self-test exercises beyond the UDP slice.
-//! - The arch binding itself: no arch kernel constructs a [`UdpDatapath`],
-//!   no device or tick source is installed, and no syscall arm calls in.
+//! - The RISC-V binding itself: no RISC-V kernel constructs a [`UdpDatapath`],
+//!   no device or tick source is installed there, and no RISC-V syscall arm
+//!   calls in (the AArch64 binding landed with 1d — `e4659c4c`).
 //!
 //! # Seams
 //!

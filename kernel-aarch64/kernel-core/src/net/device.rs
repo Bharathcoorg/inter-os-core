@@ -19,10 +19,13 @@
 //! `ENABLE_E1000_BINDING` regression switch, and the `NETWORK_DEVICE` /
 //! `LOOPBACK_DEVICE` global statics. Those are x86 kernel instances and x86
 //! driver state; the architecture kernel that binds this core owns the
-//! singleton. **No architecture consumes this seam yet**: the socket-table
-//! syscalls bound on AArch64/RISC-V in G-1 step 3 (21/23/96) never touch a
-//! device, and the extracted datapath that would ([`super::datapath`]) is
-//! itself bound nowhere — networking still works on no architecture.
+//! singleton. **The seam is consumed on AArch64 since increment 1d**
+//! (`e4659c4c`): the socket-table syscalls bound in G-1 step 3 (21/23/96)
+//! never touch a device, but the live 22/93/95 arms and the datapath binding
+//! (`kernel-aarch64/src/net_bind.rs`, over [`super::virtio_net::VirtioNetDevice`])
+//! do — inbound UDP delivery is QEMU-proven. RISC-V still has no device
+//! (its datapath binding is the follow-up increment), and x86 keeps its own
+//! E1000 driver outside this core.
 
 use super::ethernet::MacAddress;
 

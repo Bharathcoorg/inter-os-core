@@ -6,23 +6,29 @@
 //! # Platform truth — read this first
 //!
 //! **The socket-table surface is bound on AArch64 and RISC-V; the datapath is
-//! bound nowhere.** Since G-1 step 3 (commit `9ad79253`) both arch kernels
-//! dispatch syscalls 21 (`NetSocket`), 23 (`NetRecvFrom`), and 96
-//! (`NetCloseSocket`) over this module's [`socket::SocketTable`] — 21 and 23
-//! gated on the `NetworkSocket`/`NetworkReceive` capabilities both arches
-//! mint, 96 consulting no capability (ownership is the authority, x86 parity).
-//! The transmit/receive datapath is NOT bound: syscalls 22 (`NetSendTo`), 93
-//! (`NetworkPoll`), and 95 (`NetSendSocket`) still answer with the named
-//! `-38` (`-ENOSYS`) refusals in `kernel-aarch64/src/syscall.rs` and the
-//! RISC-V table, no arch kernel installs a device or a tick source, and no
-//! kernel constructs a [`datapath::UdpDatapath`]. x86 is untouched and still
-//! runs its own `kernel/src/net` stack: it does not call into this module.
-//! This module is the extraction work of the networking arch-parity increment
-//! (G-1 steps 1 and 1b): a host-tested, platform-neutral protocol core —
-//! including the UDP transmit/receive [`datapath`] — that later steps will
-//! bind. Networking therefore remains unavailable end-to-end on every
-//! architecture via this path: on AArch64/RISC-V a socket can be created,
-//! bound, and closed, but no byte can be sent or received through it yet.
+//! bound on AArch64** (G-1 increment 1d, commit `e4659c4c`). Since G-1 step 3
+//! (commit `9ad79253`) both arch kernels dispatch syscalls 21 (`NetSocket`),
+//! 23 (`NetRecvFrom`), and 96 (`NetCloseSocket`) over this module's
+//! [`socket::SocketTable`] — 21 and 23 gated on the `NetworkSocket`/
+//! `NetworkReceive` capabilities both arches mint, 96 consulting no
+//! capability (ownership is the authority, x86 parity). Since 1d the
+//! AArch64 kernel constructs a [`datapath::UdpDatapath`] over a
+//! [`virtio_net::VirtioNetDevice`] station and a 1 kHz tick source, and
+//! dispatches syscalls 22 (`NetSendTo`), 93 (`NetworkPoll`), and 95
+//! (`NetSendSocket`) as live arms (`kernel-aarch64/src/net_bind.rs`); the
+//! inbound UDP receive path is QEMU-proven end-to-end by
+//! `tests/verify_aarch64_virtio_net.py` (a host-originated datagram reached
+//! guest socket 4242 and netd drained it). The RISC-V datapath is NOT bound:
+//! 22/93/95 still answer with the named `-38` (`-ENOSYS`) refusals in the
+//! RISC-V table (that binding is the follow-up increment). x86 is untouched
+//! and still runs its own `kernel/src/net` stack: it does not call into this
+//! module. This module is the extraction work of the networking arch-parity
+//! increment (G-1 steps 1, 1b, 1c, 1d): a host-tested, platform-neutral
+//! protocol core that arch kernels bind incrementally. Networking via this
+//! path: on RISC-V a socket can be created, bound, and closed but no byte
+//! passes through it; on AArch64 inbound UDP datagrams are delivered to
+//! sockets (QEMU-proven), the send arms are live with no shipping app
+//! sending, and TCP/DNS (94/97/98/99/100) remain refused on both arches.
 //!
 //! # What was extracted
 //!
@@ -45,8 +51,9 @@
 //! - [`datapath`] — the UDP-only transmit/receive datapath (G-1 step 1b):
 //!   `send_udp_datagram`/`send_udp_datagram_authorized`, `transmit_frame`,
 //!   next-hop/gateway logic, the ARP resolution state machine, and the ARP +
-//!   IPv4/UDP subset of `poll_network_interface`. Extracted but **bound
-//!   nowhere**: see the module's own platform-truth section.
+//!   IPv4/UDP subset of `poll_network_interface`. Extracted in step 1b;
+//!   **bound on AArch64** since increment 1d (`e4659c4c`); the RISC-V
+//!   binding is a follow-up: see the module's own platform-truth section.
 //!
 //! # What is deliberately NOT in this increment
 //!
@@ -54,17 +61,19 @@
 //! TLS, wireless, the routing table, and the E1000 driver remain in
 //! `kernel/src/net/` and are follow-up increments; [`datapath`] cites the x86
 //! lines that keep them. The **virtio-net device backend** is the exception:
-//! [`virtio_net::VirtioNetDevice`] now lives in this module as the device
-//! seam's second backend behind loopback (G-1 step 1c), host-tested against an
-//! in-memory fake device — but it is bound on no architecture, no NIC has ever
-//! carried a frame through it, and the arch probe wiring plus the QEMU NIC
-//! harness are the next increment (1d). The x86 rewiring (pointing the x86
-//! syscall surface at this core) and the AArch64/RISC-V binding (live datapath
-//! syscalls + a device) are likewise follow-ups: no kernel constructs a
-//! [`datapath::UdpDatapath`] or a [`virtio_net::VirtioNetDevice`] today. The
-//! socket-table syscall wiring (21/23/96) and the network capabilities live in
-//! the arch kernels' own syscall tables — bound, see the platform-truth
-//! section — and any QEMU harness is likewise outside this module.
+//! [`virtio_net::VirtioNetDevice`] lives in this module as the device seam's
+//! second backend behind loopback (G-1 step 1c), host-tested against an
+//! in-memory fake device, and since increment 1d (`e4659c4c`) **bound on
+//! AArch64**: the DTB probe arm and `kernel-aarch64/src/net_bind.rs`
+//! construct and activate it, and the QEMU NIC journey
+//! (`tests/verify_aarch64_virtio_net.py`) proves live inbound UDP delivery
+//! through it — this driver HAS carried frames. It is not used on RISC-V
+//! (that binding is the follow-up increment) or on x86 (whose E1000 driver
+//! stays). The x86 rewiring (pointing the x86 syscall surface at this core)
+//! remains a follow-up. The socket-table syscall wiring (21/23/96) and the
+//! network capabilities live in the arch kernels' own syscall tables —
+//! bound, see the platform-truth section — and any QEMU harness is likewise
+//! outside this module.
 //!
 //! # Seams
 //!
@@ -73,7 +82,7 @@
 //!
 //! | seam | declared as | supplied by |
 //! |------|-------------|-------------|
-//! | network device | [`device::NetworkDevice`] trait | loopback here; [`virtio_net::VirtioNetDevice`] (in this module, bound nowhere) as the second backend; the E1000 driver stays on x86 |
+//! | network device | [`device::NetworkDevice`] trait | loopback here; [`virtio_net::VirtioNetDevice`] (in this module; bound on AArch64 since 1d) as the second backend; the E1000 driver stays on x86 |
 //! | system ticks | [`TickSource`] trait; subset APIs take `now: u64` parameters | the arch timer (x86 `interrupts::get_system_ticks()`, the AArch64/RISC-V counter) — never hardcoded here |
 //! | logging | [`net_log_line`] forwarding to the [`console`](crate::console) seam | the arch serial console |
 //! | socket capabilities | [`socket::SocketCapabilityGate`], [`socket::SendCapabilityGate`] (parameters) | the arch capability table |

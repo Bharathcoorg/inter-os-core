@@ -6,28 +6,31 @@
 //!
 //! # Platform truth — read this first
 //!
-//! **This driver is bound on no architecture and has never carried a frame.**
-//! It implements the core's [`NetworkDevice`] seam (`super::device`) over the
-//! virtio-mmio transport, mirroring the discipline of the shared block driver
+//! **This driver is bound on AArch64 (G-1 increment 1d, commit `e4659c4c`)
+//! and has carried frames in QEMU.** It implements the core's
+//! [`NetworkDevice`] seam (`super::device`) over the virtio-mmio transport,
+//! mirroring the discipline of the shared block driver
 //! ([`crate::storage::virtio_blk`]): the same split-virtqueue ring layout, the
 //! same 4 KiB-aligned physically contiguous region contract, the same
 //! fail-closed probe/activate split, and the same host-test seam pattern. But:
 //!
-//! - No arch kernel constructs a [`VirtioNetDevice`]. The AArch64 DTB walk
-//!   (`kernel-aarch64/src/main.rs`, the `virtio,mmio` loop) probes GPU and
-//!   input only; the RISC-V and x86 kernels have no virtio-net probe at all.
-//! - No QEMU harness in this repository has ever presented a NIC to this
-//!   driver. The QEMU NIC harness is part of the *next* increment (1d),
-//!   together with the arch probe wiring, the live datapath syscalls, and the
-//!   end-to-end journeys.
-//! - The UDP datapath ([`super::datapath`], commit `41f10243`) remains bound
-//!   nowhere. Networking is therefore **still unavailable end-to-end on every
-//!   architecture** via this path: this driver is the device seam's second
-//!   backend, ready to be attached by 1d, not an attached backend.
+//! - The AArch64 DTB walk (`kernel-aarch64/src/main.rs`, the `virtio,mmio`
+//!   loop) probes the `device_id == 1` arm; `kernel-aarch64/src/net_bind.rs`
+//!   builds, moves, and activates the device at its final address and wires
+//!   it into [`super::datapath`]. The RISC-V and x86 kernels have no
+//!   virtio-net probe at all (x86 keeps its own E1000 driver; the RISC-V
+//!   binding is the follow-up increment).
+//! - The QEMU NIC journey (`tests/verify_aarch64_virtio_net.py`) presents a
+//!   NIC to this driver and proves live inbound UDP delivery end-to-end (a
+//!   host-originated datagram reached guest socket 4242 and netd drained it).
+//! - The UDP datapath ([`super::datapath`], commit `41f10243`) is bound on
+//!   AArch64 only. Networking remains **unavailable end-to-end on RISC-V and
+//!   x86** via this path, and on AArch64 it is limited to the proven inbound
+//!   UDP receive path plus the live-but-unused send arms.
 //!
-//! Until 1d lands, the honest status is: source-complete, host-tested against
-//! an in-memory fake device, bound nowhere, and unexercised on hardware or in
-//! QEMU.
+//! The honest status: source-complete, host-tested against an in-memory fake
+//! device, bound and QEMU-exercised on AArch64; unexercised on hardware and
+//! unbound on RISC-V/x86.
 //!
 //! # What this driver is
 //!
