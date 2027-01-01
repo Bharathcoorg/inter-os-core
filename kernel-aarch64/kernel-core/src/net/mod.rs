@@ -51,15 +51,20 @@
 //! # What is deliberately NOT in this increment
 //!
 //! TCP (demux, retransmit polling, transmit helpers), IPv6/ICMPv6, DNS, DHCP,
-//! TLS, wireless, the routing table, the E1000 driver, and virtio-net remain
-//! in `kernel/src/net/` and are follow-up increments; [`datapath`] cites the
-//! x86 lines that keep them. The x86 rewiring (pointing the x86 syscall
-//! surface at this core) and the AArch64/RISC-V binding (live datapath
-//! syscalls) are likewise follow-ups: no kernel constructs a [`datapath::UdpDatapath`]
-//! today. The socket-table syscall wiring (21/23/96) and the network
-//! capabilities live in the arch kernels' own syscall tables — bound, see the
-//! platform-truth section — and any QEMU harness is likewise outside this
-//! module.
+//! TLS, wireless, the routing table, and the E1000 driver remain in
+//! `kernel/src/net/` and are follow-up increments; [`datapath`] cites the x86
+//! lines that keep them. The **virtio-net device backend** is the exception:
+//! [`virtio_net::VirtioNetDevice`] now lives in this module as the device
+//! seam's second backend behind loopback (G-1 step 1c), host-tested against an
+//! in-memory fake device — but it is bound on no architecture, no NIC has ever
+//! carried a frame through it, and the arch probe wiring plus the QEMU NIC
+//! harness are the next increment (1d). The x86 rewiring (pointing the x86
+//! syscall surface at this core) and the AArch64/RISC-V binding (live datapath
+//! syscalls + a device) are likewise follow-ups: no kernel constructs a
+//! [`datapath::UdpDatapath`] or a [`virtio_net::VirtioNetDevice`] today. The
+//! socket-table syscall wiring (21/23/96) and the network capabilities live in
+//! the arch kernels' own syscall tables — bound, see the platform-truth
+//! section — and any QEMU harness is likewise outside this module.
 //!
 //! # Seams
 //!
@@ -68,7 +73,7 @@
 //!
 //! | seam | declared as | supplied by |
 //! |------|-------------|-------------|
-//! | network device | [`device::NetworkDevice`] trait | loopback here; the E1000 driver on x86, a virtio-net driver on AArch64/RISC-V when bound |
+//! | network device | [`device::NetworkDevice`] trait | loopback here; [`virtio_net::VirtioNetDevice`] (in this module, bound nowhere) as the second backend; the E1000 driver stays on x86 |
 //! | system ticks | [`TickSource`] trait; subset APIs take `now: u64` parameters | the arch timer (x86 `interrupts::get_system_ticks()`, the AArch64/RISC-V counter) — never hardcoded here |
 //! | logging | [`net_log_line`] forwarding to the [`console`](crate::console) seam | the arch serial console |
 //! | socket capabilities | [`socket::SocketCapabilityGate`], [`socket::SendCapabilityGate`] (parameters) | the arch capability table |
@@ -102,6 +107,7 @@ pub mod ethernet;
 pub mod ipv4;
 pub mod socket;
 pub mod udp;
+pub mod virtio_net;
 
 pub use arp::{ArpOpcode, ArpPacket, ArpTable, ARP_CACHE_TICKS, ARP_PACKET_LEN, MAX_ARP_ENTRIES};
 pub use datapath::{
@@ -124,6 +130,7 @@ pub use socket::{
     DNS_RESOLVER_PORT_MIN, MAX_SOCKETS, PRIVILEGED_PORT_LIMIT, SOCKET_RX_BUF_SIZE, SOCKET_RX_SLOTS,
 };
 pub use udp::{verify_udp_checksum, UdpDatagram, UDP_HEADER_LEN};
+pub use virtio_net::{MmioAccess, VirtioMmioAccess, VirtioNetDevice, VIRTIO_DEV_NET};
 
 /// The architecture's system-tick source.
 ///
