@@ -12,6 +12,7 @@ use spin::Mutex;
 use crate::crypto::hmac::HmacSha256;
 use crate::crypto::SHA256_DIGEST_LENGTH;
 use crate::drivers::{BlockDevice, SECTOR_SIZE};
+use crate::storage::boot_guard::{self, SectorRange, WriteVerdict};
 
 /// Standard hardware sector size in bytes.
 pub const VAULT_SECTOR_SIZE: usize = 512;
@@ -66,6 +67,12 @@ pub enum VaultError {
     KeystoreUninitialized,
     InvalidBlockIndex,
     HardwareFailure,
+    /// The target vault region is inside the bootable region of the device the
+    /// kernel is executing from, so the boot guard refused the write rather
+    /// than let the seal overwrite the running image. Callers treat this as a
+    /// graceful skip: the vault stays RAM-only and fails closed for the boot,
+    /// exactly like the journal and InterFS are on the same device.
+    BootDeviceProtected,
     /// The block holds a version 1 single-slot envelope, which this build
     /// refuses rather than misreads as the redundant version 2 layout.
     UnsupportedFormat,
@@ -159,11 +166,17 @@ impl StorageVault {
     /// Seals `plaintext` and persists the envelope, so it can be reopened after
     /// a reboot.
     ///
-    /// The envelope is written to the vault region on the data disk: a header
-    /// sector holding the magic, block index, IV and authentication tag, followed
-    /// by the ciphertext sector. Both are needed to open the block later, which
-    /// is what makes the integrity check meaningful: the tag now comes from
-    /// storage rather than from the caller.
+    /// The envelope is written to the vault region on the persistent device
+    /// (`ATA_PRIMARY`): a header sector holding the magic, block index, IV and
+    /// authentication tag, followed by the ciphertext sector. Both are needed to
+    /// open the block later, which is what makes the integrity check meaningful:
+    /// the tag now comes from storage rather than from the caller.
+    ///
+    /// WHY the boot guard applies here: with no separate data disk attached,
+    /// `ATA_PRIMARY` falls back to the boot disk, and the vault region can sit
+    /// inside the bootable region the firmware loads this kernel from. The seal
+    /// is then refused with `BootDeviceProtected` rather than overwrite the
+    /// running image; see `guard_envelope_write`.
     pub fn seal_sector(
         &mut self,
         block_index: u64,
@@ -303,6 +316,61 @@ impl StorageVault {
         }
     }
 
+    /// Refuses an envelope seal that would land inside the bootable region of
+    /// the device the kernel is executing from.
+    ///
+    /// WHY the whole vault region is checked rather than just the pair being
+    /// written: the boot area is not a sparse thing, and on a single-disk
+    /// image the vault's base is derived from the device's own sector count
+    /// far below the end of the bootable area -- the same reasoning the
+    /// journal applies to its slots. Refusing the region keeps the answer
+    /// independent of which slot the alternating pair happened to pick.
+    ///
+    /// WHY the guard is inside `write_envelope` and not at the callers: every
+    /// envelope write funnels through it (the boot canary and the vault-crypt
+    /// syscall both seal through it), so there is exactly one place where a
+    /// destructive write can be declined, and the read paths (`open_sector`)
+    /// stay usable for inspection.
+    ///
+    /// WHY a refused seal is the correct outcome: on a single-disk boot the
+    /// vault region can sit inside the image this kernel is executing from;
+    /// sealing there overwrites the running image and faults the *next* boot's
+    /// embedded-image digest check. Refusing keeps the vault RAM-only and fails
+    /// closed for the boot. A device without the 0x55AA boot signature is not
+    /// boot media and evaluates Permitted, so a separate data disk is
+    /// unaffected.
+    fn guard_envelope_write(drive: &mut impl BlockDevice) -> Result<(), VaultError> {
+        let total = drive.sector_count();
+        let Some(base) = vault_base_lba(total) else {
+            // No vault region exists on this device; the write path below
+            // reports InvalidBlockIndex, which the callers already handle.
+            return Ok(());
+        };
+        let Some(range) = SectorRange::new(base, VAULT_TOTAL_SECTORS) else {
+            // Unreachable by construction (`base + VAULT_TOTAL_SECTORS` is the
+            // journal's start, below `total`), but a range that cannot be built
+            // has nothing to guard; the write path addresses it or fails.
+            return Ok(());
+        };
+        match boot_guard::evaluate_device_writes(drive, range) {
+            WriteVerdict::Permitted => Ok(()),
+            WriteVerdict::Refused(refusal) => {
+                let mut sector = [0u8; SECTOR_SIZE];
+                // WHY re-read LBA 0 for the notice: the refusal path reports the
+                // boot area the decision used, and a read failure yields none
+                // rather than a fabricated one. (Same reasoning as the journal's
+                // guard_commit.)
+                let boot = if drive.read_sector(0, &mut sector).is_ok() {
+                    Some(boot_guard::parse_boot_area(&sector))
+                } else {
+                    None
+                };
+                boot_guard::announce_refusal("vault envelope seal", drive, range, boot.as_ref(), refusal);
+                Err(VaultError::BootDeviceProtected)
+            }
+        }
+    }
+
     /// Writes one envelope into the older of the block's two slots, stamping a
     /// strictly newer generation, so a crash mid-write leaves the sibling
     /// generation authoritative.
@@ -312,6 +380,9 @@ impl StorageVault {
         block_index: u64,
         block: &VaultBlock,
     ) -> Result<(u64, [u8; SHA256_DIGEST_LENGTH]), VaultError> {
+        // WHY first: the guard reads only LBA 0 and declines before the first
+        // sector write, so a refused seal leaves the device byte-identical.
+        Self::guard_envelope_write(&mut *drive)?;
         let total = drive.sector_count();
         let gen_a = Self::slot_generation(&mut *drive, key, block_index, 0, total);
         let gen_b = Self::slot_generation(&mut *drive, key, block_index, 1, total);
@@ -602,6 +673,20 @@ pub fn init() {
                 "[WARN] Vault persistence check skipped: no block device for the vault region."
             );
         }
+        // WHY this is a named skip, not a panic: on a single-disk boot the
+        // vault region can sit inside the bootable region the firmware loads
+        // this kernel from, and the boot guard refuses the seal so it cannot
+        // overwrite the running image -- which is exactly what made the *next*
+        // boot fail its embedded-image digest check. The guard's four-line
+        // REFUSED notice above names the device, the target range and the
+        // consequence; the vault stays RAM-only and fails closed for this
+        // boot, exactly like the journal and InterFS already are on the same
+        // device.
+        Err(VaultError::BootDeviceProtected) => {
+            crate::serial_println!(
+                "[WARN] Vault persistence check skipped: the boot guard refused the vault region on the boot device (see the REFUSED notice above); the vault stays RAM-only and fails closed for this boot."
+            );
+        }
         // WHY this is a skip, not a panic: an undersized-but-mountable disk has
         // no vault region (`vault_base_lba` returns None), so sealing cannot
         // address a block. Panic would make the device unbootable on a
@@ -749,6 +834,26 @@ mod tests {
             let start = lba as usize * SECTOR_SIZE;
             self.sectors[start..start + SECTOR_SIZE].copy_from_slice(buf);
         }
+
+        /// A device that presents itself as boot media, with the given
+        /// `(start_lba, sectors)` partition entries, mirroring the packaged
+        /// image's loader + FAT layout so the guard evaluates it exactly the
+        /// way it evaluates the real boot disk.
+        fn boot_media_with(total: u32, parts: &[(u32, u32)]) -> Self {
+            let mut dev = Self::new(total);
+            let mut mbr = [0u8; SECTOR_SIZE];
+            for (i, (lba, count)) in parts.iter().enumerate() {
+                let o = 446 + i * 16;
+                mbr[o] = 0x80;
+                mbr[o + 4] = 0x0C;
+                mbr[o + 8..o + 12].copy_from_slice(&lba.to_le_bytes());
+                mbr[o + 12..o + 16].copy_from_slice(&count.to_le_bytes());
+            }
+            mbr[510] = 0x55;
+            mbr[511] = 0xAA;
+            dev.write_header(0, &mbr);
+            dev
+        }
     }
 
     impl BlockDevice for MockDevice {
@@ -786,6 +891,13 @@ const BLOCK: u64 = 0;
 fn mock_base() -> u32 {
     vault_base_lba(MOCK_SECTORS).expect("mock disk is large enough for the vault")
 }
+
+    /// The packaged single-disk geometry from the watchdog triage: the
+    /// firmware's boot area reaches the end of the disk, and the vault base
+    /// derived from that sector count lands inside it -- the exact LBA the
+    /// boot-1 canary used to seal to before the guard existed.
+    const SINGLE_DISK_SECTORS: u32 = 37_826;
+    const SINGLE_DISK_VAULT_BASE: u32 = 26_306;
 
     fn seeded_vault() -> StorageVault {
         let mut vault = StorageVault::new();
@@ -966,5 +1078,69 @@ fn mock_base() -> u32 {
             second,
             "the older valid slot must remain recoverable; the tampered generation must not steal the write"
         );
+    }
+
+    /// The defect this pins: on a single-disk boot the vault region sits inside
+    /// the bootable region the firmware loads this kernel from, and the boot
+    /// canary's seal used to write there unguarded -- overwriting the embedded
+    /// Ring-3 image data and faulting the *next* boot's digest check. The guard
+    /// must refuse the seal and leave the device byte-identical, mirroring the
+    /// journal's and InterFS's refusal on the same disk.
+    #[test]
+    fn sealing_on_the_boot_device_is_refused_and_writes_nothing() {
+        let mut dev = MockDevice::boot_media_with(SINGLE_DISK_SECTORS, &[(1, 961), (962, 36_864)]);
+        // The geometry the triage proved: the vault base derived from this
+        // sector count is the exact LBA the boot-1 canary sealed to.
+        assert_eq!(vault_base_lba(SINGLE_DISK_SECTORS), Some(SINGLE_DISK_VAULT_BASE));
+        let before = dev.sectors.clone();
+
+        let mut vault = seeded_vault();
+        let block = vault
+            .encrypt_sector(BLOCK, &[0x66u8; VAULT_SECTOR_SIZE], &[0x11u8; 16])
+            .expect("seeded test vault must encrypt");
+        assert_eq!(
+            StorageVault::write_envelope(&mut dev, &vault.vault_key, BLOCK, &block).err(),
+            Some(VaultError::BootDeviceProtected),
+            "a seal inside the bootable region must be refused by the boot guard",
+        );
+        assert_eq!(dev.sectors, before, "a refused seal must leave the device byte-identical");
+        // The evidence the refusal protects: LBA 0 still holds the boot sector.
+        assert_eq!(dev.sectors[510], 0x55);
+        assert_eq!(dev.sectors[511], 0xAA);
+    }
+
+    /// A data disk has no 0x55AA boot signature, so no boot chain could have
+    /// started from it and the guard permits the seal -- the vault-persistence
+    /// and reboot-recovery journeys depend on this being unchanged.
+    #[test]
+    fn a_data_disk_without_a_boot_signature_still_seals() {
+        let mut vault = seeded_vault();
+        let plaintext = [0x77u8; VAULT_SECTOR_SIZE];
+        let block = vault
+            .encrypt_sector(BLOCK, &plaintext, &[0x11u8; 16])
+            .expect("seeded test vault must encrypt");
+        let mut dev = MockDevice::new(MOCK_SECTORS);
+        let (generation, _tag) = StorageVault::write_envelope(&mut dev, &vault.vault_key, BLOCK, &block)
+            .expect("a signature-less data disk must not be refused by the boot guard");
+        assert_eq!(generation, 1, "a fresh slot claims generation 1");
+        let read = vault.read_envelope(&mut dev, BLOCK).expect("the sealed envelope must read back");
+        assert_eq!(vault.decrypt_sector(&read).expect("decrypt must authenticate"), plaintext);
+    }
+
+    /// WHY this is the test that shows the guard is not "refuse every signed
+    /// device": the device presents a boot sector, but its partitions end far
+    /// below the vault base, so the target range is provably clear of the boot
+    /// area and the seal proceeds.
+    #[test]
+    fn a_signed_device_whose_boot_area_misses_the_vault_still_seals() {
+        // 65,536 sectors: vault base 54,016. Partitions end at 8,192.
+        let mut dev = MockDevice::boot_media_with(MOCK_SECTORS, &[(1, 8_191)]);
+        assert!(mock_base() > 8_192, "the mock's vault base must sit past the advertised boot area");
+        let mut vault = seeded_vault();
+        let block = vault
+            .encrypt_sector(BLOCK, &[0x88u8; VAULT_SECTOR_SIZE], &[0x11u8; 16])
+            .expect("seeded test vault must encrypt");
+        StorageVault::write_envelope(&mut dev, &vault.vault_key, BLOCK, &block)
+            .expect("a boot area that misses the vault region must not be refused");
     }
 }
