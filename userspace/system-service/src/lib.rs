@@ -431,7 +431,28 @@ pub fn run_network() -> ! {
                 drained += len;
             }
             if drained > 0 {
-                let _ = std::log("[netd] loopback datapath drained; no network device is attached.");
+                // WHY this line states only the measurement: the receive path
+                // hands netd a byte count and no source attribution, so neither
+                // a loopback nor an external origin nor any device-presence
+                // claim can be truthfully made here. The drain report's old
+                // loopback-era wording claimed both an origin and the absence
+                // of an attached device; with the E1000 binding enabled on
+                // x86_64 the mandatory network journeys deliver datagrams to
+                // port 4242 THROUGH the attached device, so the old line denied
+                // the very device that delivered them (the contract now pins
+                // both claims absent). netd holds no MemoryHeap capability, so
+                // the count is rendered into a stack LogLine - the same
+                // zero-allocation pattern as the storaged trust reports (an
+                // allocating report line aborts the daemon).
+                let mut line = LogLine::<192>::new();
+                let _ = core::fmt::write(
+                    &mut line,
+                    format_args!(
+                        "[netd] drained {} bytes on service socket 4242; the receive path carries no source attribution.",
+                        drained
+                    ),
+                );
+                let _ = std::log(line.as_str());
             }
             last_tick = now;
         }

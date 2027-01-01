@@ -91,6 +91,19 @@ def main():
                 "netd must not transmit to its own loopback socket")
     must_absent(svc, "External UDP packet",
                 "netd must not report loopback traffic as external")
+    # The drain report states only what the receive path measures. The old
+    # wording claimed "loopback datapath" and "no network device is attached"
+    # - both unverifiable from a byte count, and both FALSE with the E1000
+    # binding enabled (the journeys above deliver to port 4242 THROUGH the
+    # attached device). netd holds no MemoryHeap, so the report renders into
+    # a stack LogLine rather than format! (an allocating report line aborts
+    # the daemon - the storaged trust reports prove it).
+    must(svc, "the receive path carries no source attribution",
+         "netd drain report states the measurement, not an attribution")
+    must_absent(svc, "no network device is attached",
+                "netd must not deny an attached device it cannot see through")
+    must_absent(svc, "loopback datapath drained",
+                "the loopback-era drain claim must not return")
     must(bin_, "interos_system_service::run_network()", "netd entrypoint")
     must(sdk, "NetworkPoll = 93", "network poll syscall ABI")
     must(sdk, "pub fn network_poll()", "network poll SDK")
