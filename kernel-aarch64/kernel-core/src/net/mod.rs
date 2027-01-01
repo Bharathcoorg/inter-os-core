@@ -5,14 +5,24 @@
 //!
 //! # Platform truth — read this first
 //!
-//! **Nothing in this module is bound on any architecture yet.** It does not make
-//! networking work on AArch64 or RISC-V, and it does not change the x86 kernel:
-//! x86 still runs its own `kernel/src/net` stack untouched, and the AArch64 and
-//! RISC-V kernels still have no network stack and no network syscalls. This
-//! module is the first extraction step of the networking arch-parity increment
-//! (G-1 step 1): a host-tested, platform-neutral protocol core that later steps
-//! will bind. Until an architecture installs a device, a tick source, and the
-//! socket seams and wires the syscalls, networking remains unavailable there.
+//! **The socket-table surface is bound on AArch64 and RISC-V; the datapath is
+//! bound nowhere.** Since G-1 step 3 (commit `9ad79253`) both arch kernels
+//! dispatch syscalls 21 (`NetSocket`), 23 (`NetRecvFrom`), and 96
+//! (`NetCloseSocket`) over this module's [`socket::SocketTable`] — 21 and 23
+//! gated on the `NetworkSocket`/`NetworkReceive` capabilities both arches
+//! mint, 96 consulting no capability (ownership is the authority, x86 parity).
+//! The transmit/receive datapath is NOT bound: syscalls 22 (`NetSendTo`), 93
+//! (`NetworkPoll`), and 95 (`NetSendSocket`) still answer with the named
+//! `-38` (`-ENOSYS`) refusals in `kernel-aarch64/src/syscall.rs` and the
+//! RISC-V table, no arch kernel installs a device or a tick source, and no
+//! kernel constructs a [`datapath::UdpDatapath`]. x86 is untouched and still
+//! runs its own `kernel/src/net` stack: it does not call into this module.
+//! This module is the extraction work of the networking arch-parity increment
+//! (G-1 steps 1 and 1b): a host-tested, platform-neutral protocol core —
+//! including the UDP transmit/receive [`datapath`] — that later steps will
+//! bind. Networking therefore remains unavailable end-to-end on every
+//! architecture via this path: on AArch64/RISC-V a socket can be created,
+//! bound, and closed, but no byte can be sent or received through it yet.
 //!
 //! # What was extracted
 //!
@@ -32,14 +42,24 @@
 //!   authorize-then-debit send accounting order.
 //! - [`device`] — the `NetworkDevice` trait (the device seam) and the
 //!   zero-allocation `LoopbackDevice` backend.
+//! - [`datapath`] — the UDP-only transmit/receive datapath (G-1 step 1b):
+//!   `send_udp_datagram`/`send_udp_datagram_authorized`, `transmit_frame`,
+//!   next-hop/gateway logic, the ARP resolution state machine, and the ARP +
+//!   IPv4/UDP subset of `poll_network_interface`. Extracted but **bound
+//!   nowhere**: see the module's own platform-truth section.
 //!
 //! # What is deliberately NOT in this increment
 //!
-//! TCP, IPv6, DNS, DHCP, TLS, wireless, the routing table, the E1000 driver,
-//! virtio-net, and the whole receive/transmit datapath (`poll_network_interface`,
-//! the ARP resolution state machine, the gateway logic) remain in
-//! `kernel/src/net/` and are follow-up increments. Socket syscalls, capability
-//! registration, and any QEMU harness are likewise not part of this module.
+//! TCP (demux, retransmit polling, transmit helpers), IPv6/ICMPv6, DNS, DHCP,
+//! TLS, wireless, the routing table, the E1000 driver, and virtio-net remain
+//! in `kernel/src/net/` and are follow-up increments; [`datapath`] cites the
+//! x86 lines that keep them. The x86 rewiring (pointing the x86 syscall
+//! surface at this core) and the AArch64/RISC-V binding (live datapath
+//! syscalls) are likewise follow-ups: no kernel constructs a [`datapath::UdpDatapath`]
+//! today. The socket-table syscall wiring (21/23/96) and the network
+//! capabilities live in the arch kernels' own syscall tables — bound, see the
+//! platform-truth section — and any QEMU harness is likewise outside this
+//! module.
 //!
 //! # Seams
 //!
@@ -76,6 +96,7 @@
 //! test scenarios against those doubles.
 
 pub mod arp;
+pub mod datapath;
 pub mod device;
 pub mod ethernet;
 pub mod ipv4;
@@ -83,6 +104,10 @@ pub mod socket;
 pub mod udp;
 
 pub use arp::{ArpOpcode, ArpPacket, ArpTable, ARP_CACHE_TICKS, ARP_PACKET_LEN, MAX_ARP_ENTRIES};
+pub use datapath::{
+    DatapathConfig, DatapathDropStats, NetDropKind, UdpDatapath, ARP_REQUEST_RETRY_TICKS,
+    ARP_REQUEST_TIMEOUT_TICKS, LOOPBACK_MAC, MAX_ARP_REQUEST_SLOTS, MAX_POLL_BUDGET,
+};
 pub use device::{
     LoopbackDevice, NetDeviceInfo, NetError, NetworkBackend, NetworkDevice, NetworkDeviceManager,
     LOOPBACK_RING_SLOTS, MAX_PACKET_SIZE,
@@ -104,15 +129,16 @@ pub use udp::{verify_udp_checksum, UdpDatagram, UDP_HEADER_LEN};
 ///
 /// WHY this exists: the x86 datapath reads `crate::interrupts::get_system_ticks()`
 /// for ARP cache aging, retransmission deadlines, and lease expiry. That is an
-/// arch timer and this core must never name one. The subset extracted so far
-/// takes the current tick as an explicit `now: u64` parameter wherever it needs
-/// one (see [`ArpTable::insert_at`] and [`ArpTable::lookup_at`]), so the
-/// caller — the datapath, once it is ported — is the tick source in practice.
+/// arch timer and this core must never name one. The codec subset takes the
+/// current tick as an explicit `now: u64` parameter wherever it needs one
+/// (see [`ArpTable::insert_at`] and [`ArpTable::lookup_at`]), so the caller is
+/// the tick source in practice.
 ///
-/// This trait declares the seam the datapath follow-up will bind: an
+/// This trait declares the seam the ported datapath reads through: an
 /// architecture installs a tick source (or implements the trait for its timer
-/// handle) and the ported datapath reads ticks through it instead of through
-/// its own arch crate. No code in this module hardcodes a timer.
+/// handle), and [`datapath::UdpDatapath`] reads ticks through it — at exactly
+/// the points the x86 datapath reads its own timer — instead of through an
+/// arch crate. No code in this module hardcodes a timer.
 pub trait TickSource: Send + Sync {
     /// Current architecture tick count. Must not block.
     fn now_ticks(&self) -> u64;
@@ -123,10 +149,10 @@ pub trait TickSource: Send + Sync {
 /// WHY forward to [`crate::console::print_line`] instead of a second logging
 /// mechanism: the x86 net code logs through `crate::serial_println!`, which
 /// writes the 16550 console — exactly what the console seam already abstracts.
-/// When the datapath follow-up ports the x86 `serial_println!` call sites
-/// (drop counters, gateway-ARP notices), they come through here so a kernel
-/// with no console installed drops net log lines instead of panicking, and one
-/// console installation serves journal, package, and net alike.
+/// The ported datapath's `serial_println!` call sites (drop counters, the
+/// gateway-ARP notice) come through here, so a kernel with no console installed
+/// drops net log lines instead of panicking, and one console installation
+/// serves journal, package, and net alike.
 pub fn net_log_line(line: &str) {
     crate::console::print_line(line);
 }

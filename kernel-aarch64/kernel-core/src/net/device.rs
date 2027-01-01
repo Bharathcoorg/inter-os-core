@@ -19,8 +19,10 @@
 //! `ENABLE_E1000_BINDING` regression switch, and the `NETWORK_DEVICE` /
 //! `LOOPBACK_DEVICE` global statics. Those are x86 kernel instances and x86
 //! driver state; the architecture kernel that binds this core owns the
-//! singleton. Nothing here is bound on any architecture yet — this module
-//! alone makes networking work nowhere.
+//! singleton. **No architecture consumes this seam yet**: the socket-table
+//! syscalls bound on AArch64/RISC-V in G-1 step 3 (21/23/96) never touch a
+//! device, and the extracted datapath that would ([`super::datapath`]) is
+//! itself bound nowhere — networking still works on no architecture.
 
 use super::ethernet::MacAddress;
 

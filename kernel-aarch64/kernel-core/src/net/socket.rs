@@ -23,8 +23,17 @@
 //! passed by the caller on every operation, so a host test can supply doubles
 //! and a kernel supplies its real services when it binds this module.
 //!
-//! **Not bound on any architecture yet.** No arch kernel calls into this
-//! module, and no socket syscall exists on AArch64 or RISC-V because of it.
+//! **Bound on AArch64 and RISC-V since G-1 step 3** (commit `9ad79253`): both
+//! arch kernels dispatch syscalls 21 (`NetSocket`), 23 (`NetRecvFrom`), and 96
+//! (`NetCloseSocket`) over this `SocketTable`, with x86 check-order parity
+//! (21 gates `NetworkSocket`/WRITE before the table is touched, 23 gates
+//! `NetworkReceive`/READ before the table and before any user byte, 96
+//! consults no capability — ownership is the authority). The x86 kernel does
+//! NOT call into this module yet — it still runs its own
+//! `kernel/src/net/socket.rs` — and the datapath that would feed these sockets
+//! ([`super::datapath`]) is bound nowhere, so a socket on either arch can be
+//! created, bound, and closed, but its mailbox stays empty until the datapath
+//! binding lands.
 
 use super::device::NetError;
 use super::ipv4::Ipv4Address;
