@@ -6,21 +6,34 @@
 import os
 import sys
 import time
-from qemu_packet_harness import QemuNetworkHarness
+from qemu_packet_harness import (
+    QemuNetworkHarness, run_with_retry, dump_failure_diagnostics,
+)
 from frame_codec import (
     EthernetFrame, EtherType, ArpPacket, ArpOpcode,
     Ipv4Packet, IpProtocol, UdpDatagram, MacAddress
 )
 
+SUITE = "net-arp-udp"
+
 
 def run_tests():
     pcap_out = os.path.abspath(os.path.join(os.path.dirname(__file__), "evidence", "trace_arp_udp.pcap"))
-    harness = QemuNetworkHarness(pcap_out)
     print("=" * 60)
     print(" [QEMU PACKET TEST] ARP & UDP Protocol Verification")
     print("=" * 60)
+    run_with_retry(_run_once, SUITE, pcap_out)
 
+
+def _run_once(attempt, pcap_out):
+    # Failure paths dump full harness state (QEMU aliveness, socket states,
+    # frame counts, pcap size, serial tail, failure signature) to
+    # evidence/harness_debug.log and stderr before the exception escapes.
+    # recv_frame short-circuits (and the dump explains) if the netdev stream
+    # dies mid-wait, so a dead bridge never masquerades as a silent guest.
+    harness = None
     try:
+        harness = QemuNetworkHarness(pcap_out)
         harness.start()
         print("[*] Waiting for guest-originated gateway ARP Request (timeout=60s)...")
         frame_bytes = harness.recv_frame(timeout=60.0)
@@ -169,8 +182,12 @@ def run_tests():
         print("[PASS] UDP Exchange: Valid datagram processed without kernel drop or panic.")
 
         print("\nALL ARP & UDP QEMU PACKET TESTS PASSED.\n")
+    except BaseException as exc:
+        dump_failure_diagnostics(harness, SUITE, attempt, exc)
+        raise
     finally:
-        harness.stop()
+        if harness is not None:
+            harness.stop()
 
 
 if __name__ == "__main__":

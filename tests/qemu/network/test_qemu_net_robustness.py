@@ -6,27 +6,41 @@
 import os
 import sys
 import time
-from qemu_packet_harness import QemuNetworkHarness
+from qemu_packet_harness import (
+    QemuNetworkHarness, run_with_retry, dump_failure_diagnostics,
+)
 from frame_codec import (
     EthernetFrame, EtherType, ArpPacket, ArpOpcode,
     Ipv4Packet, IpProtocol, UdpDatagram, MacAddress
 )
 
+SUITE = "net-robustness"
+
 
 def run_tests():
     pcap_out = os.path.abspath(os.path.join(os.path.dirname(__file__), "evidence", "trace_robustness.pcap"))
-    harness = QemuNetworkHarness(pcap_out)
     print("=" * 60)
     print(" [QEMU PACKET TEST] Hardware Robustness & Drop Telemetry")
     print("=" * 60)
+    run_with_retry(_run_once, SUITE, pcap_out)
 
+
+def _run_once(attempt, pcap_out):
+    # Failure paths dump full harness state (QEMU aliveness, socket states,
+    # frame counts, pcap size, serial tail, failure signature) to
+    # evidence/harness_debug.log and stderr before the exception escapes;
+    # the bridge_fault() pump check fails fast on a dead bridge.
+    harness = None
     try:
+        harness = QemuNetworkHarness(pcap_out)
         harness.start()
         # Handshake gateway ARP
         deadline = time.time() + 30.0
         arp_found = False
         while time.time() < deadline:
             raw = harness.recv_frame(timeout=2.0)
+            if harness.bridge_fault():
+                break
             if not raw:
                 continue
             ef = EthernetFrame.parse(raw)
@@ -102,8 +116,12 @@ def run_tests():
         print("[PASS] RX Ring Wraparound: 32 frames processed without ring stall.")
 
         print("\nALL ROBUSTNESS & DROP TELEMETRY QEMU PACKET TESTS PASSED.\n")
+    except BaseException as exc:
+        dump_failure_diagnostics(harness, SUITE, attempt, exc)
+        raise
     finally:
-        harness.stop()
+        if harness is not None:
+            harness.stop()
 
 
 if __name__ == "__main__":

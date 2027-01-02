@@ -6,24 +6,44 @@
 import os
 import sys
 import time
-from qemu_packet_harness import QemuNetworkHarness
+from qemu_packet_harness import (
+    QemuNetworkHarness, run_with_retry, dump_failure_diagnostics,
+)
 from frame_codec import (
     EthernetFrame, EtherType, ArpPacket, ArpOpcode,
     Ipv6Packet, Icmpv6Codec, MacAddress
 )
 
+SUITE = "net-ipv6-ndp"
+
 
 def run_tests():
     pcap_out = os.path.abspath(os.path.join(os.path.dirname(__file__), "evidence", "trace_ipv6_ndp.pcap"))
-    harness = QemuNetworkHarness(pcap_out)
     print("=" * 60)
     print(" [QEMU PACKET TEST] IPv6 & ICMPv6 / NDP Verification")
     print("=" * 60)
+    run_with_retry(_run_once, SUITE, pcap_out)
 
+
+def _run_once(attempt, pcap_out):
+    # Failure paths dump full harness state (QEMU aliveness, socket states,
+    # frame counts, pcap size, serial tail, failure signature) to
+    # evidence/harness_debug.log and stderr before the exception escapes;
+    # the bridge_fault() pump checks fail fast on a dead bridge.
+    harness = None
     try:
+        harness = QemuNetworkHarness(pcap_out)
         harness.start()
-        # Drain initial ARP request
+        # Drain initial ARP request. Not asserted (the journey proceeds with
+        # the injected reply regardless), so the retryable liveness signal
+        # for this suite is the guest's serial boot progress: if the drain
+        # came up empty, the diagnostics below say so explicitly.
         raw = harness.recv_frame(timeout=30.0)
+        if raw is None and harness.bridge_fault() is None:
+            harness.note(
+                "initial ARP drain empty: no frame within 30s and no bridge "
+                "fault; guest serial liveness decides the signature "
+                f"({len(harness.logs)} serial lines so far)")
         gateway_mac = bytes.fromhex("52550a000202")
         guest_mac = bytes.fromhex("525400123456")
         reply = ArpPacket(ArpOpcode.REPLY, gateway_mac, "10.0.2.2", guest_mac, "10.0.2.15")
@@ -66,6 +86,8 @@ def run_tests():
         deadline = time.time() + 15.0
         while time.time() < deadline:
             f_bytes = harness.recv_frame(timeout=2.0)
+            if harness.bridge_fault():
+                break
             if not f_bytes:
                 continue
             ef = EthernetFrame.parse(f_bytes)
@@ -96,6 +118,8 @@ def run_tests():
         deadline = time.time() + 15.0
         while time.time() < deadline:
             f_bytes = harness.recv_frame(timeout=2.0)
+            if harness.bridge_fault():
+                break
             if not f_bytes:
                 continue
             ef = EthernetFrame.parse(f_bytes)
@@ -115,8 +139,12 @@ def run_tests():
         print("[PASS] NDP / DAD: Guest defended established SLAAC address via Neighbor Advertisement.")
 
         print("\nALL IPv6 & NDP QEMU PACKET TESTS PASSED.\n")
+    except BaseException as exc:
+        dump_failure_diagnostics(harness, SUITE, attempt, exc)
+        raise
     finally:
-        harness.stop()
+        if harness is not None:
+            harness.stop()
 
 
 if __name__ == "__main__":

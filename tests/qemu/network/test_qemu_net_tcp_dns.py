@@ -6,27 +6,43 @@
 import os
 import sys
 import time
-from qemu_packet_harness import QemuNetworkHarness
+from qemu_packet_harness import (
+    QemuNetworkHarness, run_with_retry, dump_failure_diagnostics,
+)
 from frame_codec import (
     EthernetFrame, EtherType, ArpPacket, ArpOpcode,
     Ipv4Packet, IpProtocol, TcpSegment, TcpFlags, DnsCodec, UdpDatagram
 )
 
+SUITE = "net-tcp-dns"
+
 
 def run_tests():
     pcap_out = os.path.abspath(os.path.join(os.path.dirname(__file__), "evidence", "trace_tcp_dns.pcap"))
-    harness = QemuNetworkHarness(pcap_out)
     print("=" * 60)
     print(" [QEMU PACKET TEST] TCP & DNS Protocol Verification")
     print("=" * 60)
+    run_with_retry(_run_once, SUITE, pcap_out)
 
+
+def _run_once(attempt, pcap_out):
+    # Every failure path dumps full harness state (QEMU aliveness, socket
+    # states, frame counts, pcap size, serial tail, failure signature) to
+    # evidence/harness_debug.log and stderr BEFORE the exception escapes, so
+    # the next occurrence self-evidences; dump_failure_diagnostics never
+    # raises and cannot mask the original failure. The bridge_fault() checks
+    # in the pumps fail fast on a dead bridge instead of polling the window.
+    harness = None
     try:
+        harness = QemuNetworkHarness(pcap_out)
         harness.start()
         # Handle initial gateway ARP handshake
         deadline = time.time() + 30.0
         arp_found = False
         while time.time() < deadline:
             raw = harness.recv_frame(timeout=2.0)
+            if harness.bridge_fault():
+                break
             if not raw:
                 continue
             ef = EthernetFrame.parse(raw)
@@ -66,6 +82,8 @@ def run_tests():
 
         while time.time() < deadline:
             f_bytes = harness.recv_frame(timeout=2.0)
+            if harness.bridge_fault():
+                break
             if not f_bytes:
                 continue
             ef = EthernetFrame.parse(f_bytes)
@@ -109,6 +127,8 @@ def run_tests():
         deadline = time.time() + 15.0
         while time.time() < deadline:
             f_bytes = harness.recv_frame(timeout=2.0)
+            if harness.bridge_fault():
+                break
             if not f_bytes:
                 continue
             ef = EthernetFrame.parse(f_bytes)
@@ -146,16 +166,12 @@ def run_tests():
         print("[PASS] TCP Teardown: Response & FIN-ACK delivered cleanly.")
 
         print("\nALL TCP & DNS QEMU PACKET TESTS PASSED.\n")
-    except Exception as e:
-        try:
-            with open(os.path.join(os.path.dirname(__file__), "evidence", "harness_debug.log"), "w", encoding="utf-8") as f:
-                for l in harness.logs:
-                    f.write(l + "\n")
-        except Exception:
-            pass
-        raise e
+    except BaseException as exc:
+        dump_failure_diagnostics(harness, SUITE, attempt, exc)
+        raise
     finally:
-        harness.stop()
+        if harness is not None:
+            harness.stop()
 
 
 if __name__ == "__main__":
