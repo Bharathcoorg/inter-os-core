@@ -14,7 +14,8 @@ Verifies clean system reboot & recovery lifecycle:
 6. Boot Guest Session 2 (Clean Reboot)
 7. Confirm all boot signals are cleanly re-established
 8. Confirm userspace returns to expected responsive state
-9. Accurately documents persistence status (In-memory VFS / block writeback pending)
+9. Verify the persistent token byte-for-byte after the reboot (durable
+   block-backed InterFS; the JSON report records the persistence status)
 """
 
 import json
@@ -223,11 +224,27 @@ def main():
     print(f"[TEST SETUP] Boot image: {kernel_img}")
     assert os.path.exists(kernel_img), f"Target kernel image not found: {kernel_img}"
 
+    # WHY the disk is ALWAYS re-initialized fresh: this suite's subject is
+    # persistence ACROSS THIS RUN's two sessions -- session 1 establishes the
+    # state, session 2 (a fresh QEMU over the same file) verifies it. A disk
+    # reused from a previous run only adds stale-state coupling: a token left
+    # behind muddies the proof, and a superblock laid by an older kernel can
+    # make /data unmountable on this one -- the kind-14 journal increment
+    # moved the InterFS region 256 sectors smaller and InterFs::mount_region
+    # refuses a region that shrank (kernel/src/storage/persistent.rs).
+    # "Deterministic" favors a known starting state, so every run starts from
+    # a fresh 64 MiB zeros disk.
     data_disk = ROOT / "target" / "recovery_storage.img"
-    if not data_disk.exists():
-        print(f"[SETUP] Initializing 64 MiB persistent data disk at {data_disk}...")
-        with open(data_disk, "wb") as f:
-            f.write(b"\x00" * (64 * 1024 * 1024))
+    if data_disk.exists():
+        try:
+            os.remove(data_disk)
+        except OSError as exc:
+            print(f"[SETUP] The previous run's data disk is locked ({exc!r}); a "
+                  f"stale QEMU process is probably holding it. Free it and re-run.")
+            return 1
+    print(f"[SETUP] Initializing FRESH 64 MiB persistent data disk at {data_disk}...")
+    with open(data_disk, "wb") as f:
+        f.write(b"\x00" * (64 * 1024 * 1024))
     data_disk_str = str(data_disk)
 
     ser_port = 5585

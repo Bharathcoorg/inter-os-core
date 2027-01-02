@@ -50,15 +50,17 @@ out (kernel/src/serial.rs, `debug-control-plane` feature), so on it no anchor
 can ever be installed and every leg would refuse for the wrong reason; both
 images' SHA-256 are recorded and printed, and the boot image is byte-scanned
 for the debug-cp marker before anything boots. The data disk is a fresh 64 MiB
-throwaway attached WRITABLE (no `snapshot=on`) so the cookie jar written in
-boot #1 is physically on disk for boot #2 — the reboot leg's whole point.
+throwaway attached WRITABLE (no `snapshot=on`) so the cookie jar AND the
+committed trust anchor (journal kind 14) that boot #1 writes are physically on
+disk for boot #2 — the reboot leg's whole point.
 
 THE LEGS
 ========
 boot #1:
   A. no anchor installed  -> TLS refused, page not rendered, no lit padlock;
      the fixture server sees the connection but no HTTP request;
-     (install the test CA via TLS_TRUST_BEGIN/CHUNK/COMMIT)
+     (install the test CA via TLS_TRUST_BEGIN/CHUNK/COMMIT — the commit
+     ack names the journal write: durable=journal-kind-14-generation-N)
   B. https://interos.local:8443/verified-page -> DNS answer injected, TCP
      bridged, TLS 1.3 handshake completed server-side, fixture payload
      carried (bytes/trunc/err + doc_len), page rendered (scanout delta +
@@ -69,12 +71,21 @@ boot #1:
      the anchor present, proving the refusal is the name and not the store.
   SYNC (flush the jar to the data disk), then a clean SHUTDOWN.
 boot #2 (same data disk):
-  D1. trust store empty again (boot line + TLS_TRUST_LIST anchors=0) and the
-      same class of navigation refused — the anchor was RAM-only;
-  D2. reinstall the anchor and navigate again: the server now reads the
-      cookie the pre-reboot jar held. Trust did not survive the reboot; the
-      jar did. That contrast is the honest proof of both persistence
-      boundaries.
+  D1. the boot RESTORED the committed anchor set from the persistent journal
+      (the RESTORED boot line + TLS_TRUST_LIST anchors=1), and the same class
+      of navigation is ACCEPTED post-reboot with no reinstall: the payload is
+      carried whole, the TCP connection establishes, the fixture server
+      completes the handshake and reads the request, and the padlock is lit.
+      The anchor store is durable: the device's committed trust survived.
+  D2. reinstalling the SAME CA over the restored anchor is refused as a
+      duplicate — the store's byte-based duplicate invariant answers "that
+      anchor is already installed" and the store keeps anchors=1; had the
+      anchor vanished at the reboot, this very install would have succeeded
+      instead. Navigating again carries the cookie the pre-reboot jar held.
+      BOTH durable stores survive the reboot: the cookie jar on the data
+      disk (SYNC flush) and the trust anchor in the journal (kind 14). That
+      contrast, plus leg C's identity refusal, is the honest proof of where
+      the persistence boundaries lie.
 
 TLS INTEROP — WHAT THE FIXTURE IS AND WHAT IT EXERCISES
 =======================================================
@@ -185,6 +196,11 @@ DISK_BYTES = 64 * 1024 * 1024
 ANCHOR_CHUNK_BYTES = 120  # mirrors ANCHOR_CHUNK_HEX_CHARS / 2 in kernel/src/serial.rs
 MAX_CONSOLE_LINE = 511
 ANCHOR_LABEL = "https-journey-ca"
+# The journal kind the trust-anchor store commits to (kernel/src/crypto/
+# tls_trust.rs `TLS_ANCHOR_JOURNAL_KIND`, "ITTA" record). The install ack, the
+# boot RESTORED line and the persistence legs all name it; same pin as
+# tests/qemu/test_tls_trust_runtime.py:188.
+TLS_ANCHOR_JOURNAL_KIND = 14
 
 COOKIE_NAME = "interos_jar"
 COOKIE_VALUE = "pre-reboot-witness"
@@ -381,7 +397,8 @@ class FixtureServer:
     resolves: an immediate refusal (the client broke off before keys changed),
     or a completed handshake with the plaintext request the client sent and
     the response this server wrote. The refusal record is the witness that
-    legs A/C/D1 are verifier refusals and not a socket that never opened.
+    legs A/C are verifier refusals and not a socket that never opened; the
+    completed records are the witness that legs B/D1/D2 really carried.
     """
 
     def __init__(self, name, chain_pem, key_pem, response):
@@ -902,9 +919,10 @@ class JourneyHarness(QemuNetworkHarness):
        production image compiles the TLS_TRUST install verbs out, so no leg
        of this journey could install an anchor on it).
     2. It attaches the data disk WRITABLE — no `snapshot=on` — because the
-       reboot leg's witness is a cookie jar physically written by boot #1 and
-       read by boot #2 from the same file. The boot image stays `snapshot=on`
-       and is never written.
+       reboot leg's witnesses are physically written by boot #1 and read by
+       boot #2 from the same file: the cookie jar (SYNC flush) and the
+       committed trust anchor set (journal kind 14). The boot image stays
+       `snapshot=on` and is never written.
 
     Everything else — the socket netdev, the frame plumbing, the serial pump,
     the pcap, the DNS-answer injection — is the harness's own, inherited or
@@ -939,7 +957,8 @@ class JourneyHarness(QemuNetworkHarness):
             "-drive", f"file={self.kernel_img},format=raw,if=none,id=bootd,snapshot=on",
             "-device", "ide-hd,bus=ide.0,unit=0,drive=bootd,bootindex=1",
             # The ONE deliberate difference from the parent: writable, so the
-            # cookie jar survives into boot #2.
+            # cookie jar AND the committed trust anchor (journal kind 14)
+            # survive into boot #2.
             "-drive", f"file={self.data_disk},format=raw,if=none,id=datad",
             "-device", "ide-hd,bus=ide.0,unit=1,drive=datad",
             "-netdev", netdev_arg,
@@ -1111,6 +1130,43 @@ def install_anchor(h, der, label=ANCHOR_LABEL):
     else:
         ack_lines.append(log_line(hit))
     return len(der), ack_lines
+
+
+def attempt_duplicate_install(h, der, label=ANCHOR_LABEL):
+    """Re-send the SAME CA over a store that already holds it; return the replies.
+
+    The store's duplicate invariant is byte-based (`install` in
+    kernel/src/crypto/tls_trust.rs refuses `a.der() == der`), so COMMIT over
+    an already-installed anchor answers "[TLS_TRUST] REJECT that anchor is
+    already installed" and the store keeps exactly what it held. WHY this is
+    a proof and not a failure: if the anchor had been lost at a reboot, this
+    very install would have SUCCEEDED (position=0 + a durable ack) instead.
+    The refusal is the evidence the restore took effect. WHY the full
+    transfer and not a shortcut: the refusal must come out of the commit door
+    the boot-1 install went through, chunk staging included — that is the
+    operator's reinstall path, exactly.
+    """
+    hex_all = der.hex()
+    reply_lines = []
+    hit = console_cmd_expect(h, "TLS_TRUST_BEGIN %d" % len(der), "[TLS_TRUST] READY")
+    if hit is None:
+        return ["(BEGIN never acked)"]
+    reply_lines.append(log_line(hit))
+    for offset in range(0, len(der), ANCHOR_CHUNK_BYTES):
+        part = hex_all[offset * 2:(offset + ANCHOR_CHUNK_BYTES) * 2]
+        line = "TLS_TRUST_CHUNK %d %s" % (offset, part)
+        assert len(line) <= MAX_CONSOLE_LINE, "chunk line would be dropped by the console"
+        hit = console_cmd_expect(h, line, "[TLS_TRUST] CHUNK offset=%d " % offset)
+        if hit is None:
+            reply_lines.append("(CHUNK offset=%d never acked)" % offset)
+            return reply_lines
+        reply_lines.append(log_line(hit))
+    hit = console_cmd_expect(h, "TLS_TRUST_COMMIT %s" % label, "[TLS_TRUST] REJECT")
+    if hit is None:
+        reply_lines.append("(COMMIT never answered)")
+    else:
+        reply_lines.append(log_line(hit))
+    return reply_lines
 
 
 def list_anchors(h):
@@ -1300,14 +1356,15 @@ def parse_leg_window(logs, since):
 
 
 def run_leg_with_dns_retry(h, bridge, url, expect, attempts=2, budget=LEG_BUDGET):
-    """Run a refused leg, retrying a transient pre-resolve stall.
+    """Run a leg, retrying a transient pre-resolve stall.
 
     WHY a retry: on a cold boot the first navigation can end with
     "The host name was not resolved" and not one DNS packet on the wire -- a
-    pre-resolve stall, not a certificate refusal. The negative controls have
-    to reach the TLS stage to mean anything, so the leg is retried once. A
-    leg that still never produces DNS/TCP is reported as such: the retry
-    cannot hide a real resolution failure, only ride out a transient one.
+    pre-resolve stall, not a verdict. The negative controls have to reach the
+    TLS stage to mean anything, and the post-reboot carried leg (D1) has to
+    reach its verdict at all, so the leg is retried once. A leg that still
+    never produces DNS/TCP is reported as such: the retry cannot hide a real
+    resolution failure, only ride out a transient one.
     """
     row = None
     for attempt in range(attempts):
@@ -1463,7 +1520,8 @@ def main():
         handle.truncate(DISK_BYTES)
     print("[journey] data disk  : %s (%d MiB, fresh this run, attached WRITABLE so"
           % (DATA_DISK, DISK_BYTES // (1024 * 1024)))
-    print("           the cookie jar survives the reboot leg)")
+    print("           the cookie jar AND the committed trust anchor survive the"
+          " reboot leg)")
 
     fixtures = generate_fixtures(WORK_DIR)
     ca_der = fixtures["ca_der"]
@@ -1527,7 +1585,8 @@ def main():
 
         boot_trust_lines = [log_line(l) for l in guest.logs if "[TLS_TRUST]" in l]
         ledger.check(
-            "boot1: the device booted with no trust anchor (RAM store is empty)",
+            "boot1: the device booted with no trust anchor (fresh disk; nothing "
+            "committed yet)",
             any("No trust anchor is installed" in l for l in boot_trust_lines),
             boot_trust_lines[0] if boot_trust_lines else "(no boot trust line)")
 
@@ -1596,10 +1655,14 @@ def main():
         anchor_bytes, install_lines = install_anchor(guest, ca_der)
         after_list = list_anchors(guest)
         committed = [l for l in install_lines if l and "[TLS_TRUST] ANCHOR" in l]
+        durable = [l for l in committed
+                   if "durable=journal-kind-%d-generation-" % TLS_ANCHOR_JOURNAL_KIND in l]
         ledger.check(
-            "anchor: the test CA DER committed into the RAM trust store",
-            bool(committed) and ANCHOR_LABEL in after_list and "anchors=1" in after_list,
-            "%s | %s" % ((committed[-1][:150] if committed else "(no ANCHOR ack)"),
+            "anchor: the test CA DER committed to the persistent journal (kind %d) "
+            "and the store lists it" % TLS_ANCHOR_JOURNAL_KIND,
+            bool(durable) and ANCHOR_LABEL in after_list and "anchors=1" in after_list,
+            "%s | %s" % ((durable[-1][:170] if durable
+                          else (committed[-1][:170] if committed else "(no ANCHOR ack)")),
                          after_list[:150]))
 
         # -- leg B: the verified journey ---------------------------------------
@@ -1747,7 +1810,9 @@ def main():
         guest = None
 
         # ================================================================ BOOT 2
-        print("\n--- BOOT 2: reboot -> anchor gone -> cookie survives -> reinstall ---")
+        print("\n--- BOOT 2: reboot -> anchor RESTORED (journal kind %d) -> "
+              "cookie survives -> duplicate refused, trust intact ---"
+              % TLS_ANCHOR_JOURNAL_KIND)
         guest = JourneyHarness(os.path.join(WORK_DIR, "trace-boot2.pcap"),
                                BOOT_IMAGE, DATA_DISK)
         guest.start()
@@ -1767,14 +1832,18 @@ def main():
                                            bridge2.arp_replies))
 
         boot_trust_lines2 = [log_line(l) for l in guest.logs if "[TLS_TRUST]" in l]
+        restored = [l for l in boot_trust_lines2 if "[TLS_TRUST] RESTORED" in l]
         ledger.check(
-            "boot2: after the reboot the trust store is empty again (the anchor was "
-            "RAM-only)",
-            any("No trust anchor is installed" in l for l in boot_trust_lines2),
-            boot_trust_lines2[0] if boot_trust_lines2 else "(no boot trust line)")
+            "boot2: the reboot RESTORED the committed anchor set from the persistent "
+            "journal (the anchor survived)",
+            any("RESTORED 1 operator-installed anchor(s)" in l for l in restored)
+            and any("kind %d" % TLS_ANCHOR_JOURNAL_KIND in l for l in restored),
+            restored[0][:220] if restored else "(no RESTORED line after the reboot)")
         before_list2 = list_anchors(guest)
-        ledger.check("boot2: TLS_TRUST_LIST confirms anchors=0 after reboot",
-                     "anchors=0" in before_list2, before_list2[:160])
+        ledger.check("boot2: TLS_TRUST_LIST confirms anchors=1 with the restored "
+                     "label after reboot",
+                     "anchors=1" in before_list2 and ANCHOR_LABEL in before_list2,
+                     before_list2[:160])
 
         if not launch_browser(guest):
             ledger.check("boot2: browser canvas presented", False, "no launch ack")
@@ -1783,43 +1852,79 @@ def main():
         ledger.check("boot2: browser canvas presented", True,
                      "'Browser canvas presented to scanout buffer.' observed")
 
-        # -- leg D1: refused again, trust gone ----------------------------------
+        # -- leg D1: with the RESTORED anchor, the same class of navigation is
+        # accepted post-reboot with no reinstall --------------------------------
+        # WHY this is the proof of durability: boot 1 committed the anchor to
+        # journal kind 14, and the RESTORED line above is the journal speaking
+        # at boot. If the store had come up empty, this dial would refuse
+        # exactly like leg A did -- acceptance here can only come from the
+        # anchor that survived.
         good_before_d1 = len(good_server.records)
         row_d1 = run_leg_with_dns_retry(guest, bridge2,
                           "https://%s:%d/after-reboot" % (HOST_NAME, GOOD_GUEST_PORT),
-                          expect="refused")
+                          expect="carried")
         (scanout_d1, dark_d1, dark_d1_elapsed, ladder_d1) = await_padlock_state(
-            guest, "legD1-after", want_lit=False, budget=10.0)
-        print("[journey] leg D1 padlock: dark=%d at %.2fs (want 0), observations=%r"
+            guest, "legD1-after", want_lit=True, budget=20.0, nudge_tap=True)
+        print("[journey] leg D1 padlock: dark=%d at %.2fs (want lit), observations=%r"
               % (dark_d1, dark_d1_elapsed, ladder_d1))
-        rec_d1 = wait_server_record(good_server, good_before_d1, budget=40.0)
+        rec_d1 = wait_server_record(good_server, good_before_d1)
         ledger.check(
-            "leg D1: the same class of navigation is refused again after the reboot",
-            row_d1["verdict"] == "refused",
-            "guest said: %s" % (row_d1["verdict_line"] or "no verdict within the window"))
+            "leg D1: with the RESTORED anchor the same class of navigation is "
+            "ACCEPTED post-reboot with no reinstall (payload carried whole, "
+            "bytes=%d trunc=0 err=0, doc_len=%d)" % (len(good_response), len(document)),
+            row_d1["bytes"] == len(good_response) and row_d1["trunc"] == "0"
+            and row_d1["err"] == 0 and row_d1["doc_len"] == len(document),
+            "bytes=%s trunc=%s err=%s doc_len=%s proto_fault=%s is_envelope=%s | %s"
+            % (row_d1["bytes"], row_d1["trunc"], row_d1["err"], row_d1["doc_len"],
+               row_d1["proto_fault"], row_d1["is_envelope"],
+               (row_d1["verdict_line"] or "no verdict within the window")[:170]))
         ledger.check(
             "leg D1: the DNS answer was still injected and accepted (syn captured)",
             row_d1["dns_answers"] >= 1 and row_d1["syn_captured"] >= 1,
             "queries=%d answers=%d syn=%d"
             % (row_d1["dns_queries"], row_d1["dns_answers"], row_d1["syn_captured"]))
         ledger.check(
-            "leg D1: the fixture server read no HTTP request for the refused dial "
-            "(or never recorded one)",
-            rec_d1 is None or not good_server.saw_get(rec_d1),
-            "server record: %s" % json.dumps({k: v for k, v in (rec_d1 or {}).items()
-                                              if k != "request"}, default=str)[:220])
+            "leg D1: the guest's TCP connection reached [TCP ESTABLISHED]",
+            row_d1["tcp_established"],
+            "marker seen: %s" % row_d1["tcp_established"])
+        ledger.check(
+            "leg D1: the fixture server completed the handshake and read the "
+            "plaintext GET (the restored anchor verified the peer)",
+            rec_d1 is not None and rec_d1.get("handshake") == "completed"
+            and good_server.saw_get(rec_d1)
+            and "GET /after-reboot " in rec_d1.get("request", ""),
+            "server: %s" % json.dumps({k: v for k, v in (rec_d1 or {}).items()
+                                       if k != "request"}, default=str)[:220])
         if scanout_d1 and scanout_d1[0] is not None:
-            ledger.check("leg D1: no lit TLS mark in the scanout padlock region",
-                         dark_d1 == 0,
-                         "dark padlock-region pixels=%d (want 0); stable after "
-                         "%.2fs, observations=%r" % (dark_d1, dark_d1_elapsed, ladder_d1))
+            w, hh, px = scanout_d1[0]
+            ledger.check(
+                "leg D1: the TLS mark is LIT in the scanout padlock region (restored "
+                "anchor = verified channel post-reboot)",
+                (w, hh) == (720, 1440) and dark_d1 > PADLOCK_LIT_FLOOR,
+                "geometry=%sx%s dark padlock-region pixels=%d (floor %d); stable "
+                "after %.2fs, observations=%r"
+                % (w, hh, dark_d1, PADLOCK_LIT_FLOOR, dark_d1_elapsed, ladder_d1))
+        else:
+            ledger.check("leg D1: scanout captured for the padlock check", False,
+                         "screendump unavailable")
 
-        # -- reinstall, and the cookie from boot 1's jar travels -----------------
-        install_anchor(guest, ca_der)
+        # -- the duplicate refusal over the restored anchor, and the cookie
+        # from boot 1's jar -----------------------------------------------------
+        # WHY the reinstall attempt is the idempotence proof: the store's
+        # duplicate invariant is byte-based, so re-sending the SAME CA over a
+        # restored anchor is refused and the store keeps exactly one anchor.
+        # Had the reboot lost the anchor, this install would have succeeded
+        # instead (position=0 + a durable ack) -- the refusal IS the evidence.
+        dup_lines = attempt_duplicate_install(guest, ca_der)
         after_list3 = list_anchors(guest)
-        ledger.check("leg D2: the anchor reinstalled for the persistence contrast",
-                     "anchors=1" in after_list3 and ANCHOR_LABEL in after_list3,
-                     after_list3[:160])
+        ledger.check(
+            "leg D2: reinstalling the same CA over the restored anchor is refused "
+            "as a duplicate and the store keeps anchors=1 (the install would have "
+            "succeeded had the anchor been lost)",
+            any("REJECT" in l and "already installed" in l for l in dup_lines)
+            and "anchors=1" in after_list3 and ANCHOR_LABEL in after_list3,
+            "%s | %s" % ("; ".join(dup_lines)[-180:] if dup_lines else "(no reply)",
+                         after_list3[:160]))
         good_before = len(good_server.records)
         row_d2 = run_leg(guest, bridge2,
                          "https://%s:%d/verified-page-2" % (HOST_NAME, GOOD_GUEST_PORT),
@@ -1832,18 +1937,19 @@ def main():
         request_d2 = (rec_d2 or {}).get("request") or ""
         ledger.check(
             "leg D2: the cookie set BEFORE the reboot travelled on the new connection "
-            "(the jar is on disk; trust was not)",
+            "(both durable stores survived: the jar via the SYNC flush, the anchor "
+            "via journal kind %d)" % TLS_ANCHOR_JOURNAL_KIND,
             rec_d2 is not None and good_server.saw_get(rec_d2)
             and ("%s=%s" % (COOKIE_NAME, COOKIE_VALUE)) in request_d2,
             "request head: %r" % request_d2[:200])
         ledger.check(
-            "leg D2: the reinstalled anchor verifies again (payload carried whole)",
+            "leg D2: the restored anchor keeps verifying (payload carried whole)",
             row_d2["bytes"] == len(good_response) and row_d2["trunc"] == "0"
             and row_d2["err"] == 0 and row_d2["doc_len"] == len(document),
             "bytes=%s trunc=%s err=%s doc_len=%s"
             % (row_d2["bytes"], row_d2["trunc"], row_d2["err"], row_d2["doc_len"]))
         if scanout_d2 and scanout_d2[0] is not None:
-            ledger.check("leg D2: the TLS mark is lit again after reinstall",
+            ledger.check("leg D2: the TLS mark is lit on the restored anchor",
                          dark_d2 > PADLOCK_LIT_FLOOR,
                          "dark padlock-region pixels=%d (floor %d); stable after "
                          "%.2fs, observations=%r"
@@ -1909,8 +2015,11 @@ def main():
         print(" Proven on this run: DNS answer injected from 10.0.2.3:53 and accepted;")
         print(" TCP bridged to the host fixture; TLS 1.3 handshake completed server-side;")
         print(" fixture payload carried and decoded; page rendered with a lit TLS mark;")
-        print(" no-anchor / wrong-name / post-reboot refusals; and the cookie jar")
-        print(" surviving the reboot while the RAM trust anchor did not.")
+        print(" no-anchor and wrong-name refusals; the committed trust anchor AND the")
+        print(" cookie jar both surviving the reboot (journal kind 14 + SYNC flush);")
+        print(" the restored anchor verifying post-reboot with a lit padlock; and the")
+        print(" byte-identical reinstall refused as a duplicate, keeping exactly one")
+        print(" anchor.")
         print(" Not proven: anything about public CAs or public sites (loopback fixture")
         print(" only), and no performance/photon claims are made.")
         exit_code = 0

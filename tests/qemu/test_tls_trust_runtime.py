@@ -12,7 +12,8 @@ could reproduce a single device TLS verification.
 WHAT IS UNDER TEST. The TLS client is not in the kernel: the handshake, the record
 reader and the verifier live in `sdk/rust/interos-std/src/tls/`, reached through
 syscalls 162/163, and the only userspace program that uses them is the browser. The
-kernel holds the trust store (`kernel/src/crypto/tls_trust.rs`, RAM-only) and the
+kernel holds the trust store (`kernel/src/crypto/tls_trust.rs`, durable via
+journal kind 14 since the persistence increment) and the
 operator's console channel for it (`TLS_TRUST_BEGIN` / `TLS_TRUST_CHUNK` /
 `TLS_TRUST_COMMIT` / `TLS_TRUST_REVOKE` in `kernel/src/serial.rs`). So the dial is
 a real browser navigation, typed over the serial console, and the verdict is the
