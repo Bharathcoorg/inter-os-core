@@ -242,13 +242,14 @@ ENTRIES = [
         "target/verify/https_journey",
         "The multi-leg, multi-boot journey the orphan defect was documented "
         "on (run_all_contracts.py:40-49): no-anchor refusal, anchor+padlock+"
-        "cookie, wrong-name refusal, reboot, post-reboot trust-gone/"
-        "cookie-persists, over two QEMU boots with host TLS fixtures and PPM "
-        "pixel checks. 1800 s because minutes of emulated time do not fit a "
-        "90 s budget. The suite keeps its artifacts even on failure "
-        "(test_qemu_net_https_journey.py:1875-1889); the prod image is only "
-        "printed/hashed for reference (line 1441), never booted, so it is not "
-        "a require.",
+        "cookie, wrong-name refusal, reboot, post-reboot anchor RESTORED from "
+        "journal kind 14 with the same navigation accepted and the cookie jar "
+        "persisted, over two QEMU boots with host TLS fixtures and PPM pixel "
+        "checks. 1800 s because minutes of emulated time do not fit a 90 s "
+        "budget. The suite keeps its artifacts even on failure "
+        "(test_qemu_net_https_journey.py:1982-1995); the prod image is only "
+        "printed/hashed for reference (lines 1499-1501), never booted, so it "
+        "is not a require.",
     ),
     # ------------------------------------------------------ x86 single boots
     _entry(
