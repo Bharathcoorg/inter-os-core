@@ -56,23 +56,33 @@ def main() -> None:
     must(persistent, "commit_kind(payload, 4)", "default persistent write record kind")
     # Journal record kinds are globally unique: publisher trust roots use kind 3,
     # settings use kind 10, the update publisher trust store uses kind 9, the
-    # post-quantum trust roots use kind 11, and the verified-boot rollback floor
-    # uses kind 12. A collision here can make one subsystem restore another
+    # post-quantum trust roots use kind 11, the verified-boot rollback floor uses
+    # kind 12, the kernel wrap key uses kind 13, and the TLS trust-anchor store
+    # uses kind 14. A collision here can make one subsystem restore another
     # subsystem's bytes as valid state -- which is exactly what happened when the
     # rollback floor and the update publisher trust store both claimed kind 9.
     settings = (ROOT / "kernel/src/settings.rs").read_text(encoding="utf-8")
     revocation = (ROOT / "kernel/src/package/revocation.rs").read_text(encoding="utf-8")
     update = (ROOT / "kernel/src/update.rs").read_text(encoding="utf-8")
+    tls_trust = (ROOT / "kernel/src/crypto/tls_trust.rs").read_text(encoding="utf-8")
     must(settings, "const KIND: u8 = 10;", "isolated settings journal kind")
     must(revocation, "commit_kind(&buf[..pos], 3)", "publisher trust-root journal kind")
     must(revocation, "commit_kind(&buf[..pos], 9)", "update publisher trust-root journal kind")
     must(revocation, "const PQ_TRUST_JOURNAL_KIND: u8 = 11;", "post-quantum trust-root journal kind")
     must(update, "const VERIFIED_BOOT_FLOOR_JOURNAL_KIND: u8 = 12;", "verified-boot floor journal kind")
-    must(persistent, "pub const JOURNAL_MAX_KIND: u8 = 13;", "journal kind capacity")
-    must(persistent, "EXTENSION_SLOT_COUNT: u32 = 10", "reserved extension pairs for new metadata")
+    must(tls_trust, "pub const TLS_ANCHOR_JOURNAL_KIND: u8 = 14;", "TLS trust-anchor journal kind")
+    # WHY the capacity pin moved from 13 to 14: kind 14 (the TLS trust-anchor
+    # store) is the first kind whose pair did not fit the slots kinds 9..=13 own,
+    # so the extension region grew from ten slots to twelve and the kind range
+    # with it. The new pair (slots 26-27) sits below every existing pair at fixed
+    # distances from the top of the journal, so no record committed before kind 14
+    # moves -- the property the slot pins below hold in place.
+    must(persistent, "pub const JOURNAL_MAX_KIND: u8 = 14;", "journal kind capacity")
+    must(persistent, "EXTENSION_SLOT_COUNT: u32 = 12", "reserved extension pairs for new metadata")
     must(persistent, "18 | 19", "stable legacy kind-9 extension slots")
     must(persistent, "20 | 21", "kind-11 extension slots")
     must(persistent, "22 | 23", "kind-12 extension slots")
+    must(persistent, "26 | 27", "kind-14 (TLS trust-anchor) extension slots")
     assert "load_latest_kind(out, 0)" not in persistent, "default loader must not use unsupported kind 0"
     assert "commit_kind(payload, 0)" not in persistent, "default commit must not use unsupported kind 0"
     must(vfs, "pub fn init()", "VFS initialization")

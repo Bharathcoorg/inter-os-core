@@ -627,3 +627,90 @@ def test_apk_stage_vfs_is_cfg_gated_in_source():
     assert "CandidateOwner::Platform" not in source, (
         "kernel/src/serial.rs references nonexistent CandidateOwner::Platform"
     )
+
+
+# ---------------------------------------------------------------------------
+# The capability-gated TLS provisioning path: present in EVERY build (it is
+# the production provisioning door the unauthenticated console must not be),
+# gated on an explicit capability, and carrying its own reply markers so the
+# console's gated mutation markers stay meaningful.
+# ---------------------------------------------------------------------------
+
+SYSCALL_RS = ROOT / "kernel" / "src" / "syscall" / "mod.rs"
+CAPABILITY_RS = ROOT / "kernel" / "src" / "capability" / "mod.rs"
+
+
+def _strip_comments(source: str) -> str:
+    without_block = re.sub(r"/\*.*?\*/", " ", source, flags=re.S)
+    return re.sub(r"//[^\n]*", " ", without_block)
+
+
+def test_provisioning_syscalls_exist_in_every_build_and_are_capability_gated():
+    """The production provisioning door is the capability, not the console.
+
+    WHY this is present-in-every-build and not gated: the anchor store's console
+    verbs are compiled out of production images because COM1 carries no
+    CapHandle -- which left a production device with no provisioning path at
+    all. The sanctioned production path is the syscall pair
+    `sys_tls_trust_provision_install` / `sys_tls_trust_provision_revoke`, and
+    they must exist in a default build (a production image that lacked them
+    could never provision an anchor) while refusing every caller that does not
+    hold `CapabilityType::TlsTrustProvision`. Zero ambient authority: the gate
+    is an explicit kernel-minted capability, never the unauthenticated console.
+    """
+    syscall_src = _strip_comments(SYSCALL_RS.read_text(encoding="utf-8"))
+    for fn in ("sys_tls_trust_provision_install", "sys_tls_trust_provision_revoke"):
+        assert f"pub fn {fn}(" in syscall_src, (
+            f"{fn} is missing: a production image has no capability-gated path "
+            "to provision a TLS trust anchor"
+        )
+        body = syscall_src.split(f"pub fn {fn}(", 1)[1].split("\n}", 1)[0]
+        assert "authorize_tls_trust_provision()" in body, (
+            f"{fn} does not consult the provisioning gate"
+        )
+    gate = syscall_src.split("fn authorize_tls_trust_provision(", 1)[1].split("\n}", 1)[0]
+    assert "CapabilityType::TlsTrustProvision" in gate, (
+        "the provisioning gate is not the provisioning capability"
+    )
+    assert "Rights::WRITE" in gate, (
+        "provisioning an anchor is a write; the gate asks for something wider"
+    )
+    # The capability itself is kernel-mint-only: above the whole manifest
+    # ladder, so a signed container can never ask for it.
+    capability_src = _strip_comments(CAPABILITY_RS.read_text(encoding="utf-8"))
+    assert "TlsTrustProvision => 45" in capability_src, (
+        "TlsTrustProvision no longer serialises to raw id 45"
+    )
+    rapp_src = _strip_comments(
+        (ROOT / "kernel" / "src" / "package" / "rapp.rs").read_text(encoding="utf-8"))
+    contig = re.search(
+        r"pub const RAPP_CONTIGUOUS_CAPABILITY_ID_MAX:\s*u16\s*=\s*(\d+)\s*;", rapp_src)
+    assert contig and int(contig.group(1)) < 45, (
+        "the manifest ladder reaches the provisioning authority"
+    )
+
+
+def test_provisioning_replies_do_not_void_the_console_marker_exclusion():
+    """The provisioning path carries its own markers, not the console's.
+
+    WHY: `test_production_release_binary_excludes_trust_and_panic_mutations`
+    proves the unauthenticated console's TLS mutation handlers were compiled out
+    of a production binary by the ABSENCE of "[TLS_TRUST] ANCHOR position=" and
+    friends. The capability-gated provisioning syscalls are present in that same
+    production binary, so if they emitted those markers the absence proof would
+    be void -- the markers would survive via the sanctioned path. The
+    provisioning replies therefore open with "[TLS_TRUST_PROV]", and the source
+    is pinned here so a future edit cannot quietly reuse the console's markers.
+    """
+    syscall_src = _strip_comments(SYSCALL_RS.read_text(encoding="utf-8"))
+    for fn in ("sys_tls_trust_provision_install", "sys_tls_trust_provision_revoke"):
+        body = syscall_src.split(f"pub fn {fn}(", 1)[1].split("\n}", 1)[0]
+        assert "[TLS_TRUST_PROV]" in body, (
+            f"{fn} does not carry its own reply marker"
+        )
+        for gated in ("[TLS_TRUST] ANCHOR position=", "[TLS_TRUST] REVOKED position=",
+                      "[TLS_TRUST] READY bytes=", "[TLS_TRUST] CHUNK offset="):
+            assert gated not in body, (
+                f"{fn} emits the console's gated mutation marker {gated!r}, which "
+                "would void the production-exclusion proof for the console verbs"
+            )

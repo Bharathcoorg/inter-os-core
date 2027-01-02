@@ -332,6 +332,15 @@ pub enum SyscallNumber {
     FsArtifactRemove = 188,
     /// Asks whether the device would admit this OTA package under its own policy.
     OtaPackageAdmitted = 189,
+    /// Installs a TLS trust anchor through the capability-gated provisioning
+    /// path (`CapabilityType::TlsTrustProvision`, `Rights::WRITE`). WHY 190: the
+    /// next free number above the whole declared table, so no existing ABI
+    /// number moves. The console verbs that used to be the only provisioning
+    /// door are compiled out of production images; these syscalls are the
+    /// capability-gated door present in every build.
+    TlsTrustProvisionInstall = 190,
+    /// Withdraws a TLS trust anchor through the same capability gate.
+    TlsTrustProvisionRevoke = 191,
 }
 
 // -----------------------------------------------------------------------------

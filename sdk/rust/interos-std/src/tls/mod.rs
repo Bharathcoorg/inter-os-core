@@ -46,7 +46,10 @@ pub use record::{
     compute_nonce, ContentType, RecordCipher, MAX_PLAINTEXT_LEN, RECORD_HEADER_LEN,
     TLS_LEGACY_VERSION,
 };
-pub use trust::{load as load_device_trust_anchors, ReadError as TlsTrustReadError};
+pub use trust::{
+    status as trust_status, ClockValidity, CrlStatus, ReadError as TlsTrustReadError,
+    TrustStatus, load as load_device_trust_anchors,
+};
 
 /// TLS 1.3 Error conditions.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

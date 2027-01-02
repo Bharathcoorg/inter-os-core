@@ -1339,9 +1339,10 @@ mod tests {
         assert!(vault_base >= BLOCK_FS_BASE_LBA + region);
         // Minimum vault disk: region is exactly MIN_INTERFS_REGION_SECTORS.
         //
-        // WHY the minimum grew by 256 sectors: the journal tail is 26 slots
-        // now, and the vault and the filesystem have to fit in front of it.
-        let min_total = 15_651;
+        // WHY the minimum grew twice by 256 sectors: the journal tail grew from
+        // 24 to 26 slots, and then kind 14 (the TLS trust-anchor store) grew it
+        // to 28, and the vault and the filesystem have to fit in front of it.
+        let min_total = 15_907;
         assert_eq!(crate::storage::vault::vault_base_lba(min_total), Some(4_131));
         assert_eq!(filesystem_region_sectors(min_total), Ok(MIN_INTERFS_REGION_SECTORS));
         // No-vault small disk: the filesystem uses the full tail.
@@ -1371,8 +1372,8 @@ mod tests {
     /// WHAT THE CODE ACTUALLY DOES: `DiskInode::sector_count` is a `u32` of
     /// sectors, so the field reaches 2 TiB, and the only bound `create_stream`
     /// applies is `sectors > data_sectors`. On the 6 GiB demo disk that region is
-    /// 12,573,152 sectors, and `format_region` zeroes the bitmap, so the whole
-    /// region is one free run and the model needs 651,545 of it -- 5.18%.
+    /// 12,563,938 sectors, and `format_region` zeroes the bitmap, so the whole
+    /// region is one free run and the model needs 651,545 of it -- 5.19%.
     ///
     /// So multi-extent allocation is not what this file needs, and adding it would
     /// have moved a persisted on-disk format for no reason. The bound is the disk.
@@ -1391,7 +1392,7 @@ mod tests {
         // formatted -- not recited from a constant.
         let max = max_data_file_bytes_with_device(&mut dev);
         assert_eq!(
-            max, 6_432_867_328,
+            max, 6_432_736_256,
             "the 6 GiB demo disk's one-extent ceiling is the data region, in bytes"
         );
         assert!(
@@ -1415,7 +1416,7 @@ mod tests {
             .expect("the published model must be reservable in the extent the format gives");
         assert_eq!(report.asked_bytes, MODEL_BYTES);
         assert_eq!(
-            report.largest_free_run_bytes, 12_564_194 * 512,
+            report.largest_free_run_bytes, 12_563_938 * 512,
             "a fresh region is one free run, so the largest extent available is all of it"
         );
         assert!(report.fits());
@@ -1659,14 +1660,14 @@ mod tests {
     /// forbids.
     #[test]
     fn a_reservation_is_refused_by_the_largest_run_not_the_free_total() {
-        // 32 MiB: region 50,688 sectors, bitmap 13, data start 46, data 50,642.
+        // 32 MiB: region 49,664 sectors, bitmap 13, data start 46, data 49,618.
         let mut dev = SparseDevice::new(65_536);
         init_block_filesystem_with_device(&mut dev).expect("format");
 
         let kept = 10_000 * 512;
         reserve_data_file_checked_with_device(&mut dev, "/data/models/a.gguf", kept).expect("first");
         reserve_data_file_checked_with_device(&mut dev, "/data/models/b.gguf", kept).expect("second");
-        // Removing the first leaves a 10,000-sector hole before a 30,642-sector
+        // Removing the first leaves a 10,000-sector hole before a 29,618-sector
         // tail: two runs, one free total.
         remove_data_file_with_device(&mut dev, "/data/models/a.gguf").expect("remove the first");
 
@@ -1686,9 +1687,9 @@ mod tests {
         let mut mounted = mounted;
         let report = mounted.space_report(asked).expect("measure the ask");
         assert_eq!(report.asked_bytes, asked, "35,000 sectors asked");
-        assert_eq!(report.largest_free_run_bytes, 29_874 * 512, "the tail run is the widest");
-        assert_eq!(report.free_bytes, 39_874 * 512, "both runs together");
-        assert_eq!(report.data_region_bytes, 49_874 * 512, "the region the format reaches");
+        assert_eq!(report.largest_free_run_bytes, 29_618 * 512, "the tail run is the widest");
+        assert_eq!(report.free_bytes, 39_618 * 512, "both runs together");
+        assert_eq!(report.data_region_bytes, 49_618 * 512, "the region the format reaches");
         assert!(!report.fits(), "the widest run is {} bytes and the ask is {}",
             report.largest_free_run_bytes, asked);
         assert!(report.free_bytes > asked, "the refusal is about contiguity, not volume");
@@ -1710,7 +1711,7 @@ mod tests {
         let mut dev = SparseDevice::new(65_536);
         init_block_filesystem_with_device(&mut dev).expect("format");
         let region_bytes = max_data_file_bytes_with_device(&mut dev);
-        assert_eq!(region_bytes, 49_874 * 512, "the 32 MiB device's data region");
+        assert_eq!(region_bytes, 49_618 * 512, "the 32 MiB device's data region");
         let asked = region_bytes + 512;
         assert_eq!(
             reserve_data_file_checked_with_device(&mut dev, "/data/models/too.gguf", asked).err(),
@@ -1723,22 +1724,23 @@ mod tests {
     ///
     /// WHY the exact figure and not just "large enough": the question this
     /// answers is "can the device hold the published model", and an answer that
-    /// cannot be checked against a byte count is not an answer. 6,432,998,400 is
-    /// 12,564,450 sectors, which is the 6 GiB disk less the 4,096-sector boot area,
-    /// the 8,192-sector vault, the 3,072-sector journal tail, the superblock, the
+    /// cannot be checked against a byte count is not an answer. 6,432,736,256 is
+    /// 12,563,938 sectors, which is the 6 GiB disk less the 4,096-sector boot area,
+    /// the 8,192-sector vault, the 3,584-sector journal tail (28 slots: kind 14,
+    /// the TLS trust-anchor store, grew it by two), the superblock, the
     /// 3,069-sector bitmap and the 32-sector inode table.
     #[test]
     fn the_demo_disk_extent_bound_is_the_number_the_geometry_gives() {
         assert_eq!(
             max_data_file_bytes(SIX_GB_SECTORS),
-            Some(6_432_867_328),
+            Some(6_432_736_256),
             "a 6 GiB data disk bounds one file at the data region, in bytes",
         );
         assert!(
-            MODEL_BYTES <= 6_432_998_400,
+            MODEL_BYTES <= 6_432_736_256,
             "the {} byte model is inside the {} byte bound; {} sectors of {}",
-            MODEL_BYTES, 6_437_453_824u64,
-            (MODEL_BYTES + 511) / 512, 12_573_152,
+            MODEL_BYTES, 6_432_736_256u64,
+            (MODEL_BYTES + 511) / 512, 12_563_938,
         );
         // A disk with no room for a region has no bound to claim, and says so
         // rather than reporting a capacity it does not have.

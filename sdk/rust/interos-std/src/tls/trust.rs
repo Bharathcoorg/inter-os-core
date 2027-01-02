@@ -119,3 +119,104 @@ pub fn verifier_for_host<'a>(
     let roots = load()?;
     Ok(crate::tls::DefaultCertVerifier::for_host(hostname).with_roots(roots))
 }
+
+/// How trustworthy the device clock is for judging a certificate's validity
+/// window.
+///
+/// WHY this is a named state and not a bool: "the clock answered" and "the clock
+/// can be vouched for" are different facts, and a screen that showed a verified
+/// validity window from a clock the platform cannot attest to would be claiming
+/// more than the device knows. The platform truth here is stated plainly in the
+/// variants: there is no independently verifiable time source on this device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockValidity {
+    /// The device's clock answered no instant, so a validity window cannot be
+    /// judged at all.
+    Unavailable,
+    /// The device's clock answered an instant, but the platform has no
+    /// independently verifiable time source to vouch for it: under QEMU the
+    /// CMOS RTC is emulated from the host clock, and the guest cannot tell a
+    /// correct host time from a wrong one (the platform's own docs record the
+    /// same limitation for the compatibility runtime's instruction-count clock).
+    /// A validity window judged against this instant inherits that limitation,
+    /// and is never reported as a verified window.
+    Synthetic,
+}
+
+impl ClockValidity {
+    /// The console-ready description of this state.
+    pub const fn message(self) -> &'static str {
+        match self {
+            ClockValidity::Unavailable => "the device's clock answered no instant",
+            ClockValidity::Synthetic => {
+                "the device's clock answered, but the platform has no independently verifiable time source to vouch for it"
+            }
+        }
+    }
+}
+
+/// The revocation-checking state of the path that judged a chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrlStatus {
+    /// No CRL was supplied to the verifier on this path, so revocation is not
+    /// checked. OCSP is out of scope for this platform; a caller that wants
+    /// revocation checking supplies DER CRLs through `verify_chain_with_crls`.
+    NotChecked,
+}
+
+impl CrlStatus {
+    /// The console-ready description of this state.
+    pub const fn message(self) -> &'static str {
+        match self {
+            CrlStatus::NotChecked => {
+                "revocation is not checked on this path (no CRL supplied; OCSP is out of scope)"
+            }
+        }
+    }
+}
+
+/// The trust facts a client shows alongside its anchor state: how many anchors
+/// the device holds, how trustworthy the clock is that the validity window is
+/// judged against, and whether revocation is checked.
+///
+/// WHY the count is an `Option`: the same discipline [`load`] keeps -- a refused
+/// read leaves the device's holdings unknown, which is not the same as zero, and
+/// a screen must not fold the two together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrustStatus {
+    /// The number of anchors the device's trust store holds, or `None` when the
+    /// kernel refused the read.
+    pub anchor_count: Option<usize>,
+    /// The clock-validity state the validity window is judged against.
+    pub clock: ClockValidity,
+    /// The revocation-checking state of this path.
+    pub crl: CrlStatus,
+}
+
+/// Reads the device's trust facts for display.
+///
+/// WHY the anchor count is read through the same syscall the loader uses: it is
+/// the one read the client is already granted (`tls.trust.read`), so no new
+/// authority is taken and no fetch path changes. WHY the clock is read here:
+/// it is the same reading the fetch path makes before it hands the verifier an
+/// instant, and a client that could not read the clock has no instant to judge
+/// a window with -- which is the honest `Unavailable`, not a guessed window.
+///
+/// The CRL state is a fact about this path, not a measurement: the plain
+/// anchor-verification path supplies no CRL, so it reports `NotChecked` rather
+/// than implying revocation was judged.
+pub fn status() -> TrustStatus {
+    let anchor_count = match tls_trust_count() {
+        Ok(count) => Some(count),
+        Err(_) => None,
+    };
+    let clock = match crate::rtc::Reading::now().and_then(|reading| reading.unix_utc()) {
+        Some(_instant) => ClockValidity::Synthetic,
+        None => ClockValidity::Unavailable,
+    };
+    TrustStatus {
+        anchor_count,
+        clock,
+        crl: CrlStatus::NotChecked,
+    }
+}

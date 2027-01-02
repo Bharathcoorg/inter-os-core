@@ -381,6 +381,20 @@ pub enum SyscallNumber {
     FsArtifactRemove = 188,
     /// Asks whether the device would admit this OTA package under its own policy.
     OtaPackageAdmitted = 189,
+    /// Installs a TLS trust anchor through the capability-gated provisioning
+    /// path (`CapabilityType::TlsTrustProvision`, `Rights::WRITE`).
+    ///
+    /// WHY 190: it is the next free number above the whole declared table, so
+    /// no existing ABI number moves. WHY this path exists in production images:
+    /// the anchor store's console verbs are compiled out of production builds
+    /// (the COM1 line carries no CapHandle), which left a production device with
+    /// no provisioning path at all; these syscalls are that path, gated on an
+    /// explicit kernel-minted capability rather than on the unauthenticated
+    /// console. The read-only syscalls 162/163 and the `TLS_TRUST_LIST`
+    /// diagnostic are untouched.
+    TlsTrustProvisionInstall = 190,
+    /// Withdraws a TLS trust anchor through the same capability gate.
+    TlsTrustProvisionRevoke = 191,
 }
 
 /// Current version of the immutable model-artifact syscall records.
@@ -2678,6 +2692,46 @@ pub extern "C" fn sys_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
             // 0 when the device's own policy refuses it.
             match sys_ota_package_admitted(a1, a2) {
                 Ok(v) => v as i64,
+                Err(e) => e as i64,
+            }
+        }
+        190 => {
+            // TlsTrustProvisionInstall: a1 = der_ptr, a2 = der_len,
+            // a3 = label_ptr, a4 = label_len. Returns the installed anchor's
+            // position, or a negative error code.
+            let der_len = a2 as usize;
+            let label_len = a4 as usize;
+            if der_len == 0 || der_len > crate::crypto::tls_trust::MAX_ANCHOR_DER_BYTES {
+                return SyscallResult::InvalidArguments as i64;
+            }
+            if label_len > crate::crypto::tls_trust::ANCHOR_LABEL_BYTES {
+                return SyscallResult::InvalidArguments as i64;
+            }
+            let mut kbuf = [0u8; crate::crypto::tls_trust::MAX_ANCHOR_DER_BYTES];
+            if copy_from_user(&mut kbuf[..der_len], a1, der_len).is_err() {
+                return SyscallResult::InvalidArguments as i64;
+            }
+            let mut lbuf = [0u8; crate::crypto::tls_trust::ANCHOR_LABEL_BYTES];
+            if label_len > 0 && copy_from_user(&mut lbuf[..label_len], a3, label_len).is_err() {
+                return SyscallResult::InvalidArguments as i64;
+            }
+            // The label is text by the same invariant the console path keeps:
+            // it arrives from a console line there, and a provisioning caller
+            // that hands over non-text gets the same refusal, not a laundered
+            // anchor.
+            let label = match core::str::from_utf8(&lbuf[..label_len]) {
+                Ok(s) => s,
+                Err(_) => return SyscallResult::InvalidArguments as i64,
+            };
+            match sys_tls_trust_provision_install(&kbuf[..der_len], label) {
+                Ok(position) => position as i64,
+                Err(e) => e as i64,
+            }
+        }
+        191 => {
+            // TlsTrustProvisionRevoke: a1 = anchor position.
+            match sys_tls_trust_provision_revoke(a1 as usize) {
+                Ok(()) => SyscallResult::Success as i64,
                 Err(e) => e as i64,
             }
         }
@@ -7004,8 +7058,9 @@ pub fn sys_tls_trust_read(position: usize, out_buf: &mut [u8]) -> Result<usize, 
 /// device-held public key into a chain a client may accept, so it is grantable to
 /// the programs that verify certificates and to nothing else. It is read-only and
 /// authorises no object, which is the argument that shaped `RealtimeClockRead` and
-/// `CryptoEntropyRead`. There is no matching write guard because no syscall writes
-/// this store: only the operator's console does.
+/// `CryptoEntropyRead`. The write counterpart is [`authorize_tls_trust_provision`],
+/// a different capability held by a different holder: a verifier does not decide
+/// what the whole device believes about a key.
 fn authorize_tls_trust_read() -> Result<(), SyscallResult> {
     let sched = SCHEDULER.lock();
     let task = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
@@ -7015,6 +7070,134 @@ fn authorize_tls_trust_read() -> Result<(), SyscallResult> {
         .ok_or(SyscallResult::PermissionDenied)?;
     drop(sched);
     Ok(())
+}
+
+/// WHY the provisioning gate authorises by capability type: the platform
+/// authorises every call by the capability's type, never by a caller-named slot
+/// (the shape `tests/test_capability_slot_contract.py` pins), and this guard is
+/// the same shape as [`authorize_tls_trust_read`] beside it. The authority is
+/// explicit in the sense that matters here: `CapabilityType::TlsTrustProvision`
+/// is an unforgeable, kernel-minted, revocable token in the caller's own table
+/// -- never a manifest-declarable id, and never ambient. No built-in task holds
+/// it today (no honest consumer exists yet), so in this tree the gate refuses
+/// everybody until a grant is made deliberately.
+fn authorize_tls_trust_provision() -> Result<(), SyscallResult> {
+    let sched = SCHEDULER.lock();
+    let task = sched.current_task().ok_or(SyscallResult::PermissionDenied)?;
+    task.cap_table
+        .authorize_capability(CapabilityType::TlsTrustProvision, Rights::WRITE)
+        .then_some(())
+        .ok_or(SyscallResult::PermissionDenied)?;
+    drop(sched);
+    Ok(())
+}
+
+/// Maps a trust-store refusal onto the ABI's error space. The console-ready
+/// reason travels with the install/withdraw attempt (the `[TLS_TRUST_PROV]`
+/// lines below), so the caller hears the specific fault on the log and a coarse
+/// but honest code from the return.
+fn tls_trust_error_to_syscall(err: crate::crypto::tls_trust::TrustError) -> SyscallResult {
+    use crate::crypto::tls_trust::TrustError;
+    match err {
+        TrustError::StoreFull => SyscallResult::ResourceExhausted,
+        TrustError::NoAnchorAtIndex => SyscallResult::TargetNotFound,
+        // Every structural refusal (not a DER sequence, no verifiable key,
+        // malformed extensions, not a CA, no keyCertSign, duplicate anchor,
+        // empty, oversized, buffer) is an argument the store cannot act on.
+        _ => SyscallResult::InvalidArgument,
+    }
+}
+
+/// Installs a TLS trust anchor through the capability-gated provisioning path.
+///
+/// WHY this exists beside the console verbs: the console is the operator's
+/// channel and is compiled out of production images, so a production device had
+/// no way to provision an anchor at all. This path is that way, gated on
+/// `CapabilityType::TlsTrustProvision` -- an explicit kernel-minted capability,
+/// zero ambient authority -- and it commits the result to the journal so the
+/// anchor survives a reboot on a device whose journal accepts commits. On a
+/// single-disk boot the commit is refused by the boot guard and the anchor is
+/// RAM-only for this boot; the `[TLS_TRUST_PROV]` line says which happened, at
+/// the moment it happens.
+pub fn sys_tls_trust_provision_install(der: &[u8], label: &str) -> Result<usize, SyscallResult> {
+    authorize_tls_trust_provision()?;
+    match crate::crypto::tls_trust::provision_install(der, label) {
+        Ok((position, outcome)) => {
+            match outcome {
+                crate::crypto::tls_trust::PersistOutcome::Durable(generation) => {
+                    crate::serial_println!(
+                        "[TLS_TRUST_PROV] INSTALLED position={} bytes={} label={} total={} durable=journal-kind-{}-generation-{}",
+                        position,
+                        der.len(),
+                        label,
+                        crate::crypto::tls_trust::TLS_TRUST_STORE.lock().len(),
+                        crate::crypto::tls_trust::TLS_ANCHOR_JOURNAL_KIND,
+                        generation
+                    );
+                }
+                crate::crypto::tls_trust::PersistOutcome::Degraded(reason) => {
+                    crate::serial_println!(
+                        "[TLS_TRUST_PROV] INSTALLED position={} bytes={} label={} durable=NO reason={} -- the anchor is RAM-only for this boot and a reboot withdraws it.",
+                        position,
+                        der.len(),
+                        label,
+                        reason
+                    );
+                }
+            }
+            Ok(position)
+        }
+        Err(err) => {
+            crate::serial_println!(
+                "[TLS_TRUST_PROV] REJECTED install: {}",
+                err.message()
+            );
+            Err(tls_trust_error_to_syscall(err))
+        }
+    }
+}
+
+/// Withdraws a TLS trust anchor through the capability-gated provisioning path.
+///
+/// The withdrawal is committed to the journal in the same act: a withdrawal that
+/// survived only in RAM would be re-installed by the next boot's restore. When
+/// the commit is refused the withdrawal still takes effect now, and the log line
+/// says the journal still holds the record, so the next boot's behaviour is not
+/// a surprise.
+pub fn sys_tls_trust_provision_revoke(position: usize) -> Result<(), SyscallResult> {
+    authorize_tls_trust_provision()?;
+    match crate::crypto::tls_trust::provision_revoke(position) {
+        Ok(outcome) => {
+            let remaining = crate::crypto::tls_trust::TLS_TRUST_STORE.lock().len();
+            match outcome {
+                crate::crypto::tls_trust::PersistOutcome::Durable(_) => {
+                    crate::serial_println!(
+                        "[TLS_TRUST_PROV] REVOKED position={} remaining={} durable=journal-kind-{}",
+                        position,
+                        remaining,
+                        crate::crypto::tls_trust::TLS_ANCHOR_JOURNAL_KIND
+                    );
+                }
+                crate::crypto::tls_trust::PersistOutcome::Degraded(reason) => {
+                    crate::serial_println!(
+                        "[TLS_TRUST_PROV] REVOKED position={} remaining={} durable=NO reason={} -- the withdrawal is RAM-only and the journal still holds the record; the next boot would restore it.",
+                        position,
+                        remaining,
+                        reason
+                    );
+                }
+            }
+            Ok(())
+        }
+        Err(err) => {
+            crate::serial_println!(
+                "[TLS_TRUST_PROV] REVOKE_FAILED position={} : {}",
+                position,
+                err.message()
+            );
+            Err(tls_trust_error_to_syscall(err))
+        }
+    }
 }
 
 /// Fills user buffer with cryptographically secure random bytes from hardware TRNG.

@@ -2015,10 +2015,16 @@ pub fn spawn_app_browser(id_security: TaskId) -> TaskId {
     }).ok();
     // WHY the trust anchors: a chain verifies only against an anchor the operator
     // installed on this device, and the browser is the only client that walks a
-    // chain. Read-only -- the store has no write path any application can reach,
-    // so this grant cannot install, replace or withdraw a root, and the browser
-    // that holds it still refuses every certificate on a device where none was
-    // installed.
+    // chain. Read-only -- and deliberately so: the write counterpart,
+    // `CapabilityType::TlsTrustProvision` (id 45), is NOT granted to the browser
+    // or to any other built-in task. The browser verifies chains; it is not the
+    // owner's channel, and a browser that could add an anchor could mint its own
+    // root for every other application to inherit. No honest built-in consumer of
+    // the provisioning authority exists yet (netd is the data plane; the update
+    // and keystore services own different trust domains), so the mechanism ships
+    // with the grant withheld and `tests/test_tls_trust_contract.py` pins the
+    // absence. Granting it is a deliberate, reviewable change for the day an
+    // owner-channel consumer exists.
     caps.insert(Capability {
         id: CapabilityId(2315),
         cap_type: CapabilityType::TlsTrustRead,

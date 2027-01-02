@@ -406,15 +406,21 @@ def test_post_quantum_roots_and_the_rollback_floor_own_separate_journal_kinds() 
     assert "commit_kind(&version.to_le_bytes(), VERIFIED_BOOT_FLOOR_JOURNAL_KIND)" in update
 
     # The journal must be large enough to hold the new kinds, and each kind must
-    # have a slot pair of its own.
-    assert re.search(r"pub const JOURNAL_MAX_KIND:\s*u8\s*=\s*13;", persistent)
-    assert re.search(r"const EXTENSION_SLOT_COUNT:\s*u32\s*=\s*10;", persistent)
+    # have a slot pair of its own. WHY the bounds moved from 13/10 to 14/12: kind
+    # 14 (the x86 TLS trust-anchor store, `kernel/src/crypto/tls_trust.rs`) is
+    # the first kind whose pair did not fit the slots kinds 9..=13 own, so the
+    # extension region grew by two slots below every existing pair. This is the
+    # x86 journal; the kernel-core journal on the qemu-virt boards is a different
+    # device's records with its own layout, and kind 13 there carries the AArch64
+    # OTA trust registry -- the two never meet.
+    assert re.search(r"pub const JOURNAL_MAX_KIND:\s*u8\s*=\s*14;", persistent)
+    assert re.search(r"const EXTENSION_SLOT_COUNT:\s*u32\s*=\s*12;", persistent)
     pair_match = re.search(
         r"fn pair_start_for_kind\(kind: u8\) -> Option<usize> \{(.*?)\n\}", persistent, flags=re.S
     )
     assert pair_match, "pair_start_for_kind() missing"
     pair_body = pair_match.group(1)
-    for kind, slot in ((9, 18), (10, 16), (11, 20), (12, 22), (13, 24)):
+    for kind, slot in ((9, 18), (10, 16), (11, 20), (12, 22), (13, 24), (14, 26)):
         assert re.search(rf"\b{kind}\s*=>\s*{slot}usize", pair_body), (
             f"journal kind {kind} must keep its own slot pair"
         )

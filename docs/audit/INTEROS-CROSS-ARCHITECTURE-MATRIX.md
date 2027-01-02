@@ -40,6 +40,21 @@ screendump. For each: PRESENT / MITIGATED / VERIFIED-GOOD / UNCLEAR with file:li
 - aarch64: OTA verifier ALL PASS; committed boot 26c self-test + launcher online.
 - riscv64: boots clean (no panic) with gate compiled in; no behavioural gate
   self-test (documented limitation).
+- browser TLS trust anchors (named target, audit #4): x86_64 PRESENT and now
+  durable — operator-installed anchors ride journal kind 14
+  (`kernel/src/crypto/tls_trust.rs`, `TLS_ANCHOR_JOURNAL_KIND`) with a whole-set
+  fail-closed boot restore, provisioning is capability-gated (syscalls 190/191,
+  `CapabilityType::TlsTrustProvision`, no built-in holder yet — the mechanism
+  ships with the grant withheld), the single-disk boot degrades to RAM-only with
+  a named console notice, and the browser shows the anchor count, the
+  clock-validity state and the CRL state without ever claiming a verified
+  validity window. Evidence: `tests/test_tls_trust_contract.py`,
+  `tests/test_serial_debug_production_exclusion.py`,
+  `tests/qemu/test_tls_trust_runtime.py` (four dials + cold-reboot persistence
+  leg + single-disk degradation leg). aarch64/riscv64: the trust store and
+  syscalls 162/163 are x86 kernel services and neither kernel mounts them, so
+  the browser's anchor path is x86-only there (the shared SDK TLS client reads
+  no store on those kernels).
 
 ## Pending
 

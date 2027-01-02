@@ -451,7 +451,7 @@ device image
 │   └── post-quantum roots  (`trusted_pq_keys`: ML-DSA application publishers)
 ├── update trust store      (OS update + recovery authority, revocable, rotatable)
 │   └── post-quantum roots  (`trusted_update_pq_keys`: ML-DSA update publishers)
-├── TLS anchor set          (server authentication; RAM-only, see 5.3)
+├── TLS anchor set          (server authentication; journal-persisted, see 5.3)
 └── keystore master seed    (wraps the device's own secrets)
     └── derived per-slot keys
 ```
@@ -511,8 +511,17 @@ security theatre:
   and one journal record kind is written in plaintext. The keystore protects
   keys from casual disclosure in the page cache, not from an attacker who can
   read the device's storage.
-- **TLS trust anchors are RAM-only** (`kernel/src/crypto/tls_trust.rs`) and are
-  lost on reboot unless the caller re-installs them.
+- **TLS trust anchors are durable only where the journal accepts commits**
+  (`kernel/src/crypto/tls_trust.rs`): the installed set rides journal kind 14
+  as one keyed record, and a boot restore re-validates every entry through the
+  same door a fresh install walks, refusing the whole set on any malformed
+  record (Section 5.4). On a single-disk boot the boot guard refuses the
+  commit and the store is RAM-only for that boot -- the same graceful path the
+  vault takes after its boot-guard fix; the console names the refusal at the
+  moment it happens. What the record is **not** is hardware-backed: an attacker
+  who can write the whole data disk can replace the committed set, exactly as
+  with every other journal record here, and the read side stays
+  capability-gated regardless.
 - **The vault uses one key for both the keystream and the MAC tag**
   (`kernel/src/storage/vault.rs`). It is not a split-key construction.
 - **The secure channel authenticates but does not encrypt**
@@ -525,7 +534,7 @@ A post-quantum envelope does not change any of these. They are separate work.
 The persistent journal keeps one record kind per fact, because two records that
 share a kind hide one another: the journal serves the newest record of the
 requested kind, so whichever of the two was not the newest is gone at the next
-boot. The three kinds this section is about are:
+boot. The kinds this section is about are:
 
 - **Kind 9 — update publisher trust store.** Owned by the update trust store
   alone (`kernel/src/package/revocation.rs`; the application publisher trust
@@ -553,11 +562,47 @@ boot. The three kinds this section is about are:
   legacy kind-9 record on the way in, so a device that stored a floor under the
   shared kind does not lose it. A kind-9 record that is the update publisher
   trust store is not a floor and is not an error.
+- **Kind 14 — the TLS trust-anchor registry.** The device's operator-installed
+  TLS trust anchors (`kernel/src/crypto/tls_trust.rs`) ride the journal as one
+  `ITTA` record: magic, version, count, then one entry per anchor in position
+  order (DER length, label length, the DER bytes and the label bytes). The
+  record carries no digest of its own — the journal's keyed record tag covers
+  the header fields and the full payload under the device-seed-derived key —
+  and it deliberately carries no `pathLenConstraint`: the boot restore
+  re-derives every constraint from the DER bytes through the same door a fresh
+  install walks (shape, key prefilter, basicConstraints CA, keyUsage
+  keyCertSign), and ANY malformed entry refuses the ENTIRE set — fail-closed
+  whole-set, never partial — mirroring the AArch64 OTA trust registry's restore
+  discipline. Installs and withdrawals commit in the same act as the RAM
+  mutation; on a boot device whose commits the guard refuses, the change stays
+  in RAM and the console names the refusal at that moment. The OS still ships
+  no anchor: what persists is only what the device's own operator installed.
 
-`kernel/src/storage/persistent.rs` declares `JOURNAL_MAX_KIND: u8 = 13` and
-`EXTENSION_SLOT_COUNT: u32 = 10`, and every existing record keeps its
+`kernel/src/storage/persistent.rs` declares `JOURNAL_MAX_KIND: u8 = 14` and
+`EXTENSION_SLOT_COUNT: u32 = 12`, and every existing record keeps its
 historical sector address: the new kinds take the extension slots below the
-primary region rather than moving anything that was already there.
+primary region rather than moving anything that was already there. Kind 14 is
+where the x86 kind space ran out — kinds 1..=13 own all twenty-six slots that
+existed before it — so its pair required the geometry growth recorded in
+`persistent.rs`'s own comment: two new slots (26 and 27) below every existing
+pair, at fixed distances from the top of the journal. The honest cost of that
+growth, stated here because `storage::verified`'s kind-12 note warns about it:
+the journal's reserved region grows by two slots, which moves the storage
+vault's base (derived from `TOTAL_SLOT_COUNT` in `storage::vault`) down by
+those sectors, so a device that committed vault envelopes under the older
+geometry finds them at the old addresses and treats the vault as unseeded on
+the new geometry. The same two slots move the InterFS region's end, because the
+region stops where the vault begins: a disk provisioned under the older geometry
+carries a superblock region the new kernel derives as two slots smaller, and
+`InterFs::mount_region` refuses a region that shrank — so the host writer that
+mirrors this arithmetic, `tools/model_provisioning.py`, is part of the kind-space
+contract and moved with it (a stale mirror would lay a disk the new kernel
+cannot mount). Both are one-time migration costs of any kind-space growth,
+accepted for kind 14 because no production fleet holds pre-growth state: the
+acceptance journeys create fresh scratch disks per run and the images are
+rebuilt from source. Journal records themselves do not move — the primary
+region's address algebra is independent of the extension count, and every
+extension pair is pinned from the top of the journal.
 
 **The kind space is per journal (per device).** The x86 journal and the
 kernel-core journal on the qemu-virt boards are different devices' records
@@ -716,6 +761,22 @@ whether a package would be admitted. It asks the device
 `admit_package` decision the staging path uses, so the answer is the answer
 staging would give. A package the device refuses is reported as refused and is
 never reported as an available update.
+
+**The TLS row's three judgment facts are reported, not implied.** The table
+judges a TLS server by "anchor set, chain, clock, CRL", and the device's trust
+surface now shows the three facts the client does not judge for itself: the
+anchor count the device answers with, the clock-validity state the validity
+window is judged against, and the CRL state of the path that judged
+(`sdk/rust/interos-std/src/tls/trust.rs`, `status()`; the browser's start page
+quiet line and the no-anchor failure body carry them). The clock state is
+honest by construction: this platform has no independently verifiable time
+source — under QEMU the CMOS RTC is emulated from the host clock, and the
+compatibility runtime's clock is instruction-count-advanced — so the status
+reports `Unavailable` or `Synthetic` and no screen claims a verified validity
+window. The CRL state reports `NotChecked`: OCSP is out of scope for this
+platform, and the plain anchor-verification path supplies no CRL. The anchor
+set's durability is journal kind 14 (Section 5.4), and the OS still ships no
+anchor: what persists is only what the device's own operator installed.
 
 The envelope is the target format for the six artifact classes named in
 Section 3.4 — the native `.rapp`, the OTA package, the OTA metadata, the boot

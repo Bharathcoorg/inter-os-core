@@ -2576,11 +2576,8 @@ fn handle_boot_meta_command(s: &str) -> bool {
 
 /// Installs, lists and withdraws the device's TLS trust anchors.
 ///
-/// WHY this is a console verb and not a syscall: an anchor is device-wide trust,
-/// and an application that could add one would choose which certificate chains
-/// every other application on the device accepts. The console is the channel the
-/// operator of the device holds, which is the same reason `RAPP_TRUST` has no
-/// syscall wrapper.
+/// WHY this is a console verb: the console is the channel the operator of the
+/// device holds, which is the same reason `RAPP_TRUST` has no syscall wrapper.
 ///
 /// WHY the mutating verbs are compiled out of production: the console carries no
 /// CapHandle and no caller identity, so an attacker who reaches the serial socket
@@ -2588,10 +2585,20 @@ fn handle_boot_meta_command(s: &str) -> bool {
 /// revoke the legitimate anchors. `TLS_TRUST_BEGIN` / `CHUNK` / `COMMIT` / `REVOKE`
 /// and the single-line `TLS_TRUST` therefore exist only behind the
 /// `debug-control-plane` feature, which a provisioning/test build opts into
-/// explicitly. The store is RAM-only and empty at every boot, so there is no
-/// "factory window" to guard -- the only sound boundary is to keep the mutation
-/// out of the production binary entirely. `TLS_TRUST_LIST` is a read-only
-/// diagnostic and stays in every build: it observes the store, it cannot change it.
+/// explicitly. The sound boundary for the unauthenticated console is to keep the
+/// mutation out of the production binary entirely. The production provisioning
+/// path is not this console: it is the capability-gated syscall pair
+/// (`TlsTrustProvisionInstall` / `TlsTrustProvisionRevoke`, gated on
+/// `CapabilityType::TlsTrustProvision`), which carries an explicit caller grant
+/// and is present in every build. `TLS_TRUST_LIST` is a read-only diagnostic and
+/// stays in every build: it observes the store, it cannot change it.
+///
+/// WHY the install/withdraw lines carry a durability clause: the store commits
+/// to journal kind 14, and whether that commit landed is a fact the operator
+/// needs at the moment it happens -- a single-disk boot has its commits refused
+/// by the boot guard and the anchor is RAM-only for that boot. The clause says
+/// which of the two happened; the kernel's boot report and the restore line say
+/// what the device holds after a reboot.
 ///
 /// WHY the anchor can arrive two ways: one line is the friendly path, and it
 /// carries at most 250 anchor bytes -- a console line holds 511 characters, the
@@ -2602,6 +2609,67 @@ fn handle_boot_meta_command(s: &str) -> bool {
 /// packages: staging is bounded by `MAX_ANCHOR_DER_BYTES`, a chunk that runs past
 /// the declared size is refused, and nothing is judged until commit, when the
 /// whole anchor is in hand. A half-filled transfer installs nothing.
+/// Commits the store to the journal and reports what the commit did, in the
+/// install line's own words.
+///
+/// WHY the store is passed in: the caller holds the store's guard across the
+/// install, and the commit must describe exactly the set the caller just made
+/// true -- re-locking here would deadlock the caller.
+#[cfg(feature = "debug-control-plane")]
+fn report_anchor_install(
+    position: usize,
+    der_len: usize,
+    label: &str,
+    store: &crate::crypto::tls_trust::TlsTrustStore,
+) {
+    match crate::crypto::tls_trust::persist_store(store) {
+        crate::crypto::tls_trust::PersistOutcome::Durable(generation) => serial_println!(
+            "[TLS_TRUST] ANCHOR position={} bytes={} label={} total={} durable=journal-kind-{}-generation-{}",
+            position,
+            der_len,
+            label,
+            store.len(),
+            crate::crypto::tls_trust::TLS_ANCHOR_JOURNAL_KIND,
+            generation
+        ),
+        crate::crypto::tls_trust::PersistOutcome::Degraded(reason) => serial_println!(
+            "[TLS_TRUST] ANCHOR position={} bytes={} label={} total={} durable=NO reason={} -- the anchor is RAM-only for this boot and a reboot withdraws it.",
+            position,
+            der_len,
+            label,
+            store.len(),
+            reason
+        ),
+    }
+}
+
+/// Commits the withdrawal to the journal and reports what the commit did.
+///
+/// WHY the degraded clause names the re-install hazard: the withdrawal took
+/// effect in RAM now, but if the journal still holds the record the next boot's
+/// restore would put the withdrawn anchor back. The operator hears that at the
+/// moment it happens, not at the next reboot.
+#[cfg(feature = "debug-control-plane")]
+fn report_anchor_revoke(
+    position: usize,
+    store: &crate::crypto::tls_trust::TlsTrustStore,
+) {
+    match crate::crypto::tls_trust::persist_store(store) {
+        crate::crypto::tls_trust::PersistOutcome::Durable(_) => serial_println!(
+            "[TLS_TRUST] REVOKED position={} remaining={} durable=journal-kind-{}",
+            position,
+            store.len(),
+            crate::crypto::tls_trust::TLS_ANCHOR_JOURNAL_KIND
+        ),
+        crate::crypto::tls_trust::PersistOutcome::Degraded(reason) => serial_println!(
+            "[TLS_TRUST] REVOKED position={} remaining={} durable=NO reason={} -- the journal still holds the record; the next boot would restore it.",
+            position,
+            store.len(),
+            reason
+        ),
+    }
+}
+
 fn handle_tls_trust_command(s: &str) -> bool {
     let mut parts = s.split_ascii_whitespace();
     let Some(verb) = parts.next() else { return false; };
@@ -2685,13 +2753,7 @@ fn handle_tls_trust_command(s: &str) -> bool {
         let mut store = crate::crypto::tls_trust::TLS_TRUST_STORE.lock();
         return match store.install(der, label) {
             Ok(position) => {
-                serial_println!(
-                    "[TLS_TRUST] ANCHOR position={} bytes={} label={} total={}",
-                    position,
-                    der.len(),
-                    label,
-                    store.len()
-                );
+                report_anchor_install(position, der.len(), label, &store);
                 true
             }
             Err(err) => {
@@ -2721,7 +2783,7 @@ fn handle_tls_trust_command(s: &str) -> bool {
         let mut store = crate::crypto::tls_trust::TLS_TRUST_STORE.lock();
         return match store.revoke(position) {
             Ok(()) => {
-                serial_println!("[TLS_TRUST] REVOKED position={} remaining={}", position, store.len());
+                report_anchor_revoke(position, &store);
                 true
             }
             Err(err) => {
@@ -2759,13 +2821,7 @@ fn handle_tls_trust_command(s: &str) -> bool {
         let mut store = crate::crypto::tls_trust::TLS_TRUST_STORE.lock();
         return match store.install(der, label) {
             Ok(position) => {
-                serial_println!(
-                    "[TLS_TRUST] ANCHOR position={} bytes={} label={} total={}",
-                    position,
-                    der.len(),
-                    label,
-                    store.len()
-                );
+                report_anchor_install(position, der.len(), label, &store);
                 true
             }
             Err(err) => {

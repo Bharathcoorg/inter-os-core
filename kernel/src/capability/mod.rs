@@ -203,12 +203,11 @@ pub enum CapabilityType {
     /// which is the argument that made `RealtimeClockRead` and
     /// `CryptoEntropyRead` the right shape for the clock and the TRNG.
     ///
-    /// WHY there is no matching write: no syscall installs an anchor. A trust
-    /// anchor is device-wide authority over what every program on the device may
-    /// believe about a key, so an application that could add one could mint its
-    /// own root and every other application would inherit it. Installation stays
-    /// the console's act, exactly as a `.rapp` publisher root is installed by the
-    /// device owner rather than by a package.
+    /// WHY the write is a different capability: [`TlsTrustProvision`] (id 45) is
+    /// the install/withdraw authority, and it is deliberately not folded into
+    /// this read. A program that verifies chains does not need to decide what
+    /// the whole device believes about a key; the two acts are granted to
+    /// different holders on purpose, and this one stays read-only.
     ///
     /// WHY no manifest may declare it: the kernel mints this read for the
     /// audited built-in clients that verify chains, so id 39 is deliberately
@@ -263,6 +262,38 @@ pub enum CapabilityType {
     /// an installed application cannot turn a file write capability into this
     /// authority by naming it in a manifest.
     ModelArtifactLifecycle,
+    /// Permission to install and withdraw the TLS trust anchors on this device
+    /// through the capability-gated provisioning syscalls.
+    ///
+    /// WHY this exists: the anchor store used to be mutable only from the
+    /// serial console, which a production image compiles out entirely -- so a
+    /// production device had no provisioning path at all. The owner approved a
+    /// syscall path for production images, and this capability is its gate:
+    /// `sys_tls_trust_provision_install` / `sys_tls_trust_provision_revoke`
+    /// authorise on it and on nothing else. It is the write counterpart of
+    /// `TlsTrustRead` (id 39), which stays read-only for verifiers.
+    ///
+    /// WHY it is device-wide authority and why that matters: an anchor decides
+    /// what every program on the device may believe about a key. An application
+    /// that could add one could mint its own root and every other application
+    /// would inherit it -- the MITM path the read/write split exists to keep
+    /// shut. The authority is therefore granted by name, by the kernel, to an
+    /// audited holder, and never to a manifest.
+    ///
+    /// WHY no built-in task holds it today: no honest consumer exists yet. The
+    /// browser verifies chains (it holds the read) and is not the owner's
+    /// channel; netd is the network data plane; the update and keystore services
+    /// own different trust domains. Granting this to any of them would be
+    /// fabricating a consumer. The mechanism ships with the grant withheld, and
+    /// `tests/test_tls_trust_contract.py` pins the absence so a future grant is
+    /// a deliberate, reviewable change. `Rights::WRITE` covers both acts:
+    /// installing an anchor and withdrawing one are the same authority over the
+    /// same store.
+    ///
+    /// WHY no manifest may declare it: id 45 is above the whole manifest ladder
+    /// (contiguous through 32, extensions 40..=42), so the RAPP parser refuses a
+    /// container that names it before any publisher is consulted.
+    TlsTrustProvision,
 }
 
 /// Convenience alias matching system architecture specifications.
@@ -310,6 +341,7 @@ impl CapabilityType {
             CapabilityType::SurfaceCreate => 42,
             CapabilityType::OtaManagement => 43,
             CapabilityType::ModelArtifactLifecycle => 44,
+            CapabilityType::TlsTrustProvision => 45,
         }
     }
 
@@ -354,6 +386,7 @@ impl CapabilityType {
             42 => Some(CapabilityType::SurfaceCreate),
             43 => Some(CapabilityType::OtaManagement),
             44 => Some(CapabilityType::ModelArtifactLifecycle),
+            45 => Some(CapabilityType::TlsTrustProvision),
             _ => None,
         }
     }
@@ -400,6 +433,7 @@ impl CapabilityType {
             CapabilityType::SurfaceCreate => "surface.create",
             CapabilityType::OtaManagement => "ota.management",
             CapabilityType::ModelArtifactLifecycle => "model.artifact_lifecycle",
+            CapabilityType::TlsTrustProvision => "tls.trust.provision",
         }
     }
 
@@ -445,6 +479,7 @@ impl CapabilityType {
             "surface.create" => Some(CapabilityType::SurfaceCreate),
             "ota.management" => Some(CapabilityType::OtaManagement),
             "model.artifact_lifecycle" => Some(CapabilityType::ModelArtifactLifecycle),
+            "tls.trust.provision" => Some(CapabilityType::TlsTrustProvision),
             _ => None,
         }
     }

@@ -14,21 +14,45 @@
 //! every device that image ever boots, and that private key is exactly what an
 //! attacker wants.
 //!
-//! WHY the store lives in RAM and not in the storage journal: this reasoning was
-//! rewritten once and it is worth knowing why. The old version said every journal
-//! kind from 1 to 10 was already allocated and that claiming an eleventh would
-//! move the on-disk slot layout the filesystem derives its tail reservation from.
-//! Both halves stopped being true. `JOURNAL_MAX_KIND` is 13, the extension region's
-//! pairs are pinned to fixed distances from the top of the journal so that adding
-//! a kind never moves an existing record, and `storage::persistent` says as much
-//! in its own words. The layout-freezing argument that used to close this question
-//! no longer closes it.
+//! WHY the store is durable, and what that reasoning went through: this decision
+//! was rewritten twice, and both versions are worth knowing. The first said every
+//! journal kind from 1 to 10 was already allocated and that claiming an eleventh
+//! would move the on-disk slot layout. That stopped being true. The second said
+//! persistence was a cost question that fell the safe way -- a reboot withdraws
+//! the anchor, the browser returns to refusing every chain, and one console line
+//! puts it back -- so the store lived in RAM. The repository owner has now
+//! approved the reversal: an anchor the operator installs is part of what this
+//! device is, and a trust decision that evaporates on every power cycle makes the
+//! console the only place the device's trust can live and makes every reboot a
+//! silent withdrawal. Persistence is the intended behavior, documented as such.
 //!
-//! What is left is a cost question, and it still falls the safe way: an anchor is
-//! a few hundred bytes, persisting it is a journal record that no other
-//! subsystem wants, and the failure mode of not persisting it is a reboot that
-//! withdraws the anchor -- the browser returns to refusing every chain, which is
-//! the state it boots in anyway, and one console line puts it back.
+//! HOW it persists: the whole anchor set rides the x86 metadata journal under
+//! journal kind [`TLS_ANCHOR_JOURNAL_KIND`], as one keyed, integrity-checked
+//! record (the journal's own record tag covers the header fields and the full
+//! payload under the device-seed-derived key), mirroring the restore discipline
+//! of the AArch64 OTA trust registry (`kernel-aarch64/src/ota.rs`): on restore
+//! every entry re-passes the exact door a fresh install passes -- DER shape, key
+//! prefilter, basicConstraints CA, keyUsage keyCertSign, pathLenConstraint
+//! re-derived from the bytes, duplicate and full-slot invariants -- and ANY
+//! malformed entry refuses the ENTIRE set. A registry that half-loaded is a
+//! registry whose missing half is silently untrusted, and one whose present half
+//! is attacker-shaped is worse than an empty one.
+//!
+//! WHAT a single-disk boot does, stated honestly: on a device whose journal
+//! commits land on the boot device, the boot guard refuses the commit
+//! (`storage::persistent`'s guard, the same refusal the vault takes after its
+//! boot-guard fix). The store then takes the graceful path and stays RAM-only
+//! for that boot: installs and revocations still take effect now, and the boot
+//! log says so at the moment they happen, but a reboot withdraws them. The
+//! failure mode is the documented one -- the browser returns to refusing every
+//! chain, which is the state it boots in anyway.
+//!
+//! WHAT persistence does NOT claim: the record is authenticated by a software
+//! keyed MAC under the device seed, not by hardware. An attacker who can write
+//! the whole data disk can replace the committed anchor set -- the same limit
+//! every other journal record in this tree states, and the reason the read side
+//! stays capability-gated regardless. And the OS still ships no anchor: what
+//! persists is only what the device's own operator installed.
 //!
 //! WHY installing an anchor grants nothing by itself: the anchor only takes part
 //! in the checks the client already performs -- the signature over each chain
@@ -36,6 +60,7 @@
 //! position, and the validity window against the device clock. An anchor whose
 //! subject never appears as an issuer is inert.
 
+use alloc::vec::Vec;
 use crate::serial_println;
 use spin::Mutex;
 
@@ -699,23 +724,377 @@ impl TlsTrustStore {
         Some(self.anchors[position].path_len_constraint)
     }
 
-    /// Removes every anchor. This is the state a reboot leaves the device in, and
-    /// the state a test restores afterwards so one case cannot decide another.
+    /// Removes every anchor from RAM. This is the state a test restores
+    /// afterwards so one case cannot decide another.
+    ///
+    /// WHY `clear` is a RAM act and not a journal act: it is the teardown the
+    /// unit tests use, and the operator's withdrawal path is `revoke` (through
+    /// the console verbs or the capability-gated provisioning syscalls), which
+    /// commits the withdrawal to the journal in the same act. A `clear` that
+    /// silently left the committed set on the journal would be re-installed by
+    /// the next boot's restore, so no production path calls it.
     pub fn clear(&mut self) {
         self.anchors = [Anchor::empty(); MAX_TRUSTED_ANCHORS];
         self.count = 0;
     }
 }
 
+/// The journal kind carrying this device's committed TLS trust-anchor set.
+///
+/// WHY kind 14: the x86 kind space was fully allocated through kind 13 (the
+/// kernel wrap key), so the anchor store's kind required the kind-space audit
+/// and the honest extension recorded in `storage::persistent` -- a new pair of
+/// slots (26 and 27) below every existing pair, at fixed distances from the top
+/// of the journal, so no record committed before this kind existed moves. The
+/// kind space is per journal: on the qemu-virt data device kind 13 carries the
+/// AArch64 OTA trust registry and the two journals never meet.
+pub const TLS_ANCHOR_JOURNAL_KIND: u8 = 14;
+
+/// Magic opening the committed anchor record: "ITTA" (InterOS TLS Trust
+/// Anchors).
+const TLS_ANCHOR_MAGIC: [u8; 4] = *b"ITTA";
+
+/// Format version of the committed anchor record.
+const TLS_ANCHOR_VERSION: u8 = 1;
+
+/// The fixed header of the record: magic (4), version (1), anchor count (1),
+/// reserved byte (1) -- seven bytes, and the first entry starts at this offset.
+const TLS_ANCHOR_HEADER: usize = 7;
+
+/// What a boot-time restore from the journal found.
+///
+/// WHY THE OUTCOMES ARE NAMED AND NOT A BOOL: "nothing was committed" and
+/// "something was committed and I refuse it" are different facts for the
+/// console and for the operator, and both leave the store as the boot found it
+/// -- a record the device cannot vouch for is never inherited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorRestore {
+    /// A record was present, every entry re-passed the door a fresh install
+    /// passes, and it replaced the store. Carries the number of anchors.
+    Restored(usize),
+    /// No committed record is present (a device that has never provisioned,
+    /// media the journal has not seen, or no journal device at all): the store
+    /// stays empty. Fail closed -- nothing is inherited.
+    Absent,
+    /// A record was present but could not be verified: bad magic, unknown
+    /// version, an impossible count or length, trailing bytes, a journal record
+    /// tag that does not verify, or an entry that fails the install door. The
+    /// whole set was refused -- never a partial restore. Carries the reason the
+    /// console prints.
+    Refused(&'static str),
+}
+
+impl TlsTrustStore {
+    /// The journal image of the whole anchor set.
+    ///
+    /// Layout: magic, version, the anchor count, one reserved byte, then one
+    /// entry per anchor in position order -- DER length (u16 LE), label length
+    /// (u8), the DER bytes and the label bytes. The record carries no digest of
+    /// its own: the journal's record tag covers the header fields and the full
+    /// payload (kind, generation, length, payload) under the device-seed-derived
+    /// key, so an altered record fails the journal's own check before this
+    /// module ever parses it -- the same division of labour the x86 trust
+    /// store's other journal records run under. The `pathLenConstraint` is
+    /// deliberately NOT carried: the restore re-derives it from the DER bytes
+    /// through the same door a fresh install walks, so a restored anchor earns
+    /// its constraint again instead of inheriting a recorded one.
+    fn journal_image(&self) -> Vec<u8> {
+        let mut image = Vec::with_capacity(
+            TLS_ANCHOR_HEADER + self.count * (3 + MAX_ANCHOR_DER_BYTES + ANCHOR_LABEL_BYTES),
+        );
+        image.extend_from_slice(&TLS_ANCHOR_MAGIC);
+        image.push(TLS_ANCHOR_VERSION);
+        image.push(self.count as u8);
+        image.push(0); // reserved
+        for position in 0..self.count {
+            let anchor = &self.anchors[position];
+            let der = anchor.der();
+            let label = &anchor.label[..anchor.label_len];
+            image.push((der.len() & 0xff) as u8);
+            image.push((der.len() >> 8) as u8);
+            image.push(label.len() as u8);
+            image.extend_from_slice(der);
+            image.extend_from_slice(label);
+        }
+        image
+    }
+
+    /// Parses a journal image and replaces the store only when every entry
+    /// re-passes the checks a fresh install passes.
+    ///
+    /// WHY THE RE-VALIDATION IS THIS STRICT: a restored anchor set is trust the
+    /// device will act on, and the rule for restored state -- the one the
+    /// AArch64 OTA trust registry runs under -- is that it earns its place
+    /// again. Every entry is framed exactly (no trailing bytes, no impossible
+    /// length), re-walked through [`check_anchor_shape_with_path_len`] so the
+    /// DER shape, key prefilter, basicConstraints CA, keyUsage keyCertSign and
+    /// pathLenConstraint are re-derived from the bytes, and the duplicate and
+    /// full-slot invariants hold. A record that fails any of it is refused
+    /// whole: the store keeps whatever it held, which at boot is empty.
+    fn restore_from_image(&mut self, buf: &[u8]) -> Result<usize, &'static str> {
+        if buf.len() < TLS_ANCHOR_HEADER {
+            return Err("the committed record is shorter than its header");
+        }
+        if buf[..4] != TLS_ANCHOR_MAGIC {
+            return Err("the committed record does not open with the TLS anchor registry magic");
+        }
+        if buf[4] != TLS_ANCHOR_VERSION {
+            return Err("the committed record names a format version this build does not read");
+        }
+        let count = buf[5] as usize;
+        if count > MAX_TRUSTED_ANCHORS {
+            return Err("the committed record declares more anchors than the store holds");
+        }
+        if buf[6] != 0 {
+            return Err("the committed record's reserved header byte is not zero");
+        }
+
+        // Parse the framing first, into a local set, so a malformed entry never
+        // touches the live store: the whole set lands or nothing does.
+        let mut restored = TlsTrustStore::new();
+        let mut pos = TLS_ANCHOR_HEADER;
+        for _ in 0..count {
+            if buf.len() - pos < 3 {
+                return Err("the committed record is truncated inside an anchor entry");
+            }
+            let der_len = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+            let label_len = buf[pos + 2] as usize;
+            pos += 3;
+            if der_len == 0 {
+                return Err("the committed record carries a zero-length anchor");
+            }
+            if der_len > MAX_ANCHOR_DER_BYTES {
+                return Err("the committed record declares an anchor larger than the store holds");
+            }
+            if label_len > ANCHOR_LABEL_BYTES {
+                return Err("the committed record declares a label larger than the store holds");
+            }
+            if buf.len() - pos < der_len + label_len {
+                return Err("the committed record is truncated inside an anchor entry");
+            }
+            let der = &buf[pos..pos + der_len];
+            pos += der_len;
+            let label = &buf[pos..pos + label_len];
+            pos += label_len;
+            // The label is text by the install invariant (the console path takes
+            // it from a console line and the provisioning path refuses a label
+            // that is not text); a record whose label is not text is refused.
+            let label = core::str::from_utf8(label).map_err(|_| {
+                "the committed record carries a label that is not text"
+            })?;
+            // The same door a fresh install walks: shape, key prefilter, CA
+            // walk, basicConstraints, keyUsage, and the pathLenConstraint
+            // re-derived from these bytes. Plus the duplicate invariant; the
+            // full-slot invariant cannot fire (count is bounded above).
+            restored
+                .install(der, label)
+                .map_err(|err| err.message())?;
+        }
+        if pos != buf.len() {
+            return Err("the committed record has trailing bytes after its last anchor");
+        }
+        *self = restored;
+        Ok(count)
+    }
+}
+
+/// Commits the store's current contents to the journal as one record.
+///
+/// WHY the store is passed in rather than locked here: every caller mutates the
+/// store under its own held guard (the console verbs, the provisioning
+/// syscalls), and re-acquiring the lock here would deadlock the caller. The
+/// image is built from the store the caller is holding, so what is committed is
+/// exactly what the caller just made true in RAM.
+///
+/// WHY a refused commit is reported and not rolled back: the graceful path is
+/// the documented behavior of a boot device whose journal commits the boot
+/// guard refuses -- the change stays in RAM for this boot and the console says
+/// so at the moment it happens. The caller prints the consequence; this function
+/// only reports what the journal did.
+pub fn persist_store(store: &TlsTrustStore) -> PersistOutcome {
+    let image = store.journal_image();
+    match crate::storage::persistent::commit_kind(&image, TLS_ANCHOR_JOURNAL_KIND) {
+        Ok(generation) => PersistOutcome::Durable(generation),
+        Err(err) => PersistOutcome::Degraded(persistence_failure_reason(err)),
+    }
+}
+
+/// What a journal commit did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistOutcome {
+    /// The record landed on the journal at this generation. The change survives
+    /// a reboot on this device.
+    Durable(u64),
+    /// The commit was refused or the journal is unavailable, carrying the
+    /// console-ready reason. The change is RAM-only for this boot.
+    Degraded(&'static str),
+}
+
+impl PersistOutcome {
+    /// Whether the change is durable on this device.
+    pub const fn is_durable(self) -> bool {
+        matches!(self, PersistOutcome::Durable(_))
+    }
+}
+
+/// The console-ready reason a journal commit was refused.
+fn persistence_failure_reason(err: crate::storage::persistent::PersistentError) -> &'static str {
+    use crate::storage::persistent::PersistentError;
+    match err {
+        PersistentError::BootDeviceProtected => {
+            "the boot guard refused the commit: the journal lands on the boot device"
+        }
+        PersistentError::Unavailable => "no journal device is bound",
+        PersistentError::Io => "the journal device failed the write",
+        PersistentError::Corrupt | PersistentError::TooLarge => "the journal refused the record",
+    }
+}
+
+/// Restores the committed anchor set from the journal, once per boot.
+///
+/// WHY the outcome is cached and not just flagged: the restore replaces the
+/// live store, so a second call in the same boot must not clobber anchors
+/// installed after the boot report -- but a caller asking again is owed the
+/// same honest answer, not a different one. The first call performs the restore
+/// and remembers what the journal said; every later call reports the same
+/// outcome without touching the store again.
+pub fn restore_committed_anchors() -> Option<AnchorRestore> {
+    static RESTORE_OUTCOME: spin::Mutex<Option<AnchorRestore>> = spin::Mutex::new(None);
+    let mut cached = RESTORE_OUTCOME.lock();
+    if let Some(outcome) = *cached {
+        return Some(outcome);
+    }
+    let outcome = do_restore();
+    *cached = Some(outcome);
+    Some(outcome)
+}
+
+fn do_restore() -> AnchorRestore {
+    // The largest image this store can produce: the header plus the four
+    // anchors at their bounds. A fixed buffer because the restore runs on a
+    // kernel task's stack during boot and the bound is known at compile time.
+    const RESTORE_BUF_LEN: usize =
+        TLS_ANCHOR_HEADER + MAX_TRUSTED_ANCHORS * (3 + MAX_ANCHOR_DER_BYTES + ANCHOR_LABEL_BYTES);
+    let mut buf = [0u8; RESTORE_BUF_LEN];
+    let loaded = match crate::storage::persistent::load_latest_kind(&mut buf, TLS_ANCHOR_JOURNAL_KIND)
+    {
+        Ok(Some((_generation, len))) => {
+            // `load_latest_kind` refuses a record longer than the buffer, so
+            // `len` is within bounds; the image parser checks the rest.
+            let mut store = TlsTrustStore::new();
+            match store.restore_from_image(&buf[..len]) {
+                Ok(n) => {
+                    *TLS_TRUST_STORE.lock() = store;
+                    AnchorRestore::Restored(n)
+                }
+                Err(reason) => AnchorRestore::Refused(reason),
+            }
+        }
+        // No record, or no journal device at all: both leave the store as the
+        // boot found it, and the console's store report says what it holds.
+        Ok(None) | Err(crate::storage::persistent::PersistentError::Unavailable) => {
+            AnchorRestore::Absent
+        }
+        // A published record with an unusable length, or a read that failed:
+        // something was committed here and cannot be vouched for. Fail closed.
+        Err(_) => AnchorRestore::Refused("the committed record could not be read or verified"),
+    };
+    loaded
+}
+
+/// Installs an anchor into `store` and commits the result to the journal.
+///
+/// WHY the store is a parameter: the RAM act and its commit are one decision,
+/// but the device's binding of that store to the global is a separate concern.
+/// The capability-gated provisioning path and the console verbs both reach this
+/// through the global; the unit tests reach it through a store of their own, so
+/// one case cannot decide another.
+///
+/// The anchor stays installed even when the commit is refused -- the graceful
+/// RAM-only path a single-disk boot takes -- and the outcome says which of the
+/// two happened, so the caller reports the truth either way.
+pub fn install_and_persist(
+    store: &mut TlsTrustStore,
+    der: &[u8],
+    label: &str,
+) -> Result<(usize, PersistOutcome), TrustError> {
+    let position = store.install(der, label)?;
+    let outcome = persist_store(store);
+    Ok((position, outcome))
+}
+
+/// Withdraws the anchor at `position` from `store` and commits the withdrawal.
+///
+/// WHY the withdrawal is committed in the same act: a withdrawal that survives
+/// only in RAM would be re-installed by the next boot's restore -- the device
+/// would trust again the key the operator just withdrew. When the commit is
+/// refused the withdrawal still takes effect now, and the outcome reports that
+/// the journal still holds the record, so the caller says what the next boot
+/// would do.
+pub fn revoke_and_persist(
+    store: &mut TlsTrustStore,
+    position: usize,
+) -> Result<PersistOutcome, TrustError> {
+    store.revoke(position)?;
+    let outcome = persist_store(store);
+    Ok(outcome)
+}
+
+/// Installs an anchor through the capability-gated provisioning path and
+/// commits the result to the journal.
+///
+/// WHY this lives here and not in the syscall layer: the store's mutation
+/// methods and their commit are one decision taken in one place, the same place
+/// the console verbs reach them from. The syscall layer authorises the caller
+/// and forwards the bytes; it never touches the store directly.
+pub fn provision_install(der: &[u8], label: &str) -> Result<(usize, PersistOutcome), TrustError> {
+    let mut store = TLS_TRUST_STORE.lock();
+    install_and_persist(&mut store, der, label)
+}
+
+/// Withdraws the anchor at `position` through the capability-gated
+/// provisioning path and commits the withdrawal to the journal.
+pub fn provision_revoke(position: usize) -> Result<PersistOutcome, TrustError> {
+    let mut store = TLS_TRUST_STORE.lock();
+    revoke_and_persist(&mut store, position)
+}
+
 /// The device's TLS trust anchors.
 pub static TLS_TRUST_STORE: Mutex<TlsTrustStore> = Mutex::new(TlsTrustStore::new());
 
-/// Says what the device holds, in the console's own words.
+/// Restores the committed anchor set and says what the device holds, in the
+/// console's own words.
 ///
-/// WHY this is printed at boot: an operator who installed an anchor yesterday and
-/// rebooted today needs to learn from the console that the anchor is gone, rather
-/// than discovering it by watching a connection fail.
+/// WHY the restore runs here and not somewhere else: this is the boot hook the
+/// platform already calls once the storage stack is up -- the ATA drives are
+/// bound, the keystore has published the journal key the record's tag is keyed
+/// under, and the boot is still single-threaded. The restore is whole-set
+/// fail-closed (see [`AnchorRestore`]), and the report below describes what the
+/// device ACTUALLY holds afterwards, which is the fact an operator who installed
+/// an anchor yesterday needs from the console today -- whether it survived or
+/// not.
+///
+/// WHY the name stayed `report_at_boot`: the call site in `kernel/src/main.rs`
+/// predates the persistence increment, and the restore is part of what making
+/// the boot report true means. The report is not a claim about persistence --
+/// the restore line above it says what the journal did, and the install-time
+/// lines say what each commit did.
 pub fn report_at_boot() {
+    match restore_committed_anchors() {
+        Some(AnchorRestore::Restored(count)) => serial_println!(
+            "[TLS_TRUST] RESTORED {} operator-installed anchor(s) from the persistent journal (kind {}); the device's committed trust survived this reboot.",
+            count,
+            TLS_ANCHOR_JOURNAL_KIND
+        ),
+        // Nothing was committed, or the journal said nothing it could vouch
+        // for: the store report below says what the device holds, which is the
+        // whole fact. A refused record prints its refusal here.
+        Some(AnchorRestore::Refused(reason)) => serial_println!(
+            "[TLS_TRUST] REFUSED the committed anchor record: {}; the whole set was refused (fail-closed, never partial) and the store is empty for this boot.",
+            reason
+        ),
+        Some(AnchorRestore::Absent) | None => {}
+    }
     let store = TLS_TRUST_STORE.lock();
     if store.is_empty() {
         serial_println!(
@@ -724,7 +1103,7 @@ pub fn report_at_boot() {
         return;
     }
     serial_println!(
-        "[TLS_TRUST] {} operator-installed anchor(s) held in RAM; a reboot withdraws them.",
+        "[TLS_TRUST] {} operator-installed anchor(s) on this device.",
         store.len()
     );
 }
@@ -1373,5 +1752,209 @@ pub(crate) mod tests {
         }
         report_at_boot(); // populated-store branch
         TLS_TRUST_STORE.lock().clear();
+    }
+
+    // ---------------------------------------------------------------------
+    // The durable anchor store: the journal record, the whole-set restore
+    // discipline, and what the provisioning acts report about persistence.
+    // ---------------------------------------------------------------------
+
+    /// Builds a committed-record image by hand, so a test can carry an entry
+    /// the install door would itself refuse (a CA:FALSE anchor, a duplicate, a
+    /// label that is not text) and prove the restore refuses the whole set.
+    fn record_of(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut image = vec![0u8; TLS_ANCHOR_HEADER];
+        image[..4].copy_from_slice(&TLS_ANCHOR_MAGIC);
+        image[4] = TLS_ANCHOR_VERSION;
+        image[5] = entries.len() as u8;
+        image[6] = 0;
+        for (der, label) in entries {
+            image.push((der.len() & 0xff) as u8);
+            image.push((der.len() >> 8) as u8);
+            image.push(label.len() as u8);
+            image.extend_from_slice(der);
+            image.extend_from_slice(label);
+        }
+        image
+    }
+
+    #[test]
+    fn the_committed_record_round_trips_the_whole_set() {
+        let mut store = TlsTrustStore::new();
+        let first = ca_anchor(11);
+        let second = certificate(&ed25519_fixture(
+            12,
+            vec![basic_constraints_ext(true, Some(2), true)],
+        ));
+        assert_eq!(store.install(&first, "first CA"), Ok(0));
+        assert_eq!(store.install(&second, "second CA"), Ok(1));
+
+        let image = store.journal_image();
+        // The header is honest about what it carries.
+        assert_eq!(&image[..4], &TLS_ANCHOR_MAGIC);
+        assert_eq!(image[4], TLS_ANCHOR_VERSION);
+        assert_eq!(image[5] as usize, 2);
+        assert_eq!(image[6], 0);
+
+        let mut restored = TlsTrustStore::new();
+        assert_eq!(restored.restore_from_image(&image), Ok(2));
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored.anchor_der(0), Some(first.as_slice()));
+        assert_eq!(restored.anchor_label(0), Some("first CA"));
+        assert_eq!(restored.anchor_der(1), Some(second.as_slice()));
+        assert_eq!(restored.anchor_label(1), Some("second CA"));
+        // The pathLenConstraint was NOT carried in the record; it was
+        // re-derived from the DER bytes by the same door a fresh install walks.
+        assert_eq!(restored.anchor_path_len(0), Some(None));
+        assert_eq!(restored.anchor_path_len(1), Some(Some(2)));
+    }
+
+    #[test]
+    fn a_malformed_committed_record_refuses_the_whole_set() {
+        let good_a = ca_anchor(21);
+        let good_b = ca_anchor(22);
+        let image = record_of(&[(&good_a, b"a"), (&good_b, b"b")]);
+        assert_eq!(image.len(), TLS_ANCHOR_HEADER + 2 * (3 + good_a.len() + 1));
+
+        let mut truncated_header = image.clone();
+        truncated_header.truncate(4);
+        let mut bad_magic = image.clone();
+        bad_magic[0] = b'X';
+        let mut bad_version = image.clone();
+        bad_version[4] = 2;
+        let mut too_many = image.clone();
+        too_many[5] = (MAX_TRUSTED_ANCHORS + 1) as u8;
+        let mut dirty_reserved = image.clone();
+        dirty_reserved[6] = 1;
+        let mut truncated_entry = image.clone();
+        truncated_entry.truncate(image.len() - 4);
+        let mut trailing = image.clone();
+        trailing.push(0x00);
+        // The first entry starts at offset TLS_ANCHOR_HEADER (7): its der_len
+        // is the u16 at offsets 7..9, its label_len byte at offset 9. Zero the
+        // der_len, and set an oversized value past the store's bound.
+        let mut zero_der = image.clone();
+        zero_der[7] = 0;
+        zero_der[8] = 0;
+        let mut oversized_der = image.clone();
+        oversized_der[7] = 0x09;
+        oversized_der[8] = 0x09; // 2313 > MAX_ANCHOR_DER_BYTES
+        // The first entry's label_len byte sits at offset 9.
+        let mut oversized_label = image.clone();
+        oversized_label[9] = (ANCHOR_LABEL_BYTES + 1) as u8;
+
+        for (name, bad) in [
+            ("truncated header", truncated_header),
+            ("bad magic", bad_magic),
+            ("bad version", bad_version),
+            ("count past the store", too_many),
+            ("dirty reserved byte", dirty_reserved),
+            ("truncated entry", truncated_entry),
+            ("trailing bytes", trailing),
+            ("zero-length anchor", zero_der),
+            ("oversized anchor", oversized_der),
+            ("oversized label", oversized_label),
+        ] {
+            // A store that already holds something must keep it on refusal:
+            // the whole set is refused, never a partial restore over live state.
+            let mut store = TlsTrustStore::new();
+            store.install(&ca_anchor(99), "keep me").unwrap();
+            assert!(
+                store.restore_from_image(&bad).is_err(),
+                "a record with {name} must be refused"
+            );
+            assert_eq!(store.len(), 1, "a refused record must not touch the store ({name})");
+            assert_eq!(store.anchor_label(0), Some("keep me"));
+        }
+    }
+
+    #[test]
+    fn an_entry_that_fails_the_install_door_refuses_the_whole_set() {
+        // A genuine CA followed by a CA:FALSE leaf: the leaf could never anchor
+        // a chain, and a registry that half-loaded would carry the leaf's
+        // absence as silence. The whole record is refused.
+        let good = ca_anchor(41);
+        let leaf = certificate(&ed25519_fixture(5, vec![basic_constraints_ext(false, None, true)]));
+        let mut store = TlsTrustStore::new();
+        assert!(store.restore_from_image(&record_of(&[(&good, b"g"), (&leaf, b"l")])).is_err());
+        assert!(store.is_empty(), "a door-failing entry must not land beside good ones");
+
+        // The same anchor twice: the duplicate invariant a fresh install runs.
+        let mut dup = TlsTrustStore::new();
+        assert!(dup.restore_from_image(&record_of(&[(&good, b"g"), (&good, b"again")])).is_err());
+        assert!(dup.is_empty());
+
+        // A label that is not text: the install path takes labels from console
+        // lines and refuses a provisioning label that is not text, so a record
+        // carrying raw non-UTF-8 label bytes is refused, not laundered.
+        let mut bad_label = record_of(&[(&good, b"g")]);
+        let label_at = TLS_ANCHOR_HEADER + 3 + good.len();
+        bad_label[label_at] = 0xff;
+        let mut laundered = TlsTrustStore::new();
+        assert!(laundered.restore_from_image(&bad_label).is_err());
+        assert!(laundered.is_empty());
+
+        // Control: the very same record without the bad entry restores.
+        let mut clean = TlsTrustStore::new();
+        assert_eq!(clean.restore_from_image(&record_of(&[(&good, b"g")])), Ok(1));
+    }
+
+    #[test]
+    fn the_largest_possible_record_fits_the_journal_slot() {
+        // Four anchors at the size bound, plus their labels and framing: the
+        // record this store can produce must fit what a journal slot holds, or
+        // `commit_kind` would refuse the very store it exists to protect.
+        let largest = TLS_ANCHOR_HEADER
+            + MAX_TRUSTED_ANCHORS * (3 + MAX_ANCHOR_DER_BYTES + ANCHOR_LABEL_BYTES);
+        assert!(
+            largest <= crate::storage::persistent::PAYLOAD_CAPACITY,
+            "the largest anchor record ({largest} bytes) does not fit a journal slot"
+        );
+    }
+
+    #[test]
+    fn provisioning_reports_the_persistence_it_got() {
+        // The host-test world binds no journal device, so the commit is refused
+        // and the outcome says so -- while the RAM act still took effect. This
+        // is the graceful single-disk path, exercised without a disk.
+        let mut store = TlsTrustStore::new();
+        let der = ca_anchor(31);
+        let (position, outcome) = install_and_persist(&mut store, &der, "prov CA").unwrap();
+        assert_eq!(position, 0);
+        assert!(
+            !outcome.is_durable(),
+            "no journal device is bound in a host test, so nothing is durable"
+        );
+        assert_eq!(store.len(), 1, "a refused commit must not withdraw the RAM install");
+
+        let outcome = revoke_and_persist(&mut store, 0).unwrap();
+        assert!(!outcome.is_durable());
+        assert!(store.is_empty(), "the withdrawal takes effect in RAM now");
+    }
+
+    #[test]
+    fn persistence_failure_reasons_name_their_causes() {
+        use crate::storage::persistent::PersistentError;
+        let boot = persistence_failure_reason(PersistentError::BootDeviceProtected);
+        assert!(
+            boot.contains("boot guard"),
+            "the boot-device refusal must name the boot guard: {boot}"
+        );
+        let unavailable = persistence_failure_reason(PersistentError::Unavailable);
+        assert!(unavailable.contains("no journal device"), "{unavailable}");
+        let io = persistence_failure_reason(PersistentError::Io);
+        assert!(io.contains("failed the write"), "{io}");
+    }
+
+    #[test]
+    fn the_boot_restore_reports_the_same_outcome_twice() {
+        // The restore is once per boot and idempotent: a second call reports
+        // the same outcome and does not touch the store again. In the host
+        // test no journal device is bound, so the outcome is Absent either way
+        // -- the assertion is the stability, not the variant.
+        let first = restore_committed_anchors();
+        let second = restore_committed_anchors();
+        assert!(first.is_some() && second.is_some());
+        assert_eq!(first, second, "the restore is once per boot; the outcome is stable");
     }
 }

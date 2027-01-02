@@ -17,11 +17,14 @@
 //! * the *extension* region is the `EXTENSION_SLOT_COUNT * SLOT_SECTORS`
 //!   sectors immediately below it, and holds the pairs for kinds added later.
 //!
-//! Every primary slot keeps the sector address it has always had. The extension
-//! region is carved from the unallocated gap between the InterFS region (which
-//! the bitmap caps at 32809 sectors, ending at LBA 36905) and the journal, which
-//! on the 64 MiB reference image begins at sector 129024 — so claiming it
-//! overlaps nothing that is allocated today.
+//! Every primary slot keeps the sector address it has always had: the primary
+//! region sits at the top of the reserved area at `total - 16 * SLOT_SECTORS`
+//! whatever the extension region grows to, so on the 64 MiB reference image it
+//! begins at sector 129024 and always has. The extension region is carved from
+//! the unallocated gap between the InterFS region (which the bitmap caps at
+//! 32809 sectors, ending at LBA 36905) and the primary region, and grows
+//! downward from there — so claiming it overlaps nothing that is allocated
+//! today, and adding a kind moves no existing record.
 
 use alloc::vec::Vec;
 use spin::Mutex;
@@ -43,7 +46,31 @@ const SLOT_COUNT: u32 = 16;
 /// trust roots take kind 11. Every kind above 8 gets its own pair, and the
 /// pairs are pinned to fixed distances from the top of the journal so that
 /// adding a kind never moves an existing record.
-const EXTENSION_SLOT_COUNT: u32 = 10;
+///
+/// WHY it grew past ten: the TLS trust-anchor store claimed journal kind 14
+/// (`kernel/src/crypto/tls_trust.rs`), the first kind whose pair did not fit
+/// the ten extension slots kinds 9..=13 already own. The two new slots (26 and
+/// 27) sit below every existing pair at fixed distances from the top, so no
+/// record that was committed before kind 14 existed moves. The honest cost of
+/// the growth, stated here because `storage::verified`'s kind-12 note warns
+/// about it: the journal's reserved region grows by two slots, which moves the
+/// storage vault's base (derived from `TOTAL_SLOT_COUNT` in
+/// `storage::vault::vault_base_lba`) down by those sectors. A device that
+/// committed vault envelopes under the older geometry finds them at the old
+/// addresses and treats the vault as unseeded on the new geometry. The same
+/// two slots move the InterFS region's end, because the region stops where the
+/// vault begins: a disk provisioned under the older geometry carries a
+/// superblock region the new kernel derives as two slots smaller, and
+/// `InterFs::mount_region` refuses a region that shrank -- so the host writer
+/// that mirrors this arithmetic (`tools/model_provisioning.py`) is part of the
+/// kind-space contract and moved with it. Both are one-time migration costs of
+/// any kind-space growth, accepted for kind 14 because no production fleet
+/// holds pre-growth state: the acceptance journeys create fresh scratch disks
+/// per run and the images are rebuilt from source. Journal records themselves
+/// are untouched: the primary region's address algebra (`total - SLOT_COUNT *
+/// SLOT_SECTORS + slot * SLOT_SECTORS`) is independent of this count, and every
+/// extension pair is pinned from the top of the journal.
+const EXTENSION_SLOT_COUNT: u32 = 12;
 /// Every slot the journal scans, in address order.
 ///
 /// WHY this is `pub`: `storage::filesystem` derives its tail reservation from
@@ -53,7 +80,12 @@ const EXTENSION_SLOT_COUNT: u32 = 10;
 /// first, but a latent way for the filesystem to format over a live journal.
 pub const TOTAL_SLOT_COUNT: u32 = SLOT_COUNT + EXTENSION_SLOT_COUNT;
 pub const JOURNAL_MIN_KIND: u8 = 1;
-pub const JOURNAL_MAX_KIND: u8 = 13;
+/// The highest declared record kind. Kind 14 is the TLS trust-anchor store
+/// (`kernel/src/crypto/tls_trust.rs`); kinds 1..=13 are the package registry,
+/// publisher CRL, publisher trust, VFS snapshot, package blobs, keystore seed,
+/// recovery record, update activation, update publisher trust, settings,
+/// post-quantum trust roots, verified-boot floor and kernel wrap key.
+pub const JOURNAL_MAX_KIND: u8 = 14;
 /// Maximum supported persistent storage capacity bound for modern smartphone storage (6 GB).
 pub const MAX_PERSISTENT_STORAGE_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 pub const MAX_PERSISTENT_STORAGE_SECTORS: u32 = (6u32 * 1024 * 1024) * 2;
@@ -137,6 +169,10 @@ fn slot_base(total: u32, slot: u32) -> Option<u32> {
             20 | 21 => Some(total - 22 * SLOT_SECTORS + (slot - 20) * SLOT_SECTORS),
             22 | 23 => Some(total - 24 * SLOT_SECTORS + (slot - 22) * SLOT_SECTORS),
             24 | 25 => Some(total - 26 * SLOT_SECTORS + (slot - 24) * SLOT_SECTORS),
+            // Kind 14 (the TLS trust-anchor store) takes the pair below kind 13,
+            // at a fixed distance from the top, so every record committed before
+            // this kind existed keeps its address.
+            26 | 27 => Some(total - 28 * SLOT_SECTORS + (slot - 26) * SLOT_SECTORS),
             _ => None,
         }
     }
@@ -420,7 +456,8 @@ fn record_tag(kind: u8, generation: u64, payload: &[u8]) -> [u8; 32] {
 /// slots exhaustively, so a kind cannot be added without giving it a pair, and
 /// giving it a pair must not move an existing record. Kinds 1..=8 own the
 /// primary region; kind 9 retains its historical extension pair, kind 10 the
-/// pair below it, and kinds 11 and 12 the pairs below those.
+/// pair below it, kinds 11, 12 and 13 the pairs below those, and kind 14 (the
+/// TLS trust-anchor store) the pair below all of them.
 ///
 /// WHY kind 11 and kind 12 exist: the update publisher trust store and the
 /// verified-boot rollback floor both wrote journal kind 9, so one of them hid
@@ -437,6 +474,7 @@ fn pair_start_for_kind(kind: u8) -> Option<usize> {
         1 => 0usize, 2 => 2usize, 3 => 4usize, 4 => 6usize,
         5 => 8usize, 6 => 10usize, 7 => 12usize, 8 => 14usize,
         9 => 18usize, 10 => 16usize, 11 => 20usize, 12 => 22usize, 13 => 24usize,
+        14 => 26usize,
         _ => return None,
     };
     Some(start)
@@ -920,8 +958,9 @@ mod tests {
             );
         }
         // Extension pairs occupy the sectors immediately below the primary base.
-        // Kind 10 uses slots 16-17; kind 9 retains slots 18-19; kinds 11 and 12
-        // take the pairs below those, so no historical address moves.
+        // Kind 10 uses slots 16-17; kind 9 retains slots 18-19; kinds 11, 12 and
+        // 13 take the pairs below those; kind 14 (the TLS trust-anchor store)
+        // takes the pair below all of them, so no historical address moves.
         assert_eq!(slot_base(DISK, 16), Some(DISK - 20 * 128));
         assert_eq!(slot_base(DISK, 17), Some(DISK - 19 * 128));
         assert_eq!(slot_base(DISK, 18), Some(DISK - 18 * 128));
@@ -932,7 +971,9 @@ mod tests {
         assert_eq!(slot_base(DISK, 23), Some(DISK - 23 * 128));
         assert_eq!(slot_base(DISK, 24), Some(DISK - 26 * 128));
         assert_eq!(slot_base(DISK, 25), Some(DISK - 25 * 128));
-        assert!(slot_base(DISK, 26).is_none(), "there is no slot 26");
+        assert_eq!(slot_base(DISK, 26), Some(DISK - 28 * 128));
+        assert_eq!(slot_base(DISK, 27), Some(DISK - 27 * 128));
+        assert!(slot_base(DISK, 28).is_none(), "there is no slot 28");
     }
 
     #[test]

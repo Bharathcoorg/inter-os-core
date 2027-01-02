@@ -10,10 +10,23 @@ device that image ever boots. That left the browser with one honest screen -- "n
 trust anchor" -- on every HTTPS site, forever, however careful the peer's key was.
 
 The device now holds anchors its own operator installed, and the shape of that
-access is what these assertions pin. Installing is the operator's act, reachable
-only from the serial console, so no application can choose which chains every
-other application on the device accepts. Reading is what a verifying client needs,
-and it is granted per built-in app the way the clock and the TRNG already are.
+access is what these assertions pin. Installing is the operator's act. It has
+two doors, and these assertions pin both: the serial console (the operator's
+channel, compiled out of production images behind `debug-control-plane`), and
+the capability-gated provisioning syscalls present in every build -- gated on
+`CapabilityType::TlsTrustProvision`, a kernel-minted authority no manifest may
+declare and no built-in task holds today. An application cannot choose which
+chains every other application on the device accepts: the read grant (39) and
+the provisioning grant (45) are different authorities held by different
+holders. Reading is what a verifying client needs, and it is granted per
+built-in app the way the clock and the TRNG already are.
+
+The anchor set is durable: it rides journal kind 14 as one keyed record, and a
+boot restore re-validates every entry through the same door a fresh install
+walks, refusing the whole set on any malformed record. The pins below hold that
+discipline in place, and hold the clock/CRL status surface honest: the browser
+shows the anchor count, the clock-validity state and the CRL state, and never a
+claimed-verified validity window.
 """
 
 from pathlib import Path
@@ -48,6 +61,23 @@ def fn_body(source: str, name: str) -> str:
     marker = f"fn {name}("
     assert marker in source, f"{name} is not defined anywhere in this source"
     return source.split(marker, 1)[1].split("\n}", 1)[0]
+
+
+def method_body(source: str, name: str) -> str:
+    """One impl-block method's text, sliced to the next method or the impl's end.
+
+    WHY this is not `fn_body`: the store's methods are indented inside their
+    `impl`, so a search for a column-0 closing brace runs past the method into
+    whatever follows the block -- and a check like "the record carries no
+    pathLenConstraint" would then read the NEXT method's doc comments. The
+    slice stops at the next indented `fn` (the following method) or the
+    column-0 `}` that closes the impl.
+    """
+    marker = f"fn {name}("
+    assert marker in source, f"{name} is not defined anywhere in this source"
+    rest = source.split(marker, 1)[1]
+    match = re.search(r"\n    (?:pub )?fn |\n\}", rest)
+    return rest[: match.start()] if match else rest
 
 
 def client_read_body(source: str) -> str:
@@ -139,13 +169,17 @@ def test_the_two_sides_agree_about_how_big_an_anchor_and_a_store_are():
     )
 
 
-def test_only_the_operators_console_can_change_the_store():
-    """An application must not get to decide what the whole device trusts.
+def test_the_syscall_layer_reaches_the_store_only_through_the_provisioning_gate():
+    """Who may change the store, and through which door.
 
-    WHY this is a scan for absence: the mutation methods exist on the store, so
-    the question is who reaches them. `RAPP_TRUST` has no syscall wrapper for the
-    same reason, and a wrapper added later -- even a guarded one -- would put
-    device-wide trust in the hands of whichever app held the guard.
+    WHY this is a scan for absence beside a scan for presence: the syscall layer
+    must never touch the store's mutation methods DIRECTLY (a line naming
+    `TLS_TRUST_STORE` and `install(`/`revoke(`/`clear(` together is the shape
+    that smuggles trust mutation past the gate), and the one sanctioned mutation
+    path -- the capability-gated provisioning syscalls -- must exist and route
+    through the store's own provisioning helpers, which authorise on
+    `CapabilityType::TlsTrustProvision`. The console remains the operator's
+    channel; the syscalls are the production door, and neither door is ambient.
     """
     syscalls = syscall_source()
     touchpoints = [
@@ -158,13 +192,185 @@ def test_only_the_operators_console_can_change_the_store():
     for line in touchpoints:
         for verb in ("install(", "revoke(", "clear("):
             assert verb not in line, (
-                f"the syscall layer reaches TLS_TRUST_STORE.{verb}, which makes trust "
-                "installation reachable from ring 3 rather than from the console"
+                f"the syscall layer reaches TLS_TRUST_STORE.{verb} directly, which "
+                "bypasses the capability-gated provisioning helpers"
             )
+    # The sanctioned path exists and is capability-gated.
+    for fn in ("sys_tls_trust_provision_install", "sys_tls_trust_provision_revoke"):
+        body = fn_body(syscalls, fn)
+        assert "authorize_tls_trust_provision()" in body, (
+            f"{fn} mutates the store without consulting the provisioning gate"
+        )
+    gate = fn_body(syscalls, "authorize_tls_trust_provision")
+    assert "CapabilityType::TlsTrustProvision" in gate, (
+        "the provisioning gate is not the provisioning capability"
+    )
+    assert "Rights::WRITE" in gate, (
+        "installing and withdrawing an anchor is a write; asking for a wider "
+        "right is an entitlement nothing in this tree is granted"
+    )
+    assert "require_system_control" not in gate, (
+        "the provisioning gate fell back to the device-wide administration gate"
+    )
+    # The provisioning acts route through the store's own helpers, which commit
+    # to the journal in the same act as the RAM mutation.
+    install_body = fn_body(syscalls, "sys_tls_trust_provision_install")
+    assert "provision_install(" in install_body, (
+        "the install syscall does not route through the store's provisioning helper"
+    )
+    revoke_body = fn_body(syscalls, "sys_tls_trust_provision_revoke")
+    assert "provision_revoke(" in revoke_body, (
+        "the revoke syscall does not route through the store's provisioning helper"
+    )
     serial = code_only(read_source("kernel/src/serial.rs"))
     assert "store.install(" in serial and "store.revoke(" in serial, (
         "the store lost the console path that mutates it, so the operator has no way "
         "to put an anchor on the device"
+    )
+
+
+def test_the_provisioning_authority_is_granted_to_no_one_today():
+    """The mechanism ships with the grant withheld until an honest consumer exists.
+
+    WHY this is a scan for absence: no built-in task or service holds
+    `TlsTrustProvision` today -- the browser verifies chains (it holds the read)
+    and is not the owner's channel; netd is the network data plane; the update
+    and keystore services own different trust domains. A grant appearing here
+    without a consumer is fabricated authority, so its absence is pinned: adding
+    a holder is a deliberate, reviewable change, and this test makes it loud.
+    """
+    user_src = code_only(read_source("kernel/src/task/user.rs"))
+    services_src = code_only(read_source("kernel/src/services.rs"))
+    assert "CapabilityType::TlsTrustProvision" not in user_src, (
+        "a built-in task spawn table now mints the TLS trust provisioning "
+        "authority; the grant must name an honest consumer, and this contract's "
+        "absence pin is the place that decision gets re-audited"
+    )
+    assert "CapabilityType::TlsTrustProvision" not in services_src, (
+        "a service capability policy now mints the TLS trust provisioning "
+        "authority without an audited consumer"
+    )
+
+
+def test_the_provisioning_capability_is_not_manifest_declarable():
+    """The kernel mints this authority; a signed container may never ask for it."""
+    src = read_source("kernel/src/capability/mod.rs")
+    assert re.search(r"^\s+TlsTrustProvision,\s*$", src, flags=re.M), (
+        "TlsTrustProvision is missing from the capability type list"
+    )
+    assert "TlsTrustProvision => 45" in src, (
+        "TlsTrustProvision must serialise to the raw id 45"
+    )
+    assert "45 => Some(CapabilityType::TlsTrustProvision)" in src, (
+        "the raw id must resolve back to the variant"
+    )
+    assert 'TlsTrustProvision => "tls.trust.provision"' in src, (
+        "the capability has no canonical name"
+    )
+    assert '"tls.trust.provision" => Some(CapabilityType::TlsTrustProvision)' in src, (
+        "the canonical name must resolve back to the variant"
+    )
+    to_raw = src.split("pub const fn to_raw(")[1].split("pub const fn from_raw(")[0]
+    ids = re.findall(r"=>\s*(\d+),", to_raw)
+    assert len(ids) == len(set(ids)), f"capability raw ids collide: {sorted(ids, key=int)}"
+
+    rapp_src = code_only(read_source("kernel/src/package/rapp.rs"))
+    contig = re.search(
+        r"pub const RAPP_CONTIGUOUS_CAPABILITY_ID_MAX:\s*u16\s*=\s*(\d+)\s*;", rapp_src
+    )
+    assert contig and int(contig.group(1)) < 45, (
+        "the manifest ladder now reaches the provisioning authority"
+    )
+    ext = re.search(
+        r"pub const RAPP_EXTENSION_CAPABILITY_IDS:\s*\[u16;\s*\d+\]\s*=\s*\[([^\]]*)\]",
+        rapp_src,
+    )
+    assert ext and "45" not in [t.strip() for t in ext.group(1).split(",")], (
+        "the manifest extension ids now include the provisioning authority"
+    )
+
+
+def test_the_anchor_set_is_durable_and_restores_whole_set():
+    """The committed set earns its place again at every boot, or does not land.
+
+    WHY these pins: a durable anchor set is trust the device acts on across
+    reboots, and the restore discipline is the whole security argument for
+    persisting it -- one keyed record, every entry re-walked through the same
+    door a fresh install walks, and ANY malformed entry refusing the ENTIRE set.
+    A partial restore would leave a registry whose missing half is silently
+    untrusted; a recorded constraint would let a tampered record inherit a
+    pathLenConstraint it never proved.
+    """
+    kernel = kernel_store_source()
+    assert "pub const TLS_ANCHOR_JOURNAL_KIND: u8 = 14;" in kernel, (
+        "the anchor store no longer names its journal kind"
+    )
+    assert 'const TLS_ANCHOR_MAGIC: [u8; 4] = *b"ITTA";' in kernel, (
+        "the committed record no longer opens with its own magic"
+    )
+    restore = method_body(kernel, "restore_from_image")
+    assert "check_anchor_shape" in restore or ".install(" in restore, (
+        "the restore no longer re-validates entries through the install door"
+    )
+    assert "trailing bytes" in restore, (
+        "the restore no longer refuses trailing bytes"
+    )
+    # The pathLenConstraint is re-derived from the bytes, not inherited from
+    # the record: the record format carries no constraint field.
+    assert "path_len" not in method_body(kernel, "journal_image"), (
+        "the record now carries a recorded pathLenConstraint, which the restore "
+        "would inherit instead of re-deriving"
+    )
+    # Boot restores before it reports, so the report describes what the device
+    # actually holds after the reboot.
+    boot_report = fn_body(kernel, "report_at_boot")
+    assert "restore_committed_anchors()" in boot_report, (
+        "the boot report no longer restores the committed set first"
+    )
+    # The provisioning acts commit in the same act as the RAM mutation.
+    for fn in ("install_and_persist", "revoke_and_persist"):
+        body = fn_body(kernel, fn)
+        assert "persist_store(" in body, (
+            f"{fn} no longer commits the change to the journal"
+        )
+
+
+def test_the_browser_shows_the_whole_trust_answer():
+    """The quiet line carries count, clock and CRL -- and claims no verified window.
+
+    WHY: a screen that only said "no trust anchor" hid the two other facts the
+    trust judgment rests on. The clock clause must say what the platform can
+    vouch for (its own reading, and no more), and the CRL clause must say
+    plainly that this path checks no revocation list. A line that implied a
+    verified validity window from a clock the platform cannot attest to would
+    be a fabrication, not a status.
+    """
+    sdk = read_source("sdk/rust/interos-std/src/tls/trust.rs")
+    assert "pub enum ClockValidity" in sdk and "Unavailable" in sdk and "Synthetic" in sdk, (
+        "the SDK no longer names the clock-validity states honestly"
+    )
+    assert "pub enum CrlStatus" in sdk and "NotChecked" in sdk, (
+        "the SDK no longer names the CRL state"
+    )
+    assert "pub fn status() -> TrustStatus" in sdk, (
+        "the SDK no longer offers the trust status read"
+    )
+    assert "unwrap_or" not in code_only(sdk), (
+        "the status read substitutes a default for a kernel that refused"
+    )
+    browser = code_only(read_source("apps/browser/src/main.rs"))
+    assert "tls::trust_status()" in browser, (
+        "the browser no longer asks the device for its whole trust answer"
+    )
+    assert "home_trust_status_line(" in browser, (
+        "the start page's quiet line is no longer composed from the trust status"
+    )
+    assert "Clock: device-reported, not verifiable." in browser or \
+           "Clock: unavailable." in browser, (
+        "the quiet line no longer states the clock's trustworthiness"
+    )
+    assert "CRL: not checked." in browser, (
+        "the quiet line no longer states that this path checks no CRL"
     )
 
 

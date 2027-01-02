@@ -894,10 +894,14 @@ fn mock_base() -> u32 {
 
     /// The packaged single-disk geometry from the watchdog triage: the
     /// firmware's boot area reaches the end of the disk, and the vault base
-    /// derived from that sector count lands inside it -- the exact LBA the
-    /// boot-1 canary used to seal to before the guard existed.
+    /// derived from that sector count lands inside it -- inside the very region
+    /// the boot-1 canary used to seal to before the guard existed. The canary's
+    /// historical LBA was 26,306 under the pre-kind-14 geometry; the base this
+    /// build derives is 256 sectors lower, because journal kind 14 grew the
+    /// tail by two slots, and it is the derived base that must land inside the
+    /// boot area for the guard to have something to refuse.
     const SINGLE_DISK_SECTORS: u32 = 37_826;
-    const SINGLE_DISK_VAULT_BASE: u32 = 26_306;
+    const SINGLE_DISK_VAULT_BASE: u32 = 26_050;
 
     fn seeded_vault() -> StorageVault {
         let mut vault = StorageVault::new();
@@ -1031,11 +1035,12 @@ fn mock_base() -> u32 {
         // A disk too small for boot + min FS + vault + journal has no vault; a
         // write must fail closed without touching any sector.
         //
-        // WHY the minimum grew by 256 sectors: the journal tail is 26 slots
-        // now, and the vault and the filesystem have to fit in front of it.
+        // WHY the minimum grew twice by 256 sectors: the journal tail grew from
+        // 24 to 26 slots, and then kind 14 (the TLS trust-anchor store) grew it
+        // to 28, and the vault and the filesystem have to fit in front of it.
         assert!(vault_base_lba(12_000).is_none());
-        assert!(vault_base_lba(15_650).is_none());
-        assert_eq!(vault_base_lba(15_651), Some(4_131));
+        assert!(vault_base_lba(15_906).is_none());
+        assert_eq!(vault_base_lba(15_907), Some(4_131));
         let mut vault = seeded_vault();
         let block = vault.encrypt_sector(BLOCK, &[0x55u8; VAULT_SECTOR_SIZE], &[0x11u8; 16]).unwrap();
         let mut dev = MockDevice::new(12_000);

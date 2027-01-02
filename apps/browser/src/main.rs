@@ -2213,17 +2213,111 @@ const fn home_card(i: usize) -> Rect {
 
 const _: () = assert!(home_card(0).x + home_card(0).w <= W);
 
-/// The quiet line the start page carries while the device holds no TLS trust
-/// anchor.
+// The start page's trust status line used to be one fixed sentence ("This
+// device holds no trust anchors, so https pages cannot be verified until an
+// operator installs one.") carrying the device's fact in the kernel's wording.
+// It is now composed from the trust status the device answers with -- anchor
+// count, clock validity, CRL state -- by [`home_trust_status_line`] beside
+// `device_trust_state`, because a line that only said "no anchors" hid the two
+// other facts the trust judgment rests on. The kernel's boot wording the old
+// line mirrored still stands; the screen now shows the whole answer.
+
+/// Scratch the start page's trust status line is composed into.
 ///
-/// WHY these words: they are the device's own fact in the kernel's wording --
-/// `kernel/src/crypto/tls_trust.rs` prints "No trust anchor is installed on
-/// this device; every HTTPS certificate is untrusted until the operator
-/// installs one" to the console at boot, and the screen that never showed it
-/// now says it where the person will see it. The line promises no install
-/// path of its own: putting an anchor on the device is the operator's act on
-/// the device, and a demo image carries no console verb that does it.
-const HOME_TRUST_NOTICE: &[u8] = b"This device holds no trust anchors, so https pages cannot be verified until an operator installs one.";
+/// WHY static storage: the quiet line carries the anchor count the device
+/// answered for this frame, and the frame's notice lines borrow slices of it
+/// until the next frame composes a new one -- the same single-writer-per-frame
+/// shape the TLS verifier and the response buffer already use. The buffer is
+/// sized for the longest line the status can produce, and the formatter refuses
+/// to overflow it rather than truncate a fact mid-word.
+static mut TRUST_STATUS_LINE: [u8; 160] = [0u8; 160];
+
+/// Appends `s` to `buf` at `len`, refusing to overflow the buffer.
+fn push_status_bytes(buf: &mut [u8], len: &mut usize, s: &[u8]) {
+    for &b in s {
+        if *len >= buf.len() {
+            return;
+        }
+        buf[*len] = b;
+        *len += 1;
+    }
+}
+
+/// Appends `count` as decimal digits.
+///
+/// WHY a loop and not one digit: the store's ceiling is four anchors today, so
+/// one digit carries it, but a quiet line that assumed the ceiling would draw
+/// the wrong number the day the ceiling moved -- and the count is the one fact
+/// on this line that has to be exactly what the device answered.
+fn push_decimal(buf: &mut [u8], len: &mut usize, count: usize) {
+    let mut digits = [0u8; 20];
+    let mut d = 0usize;
+    let mut v = count;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        push_status_bytes(buf, len, &[digits[d]]);
+    }
+}
+
+/// Composes the start page's trust status line and returns it for wrapping.
+///
+/// WHY these three facts: they are what the trust judgment actually rests on --
+/// how many anchors the device holds, how trustworthy the clock that judges the
+/// validity window is, and whether revocation is checked. The line claims no
+/// verified window: the clock clause says what the platform can vouch for,
+/// which on this device is its own reading and no more, and the CRL clause says
+/// plainly that this path checks no revocation list.
+///
+/// WHY a refused store draws nothing: "I was not told" is not "there is
+/// nothing" -- the discipline [`TrustAnchorState`] keeps. An `Unknown` or
+/// `Unreadable` state, or an Installed state whose count read came back
+/// unanswered, returns `None` and the quiet line stays quiet.
+fn home_trust_status_line(
+    trust: TrustAnchorState,
+    status: tls::TrustStatus,
+) -> Option<&'static [u8]> {
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(TRUST_STATUS_LINE) };
+    let mut len = 0usize;
+    match trust {
+        TrustAnchorState::Empty => {
+            push_status_bytes(
+                buf,
+                &mut len,
+                b"No trust anchors are installed; https cannot verify. ",
+            );
+        }
+        TrustAnchorState::Installed => {
+            let count = status.anchor_count?;
+            push_status_bytes(buf, &mut len, b"This device holds ");
+            push_decimal(buf, &mut len, count);
+            push_status_bytes(buf, &mut len, b" trust anchor(s). ");
+        }
+        TrustAnchorState::Unknown | TrustAnchorState::Unreadable => return None,
+    }
+    match status.clock {
+        tls::ClockValidity::Synthetic => {
+            push_status_bytes(buf, &mut len, b"Clock: device-reported, not verifiable. ");
+        }
+        tls::ClockValidity::Unavailable => {
+            push_status_bytes(buf, &mut len, b"Clock: unavailable. ");
+        }
+    }
+    push_status_bytes(buf, &mut len, b"CRL: not checked.");
+    // WHY the two-step borrow: `addr_of!(*buf)` yields a raw pointer to the
+    // whole static, and slicing it directly would index the pointer; the slice
+    // is taken from the reborrowed reference instead, which keeps the 'static
+    // lifetime the notice lines are typed with.
+    let line: &'static [u8] = unsafe { &*core::ptr::addr_of!(*buf) };
+    Some(&line[..len])
+}
 
 /// The rung the notice is set at: the caption, one step under the section
 /// headings, so the line reads as a footnote to the page and not as a second
@@ -2791,7 +2885,10 @@ The browser failed closed to protect your data.";
 const BODY_TLS_NO_TRUST_ANCHOR: &[u8] = b"The TLS 1.3 secure connection could not be established. \
 This browser holds no trust anchor for a certificate chain, so it cannot accept \
 the peer's certificate. The browser failed closed: no plaintext was sent. \
-This is a property of the device, not of the site: no address would verify here.";
+This is a property of the device, not of the site: no address would verify here. \
+The validity window, when judged, is judged against the device's own clock \
+reading, which this platform cannot independently vouch for; revocation is not \
+checked on this path (no CRL supplied).";
 const BODY_TLS_NAME_REFUSED: &[u8] = b"The host name in the address was refused before the secure \
 connection was opened, so no certificate could be checked against it. The browser \
 failed closed: no plaintext was sent.";
@@ -8745,20 +8842,26 @@ impl Frame {
         // told" is not "there is nothing". The fetch path names a refused
         // read as its own failure (`ConnectionFailure::TlsTrustStoreRefused`);
         // the start page's quiet line stays quiet rather than claim a fact
-        // the device did not confirm.
-        if trust == TrustAnchorState::Empty {
-            let mut lines: [&'static [u8]; HOME_NOTICE_LINES] = [&b""[..]; HOME_NOTICE_LINES];
-            f.notice_n = font::wrap_text(
-                HOME_TRUST_NOTICE,
-                HOME_NOTICE_RUNG,
-                HOME_NOTICE_LANE,
-                HOME_NOTICE_LINES,
-                &mut lines,
-            );
-            for i in 0..f.notice_n {
-                f.notice[i] = lines[i];
+        // the device did not confirm. WHY the line is composed and not fixed:
+        // it carries the whole trust answer the device gave -- anchor count,
+        // clock validity, CRL state -- so the screen says what the judgment
+        // rests on, not only that the store is empty.
+        if trust == TrustAnchorState::Empty || trust == TrustAnchorState::Installed {
+            let status = tls::trust_status();
+            if let Some(line) = home_trust_status_line(trust, status) {
+                let mut lines: [&'static [u8]; HOME_NOTICE_LINES] = [&b""[..]; HOME_NOTICE_LINES];
+                f.notice_n = font::wrap_text(
+                    line,
+                    HOME_NOTICE_RUNG,
+                    HOME_NOTICE_LANE,
+                    HOME_NOTICE_LINES,
+                    &mut lines,
+                );
+                for i in 0..f.notice_n {
+                    f.notice[i] = lines[i];
+                }
+                f.notice_y = home_notice_y(app);
             }
-            f.notice_y = home_notice_y(app);
         }
 
         let src: &[u8] = if app.address_len > 0 {

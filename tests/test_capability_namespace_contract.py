@@ -126,6 +126,11 @@ NEVER_GRANTED_FROM_A_MANIFEST = frozenset({
     "TlsTrustRead",
     "OtaManagement",
     "ModelArtifactLifecycle",
+    # id 45, above the whole ladder like 44: the kernel mints it to an audited
+    # owner-channel consumer, and no built-in task holds it today (the mechanism
+    # ships with the grant withheld; tests/test_tls_trust_contract.py pins the
+    # absence and the capability-gated provisioning path).
+    "TlsTrustProvision",
 })
 
 # Manifest ids whose grant is the scoped consent shape rather than the raw
