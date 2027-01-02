@@ -14445,7 +14445,25 @@ mod surface_retire_tests {
     /// change the assertions can see, not a no-op on a parent that was already
     /// init. The caller is `TaskId(0)`, which `terminate_task` refuses to retire
     /// outright, so the case cannot accidentally retire the caller.
-    fn fixture() -> (crate::task::scheduler::Scheduler, TaskId) {
+    ///
+    /// WHY the two leaders come back with the scheduler: `Scheduler::spawn`
+    /// registers each task in the PROCESS-GLOBAL process and thread tables even
+    /// though the scheduler itself is local, and nothing else frees what the
+    /// case leaves behind — a retired victim stays a Zombie record for the rest
+    /// of the binary, and the id it drew stays bound, so a later case that reads
+    /// the table for that id reads a stranger's process (the shuffle gate caught
+    /// exactly this: a hand-picked socket owner collided with a retired victim's
+    /// leaked record). `OwnedLeader` reclaims the records when the case ends —
+    /// `Drop` runs on the panic path too — which is what makes these cases
+    /// order-insensitive neighbours. The reclaimed ids are drawn from the same
+    /// monotone counter as every other spawn, so no case can hold them after
+    /// the guard drops.
+    fn fixture() -> (
+        crate::task::scheduler::Scheduler,
+        TaskId,
+        crate::task::process::OwnedLeader,
+        crate::task::process::OwnedLeader,
+    ) {
         let mut sched = crate::task::scheduler::Scheduler::new();
         sched.init(CapabilityTable::new_for_task(TaskId(0), 8));
         let victim_parent = sched.spawn(
@@ -14455,6 +14473,7 @@ mod surface_retire_tests {
             crate::task::scheduler::PRIORITY_APP,
         );
         assert_ne!(victim_parent, TaskId(0), "the victim's parent must be a real task");
+        let parent_leader = crate::task::process::OwnedLeader::adopted(victim_parent);
         let victim = sched.spawn_with_parent(
             "retire_probe_victim",
             retire_probe_entry,
@@ -14463,7 +14482,8 @@ mod surface_retire_tests {
             victim_parent,
         );
         assert_ne!(victim, TaskId(0), "the victim must be a real task");
-        (sched, victim)
+        let victim_leader = crate::task::process::OwnedLeader::adopted(victim);
+        (sched, victim, parent_leader, victim_leader)
     }
 
     #[test]
@@ -14483,7 +14503,10 @@ mod surface_retire_tests {
         // whole shape the syscall now uses: the guard is taken once, the step runs
         // inside it, and the guard is gone before the next statement -- which is
         // what makes the second lock in the same pass receivable.
-        let (sched, victim) = fixture();
+        // The two leaders reclaim the case's global process records when the
+        // case ends (see the fixture's WHY); they are bound here so they
+        // outlive every assertion below.
+        let (sched, victim, _parent_leader, _victim_leader) = fixture();
         let shared = spin::Mutex::new(sched);
 
         // The exact shape `sys_surface_create` uses: one guard, one scope, and
@@ -14550,6 +14573,10 @@ mod surface_retire_tests {
                 crate::task::scheduler::PRIORITY_APP,
             )
         };
+        // Both spawns registered global process records; the case reclaims
+        // them when it ends (see the fixture's WHY in this module).
+        let _first_leader = crate::task::process::OwnedLeader::adopted(first);
+        let _second_leader = crate::task::process::OwnedLeader::adopted(second);
 
         let first_retired = {
             let mut guard = shared.lock();

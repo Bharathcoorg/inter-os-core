@@ -811,7 +811,14 @@ mod tests {
         assert!(station_bound());
 
         let caps = net_caps();
-        let id = create_socket(1, 4242, &caps).expect("a credentialed create must succeed");
+        // Both owners are drawn ids for the same reason the task-exit case
+        // draws them: the create bills whichever process the owner id maps
+        // to, and a hand-picked id can already be bound by a neighbour. The
+        // two draws are distinct by construction (the counter increments), so
+        // the foreign-owner refusal below stays a real cross-owner check.
+        let owner = TaskId::new();
+        let foreign = TaskId::new();
+        let id = create_socket(owner.0 as u32, 4242, &caps).expect("a credentialed create must succeed");
 
         // A send without a scheduled context: the debit is skipped, not
         // failed (x86's rule) — the frame still goes out.
@@ -835,7 +842,7 @@ mod tests {
         let recv_gate = NetCapabilityGate { caps: &caps };
         let (bytes, from_ip, from_port) = NET_SOCKET_TABLE
             .lock()
-            .recv_owned(id, 1, &mut rx, &recv_gate)
+            .recv_owned(id, owner.0 as u32, &mut rx, &recv_gate)
             .expect("the owner must receive its own datagram");
         assert_eq!(&rx[..bytes], b"HELLO_INTER_CORE");
         assert_eq!(from_ip, Ipv4Address::LOCALHOST);
@@ -843,7 +850,7 @@ mod tests {
 
         // A foreign owner is refused by the table.
         assert_eq!(
-            NET_SOCKET_TABLE.lock().recv_owned(id, 2, &mut rx, &recv_gate),
+            NET_SOCKET_TABLE.lock().recv_owned(id, foreign.0 as u32, &mut rx, &recv_gate),
             Err(NetError::CapabilityDenied),
             "a datagram for another task must be refused"
         );
@@ -851,7 +858,7 @@ mod tests {
         // The close arm's engine: owner-checked close returns the quota.
         NET_SOCKET_TABLE
             .lock()
-            .close_owned(id, 1, &ProcessSocketQuota)
+            .close_owned(id, owner.0 as u32, &ProcessSocketQuota)
             .expect("the owner must close its own socket");
         assert!(NET_SOCKET_TABLE.lock().get(id).is_none());
     }
@@ -902,20 +909,35 @@ mod tests {
 
     /// Task-exit cleanup releases the dead task's core sockets — the same
     /// release the native tables get at both exit paths.
+    ///
+    /// WHY the owner ids are DRAWN and not hand-picked: `create_socket` runs
+    /// the real quota seam, which bills the process the owner id maps to —
+    /// and refuses outright when that process is not runnable. A hand-picked
+    /// id can already be bound by a neighbour (its own spawn, or a record a
+    /// neighbour leaked), so the case would read a stranger's process state:
+    /// that is exactly the order dependence the shuffle gate caught when this
+    /// case hand-picked TaskId(7)/TaskId(8) and a surface-retire fixture had
+    /// left a retired victim behind on TaskId(8). `TaskId::new()` is the same
+    /// monotone never-reissued counter every spawn and `OwnedLeader`
+    /// registration draws from, so a drawn id maps to no process in every
+    /// order, and the quota seam takes the x86 "task maps to no process" skip
+    /// deterministically.
     #[test]
     fn task_exit_releases_core_sockets() {
         let _guard = crate::net::NET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_net_state();
         let caps = net_caps();
-        let a = create_socket(7, 4300, &caps).expect("create for task 7");
-        let b = create_socket(8, 4301, &caps).expect("create for task 8");
-        assert_eq!(release_task_sockets(TaskId(7)), 1);
+        let owner_a = TaskId::new();
+        let owner_b = TaskId::new();
+        let a = create_socket(owner_a.0 as u32, 4300, &caps).expect("create for the first owner");
+        let b = create_socket(owner_b.0 as u32, 4301, &caps).expect("create for the second owner");
+        assert_eq!(release_task_sockets(owner_a), 1);
         assert!(NET_SOCKET_TABLE.lock().get(a).is_none());
         assert!(
             NET_SOCKET_TABLE.lock().get(b).is_some(),
             "only the departing task's sockets are released"
         );
-        assert_eq!(release_task_sockets(TaskId(8)), 1);
+        assert_eq!(release_task_sockets(owner_b), 1);
     }
 
     /// The ring's edge cases: empty and oversized frames are refused
